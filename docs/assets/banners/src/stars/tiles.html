@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-iphone — 100 stars, 100 squares</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=JetBrains+Mono:wght@500&family=Space+Grotesk:wght@500;700&display=block" rel="stylesheet">
+<style>
+  :root { --field: #FF963E; --chalk: #191719; --muted: #5A3418; --cobalt: #3A5CFF; --p: 3.3cqw; }
+  html, body { margin: 0; height: 100%; background: var(--field); }
+  body { display: grid; place-items: center; font-family: "Space Grotesk", system-ui, sans-serif; color: var(--chalk); }
+  .stage { position: relative; width: min(100vw, 200vh); aspect-ratio: 2 / 1; container-type: size; overflow: hidden; background: var(--field); }
+  .glyph { position: absolute; left: 6cqw; top: 8.5cqw; width: calc(var(--p) * 20); height: calc(var(--p) * 10); }
+  .glyph i { position: absolute; width: calc(var(--p) * 0.86); height: calc(var(--p) * 0.86); border-radius: 0.18cqw; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .caption { position: absolute; left: 76cqw; right: 3.6cqw; top: 8.5cqw; bottom: 8.5cqw; display: flex; flex-direction: column; justify-content: space-between; }
+  .caption p { margin: 0; font-weight: 500; font-size: 2.15cqw; line-height: 1.18; letter-spacing: -0.015em; }
+  .caption .end p:first-child { font-weight: 700; font-size: 3.4cqw; line-height: 1; letter-spacing: -0.03em; }
+  .caption .url { font-size: 1.15cqw; color: var(--muted); margin-top: 1.4cqw; white-space: nowrap; }
+  .cmd { font-family: "IBM Plex Mono", ui-monospace, monospace !important; font-weight: 400 !important; font-size: 1.3cqw !important; white-space: nowrap; margin-top: 2cqw !important; }
+  .cmd .ps, .cmd .ref { color: var(--chalk); }
+  .som { position: absolute; border: 0.16cqw solid var(--cobalt); z-index: 2; }
+  .som b { position: absolute; left: -0.16cqw; bottom: 100%; background: var(--cobalt); color: #FFFFFF; font: 500 1.05cqw/1 "JetBrains Mono", ui-monospace, monospace; letter-spacing: 0.04em; padding: 0.42cqw 0.55cqw 0.38cqw; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main class="stage">
+  <h1 class="sr">100 stars for agent-iphone</h1>
+  <div class="glyph" role="img" aria-label="The number 100 built from 100 coloured squares"></div>
+  <div class="caption">
+    <p>One square for each of the first hundred people who starred agent&#8209;iphone.</p>
+    <div class="end">
+      <p>Thank you.</p>
+      <p class="cmd"><span class="ps">$</span> agent-iphone tap <span class="ref">@e100</span></p>
+      <p class="url">github.com/minpeter/agent-iphone</p>
+    </div>
+  </div>
+</main>
+<script>
+  // Pixel map: "1" (28 cells) + "0" (36) + "0" (36) = exactly 100 tiles, one per stargazer.
+  const ONE  = ['..##..','.###..','#.##..','..##..','..##..','..##..','..##..','..##..','.####.','######'];
+  const ZERO = ['..##..','.####.','##..##','##..##','##..##','##..##','##..##','##..##','.####.','..##..'];
+  const glyphs = [ONE, ZERO, ZERO];
+  const cells = [];
+  glyphs.forEach((g, gi) => g.forEach((row, r) => [...row].forEach((ch, c) => { if (ch === '#') cells.push({ r, c: gi * 7 + c }); })));
+  if (cells.length !== 100) throw new Error('tile count ' + cells.length);
+  const palette = ['#191719'];
+  // Deliberate diagonal bands: the palette repeats along each 45-degree diagonal.
+  const key = (r, c) => r + ':' + c;
+  const color = new Map();
+  for (const cell of cells) color.set(key(cell.r, cell.c), palette[((cell.c + cell.r) % palette.length + palette.length) % palette.length]);
+  const host = document.querySelector('.glyph');
+  // The hundredth tile: top-right cell of the last zero, in agent cobalt, boxed by a Set-of-Mark overlay.
+  const hundredth = cells.filter((c) => c.r === 0).pop();
+  color.set(key(hundredth.r, hundredth.c), '#3A5CFF');
+  for (const cell of cells) {
+    const i = document.createElement('i');
+    i.style.left = `calc(var(--p) * ${cell.c})`;
+    i.style.top = `calc(var(--p) * ${cell.r})`;
+    i.style.background = color.get(key(cell.r, cell.c));
+    host.appendChild(i);
+  }
+  const som = document.createElement('div');
+  som.className = 'som';
+  som.style.left = `calc(var(--p) * ${hundredth.c} - var(--p) * 0.07)`;
+  som.style.top = `calc(var(--p) * ${hundredth.r} - var(--p) * 0.07)`;
+  som.style.width = som.style.height = 'calc(var(--p) * 1.0)';
+  som.innerHTML = '<b>0100 STAR</b>';
+  host.appendChild(som);
+</script>
+</body>
+</html>

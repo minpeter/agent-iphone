@@ -1,3 +1,5 @@
+![A silver iPhone shows a stopwatch with its Start button marked 0001 in blue. Beside it, the Linux command agent-iphone tap @e1 targets that button.](docs/assets/banners/port-silver-overlay.png)
+
 # agent-iphone
 
 **Linux-native CLI & MCP server for controlling a physical iPhone over USB or no-root Wi-Fi CoreDevice.**

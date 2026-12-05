@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-iphone — 100 stars, first hours</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=Inter+Tight:wght@500;600&family=JetBrains+Mono:wght@500&display=block" rel="stylesheet">
+<style>
+  :root { --ground: #08090A; --ink: #F6F7F7; --muted: #8B8C8C; --cobalt: #3A5CFF; --ref: #A2B0FF; }
+  html, body { margin: 0; height: 100%; background: var(--ground); }
+  body { display: grid; place-items: center; font-family: "Inter Tight", system-ui, sans-serif; color: var(--ink); }
+  .stage { position: relative; width: min(100vw, 200vh); aspect-ratio: 2 / 1; container-type: size; overflow: hidden; background: var(--ground); }
+  svg.plot { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .head { position: absolute; left: 6cqw; top: 4.2cqw; padding: 0.8cqw 2.4cqw 1.6cqw 0; background: var(--ground); }
+  h1 { margin: 0; font-weight: 600; font-size: 13cqw; line-height: 0.8; letter-spacing: -0.05em; font-variant-numeric: lining-nums; }
+  .sub { margin: 1.8cqw 0 0; font-size: 2.6cqw; line-height: 1.15; font-weight: 500; letter-spacing: -0.015em; }
+  .cmd { margin: 2.4cqw 0 0; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 1.75cqw; line-height: 1.3; white-space: nowrap; }
+  .cmd .ps { color: var(--muted); } .cmd .ref { color: var(--ref); }
+  .sign { margin: 1.4cqw 0 0; font-size: 1.25cqw; line-height: 1.45; color: var(--muted); }
+  .tick { paint-order: stroke; stroke: #08090A; stroke-width: 6px; stroke-linejoin: round; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 1.05cqw; fill: #8B8C8C; }
+  .note { font-family: "Inter Tight", system-ui, sans-serif; font-weight: 500; font-size: 15px; fill: #B5B8C5; paint-order: stroke; stroke: #08090A; stroke-width: 6px; stroke-linejoin: round; }
+  .note.hot { fill: #F6F7F7; }
+  .src { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 11px; fill: #6E7072; }
+  .badge { font-family: "JetBrains Mono", ui-monospace, monospace; font-weight: 500; font-size: 18px; letter-spacing: 0.04em; fill: #FFFFFF; }
+</style>
+</head>
+<body>
+<main class="stage">
+  <svg class="plot" viewBox="0 0 1280 640" aria-hidden="true"></svg>
+  <div class="head">
+    <h1>100</h1>
+    <p class="sub" id="sub">stars in the first 29.5 hours</p>
+    <p class="cmd"><span class="ps">$</span> agent-iphone tap <span class="ref">@e100</span></p>
+    <p class="sign">github.com/minpeter/agent-iphone — thank you.</p>
+  </div>
+</main>
+<script src="assets/star-hours.js"></script>
+<script>
+  // Cumulative stargazer step line from real starred_at timestamps (hours since repo creation).
+  const hours = (window.STAR_HOURS || []).slice().sort((a, b) => a - b);
+  const svg = document.querySelector('svg.plot');
+  const NS = 'http://www.w3.org/2000/svg';
+  const box = { l: 77, r: 1146, t: 78, b: 566 };
+  const last = hours[hours.length - 1] || 30;
+  const xMax = Math.max(30, Math.ceil(last / 6) * 6);
+  const yMax = 100;
+  const x = (h) => box.l + (h / xMax) * (box.r - box.l);
+  const y = (n) => box.b - (n / yMax) * (box.b - box.t);
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; svg.appendChild(e); return e; };
+
+  for (let n = 0; n <= yMax; n += 25) {
+    el('line', { x1: box.l, x2: box.r, y1: y(n), y2: y(n), stroke: n === 0 ? 'rgba(246,247,247,0.55)' : 'rgba(246,247,247,0.10)', 'stroke-width': n === 0 ? 1.5 : 1 });
+    if (n > 0 && n < yMax) el('text', { x: box.r + 10, y: y(n) + 4, class: 'tick' }, String(n));
+  }
+  for (let h = 0; h <= xMax; h += 6) {
+    el('line', { x1: x(h), x2: x(h), y1: box.b, y2: box.b + 8, stroke: 'rgba(246,247,247,0.55)', 'stroke-width': 1.5 });
+    el('text', { x: x(h), y: box.b + 30, class: 'tick', 'text-anchor': h === 0 ? 'start' : 'middle' }, h === 0 ? 'created' : `${h}h`);
+  }
+
+  let d = `M ${x(0)} ${y(0)}`;
+  hours.forEach((h, i) => { d += ` H ${x(h).toFixed(1)} V ${y(i + 1).toFixed(1)}`; });
+  el('path', { d, fill: 'none', stroke: '#F6F7F7', 'stroke-width': 3.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+
+  // The agent's Set-of-Mark overlay locks onto the 100th star: #3A5CFF hairline box + flush top-left badge.
+  const endX = x(last), endY = y(hours.length);
+  const half = 26;
+  el('rect', { x: endX - half, y: endY - half, width: half * 2, height: half * 2, fill: 'none', stroke: '#3A5CFF', 'stroke-width': 2 });
+  el('circle', { cx: endX, cy: endY, r: 6, fill: '#F6F7F7' });
+  const label = `${String(hours.length).padStart(4, '0')} STAR`;
+  const bw = 118, bh = 29;
+  el('rect', { x: endX - half - 1, y: endY - half - bh, width: bw, height: bh, fill: '#3A5CFF' });
+  el('text', { x: endX - half + 8, y: endY - half - 8, class: 'badge' }, label);
+
+  // Story annotation along the baseline: the slow start vs. the jump (counts come from the same data).
+  const knee = 18;
+  const before = hours.filter((h) => h <= knee).length;
+  const after = hours.length - before;
+  const by = box.b - 20;
+  const bracket = (h0, h1, text, hot) => {
+    const x0 = x(h0) + (h0 === 0 ? 16 : 3), x1 = x(h1) - 3;
+    el('path', { d: `M ${x0} ${by - 7} V ${by} H ${x1} V ${by - 7}`, fill: 'none', stroke: hot ? 'rgba(246,247,247,0.6)' : 'rgba(246,247,247,0.3)', 'stroke-width': 1.25 });
+    el('text', { x: (x0 + x1) / 2, y: by - 13, class: hot ? 'note hot' : 'note', 'text-anchor': 'middle' }, text);
+  };
+  const fmt = (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+  bracket(0, knee, `${before} stars in the first ${knee} hours`, false);
+  bracket(knee, last, `${after} stars in the next ${fmt(+(last - knee).toFixed(1))} hours`, true);
+
+  el('text', { x: box.l, y: 628, class: 'src' }, 'data: GitHub stargazers API, UTC');
+
+  document.getElementById('sub').textContent = `stars in the first ${fmt(+last.toFixed(1))} hours`;
+</script>
+</body>
+</html>

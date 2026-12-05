@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-iphone — 100 stars, one square each, by hour</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=JetBrains+Mono:wght@500&family=Space+Grotesk:wght@500;700&display=block" rel="stylesheet">
+<style>
+  :root { --field: #FF963E; --ink: #191719; --muted: #5A3418; --cobalt: #3A5CFF; --p: 2.1cqw; }
+  html, body { margin: 0; height: 100%; background: var(--field); }
+  body { display: grid; place-items: center; font-family: "Space Grotesk", system-ui, sans-serif; color: var(--ink); }
+  .stage { position: relative; width: min(100vw, 200vh); aspect-ratio: 2 / 1; container-type: size; overflow: hidden; background: var(--field); }
+  .head { position: absolute; left: 6cqw; top: 4cqw; }
+  h1 { margin: 0; font-weight: 700; font-size: 11cqw; line-height: 0.8; letter-spacing: -0.045em; }
+  .sub { margin: 1.4cqw 0 0; font-weight: 500; font-size: 2.1cqw; line-height: 1.18; letter-spacing: -0.015em; }
+  .chart { position: absolute; left: 6cqw; bottom: 6.6cqw; width: calc(var(--p) * 30); height: calc(var(--p) * 12); }
+  .chart i { position: absolute; width: calc(var(--p) * 0.84); height: calc(var(--p) * 0.84); background: var(--ink); border-radius: 0.12cqw; }
+  .axis { position: absolute; left: 6cqw; bottom: 6cqw; width: calc(var(--p) * 30 - var(--p) * 0.16); border-top: 0.12cqw solid var(--ink); }
+  .axis span { position: absolute; top: 0.7cqw; font: 400 1.05cqw/1 "IBM Plex Mono", ui-monospace, monospace; color: var(--muted); }
+  .som { position: absolute; border: 0.16cqw solid var(--cobalt); z-index: 2; }
+  .som b { position: absolute; left: -0.16cqw; bottom: 100%; background: var(--cobalt); color: #FFFFFF; font: 500 1.05cqw/1 "JetBrains Mono", ui-monospace, monospace; letter-spacing: 0.04em; padding: 0.42cqw 0.55cqw 0.38cqw; white-space: nowrap; }
+  .caption { position: absolute; left: 78.5cqw; right: 3.6cqw; top: 4cqw; bottom: 6cqw; display: flex; flex-direction: column; justify-content: flex-end; }
+  .caption p { margin: 0; font-weight: 500; font-size: 1.95cqw; line-height: 1.2; letter-spacing: -0.015em; }
+  .caption .end p:first-child { font-weight: 700; font-size: 3.4cqw; line-height: 1; letter-spacing: -0.03em; }
+  .cmd { font-family: "IBM Plex Mono", ui-monospace, monospace !important; font-weight: 400 !important; font-size: 1.3cqw !important; white-space: nowrap; margin-top: 2cqw !important; }
+  .url { font-size: 1.15cqw !important; color: var(--muted); margin-top: 1.2cqw !important; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main class="stage">
+  <div class="head">
+    <h1>100</h1>
+    <p class="sub" id="sub">GitHub stars · 29.5 hours</p>
+  </div>
+  <div class="chart" role="img" aria-label="100 squares stacked by the hour each star arrived"></div>
+  <div class="axis" id="axis"></div>
+  <div class="caption">
+    <div class="end">
+      <p>Thank you</p>
+      <p class="cmd">$ agent-iphone tap @e100</p>
+      <p class="url">github.com/minpeter/agent-iphone</p>
+    </div>
+  </div>
+</main>
+<script src="assets/star-hours.js"></script>
+<script>
+  // Unit histogram from real starred_at timestamps: one tile per star, column = hour since repo creation.
+  const hours = (window.STAR_HOURS || []).slice().sort((a, b) => a - b);
+  if (hours.length !== 100) throw new Error('expected 100 stars, got ' + hours.length);
+  const cols = 30, rows = 12;
+  const stack = new Array(cols).fill(0);
+  const host = document.querySelector('.chart');
+  let lastTile = null;
+  hours.forEach((h, i) => {
+    const c = Math.min(cols - 1, Math.floor(h));
+    const k = stack[c]++;
+    if (k >= rows) throw new Error('column overflow at hour ' + c);
+    const t = document.createElement('i');
+    t.style.left = `calc(var(--p) * ${c})`;
+    t.style.top = `calc(var(--p) * ${rows - 1 - k})`;
+    host.appendChild(t);
+    if (i === hours.length - 1) lastTile = { c, k, el: t };
+  });
+  // The hundredth star in agent cobalt, boxed by a Set-of-Mark overlay.
+  lastTile.el.style.background = '#3A5CFF';
+  const som = document.createElement('div');
+  som.className = 'som';
+  som.style.left = `calc(var(--p) * ${lastTile.c} - var(--p) * 0.08)`;
+  som.style.top = `calc(var(--p) * ${rows - 1 - lastTile.k} - var(--p) * 0.3)`;
+  som.style.width = 'calc(var(--p) * 1.0)';
+  som.style.height = 'calc(var(--p) * 1.22)';
+  som.innerHTML = '<b>0100 STAR</b>';
+  host.appendChild(som);
+  const axis = document.getElementById('axis');
+  for (let h = 0; h <= 30; h += 6) {
+    const s = document.createElement('span');
+    s.textContent = h + 'h';
+    s.style.left = `calc(var(--p) * ${h})`;
+    if (h === 30) s.style.transform = 'translateX(-100%)';
+    axis.appendChild(s);
+  }
+  const last = hours[hours.length - 1];
+  document.getElementById('sub').textContent = `GitHub stars · ${last.toFixed(1)} hours`;
+</script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-iphone — 100 stars</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=Inter+Tight:wght@200;500;600&family=JetBrains+Mono:wght@500&display=block" rel="stylesheet">
+<style>
+  :root { --lilac: #D7C5F6; --ink: #111111; }
+  html, body { margin: 0; height: 100%; background: var(--lilac); }
+  body { display: grid; place-items: center; font-family: "Inter Tight", system-ui, sans-serif; color: var(--ink); }
+  .stage { position: relative; width: min(100vw, 200vh); aspect-ratio: 2 / 1; container-type: size; overflow: hidden; background: var(--lilac); }
+  h1 { margin: 0; font-weight: 200; }
+  .num {
+    position: absolute; left: 3.4cqw; top: 5.4cqw;
+    font-size: 39cqw; line-height: 0.8; letter-spacing: -0.065em; font-weight: 300;
+    font-variant-numeric: lining-nums proportional-nums;
+  }
+  .thesis { margin: 0; font-weight: 500; font-size: 2.45cqw !important; line-height: 1.14 !important; letter-spacing: -0.02em; text-wrap: balance; }
+  .side { position: absolute; left: 63cqw; right: 4.6cqw; top: 5.23cqw; height: 31.4cqw; display: flex; flex-direction: column; justify-content: space-between; }
+  .spark { display: block; width: 100%; height: 12.5cqw; }
+  .spark .t { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px; fill: #3B3540; }
+  .foot { position: absolute; left: 4.45cqw; right: 4.6cqw; bottom: 4.4cqw; display: flex; justify-content: space-between; align-items: baseline; }
+  .foot p { margin: 0; }
+  .side p { margin: 0; font-size: 1.45cqw; line-height: 1.4; }
+  .label { font-weight: 600; font-size: 2.1cqw !important; line-height: 1.15 !important; letter-spacing: -0.015em; }
+  .sign { font-weight: 600; }
+  .sign span { display: block; font-weight: 500; opacity: 0.62; }
+  .cmd { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 1.45cqw !important; white-space: nowrap; }
+  .cmd .ps { color: #4A4A4A; } .cmd .ref { color: #2440C8; }
+  .som { position: absolute; left: 4.45cqw; top: 5.23cqw; width: 52.5cqw; height: 31.4cqw; border: 0.14cqw solid #3A5CFF; }
+  .som b { position: absolute; left: -0.14cqw; bottom: 100%; background: #3A5CFF; color: #FFFFFF; font: 500 1.1cqw/1 "JetBrains Mono", ui-monospace, monospace; letter-spacing: 0.04em; padding: 0.45cqw 0.6cqw 0.4cqw; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main class="stage">
+  <h1 class="num" aria-label="100 stars">100</h1>
+  <div class="som" aria-hidden="true"><b>0100 STAR</b></div>
+  <div class="side">
+    <p class="label">stars on GitHub, in 29.5 hours</p>
+    <svg class="spark" viewBox="0 0 400 150" preserveAspectRatio="none" aria-hidden="true"></svg>
+    <p class="thesis">An agent can tap your iPhone. These hundred stars were tapped by people.</p>
+  </div>
+  <div class="foot">
+    <p class="cmd"><span class="ps">$</span> agent-iphone tap <span class="ref">@e100</span></p>
+    <p class="sign">agent-iphone — thank you · github.com/minpeter/agent-iphone</p>
+  </div>
+</main>
+<script src="assets/star-hours.js"></script>
+<script>
+  // Compact cumulative step line from real starred_at timestamps.
+  const hours = (window.STAR_HOURS || []).slice().sort((a, b) => a - b);
+  const svg = document.querySelector('svg.spark');
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = 400, yTop = 10, base = 124, xMax = 30;
+  const x = (h) => 2 + (h / xMax) * (W - 14);
+  const y = (n) => base - (n / 100) * (base - yTop);
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; svg.appendChild(e); return e; };
+  el('line', { x1: 2, x2: W - 12, y1: base, y2: base, stroke: 'rgba(17,17,17,0.35)', 'stroke-width': 1 });
+  let d = `M ${x(0)} ${y(0)}`;
+  hours.forEach((h, i) => { d += ` H ${x(h).toFixed(1)} V ${y(i + 1).toFixed(1)}`; });
+  el('path', { d, fill: 'none', stroke: '#111111', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
+  const last = hours[hours.length - 1];
+  el('rect', { x: x(last) - 4, y: y(hours.length) - 4, width: 8, height: 8, fill: '#3A5CFF' });
+  el('text', { x: 2, y: base + 20, class: 't' }, 'created');
+  el('text', { x: x(last) + 4, y: base + 20, class: 't', 'text-anchor': 'end' }, `+${last.toFixed(1)}h`);
+</script>
+</body>
+</html>

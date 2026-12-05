@@ -1,0 +1,44 @@
+name: iPhone compatibility report
+description: Share whether your first screen capture worked on your iPhone and Linux setup.
+title: "[Device] "
+body:
+  - type: input
+    id: iphone-model
+    attributes:
+      label: iPhone model
+      placeholder: e.g. iPhone 16 Pro
+    validations:
+      required: true
+  - type: input
+    id: ios-version
+    attributes:
+      label: iOS version
+      placeholder: e.g. 27.2.1
+    validations:
+      required: true
+  - type: input
+    id: linux-distribution
+    attributes:
+      label: Linux distribution and version
+      placeholder: e.g. Ubuntu 24.04 LTS
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection used for this attempt
+      options:
+        - USB
+        - Wi-Fi
+    validations:
+      required: true
+  - type: dropdown
+    id: first-capture
+    attributes:
+      label: What happened on your first screen capture?
+      options:
+        - I got a screenshot
+        - The capture failed
+        - I could not get past setup
+    validations:
+      required: true

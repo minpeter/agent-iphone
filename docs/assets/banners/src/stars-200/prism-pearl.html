@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>agent-iphone — 200 Stars (Mother-of-Pearl Iridescence)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@800;900&family=JetBrains+Mono:wght@700&display=swap" rel="stylesheet" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1280px;
+    height: 640px;
+    overflow: hidden;
+    background: #F4F6FD;
+    color: #0D0F13;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .canvas {
+    position: relative;
+    width: 1280px;
+    height: 640px;
+    overflow: hidden;
+    background: #F4F6FD;
+  }
+
+  /* L1: Native 2560x1280 Mother-of-Pearl Thin-Film Iridescence Shader */
+  .bg-shader {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    z-index: 1;
+  }
+
+  /* L2 & L4: Centered 3-Layer Depth Sandwich (solid '20' behind -> crystal star -> outline '0' in front) */
+  .num-layer {
+    position: absolute;
+    left: 50%;
+    top: 56px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: baseline;
+    font-size: 388px;
+    font-weight: 900;
+    line-height: 0.80;
+    letter-spacing: -0.068em;
+    color: #0D0F13;
+    white-space: nowrap;
+    user-select: none;
+  }
+  .n-back { position: relative; z-index: 2; }
+  .n-front {
+    position: relative;
+    z-index: 5;
+    -webkit-text-stroke: 2.6px #0D0F13;
+    color: transparent;
+  }
+
+  /* L3: Cleanly-matted sapphire & gold dichroic crystal star */
+  .prism {
+    position: absolute;
+    left: 50%;
+    top: 64px;
+    transform: translateX(-18%);
+    width: 350px;
+    height: auto;
+    filter: drop-shadow(0 22px 30px rgba(18, 34, 86, 0.22));
+    z-index: 4;
+  }
+
+  /* L5: Crisp Cobalt #3A5CFF Set-of-Mark Reticle */
+  .som-reticle {
+    position: absolute;
+    left: 626px;
+    top: 106px;
+    width: 254px;
+    height: 244px;
+    border: 2px solid #3A5CFF;
+    z-index: 6;
+    pointer-events: none;
+  }
+  .som-tag {
+    position: absolute;
+    left: -2px;
+    top: -31px;
+    background: #3A5CFF;
+    color: #FFFFFF;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    padding: 5px 12px;
+  }
+
+  /* L6: Tokscale-inspired centered 2-line Editorial Serif Headline */
+  .typo-stack {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 62px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    z-index: 8;
+  }
+  .serif-headline {
+    font-family: 'Instrument Serif', Georgia, serif;
+    font-size: 94px;
+    font-weight: 400;
+    line-height: 0.94;
+    letter-spacing: -0.02em;
+    color: #0D0F13;
+  }
+  .serif-headline em {
+    font-style: italic;
+    color: #3A5CFF;
+  }
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-shader" src="assets/bg-mother-of-pearl.png" alt="" />
+
+    <div class="num-layer">
+      <span class="n-back">20</span><span class="n-front">0</span>
+    </div>
+
+    <img class="prism" data-gestalt-cutout="true" src="assets/prism-hero-original.png" alt="" />
+
+    <div class="som-reticle">
+      <div class="som-tag">0200 STAR · @e200</div>
+    </div>
+
+    <div class="typo-stack">
+      <div class="serif-headline">
+        Two Hundred Stars,<br />
+        Tapped by <em>Humans</em>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

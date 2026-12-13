@@ -6486,10 +6486,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 let mut chunk = [0u8; 1024];
                 let mut header_end = None;
                 let mut content_len = 0usize;
-                loop {
-                    let Ok(n) = sock.read(&mut chunk).await else {
-                        break;
-                    };
+                while let Ok(n) = sock.read(&mut chunk).await {
                     if n == 0 {
                         break;
                     }

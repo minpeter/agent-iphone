@@ -11,7 +11,7 @@
 # and the RSD tunnels are all built in.
 
 pkgname=agent-iphone-bin
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Control a real iPhone over USB from the CLI and MCP (standalone: no usbmuxd daemon)'
 arch=('x86_64' 'aarch64')

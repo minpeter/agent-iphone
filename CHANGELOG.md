@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-13
+
+### Highlights
+
+- **Pure-Rust 6-crate workspace** (`agent-iphone-mux`, `agent-iphone-protocol`, `agent-iphone-vision`, `agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`) shipping standalone native `agent-iphone` and `agent-iphone-mcp` binaries across Linux (`x86_64`/`arm64`), macOS (`arm64`), and Windows (`x86_64`/`arm64`) with zero Python runtime dependency.
+- **Licensing & Third-Party Notices (#4)**: Workspace licensed under `AGPL-3.0-only` (commercial dual licensing available), with all `HyunSeob/iphone-cli`-derived modules (`ax_archive.rs`, `ax_tree.rs`, `mp4.rs`, `remote_ax.rs`, `selector.rs`) and fixtures remaining under the MIT License and bundled with `LICENSE` / `LICENSE-MIT` / `THIRD_PARTY_NOTICES` across all 6 crates and release archives.
 
 ### Minor Changes
 

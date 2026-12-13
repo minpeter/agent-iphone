@@ -17,7 +17,7 @@ Downloads and installs prebuilt `agent-iphone` and `agent-iphone-mcp` binaries
 from GitHub Releases with fail-closed SHA256SUMS verification.
 
 Options:
-  --version <TAG>       Release tag to install (e.g. v0.2.0) or "latest" [default: latest]
+  --version <TAG>       Release tag to install (e.g. v0.3.0) or "latest" [default: latest]
   --install-dir <DIR>   Destination directory for binaries [default: ~/.local/bin]
   --repo <OWNER/REPO>   GitHub repository [default: minpeter/agent-iphone]
   --dry-run             Resolve target and print download URLs without installing

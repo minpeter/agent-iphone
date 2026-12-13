@@ -27,7 +27,7 @@ The package points at `v${pkgver}` release assets, which do not exist until a
 tag is pushed. To cut one:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
 `.github/workflows/release.yml` then builds `linux-x86_64` and `linux-arm64`
@@ -46,7 +46,7 @@ namcap PKGBUILD PKGBUILD.pkg.tar.zst
 ```sh
 git clone ssh://aur@aur.archlinux.org/agent-iphone-bin.git
 cp PKGBUILD agent-iphone-bin.install .SRCINFO agent-iphone-bin/
-cd agent-iphone-bin && git add . && git commit -m "initial upload: v0.2.0" && git push
+cd agent-iphone-bin && git add . && git commit -m "initial upload: v0.3.0" && git push
 ```
 
 `namcap` will complain about the `SKIP` checksums until `updpkgsums` has run;

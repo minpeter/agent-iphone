@@ -1,0 +1,205 @@
+//! `agent-iphone-core`: Embeddable async SoT crate for physical iOS 27+ automation
+//! with platform-neutral interfaces designed for external Rust host embedders
+//! and future `agent-android` unification.
+
+#![forbid(unsafe_code)]
+
+pub mod anti_self_approval;
+pub mod approval;
+pub mod backend;
+pub mod control_lock;
+pub mod driver;
+pub mod error;
+pub mod explorer;
+pub mod fleet;
+pub mod flows;
+pub mod ipc;
+pub mod journal;
+pub mod lifecycle;
+pub mod lockscreen;
+pub mod macros;
+pub mod pilot;
+pub mod policy;
+pub mod push_approval;
+pub mod quarantine;
+pub mod scripting;
+pub mod secrets;
+pub mod selector;
+pub mod service;
+pub mod steering;
+pub mod unlock;
+
+pub use agent_iphone_protocol::{
+    AppInfoEntry, AppInstallSummary, AppPackageMetadata, AudioDecodeReport, AutoDdiBundle,
+    AxAppInfo, AxElement, AxRect, AxScreen, CdpConsoleEntry, CdpEvalResult, CdpNetworkEntry,
+    ConnectionConfig, ConnectionSupervisor, CrashFilter, CrashReportContent, CrashReportEntry,
+    CrashReportSummary, DEFAULT_DOUBLE_TAP_HOLD, DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS,
+    DarwinNotificationName, DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DdiBuildInfo,
+    DdiMountMechanism, DecodedPcmAudio, DerivedIosCapabilities, DeviceBasicsProbe, DeviceClass,
+    DiscoveredDevice, DiscoveredWifiService, DisplayAodState, DissectedPacket, EndpointCache,
+    FileDomain, FileTransport, GestureGeometryFence, HardwareButton, HeartbeatState,
+    HeartbeatTerminationReason, HidWarmupPolicy, HidWarmupReceipt, HidWarmupSource,
+    HttpPacketSummary, IconEntry, InputObservation, InputOutcome, InputWarning, InputWarningCode,
+    IosOsVersion, LiveActivityAction, LiveActivityInfo, LiveActivityPresentation, LiveAudioPacket,
+    LiveHevcFrame, LoopbackPacketReflector, LoopbackVpnDescriptor, MAX_PASTEBOARD_BACKUP_BYTES,
+    MAX_TRAFFIC_CAPTURE_PACKETS, MachOSignOptions, MachOSignatureReport, MachOSigner,
+    MitmCertificateAuthority, MitmHttpExchange, MitmProxyConfig, MitmProxyHandle, MitmTrafficProxy,
+    Orientation, PairingSearchDirStatus, PairingSecret, PasteboardBackup, PasteboardRestoreReceipt,
+    PersistedEndpoint, PhysicalDeviceInfo, PreflightCode, PreflightProbe, PreflightReport,
+    PreflightSnapshot, PreflightStage, ProvisioningProfileInfo, RecordingStatus, RelayFrame,
+    RelayMcpHandler, RelayRole, RelaySessionCrypto, ResolvedUrlTarget, RouteCandidate,
+    RouteConnector, RoutePolicy, RouteSource, RouteTransport, RowAnchorRef, RsdServiceEntry,
+    SavedWifiEndpoint, ScopedEndpoint, ServiceDiagnostic, SignIpaOptions, SignedIpaReport,
+    SigningIdentity, SliderConfig, SliderController, SliderOrientation, SliderStepAction,
+    StageResult, StreamHealth, SupervisedMutationOutcome, SupervisedSession, SupervisorConfig,
+    SyslogEntry, SyslogFilter, SyslogStatus, TAILNET_IP_ENV, TailnetTarget, TrafficCaptureReport,
+    TransportKind, TransportStrategy, TunnelEndEvent, VerifiedFillOptions, WanRelayBridgeConfig,
+    WanRelayMuxBridge, WanRelayMuxController, WanRelayServer, WdaClientConfig, WebInspectorApp,
+    WebViewTarget, decode_rtp_audio_packets, decode_x509_certs_pem_or_der,
+    discover_local_ddi_dir_for_version, discover_local_xcode_ddi_dir, effective_transport_mode,
+    ensure_auto_ddi_bundle, ensure_auto_ddi_bundle_blocking, evaluate_preflight,
+    evaluate_value_change, extract_live_activities, find_mounted_ddi_cryptex,
+    format_missing_remote_pairing_error, generate_development_csr_der, generate_rsa2048_keypair,
+    generate_self_signed_dev_cert_der, inspect_remote_pairing_dirs, normalize_formatted_value,
+    order_candidates, pack_rtp_aac_to_adts, pair_remote_over_usb, parse_crash_summary,
+    parse_mobileprovision_plist, primary_pairing_dir, redact_sensitive_url_query,
+    resign_ipa_with_identity, resolve_url_target_app, run_ios_preflight, sanitize_tap_hold_secs,
+    transcode_dynamic_rtp_to_wav_0600, validate_url, verify_macho_code_signature,
+    verify_signing_materials, wait_for_hid_warmup,
+};
+pub use agent_iphone_vision::{
+    Bounds, CoordinateSpace, ElementsMode, InlineImageBlock, ModelCacheInspection,
+    ModelDownloadOutcome, ModelDownloadSpec, ObservationDiff, ObservationGeometry,
+    ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry, UiElement, VisionRuntimeInfo,
+    default_vision_model_specs, detect_vision_info, download_vision_models, inspect_model_cache,
+};
+
+pub use anti_self_approval::{
+    ACTIVE_AGENT_PIDS_FILENAME, AGENT_PID_ENV, AGENT_PROCESS_MARKER_ENV, ProcessLineage,
+    collect_creator_agent_ancestors, collect_process_lineage, collect_process_lineage_with,
+    env_agent_pid, env_agent_process_marker, has_controlling_tty, load_active_agent_pids_in_dir,
+    parse_linux_proc_stat_ppid, parse_macos_ps_row, read_current_effective_uid, read_parent_pid,
+    read_process_comm, read_process_session_id, register_active_agent_pids_in_dir,
+    register_cli_agent_invocation_in_dir, try_load_active_agent_pids_in_dir,
+    verify_current_process_not_agent_descendant,
+    verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
+    verify_interactive_operator_tty_with, verify_not_agent_descendant,
+    verify_not_agent_descendant_in_dir, verify_not_agent_descendant_with_lookup,
+    verify_not_creator_lineage, verify_not_creator_lineage_with_lookup, verify_operator_auth,
+    verify_operator_auth_with,
+};
+pub use approval::{
+    APPROVAL_SOCKET_ENV, APPROVALS_FILENAME, ApprovalBinding, ApprovalBroker, ApprovalCard,
+    ApprovalCardStatus, ApprovalDecisionKind, ApprovalOutcome, AwsLcEs256Verifier,
+    DEFAULT_APPROVAL_TTL_SECS, DEFAULT_PASSKEY_CHALLENGE_TTL_SECS,
+    DEFAULT_PASSKEY_ENROLLMENT_INVITE_TTL_SECS, Es256SignatureVerifier, Es256WebAuthnSigner,
+    ExternalApprovalBrokerClient, ExternalApprovalBrokerHandle, ExternalApprovalBrokerServer,
+    FailClosedEs256Verifier, IssuedPasskeyEnrollmentInvite, PasskeyAssertion, PasskeyChallenge,
+    PasskeyCredential, PasskeyEnrollmentInvite, PasskeyVerificationReceipt, RegisteredPasskey,
+    canonical_json_bytes, parse_p256_public_key_bytes, sha256_canonical_args,
+    validate_webauthn_origin,
+};
+pub use backend::{
+    IosCoreDeviceBackend, MockPhoneBackend, PhoneBackend, RecordedAction, WdaHttpBackend,
+};
+pub use control_lock::{
+    ControlLock, ControlLockResponse, ControlLockWaitResponse, DEFAULT_TTL, DEFAULT_WAIT_INTERVAL,
+    DEFAULT_WAIT_TIMEOUT, LockEstopState, MAX_TTL, MAX_WAIT_TIMEOUT, PublicLease, RUNTIME_DIR_ENV,
+    SESSION_ENV, WaitLockOptions, resolve_runtime_dir,
+};
+pub use driver::{
+    AndroidAdbDriver, DeviceDriver, DeviceDriverCapabilities, IosSimulatorDriver,
+    PhoneBackendDriverAdapter, SubprocessOutput, SubprocessRunner, TargetPlatform,
+    TokioSubprocessRunner, build_android_monkey_pinch_script, escape_adb_input_text,
+    map_key_to_android_keycode, map_key_to_macos_keycode, parse_adb_devices_output,
+    parse_adb_logcat, parse_simctl_devices_json, parse_simulator_jxa_ax_json,
+    parse_uiautomator_xml_to_ax_screen, parse_wm_size, probe_adb_available, probe_osascript,
+    probe_xcrun_simctl, resolve_adb_binary, shell_single_quote,
+};
+pub use error::{ActionOutcome, CoreError, CoreResult};
+pub use explorer::{
+    CoverageSummary, DEFAULT_SCREEN_HISTORY_CAPACITY, EXPLORER_RISKY_KEYWORDS, ExplorationReport,
+    ExploreOptions, LoopDiagnosis, LoopKind, ScreenFingerprint, ScreenHistory, ScreenNode,
+    ScreenTransition, SkippedRiskyElement, UiExplorer,
+};
+pub use fleet::{
+    DeviceFleetRouter, FleetClientFactory, device_runtime_dir_for, sanitize_udid_for_path,
+    validate_udid,
+};
+pub use flows::{
+    FlowDefinition, FlowRunOptions, FlowRunReport, FlowRunner, FlowStep, FlowStepResult,
+    FlowTarget, interpolate_template, parse_flow, parse_flow_json, parse_flow_yaml,
+};
+pub use ipc::{
+    DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S, DEFAULT_IDLE_STREAM_TIMEOUT_S, DEFAULT_IPC_TIMEOUT_SECS,
+    DaemonConfig, IDLE_KEEP_AWAKE_TIMEOUT_ENV, IDLE_STREAM_TIMEOUT_ENV, OPERATOR_UID_ENV,
+    PeerCredentials, RpcDispatcher, RpcRequest, RpcResponse, SOCKET_ENV_VAR, call_ipc,
+    call_ipc_with_timeout, default_ipc_endpoint, is_daemon_unreachable, recommended_ipc_timeout,
+    serve_ipc, serve_ipc_until, wait_for_shutdown_signal,
+};
+pub use journal::{
+    ActionEffect, DEFAULT_JOURNAL_CAPACITY, ExecutionJournal, JournalEntry, SESSION_TAINT_FILENAME,
+    TaintState, TaintTracker, classify_error_effect,
+};
+pub use lifecycle::{
+    ControlEpochFence, DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_MS, DEFAULT_IDLE_STREAM_TIMEOUT_MS,
+    DeviceLifecycleState, EstopRegistry, EstopStatus, FifoLockWaiterQueue, HardwareKillSwitch,
+    IdleAction, IdleLifecycleConfig, ResumeToken, ResumeTokenStore, SleepReceipt,
+    WaitReadyBlockReason, WaiterGuard, classify_lock_from_ax_labels, match_gone_foreground,
+    now_epoch_ms,
+};
+pub use macros::{
+    MacroDivergence, MacroRecorder, MacroRecording, MacroReplayOutcome, MacroReplayer, MacroStep,
+};
+pub use pilot::{
+    DEFAULT_PILOT_HTTP_TIMEOUT_SECS, DEFAULT_PILOT_MAX_DURATION_SECS, DEFAULT_PILOT_MAX_STEPS,
+    MAX_PILOT_STEPS, PILOT_ALLOWED_ORIGINS_ENV, PILOT_ALLOWED_SECRET_HANDLES_ENV,
+    PILOT_API_KEY_HANDLE_ENV, PILOT_BASE_URL_ENV, PILOT_COMMIT_KEYWORDS, PilotConfig,
+    PilotDecision, PilotDecisionStatus, PilotElementSummary, PilotModelClient, PilotModelInput,
+    PilotOutcome, PilotProvider, PilotRunReport, PilotStepRecord, UreqPilotModelClient, VlmPilot,
+    build_anthropic_messages_request, build_openai_chat_request, extract_anthropic_content,
+    extract_openai_content, format_pilot_user_prompt, is_commit_like_label,
+    operator_allowed_pilot_secret_handles, parse_pilot_decision_json, validate_pilot_config_policy,
+};
+pub use policy::{
+    ActionDecision, CONTROL_ENV_VAR, ControlPolicy, DEFAULT_IDEMPOTENCY_CACHE_CAPACITY,
+    DEFAULT_RISKY_LABEL_KEYWORDS, DEFAULT_SAFE_LABELS, HIDDEN_KEYPAD_MIN_DIGITS,
+    HiddenKeypadDetection, IdempotencyRingCache, MESSENGER_APP_NAMES, MESSENGER_BUNDLE_PREFIXES,
+    MUTATING_ACTIONS, NAV_ESCAPE_KEYS, PAUSE_STATE_FILENAME, PauseStateRecord, PolicyRule,
+    PolicyRuleKind, PolicyRuleSet, READ_ONLY_ACTIONS, REQUIRE_HUMAN_APPROVAL_ENV,
+    detect_hidden_secure_keypad, env_require_human_approval, inspect_hidden_secure_keypad,
+    normalize_action_name, redact_for_logging, redact_json_for_logging,
+};
+pub use push_approval::{
+    APPROVE_PUBLIC_URL_ENV, DEFAULT_PUSH_TIMEOUT_SECS, PUSH_DEVICE_KEY_ENV, PUSH_PROVIDER_ENV,
+    PUSH_TOKEN_ENV, PUSH_URL_ENV, PushApprovalConfig, PushApprovalNotifier, PushHttpRequest,
+    PushHttpResponse, PushHttpTransport, PushProviderKind, UreqPushHttpTransport,
+    compute_webhook_hmac_sha256, sanitize_push_text, verify_webhook_hmac_sha256,
+};
+pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
+pub use scripting::{
+    DEFAULT_CPU_SLICE_MS, SavedScript, ScriptRunOptions, ScriptRunResult, ScriptSandboxConfig,
+    builtin_scripts, find_script, list_scripts, run_script, run_script_with_config,
+};
+pub use secrets::{
+    CliVaultSecretProvider, CompositeSecretProvider, EnvSecretProvider, FillSecretRequest,
+    InMemorySecretProvider, KeychainOs, KeychainSecretProvider, SecretCommandOutput,
+    SecretCommandRunner, SecretCommandSpec, SecretHandle, SecretProvider, TokioSecretCommandRunner,
+    ZeroizingSecret,
+};
+pub use selector::{
+    Selector, TextMatch, dedupe_targets, normalize_nfc, parse_selector, parse_selector_value,
+    resolve_one,
+};
+pub use service::{
+    ACTIVE_DISPLAY_STREAM_FILENAME, BatchOptions, BottomChromeObstruction, FLOW_MAX_DEPTH,
+    FillTargetMeta, FlowCondition, FlowConditionState, ObserveOptions, PhoneAction, PhoneClient,
+    PhoneObservation, RegionCrop, SAFE_BOTTOM_CHROME_MARGIN_PT, WaitAuthOptions, WaitOptions,
+    WaitReadyOptions, detect_bottom_chrome_obstruction, enrich_vision_elements_with_ax,
+    resolve_post_fill_value,
+};
+pub use steering::{
+    DEFAULT_STEERING_CAPACITY, STEERING_QUEUE_FILENAME, SteeringMessage, SteeringQueue,
+    TakeoverObservationGuard, TakeoverObservationStatus,
+};
+pub use unlock::UnlockRequest;

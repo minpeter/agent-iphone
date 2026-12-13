@@ -1,0 +1,61 @@
+[package]
+name = "agent-iphone-protocol"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only AND MIT"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CoreDevice, RemotePairing, USB/Wi-Fi userspace tunnel, HID, DisplayService, HEVC MP4 muxer, RemoteAX, and Syslog protocol layer for iOS 27+."
+
+[dependencies]
+agent-iphone-mux.workspace = true
+idevice.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+plist.workspace = true
+bytes.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+rsa.workspace = true
+pkcs1.workspace = true
+pkcs8.workspace = true
+spki.workspace = true
+der.workspace = true
+const-oid.workspace = true
+pem-rfc7468.workspace = true
+x509-cert.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+httparse.workspace = true
+http.workspace = true
+ns-keyed-archive.workspace = true
+aws-lc-rs.workspace = true
+zeroize.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
+ureq.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64.workspace = true
+dirs.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

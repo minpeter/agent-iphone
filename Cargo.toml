@@ -1,0 +1,138 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-iphone-mux",
+    "crates/agent-iphone-protocol",
+    "crates/agent-iphone-vision",
+    "crates/agent-iphone-core",
+    "crates/agent-iphone-mcp",
+    "crates/agent-iphone-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+authors = ["minpeter"]
+repository = "https://github.com/minpeter/agent-iphone"
+readme = "README.md"
+keywords = ["ios", "iphone", "mcp", "automation", "coredevice"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+agent-iphone-mux = { path = "crates/agent-iphone-mux", version = "0.2.0" }
+agent-iphone-protocol = { path = "crates/agent-iphone-protocol", version = "0.2.0" }
+agent-iphone-vision = { path = "crates/agent-iphone-vision", version = "0.2.0" }
+agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.2.0" }
+agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.2.0" }
+
+# iOS CoreDevice / RemotePairing / DTX / usbmuxd / AFC / Syslog protocol stack
+# Uses the latest crates.io release (0.1.68) so all workspace crates can publish to crates.io.
+idevice = { version = "0.1.68", default-features = false, features = [
+    "aws-lc",
+    "usbmuxd",
+    "rsd",
+    "xpc",
+    "core_device",
+    "core_device_proxy",
+    "display_stream",
+    "remote_pairing",
+    "tunnel_tcp_stack",
+    "tunneld",
+    "dvt",
+    "afc",
+    "amfi",
+    "mobile_image_mounter",
+    "springboardservices",
+    "syslog_relay",
+    "diagnostics_relay",
+    "heartbeat",
+    "tcp",
+    "pair",
+    "mdns",
+    "cryptexd",
+    "tss",
+    "crashreportcopymobile",
+    "house_arrest",
+    "location_simulation",
+    "notification_proxy",
+    "pcapd",
+    "condition_inducer",
+    "network_monitor",
+    "installcoordination_proxy",
+] }
+
+# Async runtime & networking
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Serialization, plists, schemas
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+plist = "1.10"
+base64 = "0.22"
+bytes = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Crypto / hashing / text / regex / compression / HTTPS / TLS / X.509 / SRP
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2.0", default-features = false, features = ["alloc", "static_secrets"] }
+rsa = "0.9"
+pkcs1 = "0.7"
+pkcs8 = "0.10"
+spki = "0.7"
+der = { version = "0.7", features = ["alloc", "oid", "pem"] }
+const-oid = "0.9"
+pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std", "hazmat"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rustls-pki-types = { version = "1.12", features = ["alloc", "std"] }
+webpki-roots = "1.0"
+httparse = "1.10"
+http = "1"
+ns-keyed-archive = "0.1"
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+zeroize = { version = "1", features = ["derive"] }
+flate2 = "1"
+crc32fast = "1"
+ureq = { version = "3.1", default-features = false, features = ["rustls"] }
+regex = "1"
+unicode-normalization = "0.1"
+
+# Errors & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Image processing & font rendering
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
+
+# CLI & filesystem
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+fs2 = "0.4"
+tempfile = "3"
+
+# Embedded QuickJS
+rquickjs = { version = "0.9", features = ["bindgen", "array-buffer", "classes", "loader"] }
+
+# macOS native Apple Vision OCR
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSGeometry", "NSValue"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "VNRequest", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNTypes", "VNGeometry"] }
+
+# Optional ONNX vision runtime
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["download-binaries", "tls-rustls", "std"] }
+ndarray = "0.16"
+
+[workspace.lints.clippy]
+# Keep compatibility across Rust 1.88+ and Rust 1.100+ let-chains clippy style
+collapsible_if = "allow"

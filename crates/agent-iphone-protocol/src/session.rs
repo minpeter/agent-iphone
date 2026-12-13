@@ -1,0 +1,6995 @@
+//! High-level iOS device discovery and CoreDevice / Lockdown / RSD session manager.
+//!
+//! All iOS-specific wire protocol details (usbmuxd, CoreDeviceProxy, userspace TCP tunnel,
+//! RemotePairing Wi-Fi TLS-PSK, tunneld, RSD, RemoteXPC, IndigoHID, UniversalHID,
+//! PasteboardService, ScreenCaptureService, DisplayService, AppService, FileService,
+//! AFC, SpringBoardServices, MobileImageMounter, OsTraceRelay, and RemoteAX DTX) are
+//! cleanly encapsulated here so `agent-iphone-core` exposes a platform-neutral backend API.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use idevice::provider::{RsdProvider, UsbmuxdProvider};
+use idevice::remote_pairing::{
+    RemotePairingClient, RemotePairingLockdownService, RpPairingFile, RpPairingSocket,
+    tunnel as rp_tunnel,
+};
+use idevice::rsd::RsdHandshake;
+use idevice::services::afc::{AfcClient, opcode::AfcFopenMode};
+use idevice::services::core_device::{
+    AppServiceClient, ButtonState, ConfigurationServiceClient, CoreDeviceServiceClient,
+    DataInclusionPolicy, DisplayServiceClient, FileServiceClient, GENERAL_PASTEBOARD, ImageFormat,
+    IndigoHidClient, KeyboardUsage, LocationServiceClient, OrientationServiceClient,
+    PasteboardServiceClient, PasteboardSnapshot, RotationDirection, ScreenCaptureServiceClient,
+    TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, TouchscreenContact,
+    UniversalHidServiceClient, UserInterfaceStyle,
+};
+use idevice::services::core_device_proxy::CoreDeviceProxy;
+use idevice::services::crashreportcopymobile::CrashReportCopyMobileClient;
+use idevice::services::dvt::location_simulation::LocationSimulationClient;
+use idevice::services::dvt::remote_server::RemoteServerClient;
+use idevice::services::house_arrest::HouseArrestClient;
+use idevice::services::lockdown::LockdownClient;
+use idevice::services::mobile_image_mounter::ImageMounter;
+use idevice::services::notification_proxy::{
+    NotificationProxyClient, RemoteNotificationProxyClient,
+};
+use idevice::services::os_trace_relay::OsTraceRelayClient;
+use idevice::services::pcapd::PcapdClient;
+use idevice::services::springboardservices::SpringBoardServicesClient;
+use idevice::tcp::handle::AdapterHandle;
+use idevice::usbmuxd::Connection as UsbmuxConnection;
+use idevice::{IdeviceService, RemoteXpcClient, RsdService, xpc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tracing::{debug, warn};
+
+use crate::app_package::{
+    AppInstallSummary, InstallationProxyRsdOrUsb, prepare_ipa_package, resolve_url_target_app,
+    stage_and_install_ipa, validate_url,
+};
+use crate::ax_tree::AxScreen;
+use crate::connection_supervisor::ScopedEndpoint;
+use crate::crashes::{
+    CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary, filter_crash_entries,
+    infer_process_name, is_crash_report_filename, list_crash_reports_afc, parse_crash_summary,
+    read_crash_report_afc,
+};
+use crate::ddi::{mount_cryptex1_bundle_rsd, query_installed_cryptexes_rsd};
+use crate::display_stream::{
+    ActiveRecording, DisplayStreamMode, HidAuthGate, LiveAudioPacket, LiveHevcFrame,
+    MediaTapAction, RecordingStatus, StreamHealth, default_hid_gate_stream_mode,
+    is_coredevice_error_9022, plan_media_tap_transition, start_screen_media_stream_with_mode,
+    start_screen_media_stream_with_timeout,
+};
+use crate::error::{ProtocolError, ProtocolResult};
+use crate::hid_keys::{
+    HardwareButton, INDIGO_KEEP_AWAKE_USAGE_CODE, INDIGO_KEEP_AWAKE_USAGE_PAGE, MOD_LEFT_GUI,
+    MOD_LEFT_SHIFT, ascii_char_to_hid, parse_key_combo, requires_pasteboard_typing,
+};
+use crate::live_activity::{LiveActivityInfo, extract_live_activities};
+use crate::lockstate::{
+    AxProbeSignal, EffectiveLockClassification, EffectiveLockInputs, LockStateResult,
+    classify_effective_lock_state, classify_lock_from_ax, fallback_on_lockstate_error,
+    parse_lockstate_response,
+};
+use crate::pairing::{
+    DEFAULT_WIFI_PAIRING_PORT, SavedWifiEndpoint, discover_cached_remote_pairings,
+    format_missing_remote_pairing_error, list_saved_wifi_endpoints, load_rp_pairing_file,
+    save_rp_pairing_file, system_hostname_for_pairing,
+};
+use crate::pasteboard_pool::{
+    PasteboardBackup, PasteboardPool, PasteboardPoolConfig, PasteboardPoolSnapshot,
+    PasteboardReader, PasteboardSourceMetadata, PasteboardWriteItem, PasteboardWriteReceipt,
+    PasteboardWriter, build_set_pasteboard_xpc,
+};
+use crate::preflight::{PreflightReport, PreflightSnapshot, RsdServiceEntry, evaluate_preflight};
+use crate::push_engine::{
+    DarwinNotificationName, DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DisplayAodState,
+};
+use crate::remote_ax::{REMOTE_AX_SERVICE, RemoteAxConnection};
+use crate::syslog::{SyslogEntry, SyslogFilter, SyslogHandle, SyslogStatus};
+use crate::tailnet::{RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget};
+use crate::traffic::{TrafficCaptureReport, capture_pcapd_traffic};
+use crate::types::{
+    AppInfoEntry, DeviceClass, DiscoveredDevice, FileDomain, FileTransport, IconEntry, Orientation,
+    PhysicalDeviceInfo, parse_springboard_icon_state, plist_to_json,
+};
+use crate::verified_input::{
+    DEFAULT_DOUBLE_TAP_HOLD, DEFAULT_TAP_HOLD_SECS, GestureGeometryFence, HidWarmupPolicy,
+    HidWarmupReceipt, RECOMMENDED_PASTE_SETTLE_DELAY, TOUCH_POST_RELEASE_SETTLE,
+    sanitize_tap_hold_secs,
+};
+use crate::webview_cdp::{
+    CdpEvalResult, WEBINSPECTOR_RSD_SERVICE, WEBINSPECTOR_SERVICE, WebInspectorApp, WebViewTarget,
+    run_webinspector_eval_over_stream, run_webinspector_inspect_rich_over_stream,
+    run_webinspector_list_over_stream,
+};
+use crate::wifi_discovery::{DiscoveredWifiService, probe_ios_wifi_mdns};
+
+const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
+const DEFAULT_TUNNELD_ADDR: &str = "127.0.0.1:49151";
+const CLIENT_LABEL: &str = "agent-iphone-rs";
+
+/// Default per-RPC I/O timeout for `ProtocolSession` CoreDevice/RSD/usbmuxd calls.
+pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 20;
+/// Maximum per-item idle timeout when consuming CoreDevice streams (e.g., `stream_apps`).
+pub const DEFAULT_STREAM_ITEM_TIMEOUT_SECS: u64 = 8;
+
+/// How long `listprocesses` gets before it is treated as unimplemented.
+///
+/// A healthy device answers in milliseconds; the bound only exists so a build
+/// without the feature fails fast and by name.
+const PROCESS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Short backoff before retrying `launch_application(..., kill_existing = false)` after
+/// iOS 27.2.1's `CoreDeviceError 10004` race when terminating an existing process.
+const LAUNCH_KILL_EXISTING_RETRY_BACKOFF: Duration = Duration::from_millis(450);
+
+/// Periodic interval for probing an active `HidAuthGate` against `DisplayService` so streams
+/// silently torn down by iOS (Face ID, StoreKit, Camera, AVAudioSession) are reopened before
+/// `dtuhidd` drops subsequent touch reports.
+const HID_GATE_REVERIFY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Bounded timeout for the `HidAuthGate` `get_media_stream_server_status` probe.
+const HID_GATE_REVERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Returns `true` if `msg` describes CoreDevice's `CoreDeviceError 10004` launch PID lookup failure
+/// (`"The process identifier of the launched application could not be determined. It may have already terminated."`).
+pub fn is_coredevice_error_10004_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("process identifier of the launched application could not be determined") {
+        return true;
+    }
+    if !lower.contains("coredeviceerror") {
+        return false;
+    }
+    contains_isolated_number(&lower, "10004")
+}
+
+fn contains_isolated_number(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after_idx = idx + nlen;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` when `err` represents CoreDevice's `10004` launch PID race / immediate-exit error.
+pub fn is_coredevice_launch_pid_error(err: &ProtocolError) -> bool {
+    match err {
+        ProtocolError::AppLaunchFailed { code: Some(10004), .. } => true,
+        other => is_coredevice_error_10004_message(&other.to_string()),
+    }
+}
+
+/// Best-effort extraction of an integer error code from a `CoreDeviceError::DeviceError` debug string
+/// (e.g. `"code": Integer(10004)` or `"code": 10004`).
+pub fn extract_coredevice_error_code(detail: &str) -> Option<i64> {
+    for marker in ["\"code\": Integer(", "\"code\": ", "code: Integer(", "code: "] {
+        if let Some(pos) = detail.find(marker) {
+            let rest = &detail[pos + marker.len()..];
+            let trimmed = rest.trim_start();
+            let end = trimmed
+                .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .unwrap_or(trimmed.len());
+            if let Ok(code) = trimmed[..end].parse::<i64>() {
+                return Some(code);
+            }
+        }
+    }
+    if contains_isolated_number(detail, "10004") {
+        return Some(10004);
+    }
+    None
+}
+
+fn is_coredevice_locked_launch_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("device is locked")
+        || lower.contains("while locked")
+        || lower.contains("passcode locked")
+        || lower.contains("cannot launch while locked")
+}
+
+fn map_launch_idevice_error(bundle_id: &str, err: idevice::IdeviceError) -> ProtocolError {
+    match err {
+        idevice::IdeviceError::CoreDevice(
+            idevice::services::core_device::CoreDeviceError::DeviceError(detail),
+        ) => {
+            if is_coredevice_locked_launch_error(&detail) {
+                ProtocolError::DeviceLocked {
+                    operation: "launch_app".to_string(),
+                }
+            } else {
+                ProtocolError::AppLaunchFailed {
+                    bundle_id: bundle_id.to_string(),
+                    code: extract_coredevice_error_code(&detail),
+                    message: detail,
+                }
+            }
+        }
+        other => ProtocolError::Idevice(other),
+    }
+}
+
+trait LaunchAppAttempt {
+    async fn try_launch(&mut self, kill_existing: bool) -> ProtocolResult<u32>;
+}
+
+async fn launch_app_with_kill_existing_retry<A: LaunchAppAttempt>(
+    attempt: &mut A,
+    kill_existing: bool,
+    retry_backoff: Duration,
+) -> ProtocolResult<u32> {
+    match attempt.try_launch(kill_existing).await {
+        Ok(pid) => Ok(pid),
+        Err(err) if kill_existing && is_coredevice_launch_pid_error(&err) => {
+            warn!(
+                "launch_app(kill_existing=true) hit CoreDeviceError 10004 race ({err}); \
+                 waiting {}ms and retrying once with kill_existing=false",
+                retry_backoff.as_millis()
+            );
+            if !retry_backoff.is_zero() {
+                tokio::time::sleep(retry_backoff).await;
+            }
+            attempt.try_launch(false).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Environment variable for how long to wait for a human to unlock a locked
+/// device before giving up (`0` or unset = fail immediately).
+pub const WAIT_UNLOCK_ENV: &str = "AGENT_IPHONE_WAIT_UNLOCK_SECS";
+
+/// Parses the unlock wait budget.
+///
+/// Split out from the environment read so it is testable without mutating
+/// process state; `#![forbid(unsafe_code)]` rules that out in Rust 2024.
+#[must_use]
+pub fn parse_wait_unlock_budget(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map_or(Duration::ZERO, Duration::from_secs_f64)
+}
+
+/// Environment variable for direct Tailscale WAN IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+pub const TAILNET_IP_ENV: &str = "AGENT_IPHONE_TAILNET_IP";
+
+/// Configuration options for establishing a `ProtocolSession`.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionConfig {
+    pub udid: Option<String>,
+    pub transport: Option<String>,
+    pub wifi_host: Option<String>,
+    pub wifi_port: Option<u16>,
+    pub tailnet_ip: Option<String>,
+    pub tailnet_rtt_ms: Option<u32>,
+    pub tunneld_addr: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+impl ConnectionConfig {
+    /// Validate and resolve any configured Tailscale WAN target (`tailnet_ip` or `AGENT_IPHONE_TAILNET_IP`),
+    /// honoring explicit `ip:port`, `wifi_port`, `AGENT_IPHONE_TAILNET_PORT` / `AGENT_IPHONE_WIFI_PORT`,
+    /// or matching saved dynamic RemotePairing endpoint ports before falling back to the default port.
+    pub fn resolved_tailnet_target(&self) -> ProtocolResult<Option<TailnetTarget>> {
+        let raw = self
+            .tailnet_ip
+            .clone()
+            .or_else(|| std::env::var(TAILNET_IP_ENV).ok());
+        let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let mut target = TailnetTarget::build(trimmed, self.tailnet_rtt_ms)?;
+        if let Some(port) = self.wifi_port {
+            target = target.with_remote_pairing_port(port)?;
+        } else if target.remote_pairing_port_source != RemotePairingPortSource::Explicit {
+            let tailnet_port_env = std::env::var(TAILNET_PORT_ENV).ok();
+            let wifi_port_env = std::env::var("AGENT_IPHONE_WIFI_PORT").ok();
+            if let Some(port) =
+                parse_tailnet_env_port(tailnet_port_env.as_deref(), wifi_port_env.as_deref())
+            {
+                target = target.with_remote_pairing_port(port)?;
+            }
+        }
+        if let Some(ref udid) = self.udid {
+            target = target.with_udid(udid.clone());
+        }
+        target = target.resolve_discovered_port(&[], &list_saved_wifi_endpoints());
+        Ok(Some(target))
+    }
+
+    /// Resolve the effective I/O timeout for CoreDevice / RSD / usbmuxd calls,
+    /// scaling automatically with [`TailnetTarget`] RTT profile when connecting over WAN.
+    pub fn effective_timeout(&self) -> Duration {
+        if let Some(secs) = self.timeout_secs {
+            return Duration::from_secs(secs.clamp(1, 300));
+        }
+        if let Ok(Some(target)) = self.resolved_tailnet_target() {
+            return target
+                .timeouts
+                .io_timeout
+                .max(Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS));
+        }
+        Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS)
+    }
+}
+
+/// Parse a Tailscale/Wi-Fi RemotePairing port from environment variable strings, filtering out
+/// empty or whitespace-only values so an empty `AGENT_IPHONE_TAILNET_PORT=""` never shadows
+/// `AGENT_IPHONE_WIFI_PORT`.
+pub fn parse_tailnet_env_port(
+    tailnet_port_env: Option<&str>,
+    wifi_port_env: Option<&str>,
+) -> Option<u16> {
+    tailnet_port_env
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| wifi_port_env.filter(|s| !s.trim().is_empty()))
+        .and_then(|s| s.trim().parse::<u16>().ok())
+}
+
+async fn with_io_timeout<T, F>(timeout: Duration, op: &str, fut: F) -> ProtocolResult<T>
+where
+    F: std::future::Future<Output = ProtocolResult<T>>,
+{
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        ProtocolError::Timeout(format!(
+            "{op} timed out after {:.1}s",
+            timeout.as_secs_f64()
+        ))
+    })?
+}
+
+/// Outcome of draining a CoreDevice async stream with per-item idle and overall timeouts.
+#[derive(Debug)]
+pub(crate) enum StreamCollectOutcome<T> {
+    Complete(Vec<T>),
+    StreamError(String),
+}
+
+/// Drain a `Stream<Item = Result<T, E>>` enforcing both a per-item idle timeout and an overall
+/// deadline so a stalled CoreDevice/usbmuxd stream can never hang indefinitely.
+pub(crate) async fn collect_stream_with_timeouts<S, T, E>(
+    stream: S,
+    item_timeout: Duration,
+    total_timeout: Duration,
+    op: &str,
+) -> ProtocolResult<StreamCollectOutcome<T>>
+where
+    S: futures::Stream<Item = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut stream = std::pin::pin!(stream);
+    let mut items = Vec::new();
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(ProtocolError::Timeout(format!(
+                "{op} exceeded overall timeout of {:.1}s after {} item(s)",
+                total_timeout.as_secs_f64(),
+                items.len()
+            )));
+        }
+        let step_timeout = item_timeout.min(deadline.saturating_duration_since(now));
+        match tokio::time::timeout(step_timeout, stream.next()).await {
+            Ok(Some(Ok(entry))) => items.push(entry),
+            Ok(Some(Err(err))) => {
+                return Ok(StreamCollectOutcome::StreamError(err.to_string()));
+            }
+            Ok(None) => return Ok(StreamCollectOutcome::Complete(items)),
+            Err(_) => {
+                let hit_overall = tokio::time::Instant::now() >= deadline;
+                return Err(ProtocolError::Timeout(if hit_overall {
+                    format!(
+                        "{op} exceeded overall timeout of {:.1}s after {} item(s)",
+                        total_timeout.as_secs_f64(),
+                        items.len()
+                    )
+                } else {
+                    format!(
+                        "{op} stalled waiting for next item for {:.1}s after {} item(s)",
+                        item_timeout.as_secs_f64(),
+                        items.len()
+                    )
+                }));
+            }
+        }
+    }
+}
+
+/// Active RSD tunnel backing either a userspace `AdapterHandle` (USB/Wi-Fi) or `tunneld` IP.
+#[derive(Clone)]
+pub enum TunnelTransport {
+    Adapter(AdapterHandle),
+    TunneldIp(IpAddr),
+}
+
+impl TunnelTransport {
+    pub async fn connect_service<T>(&mut self, handshake: &mut RsdHandshake) -> ProtocolResult<T>
+    where
+        T: RsdService + 'static,
+    {
+        self.connect_service_with_timeout(handshake, Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS))
+            .await
+    }
+
+    pub async fn connect_service_with_timeout<T>(
+        &mut self,
+        handshake: &mut RsdHandshake,
+        timeout: Duration,
+    ) -> ProtocolResult<T>
+    where
+        T: RsdService + 'static,
+    {
+        let svc_name = T::rsd_service_name();
+        let port = handshake
+            .services
+            .get(svc_name.as_ref())
+            .ok_or_else(|| ProtocolError::Service {
+                service: svc_name.to_string(),
+                message: "service not advertised in RSD handshake".to_string(),
+            })?
+            .port;
+        with_io_timeout(timeout, &format!("connect_service({svc_name})"), async {
+            let stream = self.connect_port_inner(port).await?;
+            let fut: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T, idevice::IdeviceError>> + Send>,
+            > = Box::pin(T::from_stream(stream));
+            fut.await.map_err(ProtocolError::Idevice)
+        })
+        .await
+    }
+
+    pub async fn connect_port(
+        &mut self,
+        port: u16,
+    ) -> ProtocolResult<Box<dyn idevice::ReadWrite + 'static>> {
+        self.connect_port_with_timeout(port, Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS))
+            .await
+    }
+
+    pub async fn connect_port_with_timeout(
+        &mut self,
+        port: u16,
+        timeout: Duration,
+    ) -> ProtocolResult<Box<dyn idevice::ReadWrite + 'static>> {
+        with_io_timeout(
+            timeout,
+            &format!("connect_port({port})"),
+            self.connect_port_inner(port),
+        )
+        .await
+    }
+
+    async fn connect_port_inner(
+        &mut self,
+        port: u16,
+    ) -> ProtocolResult<Box<dyn idevice::ReadWrite + 'static>> {
+        match self {
+            Self::Adapter(handle) => handle
+                .connect_to_service_port(port)
+                .await
+                .map_err(ProtocolError::Idevice),
+            Self::TunneldIp(ip) => ip
+                .connect_to_service_port(port)
+                .await
+                .map_err(ProtocolError::Idevice),
+        }
+    }
+}
+
+/// Discover all iOS devices visible over USB (`usbmuxd`), `tunneld`, saved Wi-Fi endpoints,
+/// and cached RemotePairing records.
+pub async fn discover_devices(tunneld_addr: Option<&str>) -> Vec<DiscoveredDevice> {
+    discover_devices_with_options(tunneld_addr, false).await.0
+}
+
+/// Discover iOS devices across USB (`usbmuxd`), `tunneld`, saved Wi-Fi endpoints, and optionally
+/// live LAN multicast mDNS (`_apple-mobdev2._tcp.local.` & `_remotepairing._tcp.local.`).
+pub async fn discover_devices_with_options(
+    tunneld_addr: Option<&str>,
+    include_mdns: bool,
+) -> (Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>) {
+    let mut devices = Vec::new();
+    let mut seen_udids = std::collections::HashSet::new();
+
+    // 1. USB via usbmuxd (bounded timeouts so a stalled usbmuxd never freezes discovery)
+    if let Ok(Ok(mut mux)) =
+        tokio::time::timeout(Duration::from_secs(3), crate::muxd::connection()).await
+    {
+        if let Ok(Ok(usb_devs)) =
+            tokio::time::timeout(Duration::from_secs(3), mux.get_devices()).await
+        {
+            for dev in usb_devs {
+                let conn_type = match dev.connection_type {
+                    UsbmuxConnection::Usb => "USB",
+                    UsbmuxConnection::Network(_) => "Network",
+                    UsbmuxConnection::Unknown(_) => "Unknown",
+                };
+                let is_usb = matches!(dev.connection_type, UsbmuxConnection::Usb);
+                let paired = matches!(
+                    tokio::time::timeout(Duration::from_secs(2), mux.get_pair_record(&dev.udid))
+                        .await,
+                    Ok(Ok(_))
+                );
+                let mut name = None;
+                let mut product_type = None;
+                let mut ios_version = None;
+
+                if is_usb {
+                    let provider = dev.to_provider(crate::muxd::addr().await, CLIENT_LABEL);
+                    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                        if let Ok(mut lc) = LockdownClient::connect(&provider).await {
+                            if let Ok(v) = lc.get_value(Some("DeviceName"), None).await {
+                                name = v.as_string().map(ToString::to_string);
+                            }
+                            if let Ok(v) = lc.get_value(Some("ProductType"), None).await {
+                                product_type = v.as_string().map(ToString::to_string);
+                            }
+                            if let Ok(v) = lc.get_value(Some("ProductVersion"), None).await {
+                                ios_version = v.as_string().map(ToString::to_string);
+                            }
+                        }
+                    })
+                    .await;
+                }
+
+                seen_udids.insert(dev.udid.clone());
+                devices.push(DiscoveredDevice {
+                    udid: dev.udid,
+                    connection_type: conn_type.to_string(),
+                    transport: if is_usb {
+                        crate::types::TransportKind::Usb
+                    } else {
+                        crate::types::TransportKind::Wifi
+                    },
+                    name,
+                    product_type,
+                    ios_version,
+                    address: None,
+                    port: None,
+                    paired,
+                });
+            }
+        }
+    }
+
+    // 2. tunneld (if running locally)
+    let td_addr_str = tunneld_addr.unwrap_or(DEFAULT_TUNNELD_ADDR);
+    if let Ok(sock_addr) = td_addr_str.parse::<SocketAddr>() {
+        if let Ok(Ok(td_map)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            idevice::tunneld::get_tunneld_devices(sock_addr),
+        )
+        .await
+        {
+            for (udid, td) in td_map {
+                if seen_udids.insert(udid.clone()) {
+                    devices.push(DiscoveredDevice {
+                        udid,
+                        connection_type: "tunneld".to_string(),
+                        transport: crate::types::TransportKind::Tunneld,
+                        name: None,
+                        product_type: None,
+                        ios_version: None,
+                        address: Some(td.tunnel_address),
+                        port: Some(td.tunnel_port),
+                        paired: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Saved Wi-Fi endpoints & cached remote pairings
+    let cached_pairings: HashMap<String, _> =
+        discover_cached_remote_pairings().into_iter().collect();
+    for ep in list_saved_wifi_endpoints() {
+        if seen_udids.insert(ep.udid.clone()) {
+            devices.push(DiscoveredDevice {
+                udid: ep.udid.clone(),
+                connection_type: "Wi-Fi (saved)".to_string(),
+                transport: crate::types::TransportKind::Wifi,
+                name: ep.name,
+                product_type: None,
+                ios_version: None,
+                address: Some(ep.ip),
+                port: Some(ep.port),
+                paired: cached_pairings.contains_key(&ep.udid),
+            });
+        }
+    }
+
+    // 4. Optional pure-Rust UDP mDNS discovery (`_apple-mobdev2._tcp` & `_remotepairing._tcp`)
+    let mdns_services = if include_mdns {
+        let found = probe_ios_wifi_mdns(Duration::from_millis(750)).await;
+        for svc in &found {
+            let addr = svc
+                .ipv4_addrs
+                .first()
+                .map(ToString::to_string)
+                .or_else(|| svc.ipv6_addrs.first().map(ToString::to_string));
+            let Some(ip_str) = addr else {
+                continue;
+            };
+            let id_key = svc
+                .device_id
+                .clone()
+                .or_else(|| svc.mac_address.clone())
+                .unwrap_or_else(|| svc.instance_name.clone());
+            if seen_udids.insert(id_key.clone()) {
+                devices.push(DiscoveredDevice {
+                    udid: id_key.clone(),
+                    connection_type: "Wi-Fi (mDNS)".to_string(),
+                    transport: crate::types::TransportKind::Wifi,
+                    name: svc.host_target.clone(),
+                    product_type: None,
+                    ios_version: None,
+                    address: Some(ip_str),
+                    port: svc.port.or(Some(DEFAULT_WIFI_PAIRING_PORT)),
+                    paired: cached_pairings.contains_key(&id_key),
+                });
+            }
+        }
+        found
+    } else {
+        Vec::new()
+    };
+
+    (devices, mdns_services)
+}
+
+/// Dedicated CoreDevice `PasteboardServiceClient` read-only (`PULL`) channel of [`PasteboardPool`].
+struct RsdPasteboardReader {
+    client: Mutex<PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    io_timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl PasteboardReader for RsdPasteboardReader {
+    async fn pull_text(&self) -> ProtocolResult<Option<String>> {
+        let snap = self.pull_snapshot(DataInclusionPolicy::AllResolved).await?;
+        Ok(snap.text())
+    }
+
+    async fn pull_snapshot(
+        &self,
+        policy: DataInclusionPolicy,
+    ) -> ProtocolResult<PasteboardSnapshot> {
+        let mut guard = self.client.lock().await;
+        tokio::time::timeout(
+            self.io_timeout.min(Duration::from_millis(3_000)),
+            guard.get_with_policy(GENERAL_PASTEBOARD, policy),
+        )
+        .await
+        .map_err(|_| ProtocolError::Timeout("pasteboard pull_snapshot timed out".into()))?
+        .map_err(ProtocolError::Idevice)
+    }
+}
+
+/// Dedicated CoreDevice `RemoteXpcClient` write-only (`SET`) channel of [`PasteboardPool`]
+/// supporting multi-item UTI writes and local-only [`PasteboardSourceMetadata`] stamping.
+struct RsdPasteboardWriter {
+    xpc: Mutex<RemoteXpcClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    io_timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl PasteboardWriter for RsdPasteboardWriter {
+    async fn set_text(&self, text: &str) -> ProtocolResult<()> {
+        let meta = PasteboardSourceMetadata::local_only(uuid::Uuid::new_v4().to_string(), 1);
+        self.set_text_with_metadata(text, &meta).await
+    }
+
+    async fn set_text_with_metadata(
+        &self,
+        text: &str,
+        metadata: &PasteboardSourceMetadata,
+    ) -> ProtocolResult<()> {
+        let item = PasteboardWriteItem::from_text(text);
+        self.set_items(&[item], metadata).await
+    }
+
+    async fn set_items(
+        &self,
+        items: &[PasteboardWriteItem],
+        metadata: &PasteboardSourceMetadata,
+    ) -> ProtocolResult<()> {
+        let msg = build_set_pasteboard_xpc(GENERAL_PASTEBOARD, items, metadata);
+        let mut guard = self.xpc.lock().await;
+        tokio::time::timeout(self.io_timeout, async {
+            guard.send_object(msg, true).await?;
+            // Drain the SET_REPLY acknowledgement.
+            let _ = guard.recv().await?;
+            Ok::<(), idevice::IdeviceError>(())
+        })
+        .await
+        .map_err(|_| {
+            ProtocolError::Timeout(format!(
+                "pasteboard set_items timed out after {:.1}s",
+                self.io_timeout.as_secs_f64()
+            ))
+        })?
+        .map_err(ProtocolError::Idevice)
+    }
+}
+
+enum LocationSimCommand {
+    Set {
+        latitude: f64,
+        longitude: f64,
+        reply: oneshot::Sender<ProtocolResult<()>>,
+    },
+    Clear {
+        reply: oneshot::Sender<ProtocolResult<()>>,
+    },
+}
+
+/// Persistent DVT `LocationSimulation` session actor keeping the DTX connection alive so iOS
+/// retains simulated GPS coordinates until explicitly cleared or the session drops.
+struct ActiveLocationSimulation {
+    tx: mpsc::Sender<LocationSimCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveLocationSimulation {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Detailed outcome returned by [`ProtocolSession::hid_type_text_detailed`], surfacing any
+/// non-fatal clipboard restore/clear warning so restore failures are never hidden silently.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HidTypeTextOutcome {
+    pub method_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_restore_warning: Option<String>,
+}
+
+/// Active protocol session bound to one physical iOS device.
+pub struct ProtocolSession {
+    pub udid: String,
+    pub transport_kind: crate::types::TransportKind,
+    handshake: RsdHandshake,
+    tunnel: TunnelTransport,
+    usb_provider: Option<UsbmuxdProvider>,
+    ax_conn: Option<RemoteAxConnection>,
+    syslog: SyslogHandle,
+    hid_gate: Option<HidAuthGate>,
+    recording: Option<ActiveRecording>,
+    hid_client: Option<UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    screen_capture_client:
+        Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    screencapture_jpeg_unsupported: bool,
+    pasteboard_pool: Option<PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>>,
+    last_clipboard_restore_warning: Option<String>,
+    darwin_push: DarwinPushEngine,
+    push_task: Option<tokio::task::JoinHandle<()>>,
+    push_epoch: Arc<AtomicU64>,
+    last_seen_push_epoch: u64,
+    location_sim: Option<ActiveLocationSimulation>,
+    geometry_fence: GestureGeometryFence,
+    warmup_policy: HidWarmupPolicy,
+    io_timeout: Duration,
+}
+
+impl Drop for ProtocolSession {
+    fn drop(&mut self) {
+        self.stop_darwin_push_listener();
+        self.location_sim = None;
+    }
+}
+
+/// Resolve the effective transport mode for [`ProtocolSession::connect`].
+///
+/// Honors explicit `config.transport` (`"usb"`, `"wifi"`, `"tunneld"`). When `transport` is
+/// omitted or `"auto"` and an explicit `config.wifi_host` is provided, selects `"wifi"` so
+/// `--wifi-host` never silently attaches to a USB-connected device instead.
+pub fn effective_transport_mode(config: &ConnectionConfig) -> String {
+    let raw = config
+        .transport
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "usb" | "wifi" | "tunneld" => raw,
+        _ => {
+            let has_tailnet = config
+                .tailnet_ip
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty())
+                || std::env::var(TAILNET_IP_ENV)
+                    .ok()
+                    .is_some_and(|h| !h.trim().is_empty());
+            if has_tailnet
+                || config
+                    .wifi_host
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty())
+            {
+                "wifi".to_string()
+            } else {
+                "auto".to_string()
+            }
+        }
+    }
+}
+
+/// Returns `true` only when `open_pcapd_client` failed because iOS prohibits `pcapd` over
+/// untethered Wi-Fi RSD (`ServiceProhibited` / RSD service unavailable), avoiding accidental
+/// fallback on unrelated transport/auth/timeout errors.
+pub fn is_pcapd_service_prohibited(err: &ProtocolError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("serviceprohibited")
+        || msg.contains("service prohibited")
+        || msg.contains("service_prohibited")
+        || (msg.contains("com.apple.pcapd")
+            && (msg.contains("not found")
+                || msg.contains("unavailable")
+                || msg.contains("prohibited")))
+}
+
+impl ProtocolSession {
+    /// Configured per-RPC I/O timeout for this session.
+    pub const fn io_timeout(&self) -> Duration {
+        self.io_timeout
+    }
+
+    /// Connect automatically: honors explicit `config.transport` (`usb`, `wifi`, `tunneld`),
+    /// prefers Wi-Fi directly when `config.wifi_host` or `config.tailnet_ip` is explicitly provided,
+    /// otherwise tries USB first, then tunneld, then saved Wi-Fi endpoints.
+    pub async fn connect(config: &ConnectionConfig) -> ProtocolResult<Self> {
+        // Validate explicit `--tailnet-ip` up front so non-Tailscale IPs fail closed immediately.
+        let _ = config.resolved_tailnet_target()?;
+        let mode = effective_transport_mode(config);
+        let timeout = config.effective_timeout();
+
+        match mode.as_str() {
+            "usb" => {
+                Box::pin(Self::connect_usb_with_timeout(
+                    config.udid.as_deref(),
+                    timeout,
+                ))
+                .await
+            }
+            "tunneld" => {
+                Box::pin(Self::connect_tunneld_with_timeout(
+                    config.udid.as_deref(),
+                    config.tunneld_addr.as_deref(),
+                    timeout,
+                ))
+                .await
+            }
+            "wifi" => {
+                let (ip, port) = resolve_wifi_target(config)?;
+                Box::pin(Self::connect_wifi_with_timeout(
+                    &ip,
+                    port,
+                    config.udid.as_deref(),
+                    timeout,
+                ))
+                .await
+            }
+            _ => {
+                // Auto: prefer USB (short bounded attempt so stalled usbmuxd doesn't block Wi-Fi)
+                // -> tunneld -> Wi-Fi
+                let usb_probe_timeout = timeout.min(Duration::from_secs(10));
+                if let Ok(mut sess) = Box::pin(Self::connect_usb_with_timeout(
+                    config.udid.as_deref(),
+                    usb_probe_timeout,
+                ))
+                .await
+                {
+                    sess.io_timeout = timeout;
+                    return Ok(sess);
+                }
+                if let Ok(mut sess) = Box::pin(Self::connect_tunneld_with_timeout(
+                    config.udid.as_deref(),
+                    config.tunneld_addr.as_deref(),
+                    timeout.min(Duration::from_secs(5)),
+                ))
+                .await
+                {
+                    sess.io_timeout = timeout;
+                    return Ok(sess);
+                }
+                if let Ok((ip, port)) = resolve_wifi_target(config) {
+                    return Box::pin(Self::connect_wifi_with_timeout(
+                        &ip,
+                        port,
+                        config.udid.as_deref(),
+                        timeout,
+                    ))
+                    .await;
+                }
+                Err(ProtocolError::DeviceNotFound(
+                    "No iPhone found over USB, tunneld, or saved Wi-Fi endpoints. Connect via USB or run `agent-iphone connect <ip>`."
+                        .to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Connect over USB via `usbmuxd` -> `CoreDeviceProxy` -> userspace TCP tunnel -> `RsdHandshake`.
+    pub async fn connect_usb(udid_filter: Option<&str>) -> ProtocolResult<Self> {
+        Self::connect_usb_with_timeout(udid_filter, Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS))
+            .await
+    }
+
+    /// Connect over USB with an explicit I/O timeout.
+    pub async fn connect_usb_with_timeout(
+        udid_filter: Option<&str>,
+        timeout: Duration,
+    ) -> ProtocolResult<Self> {
+        with_io_timeout(timeout, "connect_usb", async move {
+            let mut mux = crate::muxd::connection()
+                .await
+                .map_err(|e| ProtocolError::Connection(format!("usbmuxd unavailable: {e}")))?;
+            let devs = mux.get_devices().await?;
+            let target = devs
+                .into_iter()
+                .filter(|d| matches!(d.connection_type, UsbmuxConnection::Usb))
+                .find(|d| udid_filter.is_none_or(|u| d.udid.eq_ignore_ascii_case(u)))
+                .ok_or_else(|| {
+                    ProtocolError::DeviceNotFound(match udid_filter {
+                        Some(u) => format!("USB device {u} not found"),
+                        None => "No USB iOS device connected".to_string(),
+                    })
+                })?;
+
+            let udid = target.udid.clone();
+            let provider = target.to_provider(crate::muxd::addr().await, CLIENT_LABEL);
+            let proxy = CoreDeviceProxy::connect(&provider).await.map_err(|e| {
+                ProtocolError::Connection(format!(
+                    "CoreDeviceProxy handshake failed for USB device {udid}: {e}"
+                ))
+            })?;
+            let rsd_port = proxy.tunnel_info().server_rsd_port;
+            let adapter = proxy.create_software_tunnel()?;
+            let mut handle = adapter.to_async_handle();
+            let rsd_stream = handle.connect_to_service_port(rsd_port).await?;
+            let handshake = RsdHandshake::new(rsd_stream).await?;
+
+            let mut sess = Self {
+                udid,
+                transport_kind: crate::types::TransportKind::Usb,
+                handshake,
+                tunnel: TunnelTransport::Adapter(handle),
+                usb_provider: Some(provider),
+                ax_conn: None,
+                syslog: SyslogHandle::default(),
+                hid_gate: None,
+                recording: None,
+                hid_client: None,
+                screen_capture_client: None,
+                screencapture_jpeg_unsupported: false,
+                pasteboard_pool: None,
+                last_clipboard_restore_warning: None,
+                darwin_push: DarwinPushEngine::new(),
+                push_task: None,
+                push_epoch: Arc::new(AtomicU64::new(0)),
+                last_seen_push_epoch: 0,
+                location_sim: None,
+                geometry_fence: GestureGeometryFence::new(),
+                warmup_policy: HidWarmupPolicy::default(),
+                io_timeout: timeout,
+            };
+            Box::pin(sess.start_darwin_push_listener()).await;
+            Ok(sess)
+        })
+        .await
+    }
+
+    /// Connect via an existing `tunneld` daemon (`127.0.0.1:49151` by default).
+    pub async fn connect_tunneld(
+        udid_filter: Option<&str>,
+        tunneld_addr: Option<&str>,
+    ) -> ProtocolResult<Self> {
+        Self::connect_tunneld_with_timeout(
+            udid_filter,
+            tunneld_addr,
+            Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    /// Connect via `tunneld` with an explicit I/O timeout.
+    pub async fn connect_tunneld_with_timeout(
+        udid_filter: Option<&str>,
+        tunneld_addr: Option<&str>,
+        timeout: Duration,
+    ) -> ProtocolResult<Self> {
+        with_io_timeout(timeout, "connect_tunneld", async move {
+            let addr: SocketAddr = tunneld_addr
+                .unwrap_or(DEFAULT_TUNNELD_ADDR)
+                .parse()
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("invalid tunneld addr: {e}"))
+                })?;
+            let devs = idevice::tunneld::get_tunneld_devices(addr).await?;
+            let (udid, td) = devs
+                .into_iter()
+                .find(|(u, _)| udid_filter.is_none_or(|want| u.eq_ignore_ascii_case(want)))
+                .ok_or_else(|| {
+                    ProtocolError::DeviceNotFound("No matching device found in tunneld".to_string())
+                })?;
+
+            let mut ip: IpAddr = td
+                .tunnel_address
+                .parse()
+                .map_err(|e| ProtocolError::Connection(format!("invalid tunneld IP: {e}")))?;
+            let rsd_stream = ip.connect_to_service_port(td.tunnel_port).await?;
+            let handshake = RsdHandshake::new(rsd_stream).await?;
+
+            let mut sess = Self {
+                udid,
+                transport_kind: crate::types::TransportKind::Tunneld,
+                handshake,
+                tunnel: TunnelTransport::TunneldIp(ip),
+                usb_provider: None,
+                ax_conn: None,
+                syslog: SyslogHandle::default(),
+                hid_gate: None,
+                recording: None,
+                hid_client: None,
+                screen_capture_client: None,
+                screencapture_jpeg_unsupported: false,
+                pasteboard_pool: None,
+                last_clipboard_restore_warning: None,
+                darwin_push: DarwinPushEngine::new(),
+                push_task: None,
+                push_epoch: Arc::new(AtomicU64::new(0)),
+                last_seen_push_epoch: 0,
+                location_sim: None,
+                geometry_fence: GestureGeometryFence::new(),
+                warmup_policy: HidWarmupPolicy::default(),
+                io_timeout: timeout,
+            };
+            Box::pin(sess.start_darwin_push_listener()).await;
+            Ok(sess)
+        })
+        .await
+    }
+
+    /// Connect over no-root Wi-Fi using cached `RemotePairing` credentials + pure-Rust TLS-PSK
+    /// CDTunnel + userspace `jktcp` adapter -> `RsdHandshake`.
+    pub async fn connect_wifi(
+        ip: &str,
+        port: u16,
+        udid_filter: Option<&str>,
+    ) -> ProtocolResult<Self> {
+        Self::connect_wifi_with_timeout(
+            ip,
+            port,
+            udid_filter,
+            Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    /// Connect over no-root Wi-Fi with an explicit I/O timeout per candidate attempt.
+    pub async fn connect_wifi_with_timeout(
+        ip: &str,
+        port: u16,
+        udid_filter: Option<&str>,
+        timeout: Duration,
+    ) -> ProtocolResult<Self> {
+        let pairings = discover_cached_remote_pairings();
+        let candidates: Vec<_> = match udid_filter {
+            Some(want) => pairings
+                .into_iter()
+                .filter(|(u, _)| u.eq_ignore_ascii_case(want))
+                .collect(),
+            None => pairings,
+        };
+        if candidates.is_empty() {
+            return Err(ProtocolError::Pairing(format_missing_remote_pairing_error(
+                udid_filter,
+            )));
+        }
+
+        let scoped_ep = ScopedEndpoint::parse(ip, port).ok();
+        let mut last_err = String::new();
+        let mut timed_out = false;
+        for (candidate_udid, path) in candidates {
+            let Ok(mut rp_file) = load_rp_pairing_file(&path) else {
+                continue;
+            };
+            let attempt = tokio::time::timeout(timeout, async {
+                let stream = if let Some(ep) = scoped_ep {
+                    TcpStream::connect(ep.socket_addr()).await.map_err(|e| {
+                        format!("TCP connect to {} failed: {e}", ep.to_canonical_string())
+                    })?
+                } else {
+                    let target_addr = format!("{ip}:{port}");
+                    TcpStream::connect(&target_addr)
+                        .await
+                        .map_err(|e| format!("TCP connect to {target_addr} failed: {e}"))?
+                };
+                let socket = RpPairingSocket::new(stream);
+                let mut client = RemotePairingClient::new(socket, CLIENT_LABEL);
+                client.attempt_pair_verify().await.map_err(|e| {
+                    format!("RemotePairing verify init failed ({candidate_udid}): {e}")
+                })?;
+                client.validate_pairing(&mut rp_file).await.map_err(|e| {
+                    format!("RemotePairing validate failed ({candidate_udid}): {e}")
+                })?;
+                let data_port = client
+                    .create_tcp_listener()
+                    .await
+                    .map_err(|e| format!("RemotePairing create_tcp_listener failed: {e}"))?;
+                // Preserve SocketAddrV6::scope_id across the secondary tunnel data-port hop (`idevice #107`).
+                let data_stream = if let Some(ep) = scoped_ep {
+                    let hopped = ep.with_port(data_port);
+                    TcpStream::connect(hopped).await.map_err(|e| {
+                        format!("TCP connect to tunnel data port {hopped} failed: {e}")
+                    })?
+                } else {
+                    TcpStream::connect((ip, data_port)).await.map_err(|e| {
+                        format!("TCP connect to tunnel data port {data_port} failed: {e}")
+                    })?
+                };
+                let tunnel =
+                    rp_tunnel::connect_tls_psk_tunnel_native(data_stream, client.encryption_key())
+                        .await
+                        .map_err(|e| format!("TLS-PSK CDTunnel failed: {e}"))?;
+
+                let info = tunnel.info.clone();
+                let our_ip: IpAddr = info
+                    .client_address
+                    .parse()
+                    .map_err(|e| format!("invalid tunnel client IP: {e}"))?;
+                let their_ip: IpAddr = info
+                    .server_address
+                    .parse()
+                    .map_err(|e| format!("invalid tunnel server IP: {e}"))?;
+                let inner_rw: Box<dyn idevice::ReadWrite + 'static> = Box::new(tunnel.into_inner());
+                let mut adapter =
+                    idevice::tcp::adapter::Adapter::new(Box::new(inner_rw), our_ip, their_ip);
+                adapter.set_mss((info.mtu as usize).min(8192).saturating_sub(60));
+                let mut handle = adapter.to_async_handle();
+                let rsd_stream = handle
+                    .connect_to_service_port(info.server_rsd_port)
+                    .await
+                    .map_err(|e| format!("RSD port connect failed: {e}"))?;
+                let handshake = RsdHandshake::new(rsd_stream)
+                    .await
+                    .map_err(|e| format!("RSD handshake failed: {e}"))?;
+
+                let mut sess = Self {
+                    udid: candidate_udid.clone(),
+                    transport_kind: crate::types::TransportKind::Wifi,
+                    handshake,
+                    tunnel: TunnelTransport::Adapter(handle),
+                    usb_provider: None,
+                    ax_conn: None,
+                    syslog: SyslogHandle::default(),
+                    hid_gate: None,
+                    recording: None,
+                    hid_client: None,
+                    screen_capture_client: None,
+                    screencapture_jpeg_unsupported: false,
+                    pasteboard_pool: None,
+                last_clipboard_restore_warning: None,
+                    darwin_push: DarwinPushEngine::new(),
+                    push_task: None,
+                    push_epoch: Arc::new(AtomicU64::new(0)),
+                    last_seen_push_epoch: 0,
+                    location_sim: None,
+                    geometry_fence: GestureGeometryFence::new(),
+                    warmup_policy: HidWarmupPolicy::default(),
+                    io_timeout: timeout,
+                };
+                Box::pin(sess.start_darwin_push_listener()).await;
+                Ok::<Self, String>(sess)
+            })
+            .await;
+
+            match attempt {
+                Ok(Ok(sess)) => return Ok(sess),
+                Ok(Err(msg)) => {
+                    last_err = msg;
+                }
+                Err(_) => {
+                    timed_out = true;
+                    last_err = format!(
+                        "Wi-Fi RemotePairing to {ip}:{port} timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    );
+                }
+            }
+        }
+
+        if timed_out {
+            Err(ProtocolError::Timeout(last_err))
+        } else {
+            Err(ProtocolError::Connection(if last_err.is_empty() {
+                format!("Wi-Fi RemotePairing failed for {ip}:{port}")
+            } else {
+                last_err
+            }))
+        }
+    }
+
+    /// Names of all RSD services currently advertised by the connected iPhone.
+    pub fn rsd_service_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.handshake.services.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Structured live RSD service inventory used by 4-stage DDI preflight diagnostics.
+    pub fn rsd_service_inventory(&self) -> std::collections::BTreeMap<String, RsdServiceEntry> {
+        self.handshake
+            .services
+            .iter()
+            .map(|(name, svc)| {
+                (
+                    name.clone(),
+                    RsdServiceEntry {
+                        service_name: name.clone(),
+                        port: svc.port,
+                        uses_remote_xpc: svc.uses_remote_xpc,
+                        features: svc.features.clone().unwrap_or_default(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Runs the 4-stage iOS preflight & DDI-aware doctor evaluation against this live session.
+    pub async fn preflight_report(&mut self) -> PreflightReport {
+        let info = self.device_info().await.ok();
+        let rsd_services = self.rsd_service_inventory();
+        let ddi_mounted = rsd_services.keys().any(|k| {
+            k.contains("coredevice.displayservice")
+                || k.contains("coredevice.hid.")
+                || k.contains("coredevice.pasteboardservice")
+                || k.contains("remoteAXService")
+        });
+        let os_version = info.as_ref().and_then(|i| i.ios_version.clone());
+        let snap = PreflightSnapshot {
+            device_id: self.udid.clone(),
+            reachable: true,
+            paired_and_trusted: true,
+            os_version,
+            developer_mode_enabled: Some(true),
+            ddi_mounted,
+            mounted_ddi_build_before: None,
+            mounted_ddi_build_after: None,
+            remount_owner: None,
+            cryptex_install_timed_out: false,
+            rsd_services,
+        };
+        evaluate_preflight(&snap)
+    }
+
+    /// Current gesture geometry generation (bumped on every orientation change).
+    pub fn geometry_generation(&self) -> u64 {
+        self.geometry_fence.generation()
+    }
+
+    /// Last HID cold-start warmup telemetry receipt, if the DisplayService gate has been warmed.
+    pub fn warmup_receipt(&self) -> Option<HidWarmupReceipt> {
+        self.hid_gate.as_ref().map(HidAuthGate::warmup_receipt)
+    }
+
+    /// Access the live CoreDevice 699.2 [`DarwinPushEngine`] tracking lock/blanked/AOD/app transitions.
+    pub fn darwin_push_engine(&self) -> &DarwinPushEngine {
+        &self.darwin_push
+    }
+
+    /// Subscribe to live [`DarwinPushEvent`] broadcasts from the session's [`DarwinPushEngine`]
+    /// for `<5ms` zero-poll wakeup in `wait` / `wait_ready` / `wait_auth`.
+    pub fn subscribe_darwin_push(&self) -> tokio::sync::broadcast::Receiver<DarwinPushEvent> {
+        self.darwin_push.subscribe()
+    }
+
+    /// Monotonic counter incremented on every live Darwin notification delivered by the background
+    /// notification proxy stream (used to invalidate cached AX / lock-state assumptions).
+    pub fn darwin_push_epoch(&self) -> u64 {
+        self.push_epoch.load(Ordering::Acquire)
+    }
+
+    /// Latest [`DarwinPushSnapshot`] from the session's [`DarwinPushEngine`].
+    pub async fn darwin_push_snapshot(&self) -> DarwinPushSnapshot {
+        self.darwin_push.snapshot().await
+    }
+
+    /// Monotonic sequence epoch of the most recent lock/blank/keybag Darwin notification
+    /// (whether stateful or name-only), so callers can detect transitions without trusting
+    /// stale cached lock state.
+    pub async fn last_lock_change_epoch(&self) -> u64 {
+        self.darwin_push.last_lock_change_epoch().await
+    }
+
+    /// Best-effort spawn of a live background Darwin notification listener over RSD
+    /// (`com.apple.mobile.notification_proxy.remote` / `.shim.remote`) or USB lockdown
+    /// (`com.apple.mobile.notification_proxy`) feeding [`Self::darwin_push`].
+    async fn start_darwin_push_listener(&mut self) {
+        use futures::StreamExt;
+
+        self.stop_darwin_push_listener();
+        let notifications = DarwinPushEngine::subscribed_notifications();
+        let probe_timeout = self.io_timeout.min(Duration::from_secs(3));
+
+        type DarwinNotificationStream = std::pin::Pin<
+            Box<dyn futures::Stream<Item = Result<String, idevice::IdeviceError>> + Send>,
+        >;
+
+        // 1. Try RemoteXPC-native notification proxy over RSD (iOS 17+)
+        let stream: Option<DarwinNotificationStream> = if let Ok(mut remote_np) = self
+            .tunnel
+            .connect_service_with_timeout::<RemoteNotificationProxyClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                &mut self.handshake,
+                probe_timeout,
+            )
+            .await
+        {
+            match tokio::time::timeout(
+                probe_timeout,
+                remote_np.observe_notifications(notifications),
+            )
+            .await
+            {
+                Ok(Ok(())) => Some(remote_np.into_stream()),
+                Ok(Err(err)) => {
+                    debug!("RemoteNotificationProxyClient observe failed: {err}");
+                    None
+                }
+                Err(_) => {
+                    debug!("RemoteNotificationProxyClient observe timed out");
+                    None
+                }
+            }
+        } else if let Ok(mut shim_np) = self
+            .tunnel
+            .connect_service_with_timeout::<NotificationProxyClient>(
+                &mut self.handshake,
+                probe_timeout,
+            )
+            .await
+        {
+            // 2. Fallback to RSD shim notification proxy
+            match tokio::time::timeout(
+                probe_timeout,
+                shim_np.observe_notifications(notifications),
+            )
+            .await
+            {
+                Ok(Ok(())) => Some(shim_np.into_stream()),
+                Ok(Err(err)) => {
+                    debug!("NotificationProxyClient (RSD shim) observe failed: {err}");
+                    None
+                }
+                Err(_) => {
+                    debug!("NotificationProxyClient (RSD shim) observe timed out");
+                    None
+                }
+            }
+        } else if let Some(ref provider) = self.usb_provider {
+            // 3. Fallback to USB lockdown notification proxy
+            match tokio::time::timeout(probe_timeout, NotificationProxyClient::connect(provider))
+                .await
+            {
+                Ok(Ok(mut usb_np)) => {
+                    match tokio::time::timeout(
+                        probe_timeout,
+                        usb_np.observe_notifications(notifications),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Some(usb_np.into_stream()),
+                        Ok(Err(err)) => {
+                            debug!("NotificationProxyClient (USB) observe failed: {err}");
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(mut stream) = stream else {
+            return;
+        };
+        let engine = self.darwin_push.clone();
+        let epoch = Arc::clone(&self.push_epoch);
+        let device_info_port = self
+            .handshake
+            .services
+            .get(DEVICE_INFO_SERVICE)
+            .map(|svc| svc.port);
+        let mut probe_tunnel = self.tunnel.clone();
+
+        // Coalesce live lock/backlight probes onto a single background worker guarded by
+        // `DarwinPushEngine::current_lock_generation()` so probes never stall notification
+        // intake on `stream.next()` and never commit stale readings after newer notifications
+        // or stream exit.
+        let pending_probe = Arc::new(std::sync::Mutex::new(PendingPushProbe::default()));
+        let probe_notify = Arc::new(tokio::sync::Notify::new());
+        let probe_guard = device_info_port.map(|port| {
+            let worker_engine = engine.clone();
+            let worker_epoch = Arc::clone(&epoch);
+            let worker_pending = Arc::clone(&pending_probe);
+            let worker_notify = Arc::clone(&probe_notify);
+            AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    worker_notify.notified().await;
+                    loop {
+                        let req = {
+                            let mut guard = worker_pending
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.take()
+                        };
+                        let Some(req) = req else {
+                            break;
+                        };
+                        if probe_live_lock_or_backlight_on_push(
+                            &mut probe_tunnel,
+                            port,
+                            req.lock_generation,
+                            req.backlight_generation,
+                            req.want_lock,
+                            req.want_backlight,
+                            &worker_engine,
+                        )
+                        .await
+                        {
+                            worker_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            }))
+        });
+
+        let handle = tokio::spawn(async move {
+            let _probe_guard = probe_guard;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(notif_name) => {
+                        let ev = engine
+                            .ingest_payload(&serde_json::json!({ "Name": notif_name }))
+                            .await;
+                        epoch.fetch_add(1, Ordering::AcqRel);
+                        if let Some(event) = ev {
+                            if event.state_value.is_none() && device_info_port.is_some() {
+                                let want_lock = matches!(
+                                    event.notification,
+                                    DarwinNotificationName::SpringBoardLockState
+                                        | DarwinNotificationName::KeybagLockStatus
+                                );
+                                let want_backlight = event.notification
+                                    == DarwinNotificationName::SpringBoardHasBlankedScreen;
+                                if want_lock || want_backlight {
+                                    let lock_gen = engine.current_lock_generation().await;
+                                    let bl_gen = engine.current_backlight_generation().await;
+                                    {
+                                        let mut guard = pending_probe
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        guard.schedule(lock_gen, bl_gen, want_lock, want_backlight);
+                                    }
+                                    probe_notify.notify_one();
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        debug!("Darwin notification proxy stream ended: {err}");
+                        break;
+                    }
+                }
+            }
+            // Push stream exited (EOF or error): invalidate cached push booleans and bump both
+            // probe generations so no in-flight probe can commit stale telemetry after disconnect.
+            engine.invalidate_on_stream_exit().await;
+            epoch.fetch_add(1, Ordering::AcqRel);
+        });
+        self.push_task = Some(handle);
+    }
+
+    /// Stop the background Darwin notification listener task, if running, and synchronously
+    /// invalidate cached push state so callers never trust stale lock/blank telemetry after an
+    /// explicit stop.
+    pub fn stop_darwin_push_listener(&mut self) {
+        if let Some(task) = self.push_task.take() {
+            task.abort();
+            self.darwin_push.invalidate_on_stream_exit_sync();
+            self.push_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Latest dual-connection [`PasteboardPoolSnapshot`], if the pasteboard pool has been opened.
+    pub async fn pasteboard_pool_snapshot(&self) -> Option<PasteboardPoolSnapshot> {
+        match self.pasteboard_pool.as_ref() {
+            Some(pool) => Some(pool.snapshot().await),
+            None => None,
+        }
+    }
+
+    async fn open_core_device_service(
+        &mut self,
+        service_name: &str,
+    ) -> ProtocolResult<CoreDeviceServiceClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        let svc =
+            self.handshake
+                .services
+                .get(service_name)
+                .ok_or_else(|| ProtocolError::Service {
+                    service: service_name.to_string(),
+                    message: "service not advertised in RSD handshake".to_string(),
+                })?;
+        let port = svc.port;
+        let timeout = self.io_timeout;
+        with_io_timeout(
+            timeout,
+            &format!("open_core_device_service({service_name})"),
+            async {
+                let stream = self.tunnel.connect_port_inner(port).await?;
+                CoreDeviceServiceClient::new(stream)
+                    .await
+                    .map_err(ProtocolError::Idevice)
+            },
+        )
+        .await
+    }
+
+    /// Reads the device lock state through the same iOS 27.3-safe path used by
+    /// [`Self::device_info`].
+    ///
+    /// Returns `Ok(None)` when the state cannot be determined. Callers treat
+    /// that as "carry on" rather than "locked": an unanswerable query must never
+    /// block work that would have succeeded.
+    pub async fn lock_state(&mut self) -> ProtocolResult<Option<bool>> {
+        let timeout = self.io_timeout;
+        let mut svc = match self.open_core_device_service(DEVICE_INFO_SERVICE).await {
+            Ok(svc) => svc,
+            Err(ProtocolError::Service { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        match with_io_timeout(timeout, "getlockstate", async {
+            svc.invoke_with_plist(
+                "com.apple.coredevice.feature.getlockstate",
+                plist::Dictionary::new(),
+            )
+            .await
+            .map_err(ProtocolError::Idevice)
+        })
+        .await
+        {
+            Ok(p) => {
+                let locked = parse_lockstate_response(&plist_to_json(&p)).locked;
+                if let Some(is_locked) = locked {
+                    self.darwin_push.record_live_lock_probe(is_locked).await;
+                }
+                Ok(locked)
+            }
+            Err(err) => {
+                // iOS 27.3 beta safe path: never surface "PasswordProtected" in
+                // place of a lock state, and never guess "locked" here.
+                debug!("getlockstate unavailable while checking lock state: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Combinations of the signals that actually exist on this device.
+    ///
+    /// `getlockstate` is authoritative when the iOS build implements it, but
+    /// iOS 27.2.1 answers `Action ... is not implemented`, so the accessibility
+    /// tree is used as a second opinion: the CoverSheet exposes itself there.
+    async fn effective_lock(&mut self) -> ProtocolResult<EffectiveLockClassification> {
+        let getlockstate = self.lock_state().await?;
+
+        let mut aod_state = DisplayAodState::Unknown;
+        let ax_probe = if getlockstate.is_some() {
+            AxProbeSignal::Unavailable
+        } else {
+            aod_state = self.probe_backlight().await;
+            if aod_state.is_non_interactive() {
+                // Accessibility keeps reporting the last foreground app while
+                // the display sleeps, so its answer would be stale and would
+                // override the backlight evidence.
+                AxProbeSignal::Unavailable
+            } else {
+                self.probe_ax_lock_signal().await
+            }
+        };
+
+        let inputs = EffectiveLockInputs {
+            getlockstate,
+            ax_probe,
+            aod_state,
+            darwin_push: Some(self.darwin_push.snapshot().await),
+            ..EffectiveLockInputs::default()
+        };
+        Ok(classify_effective_lock_state(&inputs))
+    }
+
+    /// Best-effort answer to "was that timeout because the phone is locked?".
+    ///
+    /// Only consulted *after* an app-service call has already failed, so a wrong
+    /// answer can weaken the explanation but never block work that would have
+    /// succeeded.
+    async fn locked_or_asleep(&mut self) -> bool {
+        if let Ok(Some(locked)) = self.lock_state().await {
+            return locked;
+        }
+        // A device that is awake and unlocked answers AX in well under a second,
+        // so a cover sheet, an empty tree, or silence all point the same way.
+        if matches!(
+            self.probe_ax_lock_signal().await,
+            AxProbeSignal::CoverSheetDetected | AxProbeSignal::EmptyTree | AxProbeSignal::TimedOut
+        ) {
+            return true;
+        }
+
+        // Nothing conclusive: the caller keeps its original timeout error and
+        // the CLI attaches a lock hint to it.
+        false
+    }
+
+    /// Reads the display backlight state reported by `getdisplayinfo`.
+    ///
+    /// This is the one piece of lock-adjacent telemetry that this iOS build does
+    /// expose (`getlockstate` answers "not implemented"), and it distinguishes a
+    /// sleeping display from an awake one.
+    async fn probe_backlight(&mut self) -> DisplayAodState {
+        let timeout = self.io_timeout.min(Duration::from_secs(5));
+        let Ok(mut svc) = self.open_core_device_service(DEVICE_INFO_SERVICE).await else {
+            return DisplayAodState::Unknown;
+        };
+        let probe = with_io_timeout(timeout, "getdisplayinfo", async {
+            svc.invoke_with_plist(
+                "com.apple.coredevice.feature.getdisplayinfo",
+                plist::Dictionary::new(),
+            )
+            .await
+            .map_err(ProtocolError::Idevice)
+        })
+        .await;
+        let state = match probe {
+            Ok(p) => plist_to_json(&p)
+                .get("backlightState")
+                .and_then(|v| v.as_str())
+                .map_or(DisplayAodState::Unknown, DisplayAodState::from_wire),
+            Err(err) => {
+                debug!("backlight probe failed: {err}");
+                DisplayAodState::Unknown
+            }
+        };
+        if state != DisplayAodState::Unknown {
+            self.darwin_push.update_aod_state(state).await;
+        }
+        state
+    }
+
+    /// One bounded AX read, reduced to a lock signal.
+    async fn probe_ax_lock_signal(&mut self) -> AxProbeSignal {
+        // AX is normally the fastest service on a healthy device; bound it so a
+        // wedged tunnel cannot turn a precheck into a second timeout.
+        let budget = Duration::from_secs(8);
+        match tokio::time::timeout(budget, self.read_ax_screen(None, false, false, false)).await {
+            Ok(Ok((_, screen))) => {
+                if classify_lock_from_ax(&screen) == Some(true) {
+                    AxProbeSignal::CoverSheetDetected
+                } else if screen.elements.is_empty() {
+                    AxProbeSignal::EmptyTree
+                } else {
+                    AxProbeSignal::AvailableUnlocked
+                }
+            }
+            Ok(Err(err)) => {
+                debug!("AX lock probe failed: {err}");
+                AxProbeSignal::Unavailable
+            }
+            Err(_) => AxProbeSignal::TimedOut,
+        }
+    }
+
+    /// Refuses to start an AppService operation on a locked device.
+    ///
+    /// AppService requests simply never answer while the iPhone is locked, so
+    /// without this check the caller waits out the whole I/O timeout and gets an
+    /// opaque `TIMEOUT`. Detecting the lock up front turns that into an
+    /// actionable `DEVICE_LOCKED`, and when
+    /// `AGENT_IPHONE_WAIT_UNLOCK_SECS` is set the call waits for the human to
+    /// unlock instead of failing immediately.
+    async fn ensure_unlocked(&mut self, operation: &str) -> ProtocolResult<()> {
+        match self.effective_lock().await? {
+            // Unlocked, or not determinable: proceed rather than block work that
+            // would have succeeded.
+            EffectiveLockClassification::Unlocked | EffectiveLockClassification::Unknown => {
+                return Ok(());
+            }
+            EffectiveLockClassification::Locked | EffectiveLockClassification::AodLocked => {}
+        }
+
+        let budget = parse_wait_unlock_budget(std::env::var(WAIT_UNLOCK_ENV).ok().as_deref());
+        if budget.is_zero() {
+            return Err(ProtocolError::DeviceLocked {
+                operation: operation.to_string(),
+            });
+        }
+
+        debug!(
+            operation,
+            budget_secs = budget.as_secs_f64(),
+            "device is locked; waiting for it to be unlocked"
+        );
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if matches!(self.lock_state().await, Ok(Some(false))) {
+                return Ok(());
+            }
+        }
+        Err(ProtocolError::DeviceLocked {
+            operation: operation.to_string(),
+        })
+    }
+
+    /// Query CoreDevice `getdeviceinfo`, `getdisplayinfo`, and iOS 27.3-safe `getlockstate`.
+    pub async fn device_info(&mut self) -> ProtocolResult<PhysicalDeviceInfo> {
+        let mut warnings = Vec::new();
+        let mut dev_json = serde_json::Value::Null;
+        let mut disp_json = serde_json::Value::Null;
+        let mut lock_res: LockStateResult;
+        let timeout = self.io_timeout;
+
+        match self.open_core_device_service(DEVICE_INFO_SERVICE).await {
+            Ok(mut svc) => {
+                match with_io_timeout(timeout, "getdeviceinfo", async {
+                    svc.invoke_with_plist(
+                        "com.apple.coredevice.feature.getdeviceinfo",
+                        plist::Dictionary::new(),
+                    )
+                    .await
+                    .map_err(ProtocolError::Idevice)
+                })
+                .await
+                {
+                    Ok(p) => {
+                        dev_json = plist_to_json(&p);
+                    }
+                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                    Err(err) => {
+                        debug!("getdeviceinfo failed (continuing with partial info): {err}");
+                    }
+                }
+                match with_io_timeout(timeout, "getdisplayinfo", async {
+                    svc.invoke_with_plist(
+                        "com.apple.coredevice.feature.getdisplayinfo",
+                        plist::Dictionary::new(),
+                    )
+                    .await
+                    .map_err(ProtocolError::Idevice)
+                })
+                .await
+                {
+                    Ok(p) => {
+                        disp_json = plist_to_json(&p);
+                        debug!("getdisplayinfo: {disp_json}");
+                    }
+                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                    Err(err) => {
+                        debug!("getdisplayinfo failed (continuing with partial info): {err}");
+                    }
+                }
+                match with_io_timeout(timeout, "getlockstate", async {
+                    svc.invoke_with_plist(
+                        "com.apple.coredevice.feature.getlockstate",
+                        plist::Dictionary::new(),
+                    )
+                    .await
+                    .map_err(ProtocolError::Idevice)
+                })
+                .await
+                {
+                    Ok(p) => {
+                        lock_res = parse_lockstate_response(&plist_to_json(&p));
+                    }
+                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                    Err(err) => {
+                        // iOS 27.3 beta safe path: NEVER fall back to PasswordProtected!
+                        lock_res = fallback_on_lockstate_error(&err.to_string(), None);
+                    }
+                }
+            }
+            Err(ProtocolError::Service { .. }) => {
+                lock_res = fallback_on_lockstate_error("deviceinfo service unavailable", None);
+            }
+            Err(err) => return Err(err),
+        }
+
+        if let Some(w) = lock_res.warning.take() {
+            warnings.push(w);
+        }
+
+        // Supplement name/product/iOS version from RSD properties or USB Lockdown (never PasswordProtected!)
+        let mut device_name = dev_json
+            .get("name")
+            .or_else(|| dev_json.get("deviceProperties").and_then(|d| d.get("name")))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.handshake
+                    .properties
+                    .get("DeviceName")
+                    .and_then(plist::Value::as_string)
+                    .map(ToString::to_string)
+            });
+        let mut product_type = dev_json
+            .get("productType")
+            .or_else(|| {
+                dev_json
+                    .get("hardwareProperties")
+                    .and_then(|h| h.get("productType"))
+            })
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.handshake
+                    .properties
+                    .get("ProductType")
+                    .and_then(plist::Value::as_string)
+                    .map(ToString::to_string)
+            });
+        let mut ios_version = dev_json
+            .get("osVersion")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.handshake
+                    .properties
+                    .get("OSVersion")
+                    .and_then(plist::Value::as_string)
+                    .map(ToString::to_string)
+            });
+        let mut build_version = dev_json
+            .get("buildVersion")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.handshake
+                    .properties
+                    .get("BuildVersion")
+                    .and_then(plist::Value::as_string)
+                    .map(ToString::to_string)
+            });
+
+        let mut developer_mode_enabled = None;
+        let mut ddi_mounted = None;
+
+        if let Some(ref provider) = self.usb_provider {
+            let usb_timeout = self.io_timeout.min(Duration::from_secs(5));
+            let _ = tokio::time::timeout(
+                usb_timeout,
+                Box::pin(async {
+                    if let Ok(mut lc) = LockdownClient::connect(provider).await {
+                        if device_name.is_none() {
+                            if let Ok(v) = lc.get_value(Some("DeviceName"), None).await {
+                                device_name = v.as_string().map(ToString::to_string);
+                            }
+                        }
+                        if product_type.is_none() {
+                            if let Ok(v) = lc.get_value(Some("ProductType"), None).await {
+                                product_type = v.as_string().map(ToString::to_string);
+                            }
+                        }
+                        if ios_version.is_none() {
+                            if let Ok(v) = lc.get_value(Some("ProductVersion"), None).await {
+                                ios_version = v.as_string().map(ToString::to_string);
+                            }
+                        }
+                        if build_version.is_none() {
+                            if let Ok(v) = lc.get_value(Some("BuildVersion"), None).await {
+                                build_version = v.as_string().map(ToString::to_string);
+                            }
+                        }
+                        if let Ok(v) = lc
+                            .get_value(
+                                Some("DeveloperModeStatus"),
+                                Some("com.apple.security.mac.amfi"),
+                            )
+                            .await
+                        {
+                            developer_mode_enabled = v.as_boolean();
+                        }
+                    }
+                    if let Ok(mut mounter) = ImageMounter::connect(provider).await {
+                        if let Ok(imgs) = mounter.copy_devices().await {
+                            ddi_mounted = Some(!imgs.is_empty());
+                        }
+                        if developer_mode_enabled.is_none() {
+                            if let Ok(dm) = mounter.query_developer_mode_status().await {
+                                developer_mode_enabled = Some(dm);
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+        }
+
+        let (screen_width, screen_height, point_width, point_height, scale, orientation) =
+            parse_display_info_fields(&disp_json);
+
+        let device_class = product_type
+            .as_deref()
+            .map(DeviceClass::from_product_type)
+            .unwrap_or(DeviceClass::IPhone);
+
+        Ok(PhysicalDeviceInfo {
+            connected: true,
+            udid: self.udid.clone(),
+            device_name,
+            product_type,
+            device_class,
+            ios_version,
+            build_version,
+            transport: self.transport_kind,
+            screen_width,
+            screen_height,
+            point_width,
+            point_height,
+            scale,
+            orientation,
+            locked: lock_res.locked,
+            lock_state_source: Some(lock_res.source),
+            warnings,
+            developer_mode_enabled,
+            ddi_mounted,
+            rsd_services: self.rsd_service_names(),
+        })
+    }
+
+    async fn ensure_screen_capture_client(
+        &mut self,
+    ) -> ProtocolResult<&mut ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>
+    {
+        if self.screen_capture_client.is_none() {
+            let timeout = self.io_timeout;
+            let client: ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            self.screen_capture_client = Some(client);
+        }
+        Ok(self.screen_capture_client.as_mut().unwrap())
+    }
+
+    async fn take_screenshot_on_cached_client(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
+        let fmt = if jpeg {
+            ImageFormat::Jpeg
+        } else {
+            ImageFormat::Png
+        };
+        let timeout = self.io_timeout;
+        let first = with_io_timeout(timeout, "screenshot", async {
+            let client = self.ensure_screen_capture_client().await?;
+            client
+                .take_screenshot(None, fmt)
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await;
+        match first {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => {
+                self.screen_capture_client = None;
+                if matches!(err, ProtocolError::Timeout(_)) {
+                    return Err(err);
+                }
+                debug!("persistent ScreenCaptureServiceClient failed ({err}); reconnecting once");
+                with_io_timeout(timeout, "screenshot(retry)", async {
+                    let client = self.ensure_screen_capture_client().await?;
+                    client
+                        .take_screenshot(None, fmt)
+                        .await
+                        .map_err(ProtocolError::Idevice)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Capture a native PNG or JPEG screenshot via persistent `ScreenCaptureServiceClient`.
+    ///
+    /// When `jpeg == true`, requests on-device hardware JPEG encoding (~150-250 KB vs ~5.1 MB PNG,
+    /// ~25x less Wi-Fi `jktcp` payload) and falls back seamlessly to PNG if an older firmware
+    /// rejects `requestedFormat = "jpeg"`. Automatically normalizes 16-bit Display-P3 PNGs to
+    /// 8-bit PNGs when `jpeg == false` (or on PNG fallback).
+    pub async fn screenshot(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
+        if jpeg && !self.screencapture_jpeg_unsupported {
+            match self.take_screenshot_on_cached_client(true).await {
+                Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+                Ok(_) => {
+                    debug!("device returned empty JPEG screenshot; caching PNG fallback");
+                    self.screencapture_jpeg_unsupported = true;
+                }
+                Err(ProtocolError::Timeout(t)) => return Err(ProtocolError::Timeout(t)),
+                Err(err) => {
+                    debug!("on-device JPEG screenshot failed ({err}); caching PNG fallback");
+                    self.screencapture_jpeg_unsupported = true;
+                }
+            }
+        }
+        let bytes = self.take_screenshot_on_cached_client(false).await?;
+        crate::display_stream::normalize_png_16bit_to_8bit(&bytes)
+    }
+
+    /// List installed applications via CoreDevice `AppServiceClient` (streaming with non-streaming fallback).
+    pub async fn list_apps(
+        &mut self,
+        include_hidden: bool,
+        include_internal: bool,
+        query: Option<&str>,
+    ) -> ProtocolResult<Vec<AppInfoEntry>> {
+        let timeout = self.io_timeout;
+        let item_timeout = timeout.min(Duration::from_secs(DEFAULT_STREAM_ITEM_TIMEOUT_SECS));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            .tunnel
+            .connect_service_with_timeout(&mut self.handshake, timeout)
+            .await?;
+
+        let stream_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if stream_remaining.is_zero() {
+            return Err(ProtocolError::Timeout(format!(
+                "list_apps timed out after {:.1}s",
+                timeout.as_secs_f64()
+            )));
+        }
+
+        let raw = match collect_stream_with_timeouts(
+            client.stream_apps(true, true, include_hidden, include_internal, true),
+            item_timeout.min(stream_remaining),
+            stream_remaining,
+            "list_apps(stream_apps)",
+        )
+        .await?
+        {
+            StreamCollectOutcome::Complete(items) if !items.is_empty() => items,
+            StreamCollectOutcome::Complete(_) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(ProtocolError::Timeout(format!(
+                        "list_apps(fallback) timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    )));
+                }
+                with_io_timeout(rem, "list_apps(fallback)", async {
+                    let mut fallback_client: AppServiceClient<
+                        Box<dyn idevice::ReadWrite + 'static>,
+                    > = self
+                        .tunnel
+                        .connect_service_with_timeout(&mut self.handshake, rem)
+                        .await?;
+                    fallback_client
+                        .list_apps(true, true, include_hidden, include_internal, true)
+                        .await
+                        .map_err(ProtocolError::Idevice)
+                })
+                .await?
+            }
+            StreamCollectOutcome::StreamError(err) => {
+                debug!("stream_apps ended with error ({err}); falling back to list_apps");
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(ProtocolError::Timeout(format!(
+                        "list_apps(fallback) timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    )));
+                }
+                with_io_timeout(rem, "list_apps(fallback)", async {
+                    let mut fallback_client: AppServiceClient<
+                        Box<dyn idevice::ReadWrite + 'static>,
+                    > = self
+                        .tunnel
+                        .connect_service_with_timeout(&mut self.handshake, rem)
+                        .await?;
+                    fallback_client
+                        .list_apps(true, true, include_hidden, include_internal, true)
+                        .await
+                        .map_err(ProtocolError::Idevice)
+                })
+                .await?
+            }
+        };
+        let q = query.map(|s| s.trim().to_ascii_lowercase());
+        let mut out: Vec<AppInfoEntry> = raw
+            .into_iter()
+            .map(|a| AppInfoEntry {
+                bundle_id: a.bundle_identifier,
+                name: a.name,
+                version: a.version,
+                bundle_version: a.bundle_version,
+                is_removable: a.is_removable,
+                is_first_party: a.is_first_party,
+                is_developer_app: a.is_developer_app,
+                is_hidden: a.is_hidden,
+                is_internal: a.is_internal,
+            })
+            .filter(|a| match &q {
+                Some(pat) if !pat.is_empty() => {
+                    a.bundle_id.to_ascii_lowercase().contains(pat)
+                        || a.name.to_ascii_lowercase().contains(pat)
+                }
+                _ => true,
+            })
+            .collect();
+        out.sort_by_key(|a| a.name.to_lowercase());
+        Ok(out)
+    }
+
+    /// Launch an application by bundle identifier.
+    ///
+    /// On iOS 27.2.1, `launch_application(..., kill_existing = true)` can hit a CoreDevice race
+    /// (`CoreDeviceError 10004`: `"The process identifier of the launched application could not be
+    /// determined. It may have already terminated."`) immediately after killing the prior process.
+    /// When that happens with `kill_existing == true`, this waits briefly for process teardown and
+    /// retries once with `kill_existing = false`.
+    pub async fn launch_app(
+        &mut self,
+        bundle_id: &str,
+        arguments: &[String],
+        kill_existing: bool,
+        environment: Option<&HashMap<String, String>>,
+    ) -> ProtocolResult<u32> {
+        self.ensure_unlocked("launch_app").await?;
+        let timeout = self.io_timeout;
+        let arg_refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let env_dict = environment.map(|map| {
+            let mut d = plist::Dictionary::new();
+            for (k, v) in map {
+                d.insert(k.clone(), plist::Value::String(v.clone()));
+            }
+            d
+        });
+
+        struct LiveLaunchAttempt<'a> {
+            tunnel: &'a mut TunnelTransport,
+            handshake: &'a mut RsdHandshake,
+            timeout: Duration,
+            bundle_id: &'a str,
+            arg_refs: &'a [&'a str],
+            env_dict: Option<plist::Dictionary>,
+        }
+
+        impl LaunchAppAttempt for LiveLaunchAttempt<'_> {
+            async fn try_launch(&mut self, kill_existing: bool) -> ProtocolResult<u32> {
+                let op = if kill_existing {
+                    "launch_app(kill_existing=true)"
+                } else {
+                    "launch_app"
+                };
+                with_io_timeout(self.timeout, op, async {
+                    let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                        .tunnel
+                        .connect_service_with_timeout(self.handshake, self.timeout)
+                        .await?;
+                    let resp = client
+                        .launch_application(
+                            self.bundle_id,
+                            self.arg_refs,
+                            kill_existing,
+                            false,
+                            self.env_dict.clone(),
+                            None,
+                            None,
+                        )
+                        .await
+                        .map_err(|err| map_launch_idevice_error(self.bundle_id, err))?;
+                    Ok(resp.pid)
+                })
+                .await
+            }
+        }
+
+        let pid = {
+            let mut attempt = LiveLaunchAttempt {
+                tunnel: &mut self.tunnel,
+                handshake: &mut self.handshake,
+                timeout,
+                bundle_id,
+                arg_refs: &arg_refs,
+                env_dict,
+            };
+            launch_app_with_kill_existing_retry(
+                &mut attempt,
+                kill_existing,
+                LAUNCH_KILL_EXISTING_RETRY_BACKOFF,
+            )
+            .await
+        };
+
+        let pid = match pid {
+            Ok(pid) => pid,
+            Err(ProtocolError::Timeout(message)) => {
+                if self.locked_or_asleep().await {
+                    return Err(ProtocolError::DeviceLocked {
+                        operation: "launch_app".to_string(),
+                    });
+                }
+                return Err(ProtocolError::Timeout(message));
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(ref mut gate) = self.hid_gate {
+            gate.mark_needs_reverify();
+        }
+        self.invalidate_ax_cache().await;
+        Ok(pid)
+    }
+
+    /// Terminate running processes belonging to `bundle_id` (SIGKILL).
+    pub async fn terminate_app(&mut self, bundle_id: &str) -> ProtocolResult<Vec<u32>> {
+        self.ensure_unlocked("terminate_app").await?;
+        let timeout = self.io_timeout;
+        let killed = with_io_timeout(timeout, "terminate_app", async {
+            let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            // `list_apps` (application_listing) never answers on iOS 27.2.1 --
+            // the XPC reply stream stays open with an empty body until the I/O
+            // timeout, which is what made `terminate` look like a hang. Process
+            // tokens already carry the executable path, so resolve by bundle
+            // leaf instead: `com.apple.Preferences` -> `Preferences.app`.
+            let app_leaf = format!("{}.app", bundle_id.rsplit('.').next().unwrap_or(bundle_id));
+            let app_leaf_lower = app_leaf.to_ascii_lowercase();
+            let bundle_lower = bundle_id.to_ascii_lowercase();
+            // `listprocesses` answers in milliseconds on a healthy build, and
+            // on iOS 27.2.1 it does not answer at all. Bound it separately so a
+            // missing feature becomes a named 5s failure instead of a 20s hang
+            // that looks like the tool is stuck.
+            let procs = match with_io_timeout(PROCESS_LIST_TIMEOUT, "listprocesses", async {
+                client.list_processes().await.map_err(ProtocolError::Idevice)
+            })
+            .await
+            {
+                Ok(procs) => procs,
+                Err(ProtocolError::Timeout(_)) => {
+                    return Err(ProtocolError::Unsupported(format!(
+                        "terminate_app needs com.apple.coredevice.feature.listprocesses, which this \
+                         iOS build did not answer for {bundle_id}. Relaunch the app instead \
+                         (`launch --kill-existing`), or quit it on the iPhone."
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            let mut killed = Vec::new();
+            for proc_tok in procs {
+                let exe = proc_tok
+                    .executable_url
+                    .as_ref()
+                    .map(|u| u.relative.as_str())
+                    .unwrap_or("");
+                let exe_lower = exe.to_ascii_lowercase();
+                let matches =
+                    exe_lower.contains(&app_leaf_lower) || exe_lower.contains(&bundle_lower);
+                if matches && client.send_signal(proc_tok.pid, 9).await.is_ok() {
+                    killed.push(proc_tok.pid);
+                }
+            }
+            Ok(killed)
+        })
+        .await?;
+        if !killed.is_empty() {
+            self.invalidate_ax_cache().await;
+        }
+        Ok(killed)
+    }
+
+    /// Best-effort map of running process IDs to iOS bundle identifiers via `AppServiceClient`.
+    pub async fn resolve_process_bundle_ids(
+        &mut self,
+        pids: &[u32],
+    ) -> ProtocolResult<std::collections::HashMap<u32, String>> {
+        let mut resolved = std::collections::HashMap::new();
+        if pids.is_empty() {
+            return Ok(resolved);
+        }
+        let target_set: std::collections::HashSet<u32> = pids.iter().copied().collect();
+        let proc_timeout = self.io_timeout.min(Duration::from_secs(6));
+        let mut proc_client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            .tunnel
+            .connect_service_with_timeout(&mut self.handshake, proc_timeout)
+            .await?;
+        let procs = tokio::time::timeout(proc_timeout, proc_client.list_processes())
+            .await
+            .map_err(|_| ProtocolError::Timeout("list_processes timed out".into()))??;
+
+        let mut remaining: Vec<(u32, String)> = Vec::new();
+        for proc_tok in procs {
+            if !target_set.contains(&proc_tok.pid) {
+                continue;
+            }
+            let exe = proc_tok
+                .executable_url
+                .as_ref()
+                .map(|u| u.relative.as_str())
+                .unwrap_or("");
+            if exe.is_empty() {
+                continue;
+            }
+            if exe.contains("/SpringBoard.app/") || exe.ends_with("/SpringBoard") {
+                resolved.insert(proc_tok.pid, "com.apple.springboard".to_string());
+                continue;
+            }
+            remaining.push((proc_tok.pid, exe.to_string()));
+        }
+        if remaining.is_empty() {
+            return Ok(resolved);
+        }
+
+        let app_timeout = self.io_timeout.min(Duration::from_secs(8));
+        let mut app_client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            .tunnel
+            .connect_service_with_timeout(&mut self.handshake, app_timeout)
+            .await?;
+        let mut app_paths: Vec<(String, String)> = Vec::new();
+        if let Ok(StreamCollectOutcome::Complete(apps)) = collect_stream_with_timeouts(
+            app_client.stream_apps(false, true, true, true, true),
+            app_timeout.min(Duration::from_secs(4)),
+            app_timeout,
+            "resolve_process_bundle_ids(stream_apps)",
+        )
+        .await
+        {
+            for a in apps {
+                let bid = a.bundle_identifier.trim().to_string();
+                let path = a.path.trim().trim_end_matches('/').to_string();
+                if !bid.is_empty() && !path.is_empty() {
+                    app_paths.push((path, bid));
+                }
+            }
+        }
+        app_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+        for (pid, exe) in remaining {
+            for (path, bid) in &app_paths {
+                if exe.contains(path.as_str()) {
+                    resolved.insert(pid, bid.clone());
+                    break;
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Read SpringBoard home-screen icon layout (USB lockdown or Wi-Fi/RSD `springboardservices.shim.remote`),
+    /// caching layouts per UDID and returning `stale_cache: true` when Wi-Fi-only fails.
+    pub async fn icons_with_cache(&mut self) -> ProtocolResult<crate::types::IconLayoutResult> {
+        let udid = self.udid.clone();
+        let transport = self.transport_kind;
+        let timeout = self.io_timeout;
+        let usb_probe_timeout = (timeout / 2).min(Duration::from_secs(5));
+        let live_res: ProtocolResult<Vec<IconEntry>> = with_io_timeout(timeout, "icons", async {
+            let mut sb = if let Some(provider) = self.usb_provider.as_ref() {
+                match tokio::time::timeout(
+                    usb_probe_timeout,
+                    SpringBoardServicesClient::connect(provider),
+                )
+                .await
+                {
+                    Ok(Ok(client)) => client,
+                    Ok(Err(usb_err)) => {
+                        debug!("USB SpringBoardServices connect failed ({usb_err}); falling back to RSD shim");
+                        self.tunnel
+                            .connect_service_with_timeout::<SpringBoardServicesClient>(
+                                &mut self.handshake,
+                                timeout,
+                            )
+                            .await?
+                    }
+                    Err(_) => {
+                        debug!("USB SpringBoardServices connect timed out; falling back to RSD shim");
+                        self.tunnel
+                            .connect_service_with_timeout::<SpringBoardServicesClient>(
+                                &mut self.handshake,
+                                timeout,
+                            )
+                            .await?
+                    }
+                }
+            } else {
+                self.tunnel
+                    .connect_service_with_timeout::<SpringBoardServicesClient>(
+                        &mut self.handshake,
+                        timeout,
+                    )
+                    .await?
+            };
+            let val = sb.get_icon_state(Some("2")).await?;
+            Ok(parse_springboard_icon_state(&plist_to_json(&val)))
+        })
+        .await;
+
+        match live_res {
+            Ok(icons) => {
+                let _ = crate::types::save_icon_cache(&udid, transport, &icons);
+                Ok(crate::types::IconLayoutResult {
+                    icons,
+                    stale_cache: false,
+                    cached_at: None,
+                    source: format!("springboard_{}", transport.as_str()),
+                })
+            }
+            Err(err) => {
+                if self.usb_provider.is_none() {
+                    if let Some(cached) = crate::types::load_icon_cache(&udid) {
+                        warn!(
+                            "Wi-Fi-only SpringBoard icon query failed ({err}); returning cached layout for {udid} from {}",
+                            cached.captured_at
+                        );
+                        return Ok(crate::types::IconLayoutResult {
+                            icons: cached.icons,
+                            stale_cache: true,
+                            cached_at: Some(cached.captured_at),
+                            source: "cached_usb_icons".to_owned(),
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Read SpringBoard home-screen icon layout (USB lockdown or Wi-Fi/RSD `springboardservices.shim.remote`).
+    pub async fn icons(&mut self) -> ProtocolResult<Vec<IconEntry>> {
+        self.icons_with_cache().await.map(|r| r.icons)
+    }
+
+    /// Rotate device orientation via CoreDevice `OrientationServiceClient`.
+    pub async fn rotate(&mut self, direction: &str) -> ProtocolResult<String> {
+        let dir = match direction.trim().to_ascii_lowercase().as_str() {
+            "left" | "ccw" => RotationDirection::Left,
+            "right" | "cw" => RotationDirection::Right,
+            other => {
+                return Err(ProtocolError::InvalidArgument(format!(
+                    "invalid rotate direction {other:?}; expected 'left' or 'right'"
+                )));
+            }
+        };
+        let timeout = self.io_timeout;
+        let orientation_str = with_io_timeout(timeout, "rotate", async {
+            let mut client: OrientationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            let state = client.rotate(dir).await?;
+            Ok(format!("{:?}", state.orientation))
+        })
+        .await?;
+        let _ = self.geometry_fence.on_geometry_changed();
+        self.invalidate_ax_cache().await;
+        Ok(orientation_str)
+    }
+
+    async fn invalidate_ax_cache(&self) {
+        if let Some(ref conn) = self.ax_conn {
+            conn.invalidate_cache().await;
+        }
+    }
+
+    /// Ensure CoreDevice `DisplayService` auth gate is open before UniversalHID touch/keyboard.
+    ///
+    /// On iOS 27+, `dtuhidd` drops `UniversalHidServiceClient` touch reports unless a
+    /// `DisplayService` media stream is active. Opens in **audio-only** mode by default so iOS
+    /// keeps `UIScreen.main.isCaptured == false` (avoiding screen-recording overlays in apps
+    /// that monitor screen capture), falling back to video only on CoreDevice error `9022` (or when
+    /// `AGENT_IPHONE_HID_VIDEO_GATE=1` is explicitly set). Calling `sleep_hid_and_display()` tears
+    /// this gate down cleanly so the iOS software keyboard & Camera restore immediately.
+    ///
+    /// Also verifies that an existing `hid_gate` has not silently died on the device (for example
+    /// after Face ID, App Store install sheets, Camera permissions, or AVAudioSession
+    /// interruptions) and reopens it alongside a fresh `UniversalHidServiceClient` when stale.
+    async fn ensure_hid_gate(&mut self) {
+        if self.recording.is_some() {
+            return;
+        }
+        if let Some(ref mut gate) = self.hid_gate {
+            let still_alive = if !gate.is_alive() {
+                false
+            } else if gate.should_reverify(HID_GATE_REVERIFY_INTERVAL) {
+                gate.check_server_stream_alive(HID_GATE_REVERIFY_TIMEOUT)
+                    .await
+            } else {
+                true
+            };
+            if still_alive {
+                return;
+            }
+            warn!("existing DisplayService HID auth gate is stale/inactive; reopening");
+            if let Some(dead_gate) = self.hid_gate.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), dead_gate.stop()).await;
+            }
+            self.hid_client = None;
+        }
+        let gate_timeout = self.io_timeout.min(Duration::from_secs(15));
+        let mode = default_hid_gate_stream_mode();
+        if let TunnelTransport::Adapter(ref mut adapter) = self.tunnel {
+            match start_screen_media_stream_with_mode(
+                adapter,
+                &mut self.handshake,
+                1,
+                gate_timeout,
+                mode,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    self.hid_gate = Some(
+                        HidAuthGate::from_stream_with_policy(stream, self.warmup_policy).await,
+                    );
+                }
+                Err(err) if is_coredevice_error_9022(&err.to_string()) => {
+                    warn!(
+                        "ensure_hid_gate hit CoreDevice 9022 ({err}); stopping stale DisplayService stream and retrying once"
+                    );
+                    let stop_timeout = self.io_timeout.min(Duration::from_secs(4));
+                    if let Ok(mut disp) = self
+                        .tunnel
+                        .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                            &mut self.handshake,
+                            stop_timeout,
+                        )
+                        .await
+                    {
+                        let _ = tokio::time::timeout(stop_timeout, disp.stop_media_stream()).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if let TunnelTransport::Adapter(ref mut adapter) = self.tunnel {
+                        match start_screen_media_stream_with_mode(
+                            adapter,
+                            &mut self.handshake,
+                            1,
+                            gate_timeout,
+                            mode,
+                        )
+                        .await
+                        {
+                            Ok(stream) => {
+                                self.hid_gate = Some(
+                                    HidAuthGate::from_stream_with_policy(
+                                        stream,
+                                        self.warmup_policy,
+                                    )
+                                    .await,
+                                );
+                            }
+                            Err(retry_err) => {
+                                warn!(
+                                    "ensure_hid_gate retry failed ({retry_err}); proceeding without active DisplayService auth gate (dtuhidd may drop touches)"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "ensure_hid_gate failed ({err}); proceeding without active DisplayService auth gate (dtuhidd may drop touches)"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn ensure_hid_client(
+        &mut self,
+    ) -> ProtocolResult<&mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        if self.hid_client.is_none() {
+            let timeout = self.io_timeout;
+            let hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            self.hid_client = Some(hid);
+        }
+        Ok(self.hid_client.as_mut().unwrap())
+    }
+
+    async fn send_tap_pulse(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        hx: u16,
+        hy: u16,
+        dwell: Duration,
+    ) -> ProtocolResult<()> {
+        hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None)
+            .await?;
+        tokio::time::sleep(dwell).await;
+        hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Tap a touchscreen point in 16-bit HID coordinates `(0..65535)` with the reliable default dwell
+    /// (`DEFAULT_TAP_HOLD_SECS = 0.1s` for iOS 27 Liquid Glass UI).
+    pub async fn hid_tap(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
+        self.hid_tap_with_hold(hx, hy, DEFAULT_TAP_HOLD_SECS).await
+    }
+
+    /// Tap a touchscreen point in 16-bit HID coordinates `(0..65535)` with an explicit dwell duration.
+    ///
+    /// Reuses a persistent `UniversalHidServiceClient` connection (reconnecting once on stale
+    /// socket) and waits `TOUCH_POST_RELEASE_SETTLE` after releasing contact so `dtuhidd` never
+    /// drops fire-and-forget touch reports over Wi-Fi or coalesces back-to-back taps.
+    pub async fn hid_tap_with_hold(
+        &mut self,
+        hx: u16,
+        hy: u16,
+        hold_secs: f64,
+    ) -> ProtocolResult<()> {
+        self.ensure_hid_gate().await;
+        let dwell = Duration::from_secs_f64(sanitize_tap_hold_secs(Some(hold_secs)));
+        let timeout = self.io_timeout + dwell;
+        let first_attempt = with_io_timeout(timeout, "hid_tap", async {
+            let hid = self.ensure_hid_client().await?;
+            Self::send_tap_pulse(hid, hx, hy, dwell).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.hid_client = None;
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent UniversalHID tap failed ({err}); reconnecting once");
+            with_io_timeout(timeout, "hid_tap(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                Self::send_tap_pulse(hid, hx, hy, dwell).await
+            })
+            .await?;
+        }
+        tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Double-tap a touchscreen point in 16-bit HID coordinates.
+    pub async fn hid_double_tap(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
+        self.ensure_hid_gate().await;
+        let timeout = self.io_timeout;
+        let first_attempt = with_io_timeout(timeout, "hid_double_tap", async {
+            let hid = self.ensure_hid_client().await?;
+            Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.hid_client = None;
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent UniversalHID double_tap failed ({err}); reconnecting once");
+            with_io_timeout(timeout, "hid_double_tap(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await
+            })
+            .await?;
+        }
+        tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Long-press a touchscreen point in 16-bit HID coordinates for `hold_secs`.
+    pub async fn hid_long_press(&mut self, hx: u16, hy: u16, hold_secs: f64) -> ProtocolResult<()> {
+        let clamped = if hold_secs.is_finite() {
+            hold_secs.clamp(0.1, 15.0)
+        } else {
+            0.8
+        };
+        self.hid_tap_with_hold(hx, hy, clamped).await
+    }
+
+    async fn send_drag_frames(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> ProtocolResult<()> {
+        let steps = steps.max(2);
+        let delay_ms = ((duration_secs.max(0.05) * 1000.0) / steps as f64).round() as u64;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let cx = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
+            let cy = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
+            hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, cx, cy, None)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(delay_ms.max(4))).await;
+        }
+        hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Drag/swipe from `(x1, y1)` to `(x2, y2)` in 16-bit HID coordinates.
+    pub async fn hid_drag(
+        &mut self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> ProtocolResult<()> {
+        self.ensure_hid_gate().await;
+        let clamped_duration = if duration_secs.is_finite() {
+            duration_secs.clamp(0.0, 30.0)
+        } else {
+            0.3
+        };
+        let extra = Duration::from_secs_f64(clamped_duration);
+        let timeout = self.io_timeout + extra;
+        let first_attempt = with_io_timeout(timeout, "hid_drag", async {
+            let hid = self.ensure_hid_client().await?;
+            Self::send_drag_frames(hid, x1, y1, x2, y2, clamped_duration, steps).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.hid_client = None;
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent UniversalHID drag failed ({err}); reconnecting once");
+            with_io_timeout(timeout, "hid_drag(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                Self::send_drag_frames(hid, x1, y1, x2, y2, clamped_duration, steps).await
+            })
+            .await?;
+        }
+        tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Two-finger pinch/zoom centered at `(cx, cy)` in 16-bit HID coordinates.
+    pub async fn hid_pinch(
+        &mut self,
+        cx: u16,
+        cy: u16,
+        scale: f64,
+        rotate_deg: f64,
+        duration_secs: f64,
+        steps: usize,
+    ) -> ProtocolResult<()> {
+        self.ensure_hid_gate().await;
+        let clamped_duration = if duration_secs.is_finite() {
+            duration_secs.clamp(0.0, 30.0)
+        } else {
+            0.35
+        };
+        let extra = Duration::from_secs_f64(clamped_duration);
+        let timeout = self.io_timeout + extra;
+        with_io_timeout(timeout, "hid_pinch", async {
+            let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            let steps = steps.max(4);
+            let delay_ms = ((clamped_duration.max(0.1) * 1000.0) / steps as f64).round() as u64;
+            let base_r = 9000.0f64;
+            let start_r = if scale >= 1.0 { base_r * 0.45 } else { base_r };
+            let end_r = (start_r * scale).clamp(1500.0, 26000.0);
+            let rot_rad = rotate_deg.to_radians();
+
+            let mut last_contacts = Vec::new();
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                let r = start_r + (end_r - start_r) * t;
+                let ang = rot_rad * t;
+                let dx = r * ang.cos();
+                let dy = r * ang.sin();
+                let c1 = TouchscreenContact {
+                    identity: 1,
+                    touching: true,
+                    x: (f64::from(cx) - dx).round().clamp(0.0, 65535.0) as u16,
+                    y: (f64::from(cy) - dy).round().clamp(0.0, 65535.0) as u16,
+                };
+                let c2 = TouchscreenContact {
+                    identity: 2,
+                    touching: true,
+                    x: (f64::from(cx) + dx).round().clamp(0.0, 65535.0) as u16,
+                    y: (f64::from(cy) + dy).round().clamp(0.0, 65535.0) as u16,
+                };
+                last_contacts = vec![c1, c2];
+                hid.send_multitouch(&last_contacts, None).await?;
+                tokio::time::sleep(Duration::from_millis(delay_ms.max(8))).await;
+            }
+            for c in &mut last_contacts {
+                c.touching = false;
+            }
+            hid.send_multitouch(&last_contacts, None).await?;
+            Ok(())
+        })
+        .await?;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Send a single key chord on an active `UniversalHidServiceClient` virtual keyboard.
+    async fn send_main_keyboard_chord(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        kb: &mut idevice::services::core_device::MainKeyboardService,
+        modifiers: &[u16],
+        usage: u16,
+    ) -> ProtocolResult<()> {
+        let mut mod_usages = Vec::with_capacity(modifiers.len());
+        for &m in modifiers {
+            mod_usages.push(KeyboardUsage::new(m).map_err(|e| {
+                ProtocolError::InvalidArgument(format!("invalid HID modifier usage 0x{m:02x}: {e}"))
+            })?);
+        }
+        let key_usage = KeyboardUsage::new(usage).map_err(|e| {
+            ProtocolError::InvalidArgument(format!("invalid HID key usage 0x{usage:02x}: {e}"))
+        })?;
+        if !mod_usages.is_empty() {
+            hid.set_main_keyboard_usages(kb, mod_usages.iter().copied())
+                .await
+                .map_err(|e| ProtocolError::Connection(format!("mainKeyboard modifiers: {e}")))?;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        let mut combo = mod_usages;
+        combo.push(key_usage);
+        hid.set_main_keyboard_usages(kb, combo)
+            .await
+            .map_err(|e| ProtocolError::Connection(format!("mainKeyboard chord: {e}")))?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        hid.set_main_keyboard_usages(kb, [])
+            .await
+            .map_err(|e| ProtocolError::Connection(format!("mainKeyboard release: {e}")))?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(())
+    }
+
+    /// Press a named key or modifier combo (e.g. `enter`, `cmd+a`, `cmd+v`) via UniversalHID
+    /// ephemeral `mainKeyboard` (always removed after use so iOS software keyboard is never suppressed).
+    pub async fn hid_press_key(&mut self, key_spec: &str, count: usize) -> ProtocolResult<()> {
+        self.ensure_hid_gate().await;
+        let chord = parse_key_combo(key_spec)?;
+        let timeout = self.io_timeout + Duration::from_millis((count.max(1) as u64).min(200) * 100);
+        let res = with_io_timeout(timeout, "hid_press_key", async {
+            let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, self.io_timeout)
+                .await?;
+            let mut kb = hid.create_main_keyboard().await.map_err(|e| {
+                ProtocolError::Connection(format!("create_main_keyboard failed: {e}"))
+            })?;
+            tokio::time::sleep(self.warmup_policy.keyboard_attach_settle).await;
+            let mut res = Ok(());
+            for _ in 0..count.max(1) {
+                if let Err(err) =
+                    Self::send_main_keyboard_chord(&mut hid, &mut kb, &chord.modifiers, chord.usage)
+                        .await
+                {
+                    res = Err(err);
+                    break;
+                }
+            }
+            if let Ok(Err(err)) =
+                tokio::time::timeout(Duration::from_secs(3), hid.remove_main_keyboard(&mut kb))
+                    .await
+            {
+                debug!("remove_main_keyboard cleanup warning: {err}");
+            }
+            res
+        })
+        .await;
+        self.invalidate_ax_cache().await;
+        res
+    }
+
+    async fn ensure_pasteboard_pool(
+        &mut self,
+    ) -> ProtocolResult<PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>> {
+        if let Some(ref pool) = self.pasteboard_pool {
+            return Ok(pool.clone());
+        }
+        let timeout = self.io_timeout;
+        let reader_client: PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            .tunnel
+            .connect_service_with_timeout(&mut self.handshake, timeout)
+            .await?;
+
+        let svc_name =
+            <PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> as RsdService>::rsd_service_name();
+        let port = self
+            .handshake
+            .services
+            .get(svc_name.as_ref())
+            .ok_or_else(|| ProtocolError::Service {
+                service: svc_name.to_string(),
+                message: "service not advertised in RSD handshake".to_string(),
+            })?
+            .port;
+        let writer_xpc = with_io_timeout(
+            timeout,
+            "connect_service(pasteboardservice_writer)",
+            async {
+                let stream = self.tunnel.connect_port_inner(port).await?;
+                let mut xpc = RemoteXpcClient::new(stream)
+                    .await
+                    .map_err(ProtocolError::Idevice)?;
+                xpc.do_handshake().await.map_err(ProtocolError::Idevice)?;
+                Ok(xpc)
+            },
+        )
+        .await?;
+
+        let pool = PasteboardPool::new(
+            RsdPasteboardReader {
+                client: Mutex::new(reader_client),
+                io_timeout: timeout,
+            },
+            RsdPasteboardWriter {
+                xpc: Mutex::new(writer_xpc),
+                io_timeout: timeout,
+            },
+            PasteboardPoolConfig::default(),
+        );
+        self.pasteboard_pool = Some(pool.clone());
+        Ok(pool)
+    }
+
+    /// Most recent clipboard restore/clear warning recorded by [`Self::hid_type_text`], if any.
+    pub fn last_clipboard_restore_warning(&self) -> Option<&str> {
+        self.last_clipboard_restore_warning.as_deref()
+    }
+
+    /// Take and clear the most recent clipboard restore/clear warning recorded by [`Self::hid_type_text`].
+    pub fn take_clipboard_restore_warning(&mut self) -> Option<String> {
+        self.last_clipboard_restore_warning.take()
+    }
+
+    /// Type text using dual-connection [`PasteboardPool`] + `Cmd+V` (IME-safe for Korean & English,
+    /// isolating `PULL_REPLY` from `SET_REPLY`, stamping `localOnly: true` metadata, and preserving
+    /// binary images / rich-text clipboard items across paste) or direct ASCII HID over an
+    /// ephemeral UniversalHID `mainKeyboard` service.
+    ///
+    /// Any non-fatal clipboard restore/clear warning is logged and recorded in
+    /// [`Self::last_clipboard_restore_warning`] (and returned directly by
+    /// [`Self::hid_type_text_detailed`]).
+    pub async fn hid_type_text(
+        &mut self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> ProtocolResult<&'static str> {
+        let outcome = self
+            .hid_type_text_detailed(text, type_method, clear, submit)
+            .await?;
+        Ok(if outcome.method_used == "pasteboard" {
+            "pasteboard"
+        } else {
+            "hid"
+        })
+    }
+
+    /// Detailed variant of [`Self::hid_type_text`] returning both the typing method used and any
+    /// `clipboard_restore_warning` surfaced if restoring or clearing the user's clipboard failed,
+    /// mismatched verification, or timed out.
+    pub async fn hid_type_text_detailed(
+        &mut self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> ProtocolResult<HidTypeTextOutcome> {
+        self.last_clipboard_restore_warning = None;
+        self.ensure_hid_gate().await;
+        // Prefer Pasteboard + Cmd+V in `auto` mode too: raw HID scancodes get garbled
+        // when the iPhone's active IME is non-US (e.g. Korean 2-beolsik).
+        let want_paste = match type_method.trim().to_ascii_lowercase().as_str() {
+            "hid" => false,
+            "pasteboard" | "auto" | "" => true,
+            _ => true,
+        };
+
+        let timeout = self.io_timeout;
+        let op_extra = Duration::from_millis((text.chars().count() as u64).min(300) * 100);
+        let op_deadline = tokio::time::Instant::now() + timeout + op_extra;
+        let mut paste_ready = false;
+        let mut attempted_pasteboard_write = false;
+        let mut prior_backup: Option<PasteboardBackup> = None;
+        let mut backup_succeeded = false;
+        let mut backup_lossy = false;
+        let mut early_paste_err: Option<ProtocolError> = None;
+        if want_paste {
+            let mut pool = match tokio::time::timeout_at(op_deadline, self.ensure_pasteboard_pool()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    self.pasteboard_pool = None;
+                    return Err(ProtocolError::Timeout(
+                        "pasteboard pool connect exceeded hid_type_text operation deadline".into(),
+                    ));
+                }
+            };
+            // Lossless multi-item snapshot of prior clipboard (images, HTML, RTF, plain text)
+            // on the dedicated Read channel so photos/rich-text survive temporary typing.
+            match tokio::time::timeout_at(op_deadline, pool.read_full_backup()).await {
+                Ok(Ok(backup)) => {
+                    backup_succeeded = true;
+                    backup_lossy =
+                        backup.had_non_restorable_promised_items || backup.truncated_by_size_limit;
+                    prior_backup = Some(backup);
+                }
+                Ok(Err(err)) => {
+                    // An internal timeout or stream error inside `read_full_backup()` can leave
+                    // the cached reader out of sync; drop the pool so the next backup reconnects cleanly.
+                    self.pasteboard_pool = None;
+                    warn!(
+                        "PasteboardPool read_full_backup failed ({err}); pool reset to avoid stale reads and destructive clipboard overwrite"
+                    );
+                }
+                Err(_) => {
+                    // Cancelling an in-flight `PULL` can leave the reader half-desynchronized;
+                    // drop the cached pool so the next backup/write opens a clean channel.
+                    self.pasteboard_pool = None;
+                    warn!(
+                        "PasteboardPool read_full_backup timed out before operation deadline; pool reset to avoid stale reads and destructive clipboard overwrite"
+                    );
+                }
+            }
+            // Deep 3: If backup failed OR the clipboard holds promised/oversized items that cannot
+            // be losslessly restored, NEVER overwrite the user's clipboard. Prefer ASCII HID typing
+            // when possible, or fail closed with `PASTEBOARD_BACKUP_UNSAFE` before writing.
+            if !backup_succeeded || backup_lossy {
+                let can_preserve_via_hid = !type_method.eq_ignore_ascii_case("pasteboard")
+                    && !requires_pasteboard_typing(text);
+                if can_preserve_via_hid {
+                    warn!(
+                        backup_succeeded,
+                        backup_lossy,
+                        "clipboard cannot be losslessly snapshotted; using ASCII HID typing to preserve user clipboard"
+                    );
+                } else {
+                    return Err(ProtocolError::InvalidArgument(format!(
+                        "PASTEBOARD_BACKUP_UNSAFE: refusing to overwrite user clipboard without a lossless backup (backup_succeeded={backup_succeeded}, backup_lossy={backup_lossy}). Clear/copy plain text on the iPhone or use ASCII HID typing."
+                    )));
+                }
+            } else {
+                attempted_pasteboard_write = true;
+                // Bound the entire pasteboard write + reconnect retry to `op_deadline` so a hung
+                // write/reconnect ALWAYS exits into the bounded clipboard restore block (`Deep 3`)
+                // well before `backend.rs`'s outer `PASTEBOARD_RESTORE_HEADROOM` expires.
+                let write_attempt = match tokio::time::timeout_at(op_deadline, async {
+                    match pool.set_and_verify(text).await {
+                        Ok(receipt) => Ok(receipt),
+                        Err(first_err) if !matches!(first_err, ProtocolError::Timeout(_)) => {
+                            debug!("PasteboardPool set_and_verify failed ({first_err}); reconnecting pool once");
+                            self.pasteboard_pool = None;
+                            match self.ensure_pasteboard_pool().await {
+                                Ok(fresh_pool) => {
+                                    pool = fresh_pool;
+                                    pool.set_and_verify(text).await
+                                }
+                                Err(reconn_err) => Err(reconn_err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(ProtocolError::Timeout(
+                        "pasteboard set_and_verify exceeded hid_type_text operation deadline".into(),
+                    )),
+                };
+                // Require verified readback (`receipt.matched == true`) before sending `Cmd+V`.
+                // On mismatch or error, fall back to ASCII HID when safe or fail closed.
+                match evaluate_temp_pasteboard_write_decision(write_attempt, type_method, text) {
+                    Ok(true) => {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        paste_ready = true;
+                    }
+                    Ok(false) => {
+                        self.pasteboard_pool = None;
+                        warn!(
+                            "PasteboardPool temporary write could not be verified; restoring prior clipboard and falling back to ASCII HID"
+                        );
+                    }
+                    Err(err) => {
+                        self.pasteboard_pool = None;
+                        early_paste_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let res = if let Some(err) = early_paste_err {
+            Err(err)
+        } else {
+            let remaining = op_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(500));
+            let kb_timeout = remaining.min(timeout + op_extra);
+            with_io_timeout(kb_timeout, "hid_type_text", async {
+                let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> =
+                    self.tunnel
+                        .connect_service_with_timeout(&mut self.handshake, timeout)
+                        .await?;
+                let mut kb = hid.create_main_keyboard().await.map_err(|e| {
+                    ProtocolError::Connection(format!("create_main_keyboard failed: {e}"))
+                })?;
+                tokio::time::sleep(self.warmup_policy.keyboard_attach_settle).await;
+
+                let inner: ProtocolResult<&'static str> = async {
+                    if clear {
+                        let cmd_a = parse_key_combo("cmd+a")?;
+                        Self::send_main_keyboard_chord(
+                            &mut hid,
+                            &mut kb,
+                            &cmd_a.modifiers,
+                            cmd_a.usage,
+                        )
+                        .await?;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let bs = parse_key_combo("backspace")?;
+                        Self::send_main_keyboard_chord(&mut hid, &mut kb, &bs.modifiers, bs.usage)
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+
+                    let used_method = if paste_ready {
+                        Self::send_main_keyboard_chord(&mut hid, &mut kb, &[MOD_LEFT_GUI], 0x19)
+                            .await?;
+                        tokio::time::sleep(RECOMMENDED_PASTE_SETTLE_DELAY).await;
+                        "pasteboard"
+                    } else {
+                        Self::type_ascii_main_keyboard(&mut hid, &mut kb, text).await?;
+                        "hid"
+                    };
+
+                    if submit {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let enter = parse_key_combo("enter")?;
+                        Self::send_main_keyboard_chord(
+                            &mut hid,
+                            &mut kb,
+                            &enter.modifiers,
+                            enter.usage,
+                        )
+                        .await?;
+                    }
+                    Ok(used_method)
+                }
+                .await;
+
+                if let Ok(Err(err)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    hid.remove_main_keyboard(&mut kb),
+                )
+                .await
+                {
+                    debug!("remove_main_keyboard cleanup warning: {err}");
+                }
+                inner
+            })
+            .await
+        };
+
+        // Deep 3: Restore-on-all-exits whenever a pasteboard write was even ATTEMPTED (including
+        // partial-write/readback-failure and internal HID timeout paths where `paste_ready` may
+        // be false). Bounded to 6s so it always finishes inside `backend.rs`'s 10s headroom.
+        // Never hide failed, mismatched, or timed-out clipboard restores silently: surface a
+        // visible `clipboard_restore_warning` in logs, session state, and `HidTypeTextOutcome`.
+        let mut clipboard_restore_warning: Option<String> = None;
+        if attempted_pasteboard_write {
+            let restore_budget = Duration::from_secs(6);
+            match tokio::time::timeout(restore_budget, async {
+                let restore_pool = match self.pasteboard_pool.clone() {
+                    Some(p) => Ok(p),
+                    None => self.ensure_pasteboard_pool().await,
+                };
+                match restore_pool {
+                    Ok(pool) => match prior_backup.as_ref() {
+                        Some(backup)
+                            if !backup.items.is_empty()
+                                || backup.text.as_deref().is_some_and(|t| !t.is_empty()) =>
+                        {
+                            if !should_skip_clipboard_restore(paste_ready, backup, text) {
+                                match pool.restore_backup_and_verify(backup).await {
+                                    Ok(receipt) if !receipt.matched => {
+                                        receipt.warning_message()
+                                    }
+                                    Ok(_) => None,
+                                    Err(err) => {
+                                        self.pasteboard_pool = None;
+                                        Some(format!("prior clipboard lossless restore failed: {err}"))
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => {
+                            // Backup succeeded and confirmed clipboard had zero items -> strictly
+                            // clear to zero items (`items: []`) and verify `snap.items.is_empty()`,
+                            // not merely empty text `""` (even if `text` itself was `""`).
+                            if backup_succeeded {
+                                match pool.clear_and_verify().await {
+                                    Ok(receipt) if !receipt.matched => receipt.warning_message(),
+                                    Ok(_) => None,
+                                    Err(err) => {
+                                        self.pasteboard_pool = None;
+                                        Some(format!("clipboard verified zero-item clear after paste failed: {err}"))
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        self.pasteboard_pool = None;
+                        Some(format!(
+                            "prior clipboard restore skipped: failed to reconnect PasteboardPool ({err})"
+                        ))
+                    }
+                }
+            })
+            .await
+            {
+                Ok(warning) => {
+                    clipboard_restore_warning = warning;
+                }
+                Err(_) => {
+                    self.pasteboard_pool = None;
+                    clipboard_restore_warning = Some(format!(
+                        "prior clipboard restore/clear timed out after {}s (pool reset)",
+                        restore_budget.as_secs()
+                    ));
+                }
+            }
+            if let Some(ref warning) = clipboard_restore_warning {
+                warn!(clipboard_restore_warning = %warning, "clipboard restore warning");
+                self.last_clipboard_restore_warning = Some(warning.clone());
+            }
+        }
+
+        self.invalidate_ax_cache().await;
+        res.map(|method_used| HidTypeTextOutcome {
+            method_used: method_used.to_owned(),
+            clipboard_restore_warning,
+        })
+    }
+
+    async fn type_ascii_main_keyboard(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        kb: &mut idevice::services::core_device::MainKeyboardService,
+        text: &str,
+    ) -> ProtocolResult<()> {
+        for ch in text.chars() {
+            let Some((shift, usage)) = ascii_char_to_hid(ch) else {
+                return Err(ProtocolError::InvalidArgument(format!(
+                    "Character {ch:?} cannot be typed via raw ASCII HID; use type_method='pasteboard'"
+                )));
+            };
+            let mods: &[u16] = if shift { &[MOD_LEFT_SHIFT] } else { &[] };
+            Self::send_main_keyboard_chord(hid, kb, mods, usage).await?;
+        }
+        Ok(())
+    }
+
+    /// Press a hardware button (`home`, `lock`, `volume_up`, `volume_down`, `mute`, `siri`,
+    /// `action`, `camera_control`, or custom `page:usage`).
+    pub async fn hid_press_button(&mut self, button: HardwareButton) -> ProtocolResult<()> {
+        self.hid_press_button_ms(button, button.default_press_ms())
+            .await
+    }
+
+    /// Press an arbitrary raw HID `(usage_page, usage)` button, holding for `hold_ms`.
+    pub async fn hid_press_usage(
+        &mut self,
+        usage_page: u16,
+        usage: u16,
+        hold_ms: u64,
+    ) -> ProtocolResult<()> {
+        self.hid_press_button_ms(HardwareButton::Custom { usage_page, usage }, hold_ms)
+            .await
+    }
+
+    /// Press a hardware button (including multi-descriptor Consumer/Vendor chords such as
+    /// `HardwareButton::Action` or arbitrary `HardwareButton::Custom`), holding it for `hold_ms`.
+    ///
+    /// The side button only registers above ~300 ms (see
+    /// [`HardwareButton::default_press_ms`]); everything else is a normal tap.
+    pub async fn hid_press_button_ms(
+        &mut self,
+        button: HardwareButton,
+        hold_ms: u64,
+    ) -> ProtocolResult<()> {
+        let sequence = button.hid_usage_sequence();
+        let hold_ms = hold_ms.clamp(10, 5_000);
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "hid_press_button", async {
+            let mut indigo: IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            for &(page, code) in &sequence {
+                indigo
+                    .send_button(u64::from(page), u64::from(code), ButtonState::Down)
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+            for &(page, code) in sequence.iter().rev() {
+                indigo
+                    .send_button(u64::from(page), u64::from(code), ButtonState::Up)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Send a single non-intrusive IndigoHID screen keep-awake pulse (`page=0x0C, code=0x00`).
+    pub async fn keep_awake_pulse(&mut self) -> ProtocolResult<()> {
+        let timeout = self.io_timeout.min(Duration::from_secs(10));
+        with_io_timeout(timeout, "keep_awake_pulse", async {
+            let mut indigo: IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            indigo
+                .send_button(
+                    INDIGO_KEEP_AWAKE_USAGE_PAGE,
+                    INDIGO_KEEP_AWAKE_USAGE_CODE,
+                    ButtonState::Down,
+                )
+                .await?;
+            indigo
+                .send_button(
+                    INDIGO_KEEP_AWAKE_USAGE_PAGE,
+                    INDIGO_KEEP_AWAKE_USAGE_CODE,
+                    ButtonState::Up,
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stop any active DisplayService media stream and ensure virtual keyboard surfaces are
+    /// cleanly released so the iOS on-screen software keyboard and Camera restore immediately.
+    pub async fn sleep_hid_and_display(&mut self) -> ProtocolResult<()> {
+        self.hid_client = None;
+        self.screen_capture_client = None;
+        self.pasteboard_pool = None;
+        let stop_timeout = self.io_timeout.min(Duration::from_secs(5));
+        if let Some(gate) = self.hid_gate.take() {
+            let _ = tokio::time::timeout(stop_timeout, gate.stop()).await;
+        }
+        if let Ok(mut disp) = self
+            .tunnel
+            .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                &mut self.handshake,
+                stop_timeout,
+            )
+            .await
+        {
+            let _ = tokio::time::timeout(stop_timeout, disp.stop_media_stream()).await;
+        }
+        Ok(())
+    }
+
+    /// Start a live HEVC RTP → ISO-BMFF MP4 screen recording (zero ffmpeg).
+    pub async fn start_recording(
+        &mut self,
+        output_path: std::path::PathBuf,
+        display_id: i64,
+        rotation: u16,
+        max_seconds: Option<f64>,
+    ) -> ProtocolResult<RecordingStatus> {
+        let stop_timeout = self.io_timeout.min(Duration::from_secs(5));
+        if let Some(prev) = self.recording.take() {
+            let _ = tokio::time::timeout(stop_timeout, prev.stop()).await;
+        }
+        if let Some(gate) = self.hid_gate.take() {
+            let _ = tokio::time::timeout(stop_timeout, gate.stop()).await;
+        }
+        let timeout = self.io_timeout;
+        let media = match &mut self.tunnel {
+            TunnelTransport::Adapter(adapter) => {
+                start_screen_media_stream_with_timeout(
+                    adapter,
+                    &mut self.handshake,
+                    display_id,
+                    timeout,
+                )
+                .await?
+            }
+            TunnelTransport::TunneldIp(_) => {
+                return Err(ProtocolError::Unsupported(
+                    "Live HEVC MP4 recording requires a userspace USB or Wi-Fi tunnel.".into(),
+                ));
+            }
+        };
+        let rec = ActiveRecording::start(media, output_path, rotation, max_seconds);
+        let st = rec.status().await;
+        self.recording = Some(rec);
+        Ok(st)
+    }
+
+    /// Stop the active screen recording, finalize the MP4 `moov` box, and return metrics.
+    pub async fn stop_recording(&mut self) -> ProtocolResult<RecordingStatus> {
+        if let Some(rec) = self.recording.take() {
+            match tokio::time::timeout(Duration::from_secs(10), rec.stop()).await {
+                Ok(st) => Ok(st),
+                Err(_) => Err(ProtocolError::Timeout(
+                    "stop_recording timed out after 10.0s".into(),
+                )),
+            }
+        } else {
+            Ok(RecordingStatus {
+                recording: false,
+                output_path: None,
+                frames: 0,
+                keyframes: 0,
+                rtp_packets: 0,
+                bytes_written: 0,
+                width: None,
+                height: None,
+                error: None,
+            })
+        }
+    }
+
+    /// Inspect current screen recording status.
+    pub async fn recording_status(&self) -> RecordingStatus {
+        if let Some(ref rec) = self.recording {
+            rec.status().await
+        } else {
+            RecordingStatus {
+                recording: false,
+                output_path: None,
+                frames: 0,
+                keyframes: 0,
+                rtp_packets: 0,
+                bytes_written: 0,
+                width: None,
+                height: None,
+                error: None,
+            }
+        }
+    }
+
+    /// Return current live HEVC [`StreamHealth`] (including zero-decode [`MotionMeter`]) if a
+    /// video-enabled `DisplayService` stream (`recording` or video `hid_gate`) is currently active.
+    /// Returns `None` when `hid_gate` is audio-only so `observe --wait-stable` falls back cleanly
+    /// to visual-diff polling without waiting on non-existent video RTP frames.
+    pub async fn live_stream_health(&self) -> Option<StreamHealth> {
+        if let Some(ref rec) = self.recording {
+            Some(rec.stream_health().await)
+        } else {
+            self.hid_gate
+                .as_ref()
+                .filter(|g| g.has_video())
+                .map(HidAuthGate::stream_health)
+        }
+    }
+
+    async fn ensure_live_media_tap(&mut self, require_video: bool) -> ProtocolResult<()> {
+        let action = plan_media_tap_transition(
+            self.recording.is_some(),
+            self.hid_gate.as_ref().map(HidAuthGate::has_video),
+            require_video,
+        );
+        let mode = match action {
+            MediaTapAction::Reuse => return Ok(()),
+            MediaTapAction::Start(mode) => mode,
+            MediaTapAction::UpgradeToVideo => {
+                let stop_timeout = self.io_timeout.min(Duration::from_secs(5));
+                if let Some(gate) = self.hid_gate.take() {
+                    let _ = tokio::time::timeout(stop_timeout, gate.stop()).await;
+                }
+                DisplayStreamMode::AudioAndVideo
+            }
+        };
+        let gate_timeout = self.io_timeout.min(Duration::from_secs(15));
+        match &mut self.tunnel {
+            TunnelTransport::Adapter(adapter) => {
+                let stream = start_screen_media_stream_with_mode(
+                    adapter,
+                    &mut self.handshake,
+                    1,
+                    gate_timeout,
+                    mode,
+                )
+                .await?;
+                self.hid_gate =
+                    Some(HidAuthGate::from_stream_with_policy(stream, self.warmup_policy).await);
+                Ok(())
+            }
+            TunnelTransport::TunneldIp(_) => Err(ProtocolError::Unsupported(
+                "Live DisplayService HEVC/Audio streaming requires a userspace USB or Wi-Fi tunnel."
+                    .into(),
+            )),
+        }
+    }
+
+    /// Subscribe to live depacketized HEVC frames from CoreDevice `DisplayService` (starting the
+    /// video stream or upgrading an audio-only HID gate if necessary). Returns
+    /// `(cached_latest_keyframe, frame_receiver)`.
+    pub async fn subscribe_hevc_stream(
+        &mut self,
+    ) -> ProtocolResult<(
+        Option<LiveHevcFrame>,
+        tokio::sync::broadcast::Receiver<LiveHevcFrame>,
+    )> {
+        self.ensure_live_media_tap(true).await?;
+        if let Some(ref rec) = self.recording {
+            Ok(rec.subscribe_video())
+        } else if let Some(ref gate) = self.hid_gate {
+            Ok(gate.subscribe_video())
+        } else {
+            Err(ProtocolError::Connection(
+                "DisplayService media tap unavailable".into(),
+            ))
+        }
+    }
+
+    /// Subscribe to live CoreDevice system audio RTP packets (`audio_udp`).
+    ///
+    /// Opens an audio-only `DisplayService` stream if no stream is active (reusing any active
+    /// recording or video stream without tearing it down).
+    pub async fn subscribe_audio_stream(
+        &mut self,
+    ) -> ProtocolResult<tokio::sync::broadcast::Receiver<LiveAudioPacket>> {
+        self.ensure_live_media_tap(false).await?;
+        if let Some(ref rec) = self.recording {
+            Ok(rec.subscribe_audio())
+        } else if let Some(ref gate) = self.hid_gate {
+            Ok(gate.subscribe_audio())
+        } else {
+            Err(ProtocolError::Connection(
+                "DisplayService audio tap unavailable".into(),
+            ))
+        }
+    }
+
+    /// Query DisplayService media stream status (returns JSON).
+    pub async fn display_status(&mut self) -> ProtocolResult<serde_json::Value> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "display_status", async {
+            let mut disp: DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            let val = disp.get_media_stream_server_status().await?;
+            Ok(plist_to_json(&val))
+        })
+        .await
+    }
+
+    async fn open_ax_connection(&mut self, open_timeout: Duration) -> ProtocolResult<()> {
+        let conn = match &mut self.tunnel {
+            TunnelTransport::Adapter(handle) => {
+                RemoteAxConnection::open(&self.handshake, handle, open_timeout).await?
+            }
+            TunnelTransport::TunneldIp(ip) => {
+                RemoteAxConnection::open(&self.handshake, ip, open_timeout).await?
+            }
+        };
+        self.ax_conn = Some(conn);
+        Ok(())
+    }
+
+    /// Read the foreground accessibility tree via persistent `remoteAXService` DTX connection.
+    ///
+    /// Self-heals stalled `axauditd` DTX streams: on `AxTimeout` / `Timeout` / `Io`, sends a
+    /// best-effort `clientNeedsAccessibility:(false)`, drops and reopens `ax_conn`, and retries
+    /// once with `full = false` (InitialDump-only fast pass) to avoid staying wedged.
+    pub async fn read_ax_screen(
+        &mut self,
+        max_age: Option<Duration>,
+        full: bool,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> ProtocolResult<(u64, AxScreen)> {
+        let current_push_epoch = self.push_epoch.load(Ordering::Acquire);
+        if current_push_epoch != self.last_seen_push_epoch {
+            self.last_seen_push_epoch = current_push_epoch;
+            self.invalidate_ax_cache().await;
+        }
+        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            self.open_ax_connection(open_timeout).await?;
+        }
+        let read_timeout = self.io_timeout.max(Duration::from_secs(16));
+        let first = {
+            let conn = self.ax_conn.as_ref().unwrap();
+            with_io_timeout(
+                read_timeout,
+                "read_ax_screen",
+                conn.read_screen(max_age, full, include_offscreen, raw),
+            )
+            .await
+        };
+        match first {
+            Ok(ok) => Ok(ok),
+            Err(
+                err @ (ProtocolError::AxTimeout(_)
+                | ProtocolError::Timeout(_)
+                | ProtocolError::Io(_)),
+            ) => {
+                tracing::warn!(
+                    "read_ax_screen stalled ({err}); self-healing ax_conn and retrying with fast InitialDump pass"
+                );
+                if let Some(old_conn) = self.ax_conn.take() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        old_conn.unsubscribe(),
+                    )
+                    .await;
+                }
+                self.open_ax_connection(open_timeout).await?;
+                let retry_timeout = self.io_timeout.min(Duration::from_secs(10));
+                let conn = self.ax_conn.as_ref().unwrap();
+                let retry = with_io_timeout(
+                    retry_timeout,
+                    "read_ax_screen_retry",
+                    conn.read_screen(None, false, include_offscreen, raw),
+                )
+                .await;
+                if retry.is_err() {
+                    // Never leave a known-stalled stream cached.
+                    self.ax_conn = None;
+                }
+                retry
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Read structured active Dynamic Island and Lock Screen Live Activities from the
+    /// foreground accessibility tree, correlating owning bundle IDs from recent buffered
+    /// `chronod` / `SpringBoard` syslog entries when available.
+    pub async fn live_activities(&mut self) -> ProtocolResult<Vec<LiveActivityInfo>> {
+        let (_gen, screen) = self
+            .read_ax_screen(Some(Duration::from_millis(250)), false, false, false)
+            .await?;
+        let recent_syslog = self.syslog.buffer.lock().await.read(&SyslogFilter {
+            processes: vec![
+                "chronod".to_owned(),
+                "SpringBoard".to_owned(),
+                "liveactivitiesd".to_owned(),
+            ],
+            max: Some(64),
+            ..Default::default()
+        });
+        Ok(extract_live_activities(&screen, &recent_syslog))
+    }
+
+    /// Upload a local file to the iPhone via CoreDevice FileService or USB AFC.
+    pub async fn push_file(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> ProtocolResult<u64> {
+        let clean_remote = sanitize_remote_path(remote_path)?;
+        let data = std::fs::read(local_path)?;
+        let size = data.len() as u64;
+        if size > 512 * 1024 * 1024 {
+            return Err(ProtocolError::InvalidArgument(
+                "file exceeds 512 MiB limit".to_string(),
+            ));
+        }
+
+        let transfer_timeout = self.io_timeout.max(Duration::from_secs(60));
+        match transport {
+            FileTransport::Afc => {
+                let usb_probe_timeout = transfer_timeout.min(Duration::from_secs(5));
+                with_io_timeout(transfer_timeout, "push_file(afc)", async {
+                    let mut afc = if let Some(provider) = self.usb_provider.as_ref() {
+                        match tokio::time::timeout(usb_probe_timeout, AfcClient::connect(provider))
+                            .await
+                        {
+                            Ok(Ok(client)) => client,
+                            Ok(Err(usb_err)) => {
+                                debug!(
+                                    "USB AFC connect failed ({usb_err}); falling back to RSD shim"
+                                );
+                                self.tunnel
+                                    .connect_service_with_timeout::<AfcClient>(
+                                        &mut self.handshake,
+                                        transfer_timeout,
+                                    )
+                                    .await?
+                            }
+                            Err(_) => {
+                                debug!("USB AFC connect timed out; falling back to RSD shim");
+                                self.tunnel
+                                    .connect_service_with_timeout::<AfcClient>(
+                                        &mut self.handshake,
+                                        transfer_timeout,
+                                    )
+                                    .await?
+                            }
+                        }
+                    } else {
+                        self.tunnel
+                            .connect_service_with_timeout::<AfcClient>(
+                                &mut self.handshake,
+                                transfer_timeout,
+                            )
+                            .await?
+                    };
+                    if let Some(parent) = Path::new(&clean_remote).parent() {
+                        let p_str = parent.to_string_lossy();
+                        if !p_str.is_empty() && p_str != "/" {
+                            let _ = afc.mk_dir(p_str.as_ref()).await;
+                        }
+                    }
+                    let mut fd = afc.open(&clean_remote, AfcFopenMode::WrOnly).await?;
+                    fd.write_all(&data).await?;
+                    fd.close().await?;
+                    Ok(size)
+                })
+                .await
+            }
+            FileTransport::Coredevice => {
+                self.push_file_coredevice(&clean_remote, &data, domain, identifier)
+                    .await?;
+                Ok(size)
+            }
+        }
+    }
+
+    async fn push_file_coredevice(
+        &mut self,
+        clean_remote: &str,
+        data: &[u8],
+        domain: FileDomain,
+        identifier: Option<&str>,
+    ) -> ProtocolResult<()> {
+        const FILE_SERVICE_CONTROL: &str = "com.apple.coredevice.fileservice.control";
+        // Darwin `open(2)` flags: O_WRONLY (0x0001) | O_CREAT (0x0200) | O_TRUNC (0x0400).
+        const DARWIN_O_WRONLY_CREAT_TRUNC: i64 = 0x0601;
+        const CHUNK_SIZE: usize = 512 * 1024;
+
+        let ctrl_port = self
+            .handshake
+            .services
+            .get(FILE_SERVICE_CONTROL)
+            .map(|s| s.port)
+            .ok_or_else(|| ProtocolError::Service {
+                service: FILE_SERVICE_CONTROL.to_string(),
+                message: "control port not found in RSD handshake".to_string(),
+            })?;
+        let rpc_timeout = self.io_timeout;
+        let stream = self
+            .tunnel
+            .connect_port_with_timeout(ctrl_port, rpc_timeout)
+            .await?;
+        let mut xpc_client = with_io_timeout(rpc_timeout, "push_file(handshake)", async {
+            let mut client = RemoteXpcClient::new(stream).await?;
+            client.do_handshake().await?;
+            Ok(client)
+        })
+        .await?;
+
+        async fn fs_rpc(
+            xpc_client: &mut RemoteXpcClient<Box<dyn idevice::ReadWrite + 'static>>,
+            req: xpc::Dictionary,
+            timeout: Duration,
+        ) -> ProtocolResult<plist::Dictionary> {
+            with_io_timeout(timeout, "fileservice.control", async {
+                xpc_client
+                    .send_object(xpc::XPCObject::Dictionary(req), true)
+                    .await?;
+                let reply = xpc_client.recv_any().await?;
+                let dict = reply
+                    .into_dictionary()
+                    .ok_or_else(|| ProtocolError::Service {
+                        service: FILE_SERVICE_CONTROL.to_string(),
+                        message: "expected dictionary reply from fileservice.control".to_string(),
+                    })?;
+                if dict.contains_key("EncodedError") {
+                    let detail = dict
+                        .get("LocalizedDescription")
+                        .and_then(plist::Value::as_string)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("{:?}", dict.get("EncodedError")));
+                    return Err(ProtocolError::Service {
+                        service: FILE_SERVICE_CONTROL.to_string(),
+                        message: detail,
+                    });
+                }
+                Ok(dict)
+            })
+            .await
+        }
+
+        let mut create_req = xpc::Dictionary::new();
+        create_req.insert("Cmd".into(), xpc::XPCObject::String("CreateSession".into()));
+        create_req.insert(
+            "Domain".into(),
+            xpc::XPCObject::UInt64(domain.to_idevice_domain().as_u64()),
+        );
+        create_req.insert(
+            "Identifier".into(),
+            xpc::XPCObject::String(identifier.unwrap_or("").to_string()),
+        );
+        create_req.insert("Session".into(), xpc::XPCObject::String(String::new()));
+        create_req.insert("User".into(), xpc::XPCObject::String("mobile".into()));
+        let session_reply = fs_rpc(&mut xpc_client, create_req, rpc_timeout).await?;
+        let session_id = session_reply
+            .get("NewSessionID")
+            .and_then(plist::Value::as_string)
+            .ok_or_else(|| ProtocolError::Service {
+                service: FILE_SERVICE_CONTROL.to_string(),
+                message: "CreateSession reply missing NewSessionID".to_string(),
+            })?
+            .to_string();
+
+        // Create parent subdirectories best-effort when pushing nested paths.
+        if let Some(parent) = Path::new(clean_remote).parent() {
+            let mut prefix = String::new();
+            for comp in parent.components() {
+                let seg = comp.as_os_str().to_string_lossy();
+                if seg.is_empty() || seg == "/" || seg == "." {
+                    continue;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&seg);
+                let mut mkdir_req = xpc::Dictionary::new();
+                mkdir_req.insert(
+                    "Cmd".into(),
+                    xpc::XPCObject::String("FileSystemOperation".into()),
+                );
+                mkdir_req.insert(
+                    "OperationType".into(),
+                    xpc::XPCObject::String("CreateDirectory".into()),
+                );
+                mkdir_req.insert("Path".into(), xpc::XPCObject::String(prefix.clone()));
+                mkdir_req.insert(
+                    "SessionID".into(),
+                    xpc::XPCObject::String(session_id.clone()),
+                );
+                let _ = fs_rpc(&mut xpc_client, mkdir_req, rpc_timeout).await;
+            }
+        }
+
+        let mut open_req = xpc::Dictionary::new();
+        open_req.insert(
+            "Cmd".into(),
+            xpc::XPCObject::String("FileSystemOperation".into()),
+        );
+        open_req.insert(
+            "OperationType".into(),
+            xpc::XPCObject::String("OpenFile".into()),
+        );
+        open_req.insert(
+            "Path".into(),
+            xpc::XPCObject::String(clean_remote.to_string()),
+        );
+        open_req.insert(
+            "Flags".into(),
+            xpc::XPCObject::Int64(DARWIN_O_WRONLY_CREAT_TRUNC),
+        );
+        open_req.insert("Mode".into(), xpc::XPCObject::UInt64(0o644));
+        open_req.insert(
+            "SessionID".into(),
+            xpc::XPCObject::String(session_id.clone()),
+        );
+        let open_reply = fs_rpc(&mut xpc_client, open_req, rpc_timeout).await?;
+        let fd = open_reply
+            .get("FileDescriptor")
+            .and_then(|v| {
+                v.as_signed_integer()
+                    .or_else(|| v.as_unsigned_integer().map(|u| u as i64))
+            })
+            .ok_or_else(|| ProtocolError::Service {
+                service: FILE_SERVICE_CONTROL.to_string(),
+                message: "OpenFile reply missing FileDescriptor".to_string(),
+            })?;
+
+        let write_result: ProtocolResult<()> = async {
+            let mut offset: u64 = 0;
+            for chunk in data.chunks(CHUNK_SIZE) {
+                let mut write_req = xpc::Dictionary::new();
+                write_req.insert(
+                    "Cmd".into(),
+                    xpc::XPCObject::String("FileSystemOperation".into()),
+                );
+                write_req.insert(
+                    "OperationType".into(),
+                    xpc::XPCObject::String("WriteFile".into()),
+                );
+                write_req.insert("FileDescriptor".into(), xpc::XPCObject::Int64(fd));
+                write_req.insert("Offset".into(), xpc::XPCObject::UInt64(offset));
+                write_req.insert("FileData".into(), xpc::XPCObject::Data(chunk.to_vec()));
+                write_req.insert(
+                    "SessionID".into(),
+                    xpc::XPCObject::String(session_id.clone()),
+                );
+                fs_rpc(&mut xpc_client, write_req, rpc_timeout).await?;
+                offset += chunk.len() as u64;
+            }
+            Ok(())
+        }
+        .await;
+
+        let mut close_req = xpc::Dictionary::new();
+        close_req.insert(
+            "Cmd".into(),
+            xpc::XPCObject::String("FileSystemOperation".into()),
+        );
+        close_req.insert(
+            "OperationType".into(),
+            xpc::XPCObject::String("CloseFile".into()),
+        );
+        close_req.insert("FileDescriptor".into(), xpc::XPCObject::Int64(fd));
+        close_req.insert("SessionID".into(), xpc::XPCObject::String(session_id));
+        let close_res = fs_rpc(&mut xpc_client, close_req, rpc_timeout).await;
+
+        write_result?;
+        close_res?;
+        Ok(())
+    }
+
+    /// Download a file from the iPhone via CoreDevice FileService or USB AFC.
+    pub async fn pull_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        overwrite: bool,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> ProtocolResult<u64> {
+        let clean_remote = sanitize_remote_path(remote_path)?;
+        if local_path.exists() && !overwrite {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "destination already exists (pass overwrite=true): {}",
+                local_path.display()
+            )));
+        }
+
+        let timeout = self.io_timeout;
+        let transfer_timeout = timeout.max(Duration::from_secs(60));
+        let bytes = match transport {
+            FileTransport::Afc => {
+                let usb_probe_timeout = transfer_timeout.min(Duration::from_secs(5));
+                with_io_timeout(transfer_timeout, "pull_file(afc)", async {
+                    let mut afc = if let Some(provider) = self.usb_provider.as_ref() {
+                        match tokio::time::timeout(usb_probe_timeout, AfcClient::connect(provider))
+                            .await
+                        {
+                            Ok(Ok(client)) => client,
+                            Ok(Err(usb_err)) => {
+                                debug!(
+                                    "USB AFC connect failed ({usb_err}); falling back to RSD shim"
+                                );
+                                self.tunnel
+                                    .connect_service_with_timeout::<AfcClient>(
+                                        &mut self.handshake,
+                                        transfer_timeout,
+                                    )
+                                    .await?
+                            }
+                            Err(_) => {
+                                debug!("USB AFC connect timed out; falling back to RSD shim");
+                                self.tunnel
+                                    .connect_service_with_timeout::<AfcClient>(
+                                        &mut self.handshake,
+                                        transfer_timeout,
+                                    )
+                                    .await?
+                            }
+                        }
+                    } else {
+                        self.tunnel
+                            .connect_service_with_timeout::<AfcClient>(
+                                &mut self.handshake,
+                                transfer_timeout,
+                            )
+                            .await?
+                    };
+                    let mut fd = afc.open(&clean_remote, AfcFopenMode::RdOnly).await?;
+                    let mut buf = Vec::new();
+                    fd.read_to_end(&mut buf).await?;
+                    fd.close().await?;
+                    Ok(buf)
+                })
+                .await?
+            }
+            FileTransport::Coredevice => {
+                let mut fs: FileServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                    .tunnel
+                    .connect_service_with_timeout(&mut self.handshake, timeout)
+                    .await?;
+                let ident = identifier.unwrap_or("");
+                with_io_timeout(timeout, "pull_file(create_session)", async {
+                    fs.create_session(domain.to_idevice_domain(), ident).await?;
+                    Ok(())
+                })
+                .await?;
+                let data_port = self
+                    .handshake
+                    .services
+                    .get("com.apple.coredevice.fileservice.data")
+                    .or_else(|| {
+                        self.handshake
+                            .services
+                            .get("com.apple.coredevice.fileservice.control")
+                    })
+                    .map(|s| s.port)
+                    .ok_or_else(|| ProtocolError::Service {
+                        service: "fileservice".to_string(),
+                        message: "data port not found in RSD handshake".to_string(),
+                    })?;
+                let mut tunnel_clone = self.tunnel.clone();
+                with_io_timeout(transfer_timeout, "pull_file(retrieve)", async {
+                    fs.retrieve_file(&clean_remote, || async move {
+                        tunnel_clone
+                            .connect_port_with_timeout(data_port, timeout)
+                            .await
+                            .map_err(|e| idevice::IdeviceError::InternalError(e.to_string()))
+                    })
+                    .await
+                    .map_err(ProtocolError::Idevice)
+                })
+                .await?
+            }
+        };
+
+        if let Some(parent) = local_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(local_path, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(local_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(bytes.len() as u64)
+    }
+
+    /// Start background system log capture via USB `OsTraceRelayClient` or Wi-Fi RSD
+    /// (`com.apple.os_trace_relay.shim.remote`).
+    pub async fn start_syslog(&mut self, pid: Option<u32>) -> ProtocolResult<SyslogStatus> {
+        let timeout = self.io_timeout;
+        let usb_probe_timeout = (timeout / 2).min(Duration::from_secs(5));
+        let mut rx = with_io_timeout(timeout, "start_syslog", async {
+            let client = if let Some(provider) = self.usb_provider.as_ref() {
+                match tokio::time::timeout(usb_probe_timeout, OsTraceRelayClient::connect(provider))
+                    .await
+                {
+                    Ok(Ok(client)) => client,
+                    Ok(Err(usb_err)) => {
+                        debug!(
+                            "USB OsTraceRelay connect failed ({usb_err}); falling back to RSD shim"
+                        );
+                        self.tunnel
+                            .connect_service_with_timeout::<OsTraceRelayClient>(
+                                &mut self.handshake,
+                                timeout,
+                            )
+                            .await?
+                    }
+                    Err(_) => {
+                        debug!("USB OsTraceRelay connect timed out; falling back to RSD shim");
+                        self.tunnel
+                            .connect_service_with_timeout::<OsTraceRelayClient>(
+                                &mut self.handshake,
+                                timeout,
+                            )
+                            .await?
+                    }
+                }
+            } else {
+                self.tunnel
+                    .connect_service_with_timeout::<OsTraceRelayClient>(
+                        &mut self.handshake,
+                        timeout,
+                    )
+                    .await?
+            };
+            client
+                .start_trace(pid)
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await?;
+        let buf = Arc::clone(&self.syslog.buffer);
+        buf.lock().await.set_running(true);
+        let task = tokio::spawn(async move {
+            loop {
+                match rx.next().await {
+                    Ok(log) => {
+                        buf.lock().await.push_os_trace(log);
+                    }
+                    Err(err) => {
+                        debug!("OsTraceRelay stream ended: {err}");
+                        break;
+                    }
+                }
+            }
+            buf.lock().await.set_running(false);
+        });
+        self.syslog.attach_task(task);
+        Ok(self.syslog.buffer.lock().await.status())
+    }
+
+    pub async fn read_syslog(&self, filter: &SyslogFilter) -> Vec<SyslogEntry> {
+        self.syslog.buffer.lock().await.read(filter)
+    }
+
+    pub async fn stop_syslog(&mut self) -> SyslogStatus {
+        self.syslog.stop().await;
+        self.syslog.buffer.lock().await.status()
+    }
+
+    pub async fn syslog_status(&self) -> SyslogStatus {
+        self.syslog.buffer.lock().await.status()
+    }
+
+    /// Verify whether `remoteAXService` is advertised on the connected device.
+    pub fn supports_remote_ax(&self) -> bool {
+        self.handshake.services.contains_key(REMOTE_AX_SERVICE)
+    }
+
+    async fn open_webinspector_stream(
+        &mut self,
+    ) -> ProtocolResult<Box<dyn idevice::ReadWrite + 'static>> {
+        let (is_rsd_shim, port) =
+            if let Some(svc) = self.handshake.services.get(WEBINSPECTOR_RSD_SERVICE) {
+                (true, svc.port)
+            } else if let Some(svc) = self.handshake.services.get(WEBINSPECTOR_SERVICE) {
+                (false, svc.port)
+            } else {
+                return Err(ProtocolError::Service {
+                    service: WEBINSPECTOR_SERVICE.to_string(),
+                    message: "WebInspector service not advertised in RSD handshake (enable Settings > Apps > Safari > Advanced > Web Inspector on the iPhone)".to_string(),
+                });
+            };
+        let timeout = self.io_timeout.min(Duration::from_secs(10));
+        let raw_stream = self.tunnel.connect_port_with_timeout(port, timeout).await?;
+        if is_rsd_shim {
+            let mut idev = idevice::Idevice::new(raw_stream, CLIENT_LABEL);
+            with_io_timeout(timeout, "webinspector_rsd_checkin", async {
+                idev.rsd_checkin().await.map_err(ProtocolError::from)
+            })
+            .await
+            .map_err(|e| ProtocolError::Service {
+                service: WEBINSPECTOR_RSD_SERVICE.to_string(),
+                message: format!("RSDCheckin failed for WebInspector shim: {e}"),
+            })?;
+            return idev.get_socket().ok_or_else(|| ProtocolError::Service {
+                service: WEBINSPECTOR_RSD_SERVICE.to_string(),
+                message: "WebInspector socket missing after RSDCheckin".to_string(),
+            });
+        }
+        Ok(raw_stream)
+    }
+
+    /// Enumerate inspectable Safari / `WKWebView` applications and page targets via
+    /// `com.apple.webinspector`.
+    pub async fn webview_targets(
+        &mut self,
+    ) -> ProtocolResult<(Vec<WebInspectorApp>, Vec<WebViewTarget>)> {
+        let timeout = self.io_timeout.min(Duration::from_secs(10));
+        let mut stream = self.open_webinspector_stream().await?;
+        run_webinspector_list_over_stream(&mut stream, timeout).await
+    }
+
+    /// Evaluate a JavaScript expression inside an inspectable Safari / `WKWebView` page target
+    /// via `com.apple.webinspector` CDP `Runtime.evaluate`.
+    pub async fn webview_eval(
+        &mut self,
+        app_id: Option<&str>,
+        page_id: Option<u64>,
+        expression: &str,
+        await_promise: bool,
+    ) -> ProtocolResult<CdpEvalResult> {
+        let timeout = self.io_timeout;
+        let mut stream = self.open_webinspector_stream().await?;
+        run_webinspector_eval_over_stream(
+            &mut stream,
+            app_id,
+            page_id,
+            expression,
+            await_promise,
+            timeout,
+        )
+        .await
+    }
+
+    /// Deep WebView inspection supporting `"dom"`, `"console"`, and `"network"` over
+    /// `com.apple.webinspector`.
+    pub async fn webview_inspect_rich(
+        &mut self,
+        mode: &str,
+        bundle_id: Option<&str>,
+        arg: Option<&str>,
+        collect_ms: u64,
+    ) -> ProtocolResult<serde_json::Value> {
+        let collect_dur = Duration::from_millis(collect_ms.clamp(50, 30_000));
+        let timeout = self.io_timeout.max(collect_dur + Duration::from_secs(5));
+        let mut stream = self.open_webinspector_stream().await?;
+        run_webinspector_inspect_rich_over_stream(&mut stream, mode, bundle_id, arg, collect_ms, timeout)
+            .await
+    }
+
+    async fn open_afc_client(&mut self, timeout: Duration) -> ProtocolResult<AfcClient> {
+        let usb_probe_timeout = timeout.min(Duration::from_secs(5));
+        if let Some(provider) = self.usb_provider.as_ref() {
+            match tokio::time::timeout(usb_probe_timeout, AfcClient::connect(provider)).await {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(usb_err)) => {
+                    debug!("USB AFC connect failed ({usb_err}); falling back to RSD shim");
+                }
+                Err(_) => {
+                    debug!("USB AFC connect timed out; falling back to RSD shim");
+                }
+            }
+        }
+        self.tunnel
+            .connect_service_with_timeout::<AfcClient>(&mut self.handshake, timeout)
+            .await
+    }
+
+    async fn open_installation_proxy(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<InstallationProxyRsdOrUsb> {
+        let usb_probe_timeout = timeout.min(Duration::from_secs(5));
+        if let Some(provider) = self.usb_provider.as_ref() {
+            match tokio::time::timeout(
+                usb_probe_timeout,
+                InstallationProxyRsdOrUsb::connect(provider),
+            )
+            .await
+            {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(usb_err)) => {
+                    debug!(
+                        "USB installation_proxy connect failed ({usb_err}); falling back to RSD shim"
+                    );
+                }
+                Err(_) => {
+                    debug!("USB installation_proxy connect timed out; falling back to RSD shim");
+                }
+            }
+        }
+        self.tunnel
+            .connect_service_with_timeout::<InstallationProxyRsdOrUsb>(&mut self.handshake, timeout)
+            .await
+    }
+
+    async fn open_pcapd_client(&mut self, timeout: Duration) -> ProtocolResult<PcapdClient> {
+        let usb_probe_timeout = timeout.min(Duration::from_secs(5));
+        if let Some(provider) = self.usb_provider.as_ref() {
+            match tokio::time::timeout(usb_probe_timeout, PcapdClient::connect(provider)).await {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(usb_err)) => {
+                    debug!("USB pcapd connect failed ({usb_err}); falling back to RSD shim");
+                }
+                Err(_) => {
+                    debug!("USB pcapd connect timed out; falling back to RSD shim");
+                }
+            }
+        }
+        self.tunnel
+            .connect_service_with_timeout::<PcapdClient>(&mut self.handshake, timeout)
+            .await
+    }
+
+    async fn open_dvt_remote_server(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<RemoteServerClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        match self
+            .tunnel
+            .connect_service_with_timeout::<RemoteServerClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                &mut self.handshake,
+                timeout,
+            )
+            .await
+        {
+            Ok(client) => Ok(client),
+            Err(rsd_err) => {
+                if let Some(provider) = self.usb_provider.as_ref() {
+                    debug!(
+                        "RSD DVT RemoteServerClient failed ({rsd_err}); trying USB instruments fallback"
+                    );
+                    with_io_timeout(timeout, "dvt_remote_server(usb)", async {
+                        RemoteServerClient::connect(provider)
+                            .await
+                            .map_err(ProtocolError::Idevice)
+                    })
+                    .await
+                } else {
+                    Err(rsd_err)
+                }
+            }
+        }
+    }
+
+    /// Resolve the target iOS bundle identifier for a web or custom-scheme URL **without**
+    /// launching the application (uses built-in scheme mappings first, then queries
+    /// `installation_proxy` `CFBundleURLTypes` for custom third-party URL schemes).
+    pub async fn resolve_url_bundle(
+        &mut self,
+        url: &str,
+        bundle_id: Option<&str>,
+    ) -> ProtocolResult<Option<String>> {
+        let _ = validate_url(url)?;
+        match resolve_url_target_app(url, bundle_id, None) {
+            Ok(target) => Ok(Some(target.bundle_id)),
+            Err(_) if bundle_id.map(str::trim).is_none_or(str::is_empty) => {
+                let lookup_timeout = self.io_timeout;
+                let scheme_map =
+                    with_io_timeout(lookup_timeout, "resolve_url_bundle(lookup_schemes)", async {
+                        let mut proxy = self.open_installation_proxy(lookup_timeout).await?;
+                        proxy.lookup_url_schemes().await
+                    })
+                    .await?;
+                Ok(resolve_url_target_app(url, None, Some(&scheme_map))
+                    .ok()
+                    .map(|t| t.bundle_id))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open a web or custom-scheme deep link URL on the iPhone via CoreDevice
+    /// `com.apple.coredevice.feature.launchapplication` with `options.payloadURL.relative`.
+    ///
+    /// Resolves built-in schemes locally and falls back to `installation_proxy` `Lookup`
+    /// (`CFBundleURLTypes`) for custom third-party URL schemes when `bundle_id` is omitted.
+    /// Returns `(resolved_bundle_id, pid)`.
+    pub async fn open_url(
+        &mut self,
+        url: &str,
+        bundle_id: Option<&str>,
+    ) -> ProtocolResult<(String, u32)> {
+        let _ = validate_url(url)?;
+        let resolved_bundle = match self.resolve_url_bundle(url, bundle_id).await? {
+            Some(bid) => bid,
+            None => {
+                let (_, scheme) = validate_url(url)?;
+                return Err(ProtocolError::InvalidArgument(format!(
+                    "No installed iOS application registered custom URL scheme {scheme:?}; pass an explicit bundle_id."
+                )));
+            }
+        };
+        let resolved = resolve_url_target_app(url, Some(&resolved_bundle), None)?;
+
+        self.ensure_unlocked("open_url").await?;
+        let timeout = self.io_timeout;
+
+        let mut platform_opts_xml = Vec::new();
+        plist::to_writer_xml(
+            &mut platform_opts_xml,
+            &plist::Value::Dictionary(plist::Dictionary::new()),
+        )?;
+
+        let mut bundle_spec = plist::Dictionary::new();
+        bundle_spec.insert(
+            "_0".into(),
+            plist::Value::String(resolved.bundle_id.clone()),
+        );
+        let mut app_spec = plist::Dictionary::new();
+        app_spec.insert(
+            "bundleIdentifier".into(),
+            plist::Value::Dictionary(bundle_spec),
+        );
+
+        let mut user_dict = plist::Dictionary::new();
+        user_dict.insert("active".into(), plist::Value::Boolean(true));
+
+        let mut payload_url = plist::Dictionary::new();
+        payload_url.insert("relative".into(), plist::Value::String(resolved.url.clone()));
+
+        let mut options = plist::Dictionary::new();
+        options.insert("arguments".into(), plist::Value::Array(Vec::new()));
+        options.insert(
+            "environmentVariables".into(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+        options.insert(
+            "standardIOUsesPseudoterminals".into(),
+            plist::Value::Boolean(true),
+        );
+        options.insert("startStopped".into(), plist::Value::Boolean(false));
+        options.insert("terminateExisting".into(), plist::Value::Boolean(false));
+        options.insert("user".into(), plist::Value::Dictionary(user_dict));
+        options.insert(
+            "platformSpecificOptions".into(),
+            plist::Value::Data(platform_opts_xml),
+        );
+        options.insert("payloadURL".into(), plist::Value::Dictionary(payload_url));
+
+        let mut root_plist = plist::Dictionary::new();
+        root_plist.insert(
+            "applicationSpecifier".into(),
+            plist::Value::Dictionary(app_spec),
+        );
+        root_plist.insert("options".into(), plist::Value::Dictionary(options));
+
+        let req_xpc: xpc::XPCObject = plist::Value::Dictionary(root_plist).into();
+        let mut req_dict = req_xpc.to_dictionary().ok_or_else(|| {
+            ProtocolError::Service {
+                service: "com.apple.coredevice.appservice".to_owned(),
+                message: "failed to encode launchapplication XPC dictionary".to_owned(),
+            }
+        })?;
+        req_dict.insert(
+            "standardIOIdentifiers".into(),
+            xpc::Dictionary::new().into(),
+        );
+
+        let pid_res = with_io_timeout(timeout, "open_url", async {
+            let mut svc = self
+                .open_core_device_service("com.apple.coredevice.appservice")
+                .await?;
+            let reply = svc
+                .invoke("com.apple.coredevice.feature.launchapplication", Some(req_dict))
+                .await?;
+            let pid = reply
+                .as_dictionary()
+                .and_then(|d| d.get("processToken"))
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|t| t.get("processIdentifier"))
+                .and_then(|v| {
+                    v.as_unsigned_integer()
+                        .or_else(|| v.as_signed_integer().and_then(|n| u64::try_from(n).ok()))
+                })
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| ProtocolError::Service {
+                    service: "com.apple.coredevice.appservice".to_owned(),
+                    message: "launchapplication reply missing processToken.processIdentifier"
+                        .to_owned(),
+                })?;
+            Ok(pid)
+        })
+        .await;
+
+        let pid = match pid_res {
+            Ok(pid) => pid,
+            Err(ProtocolError::Timeout(message)) => {
+                if self.locked_or_asleep().await {
+                    return Err(ProtocolError::DeviceLocked {
+                        operation: "open_url".to_owned(),
+                    });
+                }
+                return Err(ProtocolError::Timeout(message));
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.invalidate_ax_cache().await;
+        Ok((resolved.bundle_id, pid))
+    }
+
+    /// Install or upgrade a local `.ipa` file or `.app` bundle directory onto the iPhone via
+    /// AFC `/PublicStaging` + `installation_proxy` (USB or RSD shim).
+    pub async fn install_app(
+        &mut self,
+        local_path: &Path,
+        upgrade: bool,
+    ) -> ProtocolResult<AppInstallSummary> {
+        let local_owned = local_path.to_path_buf();
+        let (ipa_bytes, metadata, staging_name) =
+            tokio::task::spawn_blocking(move || prepare_ipa_package(&local_owned))
+                .await
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("IPA preparation task failed: {e}"))
+                })??;
+        let ipa_size_bytes = ipa_bytes.len() as u64;
+        let install_timeout = self.io_timeout.max(Duration::from_secs(180));
+
+        let staging_path = with_io_timeout(install_timeout, "install_app", async {
+            let mut afc = self.open_afc_client(install_timeout).await?;
+            let mut proxy = self.open_installation_proxy(install_timeout).await?;
+            stage_and_install_ipa(&mut afc, &mut proxy, &ipa_bytes, &staging_name, upgrade).await
+        })
+        .await?;
+
+        self.invalidate_ax_cache().await;
+        Ok(AppInstallSummary {
+            bundle_id: metadata.bundle_id,
+            display_name: metadata.display_name,
+            short_version: metadata.short_version,
+            bundle_version: metadata.bundle_version,
+            url_schemes: metadata.url_schemes,
+            staging_path,
+            ipa_size_bytes,
+            upgraded: upgrade,
+        })
+    }
+
+    /// Uninstall an installed application by bundle identifier via CoreDevice `AppServiceClient`
+    /// with automatic fallback to `installation_proxy` (`Uninstall`).
+    pub async fn uninstall_app(&mut self, bundle_id: &str) -> ProtocolResult<()> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::InvalidArgument(
+                "bundle_id must not be empty".to_owned(),
+            ));
+        }
+        let timeout = self.io_timeout.max(Duration::from_secs(60));
+        let appservice_res = with_io_timeout(timeout, "uninstall_app(appservice)", async {
+            let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            client
+                .uninstall_app(trimmed)
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await;
+
+        if let Err(primary_err) = appservice_res {
+            debug!(
+                "CoreDevice AppService uninstall_app failed ({primary_err}); falling back to installation_proxy"
+            );
+            with_io_timeout(timeout, "uninstall_app(installation_proxy)", async {
+                let mut proxy = self.open_installation_proxy(timeout).await?;
+                proxy.uninstall(trimmed).await
+            })
+            .await?;
+        }
+
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    /// Read the active iOS system appearance (`"light"` or `"dark"`) via CoreDevice
+    /// `ConfigurationServiceClient`.
+    pub async fn get_appearance(&mut self) -> ProtocolResult<String> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "get_appearance", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            let style = cfg.get_user_interface_style().await?;
+            Ok(style.as_str().to_owned())
+        })
+        .await
+    }
+
+    /// Switch iOS system appearance (`"light"` or `"dark"`) via CoreDevice
+    /// `ConfigurationServiceClient`.
+    pub async fn set_appearance(&mut self, style: &str) -> ProtocolResult<String> {
+        let parsed = match style.trim().to_ascii_lowercase().as_str() {
+            "light" => UserInterfaceStyle::Light,
+            "dark" => UserInterfaceStyle::Dark,
+            other => {
+                return Err(ProtocolError::InvalidArgument(format!(
+                    "invalid appearance style {other:?}; expected 'light' or 'dark'"
+                )));
+            }
+        };
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_appearance", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            cfg.set_user_interface_style(parsed).await?;
+            Ok(parsed.as_str().to_owned())
+        })
+        .await
+    }
+
+    /// Toggle iOS Reduce Motion accessibility setting via CoreDevice `ConfigurationServiceClient`.
+    pub async fn set_reduce_motion(&mut self, enabled: bool) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_reduce_motion", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            cfg.set_reduce_motion(enabled).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Set iOS Dynamic Type text size (e.g. `"medium"`, `"large"`, `"extraLarge"`) via CoreDevice
+    /// `ConfigurationServiceClient`.
+    pub async fn set_text_size(&mut self, size: &str) -> ProtocolResult<()> {
+        let trimmed = size.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::InvalidArgument(
+                "text size must not be empty".to_owned(),
+            ));
+        }
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_text_size", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            cfg.set_device_text_size(trimmed).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn ensure_location_sim_actor(&mut self) -> ProtocolResult<()> {
+        if let Some(ref active) = self.location_sim {
+            if !active.tx.is_closed() && !active.task.is_finished() {
+                return Ok(());
+            }
+        }
+        self.location_sim = None;
+
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        // Drain initial capabilities broadcast if sent by dtservicehub without stalling.
+        let _ = tokio::time::timeout(Duration::from_secs(2), remote.read_message(0)).await;
+
+        let (ready_tx, ready_rx) = oneshot::channel::<ProtocolResult<()>>();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<LocationSimCommand>(8);
+
+        let task = tokio::spawn(async move {
+            let mut loc = match LocationSimulationClient::new(&mut remote).await {
+                Ok(client) => {
+                    let _ = ready_tx.send(Ok(()));
+                    client
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(ProtocolError::Idevice(err)));
+                    return;
+                }
+            };
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    LocationSimCommand::Set {
+                        latitude,
+                        longitude,
+                        reply,
+                    } => {
+                        let res = loc.set(latitude, longitude).await.map_err(ProtocolError::Idevice);
+                        let _ = reply.send(res);
+                    }
+                    LocationSimCommand::Clear { reply } => {
+                        let res = loc.clear().await.map_err(ProtocolError::Idevice);
+                        let _ = reply.send(res);
+                        break;
+                    }
+                }
+            }
+        });
+
+        match tokio::time::timeout(timeout, ready_rx).await {
+            Ok(Ok(Ok(()))) => {
+                self.location_sim = Some(ActiveLocationSimulation { tx: cmd_tx, task });
+                Ok(())
+            }
+            Ok(Ok(Err(err))) => {
+                task.abort();
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                task.abort();
+                Err(ProtocolError::Connection(
+                    "LocationSimulation DVT task exited during initialization".to_owned(),
+                ))
+            }
+            Err(_) => {
+                task.abort();
+                Err(ProtocolError::Timeout(format!(
+                    "LocationSimulation initialization timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
+    }
+
+    /// Pin simulated GPS coordinates `(latitude, longitude)` on the device, keeping the DVT
+    /// `LocationSimulation` channel open until [`Self::clear_simulated_location`] or session drop.
+    pub async fn set_simulated_location(
+        &mut self,
+        latitude: f64,
+        longitude: f64,
+    ) -> ProtocolResult<()> {
+        if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "latitude must be in [-90.0, 90.0], got {latitude}"
+            )));
+        }
+        if !longitude.is_finite() || !(-180.0..=180.0).contains(&longitude) {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "longitude must be in [-180.0, 180.0], got {longitude}"
+            )));
+        }
+
+        self.ensure_location_sim_actor().await?;
+        let timeout = self.io_timeout;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = self.location_sim.as_ref().unwrap().tx.clone();
+        if tx
+            .send(LocationSimCommand::Set {
+                latitude,
+                longitude,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            self.location_sim = None;
+            self.ensure_location_sim_actor().await?;
+            let (retry_tx, retry_rx) = oneshot::channel();
+            self.location_sim
+                .as_ref()
+                .unwrap()
+                .tx
+                .send(LocationSimCommand::Set {
+                    latitude,
+                    longitude,
+                    reply: retry_tx,
+                })
+                .await
+                .map_err(|_| {
+                    ProtocolError::Connection("LocationSimulation channel closed".to_owned())
+                })?;
+            return with_io_timeout(timeout, "set_simulated_location", async {
+                retry_rx.await.map_err(|_| {
+                    ProtocolError::Connection("LocationSimulation worker dropped".to_owned())
+                })?
+            })
+            .await;
+        }
+
+        with_io_timeout(timeout, "set_simulated_location", async {
+            reply_rx.await.map_err(|_| {
+                ProtocolError::Connection("LocationSimulation worker dropped".to_owned())
+            })?
+        })
+        .await
+    }
+
+    /// Clear any active GPS location simulation and close the DVT `LocationSimulation` channel.
+    pub async fn clear_simulated_location(&mut self) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        if let Some(active) = self.location_sim.take() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if active
+                .tx
+                .send(LocationSimCommand::Clear { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let res = with_io_timeout(timeout, "clear_simulated_location", async {
+                    reply_rx.await.map_err(|_| {
+                        ProtocolError::Connection("LocationSimulation worker dropped".to_owned())
+                    })?
+                })
+                .await;
+                drop(active);
+                return res;
+            }
+            drop(active);
+        }
+
+        // Also support clearing a location pinned by an earlier process/session.
+        with_io_timeout(timeout, "clear_simulated_location(oneshot)", async {
+            let mut remote = self.open_dvt_remote_server(timeout).await?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), remote.read_message(0)).await;
+            let mut loc = LocationSimulationClient::new(&mut remote).await?;
+            loc.clear().await.map_err(ProtocolError::Idevice)
+        })
+        .await
+    }
+
+    /// List built-in location-simulation scenarios advertised by CoreDevice `LocationServiceClient`.
+    pub async fn list_location_scenarios(&mut self) -> ProtocolResult<Vec<String>> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "list_location_scenarios", async {
+            let mut client: LocationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            let scenarios = client.available_location_scenarios().await?;
+            Ok(scenarios.into_iter().map(|s| s.name).collect())
+        })
+        .await
+    }
+
+    /// List files in a remote directory using CoreDevice `FileServiceClient::retrieve_directory_list`
+    /// with automatic fallback to `HouseArrestClient` (for `AppDataContainer`) or `AfcClient`.
+    pub async fn list_files(
+        &mut self,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        remote_path: &str,
+    ) -> ProtocolResult<Vec<String>> {
+        let clean_rel = sanitize_remote_dir_path(remote_path)?;
+        let timeout = self.io_timeout;
+        let ident = identifier.map(str::trim).unwrap_or("");
+
+        // 1. Primary: CoreDevice FileServiceClient (works over Wi-Fi and USB RSD)
+        let cd_res: ProtocolResult<Vec<String>> =
+            with_io_timeout(timeout, "list_files(coredevice)", async {
+                let mut fs: FileServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                    .tunnel
+                    .connect_service_with_timeout(&mut self.handshake, timeout)
+                    .await?;
+                fs.create_session(domain.to_idevice_domain(), ident).await?;
+                let mut entries = fs.retrieve_directory_list(&clean_rel).await?;
+                entries.retain(|e| e != "." && e != "..");
+                entries.sort();
+                Ok(entries)
+            })
+            .await;
+
+        if let Ok(entries) = cd_res {
+            return Ok(entries);
+        }
+
+        // 2. Fallback: HouseArrest for AppDataContainer when bundle identifier is provided
+        let afc_path = if clean_rel.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{clean_rel}")
+        };
+
+        if domain == FileDomain::AppDataContainer && !ident.is_empty() {
+            let ha_res: ProtocolResult<Vec<String>> =
+                with_io_timeout(timeout, "list_files(house_arrest)", async {
+                    let ha = self.open_house_arrest_client(timeout).await?;
+                    let mut afc = match ha.vend_container(ident).await {
+                        Ok(client) => client,
+                        Err(_) => {
+                            let ha2 = self.open_house_arrest_client(timeout).await?;
+                            ha2.vend_documents(ident).await?
+                        }
+                    };
+                    let mut entries = afc.list_dir(&afc_path).await?;
+                    entries.retain(|e| e != "." && e != "..");
+                    entries.sort();
+                    Ok(entries)
+                })
+                .await;
+            if let Ok(entries) = ha_res {
+                return Ok(entries);
+            }
+        }
+
+        // 3. Final fallback: AFC (media jail)
+        with_io_timeout(timeout, "list_files(afc)", async {
+            let mut afc = self.open_afc_client(timeout).await?;
+            let mut entries = afc.list_dir(&afc_path).await?;
+            entries.retain(|e| e != "." && e != "..");
+            entries.sort();
+            Ok(entries)
+        })
+        .await
+    }
+
+    async fn open_house_arrest_client(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<HouseArrestClient> {
+        let usb_probe_timeout = timeout.min(Duration::from_secs(5));
+        if let Some(provider) = self.usb_provider.as_ref() {
+            if let Ok(Ok(client)) =
+                tokio::time::timeout(usb_probe_timeout, HouseArrestClient::connect(provider)).await
+            {
+                return Ok(client);
+            }
+        }
+        self.tunnel
+            .connect_service_with_timeout::<HouseArrestClient>(&mut self.handshake, timeout)
+            .await
+    }
+
+    async fn open_crash_report_client(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<CrashReportCopyMobileClient> {
+        let usb_probe_timeout = timeout.min(Duration::from_secs(5));
+        if let Some(provider) = self.usb_provider.as_ref() {
+            match tokio::time::timeout(
+                usb_probe_timeout,
+                CrashReportCopyMobileClient::connect(provider),
+            )
+            .await
+            {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(err)) => {
+                    debug!(
+                        "USB CrashReportCopyMobile connect failed ({err}); falling back to RSD shim"
+                    );
+                }
+                Err(_) => {
+                    debug!("USB CrashReportCopyMobile connect timed out; falling back to RSD shim");
+                }
+            }
+        }
+        self.tunnel
+            .connect_service_with_timeout::<CrashReportCopyMobileClient>(
+                &mut self.handshake,
+                timeout,
+            )
+            .await
+    }
+
+    /// List (and optionally read & summarize) iOS crash reports universally across both Wi-Fi
+    /// CoreDevice RSD (`CrashReportCopyMobileClient` shim / `FileServiceClient` `SystemCrashLogs`)
+    /// and USB (`CrashReportCopyMobileClient` / `AfcClient`).
+    pub async fn list_crashes_universal(
+        &mut self,
+        filter: &CrashFilter,
+        include_summaries: bool,
+    ) -> ProtocolResult<Vec<CrashReportContent>> {
+        let timeout = self.io_timeout.max(Duration::from_secs(30));
+
+        // 1. Try CrashReportCopyMobileClient (works over both USB lockdownd and Wi-Fi RSD shim)
+        if let Ok(mut client) = self.open_crash_report_client(timeout.min(Duration::from_secs(10))).await {
+            let mut entries = Vec::new();
+            let mut dirs = vec!["/".to_owned()];
+            if filter.include_retired {
+                dirs.push("/Retired".to_owned());
+            }
+            for dir in dirs {
+                let Ok(Ok(names)) =
+                    tokio::time::timeout(timeout, client.ls(Some(dir.as_str()))).await
+                else {
+                    continue;
+                };
+                for name in names {
+                    if name == "." || name == ".." || !is_crash_report_filename(&name) {
+                        continue;
+                    }
+                    let rel_path = if dir == "/" {
+                        name.clone()
+                    } else {
+                        format!("{}/{}", dir.trim_start_matches('/'), name)
+                    };
+                    let full_path = format!("/{rel_path}");
+                    entries.push(CrashReportEntry {
+                        is_ips: name.to_ascii_lowercase().contains(".ips"),
+                        process_name: infer_process_name(&name),
+                        name,
+                        path: full_path,
+                        size_bytes: None,
+                        modified_at: None,
+                    });
+                }
+            }
+
+            let filtered = filter_crash_entries(entries, filter);
+            let mut results = Vec::with_capacity(filtered.len());
+            for mut entry in filtered {
+                if include_summaries {
+                    let pull_key = entry.path.trim_start_matches('/').to_owned();
+                    match tokio::time::timeout(timeout, client.pull(pull_key)).await {
+                        Ok(Ok(bytes)) => {
+                            let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+                            let summary = parse_crash_summary(&entry.name, &raw_text);
+                            entry.size_bytes = Some(bytes.len() as u64);
+                            entry.modified_at = summary.timestamp.clone();
+                            if entry.process_name.is_none() {
+                                entry.process_name = summary.app_name.clone();
+                            }
+                            results.push(CrashReportContent {
+                                entry,
+                                summary,
+                                raw_text,
+                            });
+                            continue;
+                        }
+                        Ok(Err(err)) => {
+                            debug!("CrashReportCopyMobile pull failed for {}: {err}", entry.path);
+                        }
+                        Err(_) => {
+                            debug!("CrashReportCopyMobile pull timed out for {}", entry.path);
+                        }
+                    }
+                }
+                let summary = CrashReportSummary {
+                    app_name: entry.process_name.clone(),
+                    ..CrashReportSummary::default()
+                };
+                results.push(CrashReportContent {
+                    entry,
+                    summary,
+                    raw_text: String::new(),
+                });
+            }
+            return Ok(results);
+        }
+
+        // 2. Fallback: CoreDevice FileServiceClient `SystemCrashLogs`
+        let fs_res: ProtocolResult<Vec<CrashReportContent>> =
+            with_io_timeout(timeout, "list_crashes(fileservice)", async {
+                let mut fs: FileServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                    .tunnel
+                    .connect_service_with_timeout(&mut self.handshake, timeout)
+                    .await?;
+                fs.create_session(FileDomain::SystemCrashLogs.to_idevice_domain(), "")
+                    .await?;
+
+                let mut entries = Vec::new();
+                let mut dirs = vec!["".to_owned()];
+                if filter.include_retired {
+                    dirs.push("Retired".to_owned());
+                }
+                for dir in dirs {
+                    let Ok(names) = fs.retrieve_directory_list(&dir).await else {
+                        continue;
+                    };
+                    for name in names {
+                        if name == "." || name == ".." || !is_crash_report_filename(&name) {
+                            continue;
+                        }
+                        let rel_path = if dir.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{dir}/{name}")
+                        };
+                        entries.push(CrashReportEntry {
+                            is_ips: name.to_ascii_lowercase().contains(".ips"),
+                            process_name: infer_process_name(&name),
+                            name,
+                            path: format!("/{rel_path}"),
+                            size_bytes: None,
+                            modified_at: None,
+                        });
+                    }
+                }
+                let filtered = filter_crash_entries(entries, filter);
+                let data_port = self
+                    .handshake
+                    .services
+                    .get("com.apple.coredevice.fileservice.data")
+                    .or_else(|| {
+                        self.handshake
+                            .services
+                            .get("com.apple.coredevice.fileservice.control")
+                    })
+                    .map(|s| s.port);
+
+                let mut out = Vec::with_capacity(filtered.len());
+                for mut entry in filtered {
+                    if include_summaries
+                        && let Some(port) = data_port
+                    {
+                        let rel = entry.path.trim_start_matches('/').to_owned();
+                        let mut tunnel_clone = self.tunnel.clone();
+                        if let Ok(bytes) = fs
+                            .retrieve_file(&rel, || async move {
+                                tunnel_clone
+                                    .connect_port_with_timeout(port, timeout)
+                                    .await
+                                    .map_err(|e| idevice::IdeviceError::InternalError(e.to_string()))
+                            })
+                            .await
+                        {
+                            let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+                            let summary = parse_crash_summary(&entry.name, &raw_text);
+                            entry.size_bytes = Some(bytes.len() as u64);
+                            entry.modified_at = summary.timestamp.clone();
+                            out.push(CrashReportContent {
+                                entry,
+                                summary,
+                                raw_text,
+                            });
+                            continue;
+                        }
+                    }
+                    let summary = CrashReportSummary {
+                        app_name: entry.process_name.clone(),
+                        ..CrashReportSummary::default()
+                    };
+                    out.push(CrashReportContent {
+                        entry,
+                        summary,
+                        raw_text: String::new(),
+                    });
+                }
+                Ok(out)
+            })
+            .await;
+
+        if let Ok(out) = fs_res {
+            return Ok(out);
+        }
+
+        // 3. Final fallback: AFC `/CrashReports`
+        with_io_timeout(timeout, "list_crashes(afc)", async {
+            let mut afc = self.open_afc_client(timeout).await?;
+            let entries = list_crash_reports_afc(&mut afc, None, filter).await?;
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                if include_summaries {
+                    if let Ok(content) = read_crash_report_afc(&mut afc, &entry.path).await {
+                        out.push(content);
+                        continue;
+                    }
+                }
+                let summary = CrashReportSummary {
+                    app_name: entry.process_name.clone(),
+                    ..CrashReportSummary::default()
+                };
+                out.push(CrashReportContent {
+                    entry,
+                    summary,
+                    raw_text: String::new(),
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Query running processes via CoreDevice `AppServiceClient::list_processes` and map each
+    /// `pid -> executable name` (e.g., `4242 -> "MobileSafari"`).
+    pub async fn list_processes_pid_map(
+        &mut self,
+    ) -> ProtocolResult<std::collections::HashMap<u32, String>> {
+        let proc_timeout = self.io_timeout.min(Duration::from_secs(6));
+        let mut proc_client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            .tunnel
+            .connect_service_with_timeout(&mut self.handshake, proc_timeout)
+            .await?;
+        let procs = tokio::time::timeout(proc_timeout, proc_client.list_processes())
+            .await
+            .map_err(|_| ProtocolError::Timeout("list_processes timed out".into()))??;
+        let mut map = std::collections::HashMap::with_capacity(procs.len());
+        for proc_tok in procs {
+            if let Some(ref url) = proc_tok.executable_url {
+                let raw = url.relative.trim();
+                let name = raw
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw);
+                if !name.is_empty() {
+                    map.insert(proc_tok.pid, name.to_string());
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Capture live network packets from iOS `pcapd` (over USB or RSD), automatically falling back
+    /// to DVT Instruments `NetworkMonitorClient` (`com.apple.instruments.server.services.networking`)
+    /// **only** when untethered Wi-Fi CoreDevice blocks `com.apple.pcapd.shim.remote` with
+    /// `ServiceProhibited` (or RSD service-unavailable).
+    pub async fn capture_traffic(
+        &mut self,
+        duration: Duration,
+        max_packets: usize,
+        pcap_path: Option<&Path>,
+        process_filter: Option<&str>,
+    ) -> ProtocolResult<TrafficCaptureReport> {
+        let connect_timeout = self.io_timeout;
+        match self.open_pcapd_client(connect_timeout).await {
+            Ok(mut client) => {
+                capture_pcapd_traffic(&mut client, duration, max_packets, pcap_path, process_filter)
+                    .await
+            }
+            Err(pcap_err) if is_pcapd_service_prohibited(&pcap_err) => {
+                if pcap_path.is_some() {
+                    return Err(ProtocolError::Unsupported(
+                        "Raw .pcap file output requires USB pcapd (iOS prohibits pcapd over Wi-Fi with ServiceProhibited); omit --output to capture live DVT network events over Wi-Fi."
+                            .into(),
+                    ));
+                }
+                debug!(
+                    "pcapd prohibited ({pcap_err}); falling back to DVT NetworkMonitorClient over RSD"
+                );
+                let pid_names = self.list_processes_pid_map().await.unwrap_or_default();
+                let mut remote = self
+                    .open_dvt_remote_server(connect_timeout)
+                    .await
+                    .map_err(|_| pcap_err)?;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(800), remote.read_message(0)).await;
+                crate::traffic::capture_dvt_network_traffic(
+                    &mut remote,
+                    duration,
+                    max_packets,
+                    process_filter,
+                    &pid_names,
+                )
+                .await
+            }
+            Err(pcap_err) => Err(pcap_err),
+        }
+    }
+
+    /// Query installed Cryptexes (including mounted DeveloperDiskImage) via `cryptexd` over RSD.
+    pub async fn mounted_cryptexes(&mut self) -> ProtocolResult<Vec<(String, String)>> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "mounted_cryptexes", async {
+            match &mut self.tunnel {
+                TunnelTransport::Adapter(adapter) => {
+                    query_installed_cryptexes_rsd(adapter, &mut self.handshake).await
+                }
+                TunnelTransport::TunneldIp(ip) => {
+                    query_installed_cryptexes_rsd(ip, &mut self.handshake).await
+                }
+            }
+        })
+        .await
+    }
+
+    /// Personalize and mount a Cryptex1 DeveloperDiskImage bundle from `restore_dir` over RSD
+    /// (`com.apple.security.cryptexd.remote`).
+    ///
+    /// Validates canonical bundle confinement and size bounds for ALL manifest-referenced payloads
+    /// via [`crate::ddi::validate_cryptex1_bundle_confinement`] before touching the device.
+    pub async fn install_cryptex_ddi_dir(
+        &mut self,
+        restore_dir: &Path,
+    ) -> ProtocolResult<(String, String)> {
+        let validated_dir = crate::ddi::validate_cryptex1_bundle_confinement(restore_dir)?;
+        let timeout = self
+            .io_timeout
+            .max(crate::preflight::DEFAULT_CRYPTEX_INSTALL_TIMEOUT);
+        with_io_timeout(timeout, "install_cryptex_ddi_dir", async {
+            match &mut self.tunnel {
+                TunnelTransport::Adapter(adapter) => {
+                    mount_cryptex1_bundle_rsd(adapter, &mut self.handshake, &validated_dir).await
+                }
+                TunnelTransport::TunneldIp(ip) => {
+                    mount_cryptex1_bundle_rsd(ip, &mut self.handshake, &validated_dir).await
+                }
+            }
+        })
+        .await
+    }
+
+    /// Resolve the device's personalization identifiers (`ecid`, `board_id`, `chip_id`) across
+    /// RSD handshake properties, CoreDevice `getdeviceinfo`, `ImageMounter` personalization
+    /// identifiers, USB `lockdownd`, and modern `<ChipID>-<ECID>` UDIDs so PersonalizedDMG
+    /// selection always pairs TSS tickets and DMG/TrustCache payloads from the exact same
+    /// `BuildIdentity`.
+    async fn resolve_device_personalization_ids(&mut self) -> ProtocolResult<DevicePersonalizationIds> {
+        let mut ecid = None;
+        let mut board_id = None;
+        let mut chip_id = None;
+
+        // 1. RSD handshake properties.
+        merge_personalization_ids_from_lookup(
+            |key| self.handshake.properties.get(key),
+            &mut ecid,
+            &mut board_id,
+            &mut chip_id,
+        );
+
+        // 2. CoreDevice `getdeviceinfo`.
+        if ecid.is_none() || board_id.is_none() || chip_id.is_none() {
+            if let Ok(mut svc) = self.open_core_device_service(DEVICE_INFO_SERVICE).await {
+                let probe_timeout = self.io_timeout.min(Duration::from_secs(5));
+                if let Ok(p) = with_io_timeout(probe_timeout, "getdeviceinfo(personalization_ids)", async {
+                    svc.invoke_with_plist(
+                        "com.apple.coredevice.feature.getdeviceinfo",
+                        plist::Dictionary::new(),
+                    )
+                    .await
+                    .map_err(ProtocolError::Idevice)
+                })
+                .await
+                {
+                    let (j_ecid, j_board, j_chip) =
+                        parse_personalization_ids_from_json(&plist_to_json(&p));
+                    ecid = ecid.or(j_ecid);
+                    board_id = board_id.or(j_board);
+                    chip_id = chip_id.or(j_chip);
+                }
+            }
+        }
+
+        // 3. RSD `ImageMounter::query_personalization_identifiers` (authoritative BoardId/ChipID).
+        let rsd_service = ImageMounter::rsd_service_name();
+        if (board_id.is_none() || chip_id.is_none())
+            && self.handshake.services.contains_key(rsd_service.as_ref())
+        {
+            let probe_timeout = self.io_timeout.min(Duration::from_secs(5));
+            let ids_res = tokio::time::timeout(probe_timeout, async {
+                match &mut self.tunnel {
+                    TunnelTransport::Adapter(adapter) => {
+                        query_personalization_identifiers_rsd(adapter, &mut self.handshake).await
+                    }
+                    TunnelTransport::TunneldIp(ip) => {
+                        query_personalization_identifiers_rsd(ip, &mut self.handshake).await
+                    }
+                }
+            })
+            .await;
+            if let Ok(Ok(dict)) = ids_res {
+                merge_personalization_ids_from_plist_dict(
+                    &dict,
+                    &mut ecid,
+                    &mut board_id,
+                    &mut chip_id,
+                );
+            }
+        }
+
+        // 4. USB `lockdownd` + USB `ImageMounter` fallback.
+        if (ecid.is_none() || board_id.is_none() || chip_id.is_none())
+            && let Some(ref provider) = self.usb_provider
+        {
+            let probe_timeout = self.io_timeout.min(Duration::from_secs(5));
+            if let Ok(Ok(mut lc)) =
+                tokio::time::timeout(probe_timeout, LockdownClient::connect(provider)).await
+            {
+                if ecid.is_none() {
+                    if let Ok(Ok(val)) = tokio::time::timeout(
+                        probe_timeout,
+                        lc.get_value(Some("UniqueChipID"), None),
+                    )
+                    .await
+                    {
+                        ecid = parse_ecid_from_plist_value(&val);
+                    }
+                }
+                if board_id.is_none() {
+                    if let Ok(Ok(val)) = tokio::time::timeout(
+                        probe_timeout,
+                        lc.get_value(Some("BoardId"), None),
+                    )
+                    .await
+                    {
+                        board_id = parse_ecid_from_plist_value(&val);
+                    }
+                }
+                if chip_id.is_none() {
+                    if let Ok(Ok(val)) = tokio::time::timeout(
+                        probe_timeout,
+                        lc.get_value(Some("ChipID"), None),
+                    )
+                    .await
+                    {
+                        chip_id = parse_ecid_from_plist_value(&val);
+                    }
+                }
+            }
+            if board_id.is_none() || chip_id.is_none() {
+                if let Ok(Ok(mut mounter)) =
+                    tokio::time::timeout(probe_timeout, ImageMounter::connect(provider)).await
+                {
+                    if let Ok(Ok(dict)) = tokio::time::timeout(
+                        probe_timeout,
+                        mounter.query_personalization_identifiers(None),
+                    )
+                    .await
+                    {
+                        merge_personalization_ids_from_plist_dict(
+                            &dict,
+                            &mut ecid,
+                            &mut board_id,
+                            &mut chip_id,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Modern `<8-hex-ChipID>-<16-hex-ECID>` UDID fallback.
+        ecid = ecid.or_else(|| parse_ecid_from_modern_udid(&self.udid));
+        chip_id = chip_id.or_else(|| parse_chip_id_from_modern_udid(&self.udid));
+
+        let ecid = ecid.ok_or_else(|| ProtocolError::Service {
+            service: crate::ddi::SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
+            message: format!(
+                "unable to resolve numeric UniqueChipID (ECID) for device '{}' via RSD properties, CoreDevice getdeviceinfo, or lockdownd",
+                self.udid
+            ),
+        })?;
+
+        Ok(DevicePersonalizationIds {
+            ecid,
+            board_id,
+            chip_id,
+        })
+    }
+
+    /// Personalize and mount a Personalized DeveloperDiskImage bundle (`iOS 17..=25`) from
+    /// `restore_dir` over CoreDevice RSD (`com.apple.mobile.mobile_image_mounter.shim.remote`,
+    /// supporting both Wi-Fi and USB tunnels via `idevice::ImageMounter::mount_personalized_rsd`),
+    /// selecting the exact `(board_id, chip_id)` `BuildIdentity` and falling back to USB
+    /// `lockdownd` + `mobile_image_mounter` when available (`C1.7`).
+    pub async fn install_personalized_ddi_dir(&mut self, restore_dir: &Path) -> ProtocolResult<()> {
+        let rsd_service = ImageMounter::rsd_service_name();
+        let has_rsd_mounter = self.handshake.services.contains_key(rsd_service.as_ref());
+        if !has_rsd_mounter && self.usb_provider.is_none() {
+            return Err(ProtocolError::Unsupported(format!(
+                "Mounting a Personalized DeveloperDiskImage (iOS 17..=25) over Wi-Fi requires RSD service '{rsd_service}', which was not advertised in the RSD handshake, and no USB connection is available."
+            )));
+        }
+
+        let ids = self.resolve_device_personalization_ids().await?;
+        let timeout = self
+            .io_timeout
+            .max(crate::preflight::DEFAULT_CRYPTEX_INSTALL_TIMEOUT);
+
+        if has_rsd_mounter {
+            let (manifest_path, image_path, trustcache_path) =
+                resolve_personalized_ddi_files(restore_dir, ids.board_id, ids.chip_id)?;
+            let build_manifest = read_bounded_ddi_file(
+                &manifest_path,
+                crate::ddi::MAX_BUILD_MANIFEST_BYTES,
+                rsd_service.as_ref(),
+            )
+            .await?;
+            let image = read_bounded_ddi_file(
+                &image_path,
+                crate::ddi::DEFAULT_MAX_DDI_ARTIFACT_BYTES,
+                rsd_service.as_ref(),
+            )
+            .await?;
+            let trust_cache = read_bounded_ddi_file(
+                &trustcache_path,
+                crate::ddi::DEFAULT_MAX_DDI_ARTIFACT_BYTES,
+                rsd_service.as_ref(),
+            )
+            .await?;
+
+            let rsd_res = with_io_timeout(timeout, "install_personalized_ddi_dir(rsd)", async {
+                match &mut self.tunnel {
+                    TunnelTransport::Adapter(adapter) => {
+                        mount_personalized_ddi_rsd(
+                            adapter,
+                            &mut self.handshake,
+                            image,
+                            trust_cache,
+                            &build_manifest,
+                            ids.ecid,
+                        )
+                        .await
+                    }
+                    TunnelTransport::TunneldIp(ip) => {
+                        mount_personalized_ddi_rsd(
+                            ip,
+                            &mut self.handshake,
+                            image,
+                            trust_cache,
+                            &build_manifest,
+                            ids.ecid,
+                        )
+                        .await
+                    }
+                }
+            })
+            .await;
+
+            match rsd_res {
+                Ok(()) => return Ok(()),
+                Err(rsd_err) => {
+                    // Reconcile mounted state BEFORE falling back to USB (or surfacing an error)
+                    // so an already-committed mount is never double-mounted AND a reconciliation
+                    // query error is never silently treated as confirmed "not mounted".
+                    let reconcile_timeout = Duration::from_secs(5);
+                    let reconcile = self
+                        .reconcile_personalized_ddi_mounted(reconcile_timeout)
+                        .await;
+                    match decide_post_rsd_mount_action(reconcile, self.usb_provider.is_some()) {
+                        PostRsdMountAction::AlreadyMounted => {
+                            debug!(
+                                "RSD PersonalizedDmg mount reported error ({rsd_err}), but post-error reconciliation confirmed Personalized DDI is already mounted"
+                            );
+                            return Ok(());
+                        }
+                        PostRsdMountAction::FallbackToUsb => {
+                            if let Some(ref provider) = self.usb_provider {
+                                warn!(
+                                    "RSD PersonalizedDmg mount failed ({rsd_err}) and reconciliation confirmed Personalized DDI is not mounted; falling back to USB mobile_image_mounter"
+                                );
+                                return with_io_timeout(
+                                    timeout,
+                                    "install_personalized_ddi_dir(usb_fallback)",
+                                    crate::ddi::mount_personalized_ddi_usb_for_device(
+                                        provider,
+                                        restore_dir,
+                                        ids.ecid,
+                                        ids.board_id,
+                                        ids.chip_id,
+                                    ),
+                                )
+                                .await;
+                            }
+                            return Err(rsd_err);
+                        }
+                        PostRsdMountAction::ReturnOriginalError => {
+                            return Err(rsd_err);
+                        }
+                        PostRsdMountAction::FailReconciliationUnknown(reason) => {
+                            return Err(ProtocolError::Service {
+                                service: rsd_service.to_string(),
+                                message: format!(
+                                    "RSD PersonalizedDmg mount failed ({rsd_err}), and post-error mount-status reconciliation could not confirm whether the image is mounted ({reason}); refusing to double-mount over USB"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(ref provider) = self.usb_provider else {
+            return Err(ProtocolError::Unsupported(
+                "Mounting a Personalized DeveloperDiskImage (iOS 17..=25) requires RSD mobile_image_mounter.shim.remote or a USB connection."
+                    .to_owned(),
+            ));
+        };
+        with_io_timeout(
+            timeout,
+            "install_personalized_ddi_dir(usb)",
+            crate::ddi::mount_personalized_ddi_usb_for_device(
+                provider,
+                restore_dir,
+                ids.ecid,
+                ids.board_id,
+                ids.chip_id,
+            ),
+        )
+        .await
+    }
+
+    /// Bounded 3-state check (`Mounted` / `NotMounted` / `QueryFailed`) for whether a Personalized
+    /// DDI is already mounted on the device, never conflating a query failure with `NotMounted`.
+    async fn reconcile_personalized_ddi_mounted(
+        &mut self,
+        timeout: Duration,
+    ) -> PersonalizedDdiMountCheck {
+        let mut query_errors: Vec<String> = Vec::new();
+        let rsd_service = ImageMounter::rsd_service_name();
+        if self.handshake.services.contains_key(rsd_service.as_ref()) {
+            let rsd_check = tokio::time::timeout(timeout, async {
+                match &mut self.tunnel {
+                    TunnelTransport::Adapter(adapter) => {
+                        check_personalized_ddi_mounted_rsd(adapter, &mut self.handshake).await
+                    }
+                    TunnelTransport::TunneldIp(ip) => {
+                        check_personalized_ddi_mounted_rsd(ip, &mut self.handshake).await
+                    }
+                }
+            })
+            .await;
+            match rsd_check {
+                Ok(PersonalizedDdiMountCheck::Mounted) => {
+                    return PersonalizedDdiMountCheck::Mounted;
+                }
+                Ok(PersonalizedDdiMountCheck::NotMounted) => {
+                    return PersonalizedDdiMountCheck::NotMounted;
+                }
+                Ok(PersonalizedDdiMountCheck::QueryFailed(reason)) => {
+                    query_errors.push(format!("rsd: {reason}"));
+                }
+                Err(_) => {
+                    query_errors.push(format!(
+                        "rsd: timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    ));
+                }
+            }
+        }
+
+        if let Some(ref provider) = self.usb_provider {
+            match tokio::time::timeout(
+                timeout,
+                crate::ddi::lookup_mounted_ddi_usb(provider, "Personalized"),
+            )
+            .await
+            {
+                Ok(Ok(Some(sig))) if personalized_ddi_is_present(Some(&sig), &[]) => {
+                    return PersonalizedDdiMountCheck::Mounted;
+                }
+                Ok(Ok(_)) => {
+                    return PersonalizedDdiMountCheck::NotMounted;
+                }
+                Ok(Err(err)) => {
+                    query_errors.push(format!("usb: {err}"));
+                }
+                Err(_) => {
+                    query_errors.push(format!(
+                        "usb: timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    ));
+                }
+            }
+        }
+
+        let summary = if query_errors.is_empty() {
+            "no RSD or USB mount-status provider available".to_owned()
+        } else {
+            query_errors.join("; ")
+        };
+        PersonalizedDdiMountCheck::QueryFailed(summary)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PersonalizedDdiMountCheck {
+    Mounted,
+    NotMounted,
+    QueryFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostRsdMountAction {
+    AlreadyMounted,
+    FallbackToUsb,
+    ReturnOriginalError,
+    FailReconciliationUnknown(String),
+}
+
+fn decide_post_rsd_mount_action(
+    reconcile: PersonalizedDdiMountCheck,
+    has_usb_provider: bool,
+) -> PostRsdMountAction {
+    match reconcile {
+        PersonalizedDdiMountCheck::Mounted => PostRsdMountAction::AlreadyMounted,
+        PersonalizedDdiMountCheck::NotMounted => {
+            if has_usb_provider {
+                PostRsdMountAction::FallbackToUsb
+            } else {
+                PostRsdMountAction::ReturnOriginalError
+            }
+        }
+        PersonalizedDdiMountCheck::QueryFailed(reason) => {
+            if has_usb_provider {
+                PostRsdMountAction::FailReconciliationUnknown(reason)
+            } else {
+                PostRsdMountAction::ReturnOriginalError
+            }
+        }
+    }
+}
+
+async fn read_bounded_ddi_file(
+    path: &Path,
+    max_bytes: u64,
+    service: &str,
+) -> ProtocolResult<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.map_err(|e| ProtocolError::Service {
+        service: service.to_owned(),
+        message: format!("cannot stat {}: {e}", path.display()),
+    })?;
+    if meta.len() > max_bytes {
+        return Err(ProtocolError::Service {
+            service: service.to_owned(),
+            message: format!(
+                "DDI file {} ({} bytes) exceeds maximum allowed size of {max_bytes} bytes",
+                path.display(),
+                meta.len()
+            ),
+        });
+    }
+    let file = tokio::fs::File::open(path).await.map_err(|e| ProtocolError::Service {
+        service: service.to_owned(),
+        message: format!("cannot open {}: {e}", path.display()),
+    })?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    limited.read_to_end(&mut buf).await.map_err(|e| ProtocolError::Service {
+        service: service.to_owned(),
+        message: format!("cannot read {}: {e}", path.display()),
+    })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ProtocolError::Service {
+            service: service.to_owned(),
+            message: format!(
+                "DDI file {} exceeded maximum allowed size of {max_bytes} bytes while reading",
+                path.display()
+            ),
+        });
+    }
+    Ok(buf)
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PendingPushProbe {
+    lock_generation: u64,
+    backlight_generation: u64,
+    want_lock: bool,
+    want_backlight: bool,
+}
+
+impl PendingPushProbe {
+    fn schedule(
+        &mut self,
+        lock_generation: u64,
+        backlight_generation: u64,
+        want_lock: bool,
+        want_backlight: bool,
+    ) {
+        if want_lock {
+            self.lock_generation = lock_generation;
+            self.want_lock = true;
+        }
+        if want_backlight {
+            self.backlight_generation = backlight_generation;
+            self.want_backlight = true;
+        }
+    }
+
+    fn take(&mut self) -> Option<Self> {
+        if !self.want_lock && !self.want_backlight {
+            return None;
+        }
+        let out = *self;
+        self.want_lock = false;
+        self.want_backlight = false;
+        Some(out)
+    }
+}
+
+fn evaluate_temp_pasteboard_write_decision(
+    write_result: ProtocolResult<PasteboardWriteReceipt>,
+    type_method: &str,
+    text: &str,
+) -> ProtocolResult<bool> {
+    let can_fallback_hid =
+        !type_method.eq_ignore_ascii_case("pasteboard") && !requires_pasteboard_typing(text);
+    match write_result {
+        Ok(receipt) if receipt.matched => Ok(true),
+        Ok(receipt) => {
+            if can_fallback_hid {
+                Ok(false)
+            } else {
+                Err(ProtocolError::Service {
+                    service: "com.apple.coredevice.pasteboardservice".to_owned(),
+                    message: format!(
+                        "PASTEBOARD_WRITE_VERIFY_FAILED: temporary clipboard write readback did not match after {} attempt(s); refusing to send Cmd+V",
+                        receipt.attempts
+                    ),
+                })
+            }
+        }
+        Err(err) => {
+            if can_fallback_hid {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn should_skip_clipboard_restore(
+    paste_ready: bool,
+    backup: &PasteboardBackup,
+    text: &str,
+) -> bool {
+    paste_ready && backup.is_identical_to_written_plain_text(text)
+}
+
+async fn probe_live_lock_or_backlight_on_push(
+    tunnel: &mut TunnelTransport,
+    device_info_port: u16,
+    expected_lock_generation: u64,
+    expected_backlight_generation: u64,
+    want_lock: bool,
+    want_backlight: bool,
+    engine: &DarwinPushEngine,
+) -> bool {
+    let probe_timeout = Duration::from_secs(2);
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(probe_timeout, tunnel.connect_port_inner(device_info_port)).await
+    else {
+        return false;
+    };
+    let Ok(Ok(mut svc)) =
+        tokio::time::timeout(probe_timeout, CoreDeviceServiceClient::new(stream)).await
+    else {
+        return false;
+    };
+
+    let mut updated = false;
+    if want_lock {
+        if let Ok(Ok(p)) = tokio::time::timeout(
+            probe_timeout,
+            svc.invoke_with_plist(
+                "com.apple.coredevice.feature.getlockstate",
+                plist::Dictionary::new(),
+            ),
+        )
+        .await
+        {
+            if let Some(is_locked) = parse_lockstate_response(&plist_to_json(&p)).locked {
+                if engine
+                    .record_live_lock_probe_if_current(is_locked, expected_lock_generation)
+                    .await
+                    .is_some()
+                {
+                    updated = true;
+                }
+            }
+        }
+    }
+
+    if want_backlight || (want_lock && !updated) {
+        let bl_gen = if want_backlight {
+            expected_backlight_generation
+        } else {
+            engine.current_backlight_generation().await
+        };
+        if let Ok(Ok(p)) = tokio::time::timeout(
+            probe_timeout,
+            svc.invoke_with_plist(
+                "com.apple.coredevice.feature.getdisplayinfo",
+                plist::Dictionary::new(),
+            ),
+        )
+        .await
+        {
+            let state = plist_to_json(&p)
+                .get("backlightState")
+                .and_then(|v| v.as_str())
+                .map_or(DisplayAodState::Unknown, DisplayAodState::from_wire);
+            if state != DisplayAodState::Unknown
+                && engine
+                    .update_aod_state_if_current(state, bl_gen)
+                    .await
+                    .is_some()
+            {
+                updated = true;
+            }
+        }
+    }
+
+    updated
+}
+
+fn personalized_ddi_is_present(lookup_sig: Option<&[u8]>, devices: &[plist::Value]) -> bool {
+    if lookup_sig.is_some_and(|sig| !sig.is_empty()) {
+        return true;
+    }
+    devices.iter().any(|entry| {
+        let Some(dict) = entry.as_dictionary() else {
+            return false;
+        };
+        let is_personalized_type = dict
+            .get("ImageType")
+            .or_else(|| dict.get("DiskImageType"))
+            .and_then(plist::Value::as_string)
+            .is_some_and(|s| s.eq_ignore_ascii_case("Personalized"));
+        let is_personalized_mount = dict
+            .get("MountPath")
+            .and_then(plist::Value::as_string)
+            .is_some_and(|p| p.trim() == "/System/Developer");
+        is_personalized_type || is_personalized_mount
+    })
+}
+
+async fn check_personalized_ddi_mounted_rsd<P: RsdProvider>(
+    provider: &mut P,
+    handshake: &mut RsdHandshake,
+) -> PersonalizedDdiMountCheck {
+    let mut mounter = match ImageMounter::connect_rsd(provider, handshake).await {
+        Ok(m) => m,
+        Err(err) => {
+            return PersonalizedDdiMountCheck::QueryFailed(format!(
+                "ImageMounter::connect_rsd failed: {err}"
+            ));
+        }
+    };
+
+    let lookup_err = match mounter.lookup_image("Personalized").await {
+        Ok(sig) if personalized_ddi_is_present(Some(&sig), &[]) => {
+            return PersonalizedDdiMountCheck::Mounted;
+        }
+        Ok(_) | Err(idevice::IdeviceError::NotFound) => None,
+        Err(err) => Some(err.to_string()),
+    };
+
+    match mounter.copy_devices().await {
+        Ok(devices) => {
+            if personalized_ddi_is_present(None, &devices) {
+                PersonalizedDdiMountCheck::Mounted
+            } else {
+                PersonalizedDdiMountCheck::NotMounted
+            }
+        }
+        Err(copy_err) => match lookup_err {
+            None => {
+                // `lookup_image("Personalized")` authoritatively answered NotFound/empty.
+                PersonalizedDdiMountCheck::NotMounted
+            }
+            Some(l_err) => PersonalizedDdiMountCheck::QueryFailed(format!(
+                "lookup_image failed ({l_err}); copy_devices failed ({copy_err})"
+            )),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DevicePersonalizationIds {
+    ecid: u64,
+    board_id: Option<u64>,
+    chip_id: Option<u64>,
+}
+
+async fn query_personalization_identifiers_rsd<P: RsdProvider>(
+    provider: &mut P,
+    handshake: &mut RsdHandshake,
+) -> ProtocolResult<plist::Dictionary> {
+    let mut mounter = ImageMounter::connect_rsd(provider, handshake).await?;
+    mounter
+        .query_personalization_identifiers(None)
+        .await
+        .map_err(ProtocolError::Idevice)
+}
+
+async fn mount_personalized_ddi_rsd<P: RsdProvider>(
+    provider: &mut P,
+    handshake: &mut RsdHandshake,
+    image: Vec<u8>,
+    trust_cache: Vec<u8>,
+    build_manifest: &[u8],
+    unique_chip_id: u64,
+) -> ProtocolResult<()> {
+    let mut mounter = ImageMounter::connect_rsd(provider, handshake).await?;
+    mounter
+        .mount_personalized_rsd(
+            provider,
+            handshake,
+            image,
+            trust_cache,
+            build_manifest,
+            None,
+            unique_chip_id,
+        )
+        .await?;
+    Ok(())
+}
+
+fn resolve_personalized_ddi_files(
+    restore_dir: &Path,
+    board_id: Option<u64>,
+    chip_id: Option<u64>,
+) -> ProtocolResult<(PathBuf, PathBuf, PathBuf)> {
+    let assets =
+        crate::ddi::discover_personalized_ddi_assets_for_device(restore_dir, board_id, chip_id)?;
+    let build_manifest_path = assets.build_manifest_path.ok_or_else(|| {
+        ProtocolError::Service {
+            service: crate::ddi::SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
+            message: format!(
+                "missing BuildManifest.plist in {}",
+                assets.restore_dir.display()
+            ),
+        }
+    })?;
+    Ok((build_manifest_path, assets.image_path, assets.trustcache_path))
+}
+
+fn parse_ecid_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+fn parse_ecid_from_plist_value(val: &plist::Value) -> Option<u64> {
+    val.as_unsigned_integer()
+        .or_else(|| val.as_signed_integer().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| val.as_string().and_then(parse_ecid_str))
+}
+
+fn merge_personalization_ids_from_plist_dict(
+    dict: &plist::Dictionary,
+    ecid: &mut Option<u64>,
+    board_id: &mut Option<u64>,
+    chip_id: &mut Option<u64>,
+) {
+    merge_personalization_ids_from_lookup(|key| dict.get(key), ecid, board_id, chip_id);
+}
+
+fn merge_personalization_ids_from_lookup<'a>(
+    get: impl Fn(&str) -> Option<&'a plist::Value>,
+    ecid: &mut Option<u64>,
+    board_id: &mut Option<u64>,
+    chip_id: &mut Option<u64>,
+) {
+    if ecid.is_none() {
+        for key in ["UniqueChipID", "ECID", "ApECID"] {
+            if let Some(v) = get(key).and_then(parse_ecid_from_plist_value) {
+                *ecid = Some(v);
+                break;
+            }
+        }
+    }
+    if board_id.is_none() {
+        for key in ["BoardId", "BoardID", "ApBoardID"] {
+            if let Some(v) = get(key).and_then(parse_ecid_from_plist_value) {
+                *board_id = Some(v);
+                break;
+            }
+        }
+    }
+    if chip_id.is_none() {
+        for key in ["ChipID", "ChipId", "ApChipID"] {
+            if let Some(v) = get(key).and_then(parse_ecid_from_plist_value) {
+                *chip_id = Some(v);
+                break;
+            }
+        }
+    }
+}
+
+fn parse_u64_from_json_candidates(candidates: &[Option<&serde_json::Value>]) -> Option<u64> {
+    for candidate in candidates.iter().copied().flatten() {
+        if let Some(n) = candidate
+            .as_u64()
+            .or_else(|| candidate.as_i64().and_then(|v| u64::try_from(v).ok()))
+            .or_else(|| candidate.as_str().and_then(parse_ecid_str))
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_personalization_ids_from_json(
+    json: &serde_json::Value,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let hw = json.get("hardwareProperties");
+    let ecid = parse_u64_from_json_candidates(&[
+        hw.and_then(|h| h.get("ecid")),
+        hw.and_then(|h| h.get("uniqueChipID")),
+        json.get("ecid"),
+        json.get("uniqueChipID"),
+        json.get("UniqueChipID"),
+    ]);
+    let board_id = parse_u64_from_json_candidates(&[
+        hw.and_then(|h| h.get("boardID")),
+        hw.and_then(|h| h.get("boardId")),
+        hw.and_then(|h| h.get("BoardId")),
+        json.get("boardID"),
+        json.get("boardId"),
+        json.get("BoardId"),
+    ]);
+    let chip_id = parse_u64_from_json_candidates(&[
+        hw.and_then(|h| h.get("chipID")),
+        hw.and_then(|h| h.get("chipId")),
+        hw.and_then(|h| h.get("ChipID")),
+        json.get("chipID"),
+        json.get("chipId"),
+        json.get("ChipID"),
+    ]);
+    (ecid, board_id, chip_id)
+}
+
+fn parse_ecid_from_modern_udid(udid: &str) -> Option<u64> {
+    let (chip_part, ecid_part) = udid.trim().split_once('-')?;
+    if chip_part.len() == 8
+        && ecid_part.len() == 16
+        && chip_part.chars().all(|c| c.is_ascii_hexdigit())
+        && ecid_part.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        u64::from_str_radix(ecid_part, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_chip_id_from_modern_udid(udid: &str) -> Option<u64> {
+    let (chip_part, ecid_part) = udid.trim().split_once('-')?;
+    if chip_part.len() == 8
+        && ecid_part.len() == 16
+        && chip_part.chars().all(|c| c.is_ascii_hexdigit())
+        && ecid_part.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        u64::from_str_radix(chip_part, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn sanitize_remote_dir_path(raw: &str) -> ProtocolResult<String> {
+    let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(ProtocolError::InvalidArgument(format!(
+            "remote_path must not contain '..': {raw:?}"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_remote_path(raw: &str) -> ProtocolResult<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|seg| seg == "..") {
+        return Err(ProtocolError::InvalidArgument(format!(
+            "remote_path must be relative and not contain '..': {raw:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_wifi_target(config: &ConnectionConfig) -> ProtocolResult<(String, u16)> {
+    if let Some(target) = config.resolved_tailnet_target()? {
+        return Ok((target.ip.to_string(), target.remote_pairing_port));
+    }
+    if let Some(host) = config
+        .wifi_host
+        .clone()
+        .or_else(|| std::env::var("AGENT_IPHONE_WIFI_HOST").ok())
+    {
+        let h = host.trim().to_string();
+        if !h.is_empty() {
+            let port = config
+                .wifi_port
+                .or_else(|| {
+                    std::env::var("AGENT_IPHONE_WIFI_PORT")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(DEFAULT_WIFI_PAIRING_PORT);
+            return Ok((h, port));
+        }
+    }
+    let saved = list_saved_wifi_endpoints();
+    if let Some(ep) = saved.into_iter().find(|e| {
+        config
+            .udid
+            .as_deref()
+            .is_none_or(|u| e.udid.eq_ignore_ascii_case(u))
+    }) {
+        return Ok((ep.ip, ep.port));
+    }
+    Err(ProtocolError::DeviceNotFound(
+        "No Wi-Fi host configured or saved".to_string(),
+    ))
+}
+
+/// Helper to verify a Wi-Fi IP and return its paired UDID + saved endpoint struct.
+pub async fn verify_wifi_endpoint(
+    ip: &str,
+    port: u16,
+    expected_udid: Option<&str>,
+) -> ProtocolResult<SavedWifiEndpoint> {
+    let sess = Box::pin(ProtocolSession::connect_wifi(ip, port, expected_udid)).await?;
+    let info = {
+        let mut s = sess;
+        Box::pin(s.device_info()).await.ok()
+    };
+    let udid = info
+        .as_ref()
+        .map(|i| i.udid.clone())
+        .or_else(|| expected_udid.map(ToString::to_string))
+        .unwrap_or_default();
+    if let Some(want) = expected_udid
+        && !want.trim().is_empty()
+        && !udid.eq_ignore_ascii_case(want.trim())
+    {
+        return Err(ProtocolError::InvalidArgument(format!(
+            "udid_mismatch: expected '{want}', verified device reported '{udid}'"
+        )));
+    }
+    Ok(SavedWifiEndpoint {
+        udid,
+        ip: ip.to_string(),
+        port,
+        name: info.and_then(|i| i.device_name),
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_display_info_fields(
+    display_info: &serde_json::Value,
+) -> (
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<f64>,
+    Orientation,
+) {
+    let Some(displays) = display_info.get("displays").and_then(|v| v.as_array()) else {
+        return (None, None, None, None, None, Orientation::Portrait);
+    };
+    if displays.is_empty() {
+        return (None, None, None, None, None, Orientation::Portrait);
+    }
+    let primary = displays
+        .iter()
+        .find(|d| d.get("primary").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.get("active").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .unwrap_or(&displays[0]);
+
+    let current_mode = primary.get("currentMode");
+    let size = current_mode
+        .and_then(|m| m.get("size"))
+        .or_else(|| primary.get("nativeSize"));
+
+    let dims = if let Some(arr) = size.and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            arr[0].as_f64().zip(arr[1].as_f64())
+        } else {
+            None
+        }
+    } else if let Some(obj) = size.and_then(|v| v.as_object()) {
+        obj.get("width")
+            .and_then(|v| v.as_f64())
+            .zip(obj.get("height").and_then(|v| v.as_f64()))
+    } else {
+        primary
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .zip(primary.get("height").and_then(|v| v.as_f64()))
+    };
+
+    let Some((w, h)) = dims else {
+        return (None, None, None, None, None, Orientation::Portrait);
+    };
+
+    let raw_scale = current_mode
+        .and_then(|m| m.get("scale"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| primary.get("scale").and_then(|v| v.as_f64()))
+        .or_else(|| primary.get("scaleFactor").and_then(|v| v.as_f64()))
+        .or_else(|| primary.get("pointScale").and_then(|v| v.as_f64()));
+
+    let scale = match raw_scale {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        _ => {
+            if w.min(h) >= 1000.0 {
+                3.0
+            } else {
+                2.0
+            }
+        }
+    };
+
+    let orientation = display_info
+        .get("orientation")
+        .and_then(|o| o.get("currentDeviceOrientation"))
+        .and_then(|v| v.as_str())
+        .or_else(|| primary.get("currentOrientation").and_then(|v| v.as_str()))
+        .map(Orientation::from_wire)
+        .unwrap_or_else(|| {
+            if w > h {
+                Orientation::LandscapeLeft
+            } else {
+                Orientation::Portrait
+            }
+        });
+
+    let pw = (w / scale).round().max(1.0) as u32;
+    let ph = (h / scale).round().max(1.0) as u32;
+    (
+        Some(w.round() as u32),
+        Some(h.round() as u32),
+        Some(pw),
+        Some(ph),
+        Some(scale),
+        orientation,
+    )
+}
+
+/// Establish a RemotePairing trust record over USB (`com.apple.dt.remotepairingdeviced.lockdown`)
+/// and save `remote_<UDID>.plist` into [`crate::pairing::primary_pairing_dir`].
+pub async fn pair_remote_over_usb(udid_filter: Option<&str>) -> ProtocolResult<(String, PathBuf)> {
+    let usb_timeout = Duration::from_secs(10);
+    let (udid, svc) = with_io_timeout(usb_timeout, "pair_remote_over_usb(connect)", async {
+        let mut mux = crate::muxd::connection()
+            .await
+            .map_err(|e| ProtocolError::Connection(format!("usbmuxd unavailable: {e}")))?;
+        let devs = mux.get_devices().await?;
+        let target = devs
+            .into_iter()
+            .filter(|d| matches!(d.connection_type, UsbmuxConnection::Usb))
+            .find(|d| udid_filter.is_none_or(|u| d.udid.eq_ignore_ascii_case(u)))
+            .ok_or_else(|| {
+                ProtocolError::DeviceNotFound(match udid_filter {
+                    Some(u) => format!("USB device {u} not found for RemotePairing"),
+                    None => {
+                        "No USB iOS device connected for RemotePairing. Plug the iPhone in over USB and retry."
+                            .to_string()
+                    }
+                })
+            })?;
+
+        let udid = target.udid.clone();
+        let provider = target.to_provider(crate::muxd::addr().await, CLIENT_LABEL);
+        let svc = RemotePairingLockdownService::connect(&provider)
+            .await
+            .map_err(|e| {
+                ProtocolError::Pairing(format!(
+                    "Failed to open com.apple.dt.remotepairingdeviced.lockdown over USB for {udid}: {e}"
+                ))
+            })?;
+        Ok((udid, svc))
+    })
+    .await?;
+    let host_name = system_hostname_for_pairing();
+    let mut client = svc
+        .into_client(&host_name)
+        .map_err(|e| ProtocolError::Pairing(format!("RemotePairing client init failed: {e}")))?;
+
+    let mut rp_file = RpPairingFile::generate(&host_name);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        client.connect(&mut rp_file, || async { "000000".to_string() }),
+    )
+    .await
+    .map_err(|_| {
+        ProtocolError::Pairing(
+            "Timed out after 60s waiting for RemotePairing consent on the iPhone. Unlock the iPhone and tap Trust."
+                .to_string(),
+        )
+    })?
+    .map_err(|e| ProtocolError::Pairing(format!("USB RemotePairing handshake failed: {e}")))?;
+
+    let saved_path = save_rp_pairing_file(&udid, &rp_file)?;
+    Ok((udid, saved_path))
+}
+
+/// Convenience shared-session wrapper for async services.
+pub type SharedProtocolSession = Arc<Mutex<Option<ProtocolSession>>>;
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn unlock_wait_budget_parsing_is_strict() {
+        assert_eq!(parse_wait_unlock_budget(None), Duration::ZERO);
+        assert_eq!(parse_wait_unlock_budget(Some("")), Duration::ZERO);
+        assert_eq!(parse_wait_unlock_budget(Some("0")), Duration::ZERO);
+        assert_eq!(parse_wait_unlock_budget(Some("-5")), Duration::ZERO);
+        assert_eq!(parse_wait_unlock_budget(Some("nope")), Duration::ZERO);
+        assert_eq!(parse_wait_unlock_budget(Some("nan")), Duration::ZERO);
+        assert_eq!(
+            parse_wait_unlock_budget(Some(" 30 ")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_wait_unlock_budget(Some("0.5")),
+            Duration::from_millis(500)
+        );
+    }
+    use super::*;
+
+    #[test]
+    fn effective_transport_mode_prefers_wifi_when_wifi_host_explicit() {
+        let auto_default = ConnectionConfig::default();
+        assert_eq!(effective_transport_mode(&auto_default), "auto");
+
+        let explicit_wifi_host = ConnectionConfig {
+            wifi_host: Some("192.168.0.14".into()),
+            wifi_port: Some(49152),
+            ..Default::default()
+        };
+        assert_eq!(effective_transport_mode(&explicit_wifi_host), "wifi");
+
+        let auto_with_wifi_host = ConnectionConfig {
+            transport: Some("auto".into()),
+            wifi_host: Some("192.168.0.14".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_transport_mode(&auto_with_wifi_host), "wifi");
+
+        let explicit_usb_overrides = ConnectionConfig {
+            transport: Some("usb".into()),
+            wifi_host: Some("192.168.0.14".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_transport_mode(&explicit_usb_overrides), "usb");
+
+        let blank_wifi_host = ConnectionConfig {
+            wifi_host: Some("   ".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_transport_mode(&blank_wifi_host), "auto");
+    }
+
+    #[test]
+    fn connection_config_effective_timeout_applies_default_and_bounds() {
+        assert_eq!(
+            ConnectionConfig::default().effective_timeout(),
+            Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS)
+        );
+        let zero = ConnectionConfig {
+            timeout_secs: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero.effective_timeout(), Duration::from_secs(1));
+        let custom = ConnectionConfig {
+            timeout_secs: Some(45),
+            ..Default::default()
+        };
+        assert_eq!(custom.effective_timeout(), Duration::from_secs(45));
+        let huge = ConnectionConfig {
+            timeout_secs: Some(9999),
+            ..Default::default()
+        };
+        assert_eq!(huge.effective_timeout(), Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn collect_stream_with_timeouts_handles_normal_idle_stall_overall_and_error() {
+        use futures::{StreamExt, stream};
+
+        // Normal completion
+        let ok_stream = stream::iter(vec![Ok::<_, &str>(1), Ok(2), Ok(3)]);
+        let res = collect_stream_with_timeouts(
+            ok_stream,
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            "test_ok",
+        )
+        .await
+        .unwrap();
+        match res {
+            StreamCollectOutcome::Complete(v) => assert_eq!(v, vec![1, 2, 3]),
+            StreamCollectOutcome::StreamError(e) => panic!("unexpected error: {e}"),
+        }
+
+        // Non-timeout stream error triggers fallback path
+        let err_stream = stream::iter(vec![Ok(1), Err("unsupported stream")]);
+        let res = collect_stream_with_timeouts(
+            err_stream,
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            "test_err",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, StreamCollectOutcome::StreamError(_)));
+
+        // Per-item idle stall returns Timeout promptly
+        let stalled = stream::once(async { Ok::<i32, &str>(1) }).chain(stream::pending());
+        let err = collect_stream_with_timeouts(
+            stalled,
+            Duration::from_millis(60),
+            Duration::from_secs(5),
+            "test_idle_stall",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+
+        // Overall deadline triggers even when items keep trickling in below item_timeout
+        let trickle = stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            Some((Ok::<u32, &str>(n), n + 1))
+        });
+        let err = collect_stream_with_timeouts(
+            trickle,
+            Duration::from_millis(200),
+            Duration::from_millis(110),
+            "test_overall_timeout",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_future_stays_small_for_default_tokio_worker_stacks() {
+        let cfg = ConnectionConfig::default();
+        let fut = ProtocolSession::connect(&cfg);
+        let size = std::mem::size_of_val(&fut);
+        assert!(
+            size <= 16 * 1024,
+            "ProtocolSession::connect future too large for 2 MiB worker stacks: {size} bytes"
+        );
+    }
+
+    #[test]
+    fn resolves_ecid_from_plist_json_and_modern_udid() {
+        assert_eq!(
+            parse_ecid_from_plist_value(&plist::Value::Integer(0x001A_2B3C_4D5E_6F00u64.into())),
+            Some(0x001A_2B3C_4D5E_6F00)
+        );
+        assert_eq!(
+            parse_ecid_from_plist_value(&plist::Value::String("0x1a2b3c4d".into())),
+            Some(0x1a2b_3c4d)
+        );
+        assert_eq!(
+            parse_personalization_ids_from_json(&serde_json::json!({
+                "hardwareProperties": {
+                    "ecid": 123456789u64,
+                    "boardID": 6u64,
+                    "chipID": "0x8140"
+                }
+            })),
+            (Some(123_456_789), Some(6), Some(0x8140))
+        );
+        assert_eq!(
+            parse_ecid_from_modern_udid("00008140-001A2B3C4D5E6F00"),
+            Some(0x001A_2B3C_4D5E_6F00)
+        );
+        assert_eq!(
+            parse_chip_id_from_modern_udid("00008140-001A2B3C4D5E6F00"),
+            Some(0x8140)
+        );
+        // Legacy 40-char SHA-1 UDID must NOT be misparsed as ECID or ChipID.
+        assert_eq!(
+            parse_ecid_from_modern_udid("0123456789abcdef0123456789abcdef01234567"),
+            None
+        );
+        assert_eq!(
+            parse_chip_id_from_modern_udid("0123456789abcdef0123456789abcdef01234567"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_personalized_ddi_files_for_flat_and_xcode_manifest_mapped_layouts() {
+        let make_manifest = |dmg_rel: &str, tc_rel: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>BuildIdentities</key>
+  <array>
+    <dict>
+      <key>Manifest</key>
+      <dict>
+        <key>PersonalizedDMG</key>
+        <dict><key>Info</key><dict><key>Path</key><string>{dmg_rel}</string></dict></dict>
+        <key>LoadableTrustCache</key>
+        <dict><key>Info</key><dict><key>Path</key><string>{tc_rel}</string></dict></dict>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>"#
+            )
+        };
+
+        // 1. Flat layout (`Image.dmg` + `Image.dmg.trustcache`).
+        let flat = tempfile::tempdir().unwrap();
+        std::fs::write(
+            flat.path().join("BuildManifest.plist"),
+            make_manifest("Image.dmg", "Image.dmg.trustcache"),
+        )
+        .unwrap();
+        std::fs::write(flat.path().join("Image.dmg"), b"dmg").unwrap();
+        std::fs::write(flat.path().join("Image.dmg.trustcache"), b"tc").unwrap();
+        let (bm, img, tc) = resolve_personalized_ddi_files(flat.path(), None, None).unwrap();
+        assert_eq!(bm, flat.path().join("BuildManifest.plist"));
+        assert_eq!(img, flat.path().join("Image.dmg"));
+        assert_eq!(tc, flat.path().join("Image.dmg.trustcache"));
+
+        // 2. Xcode Restore/ multi-identity layout selects the exact `(board_id, chip_id)` BuildIdentity.
+        let xcode = tempfile::tempdir().unwrap();
+        let restore_dir = xcode.path().join("Restore");
+        let fw = restore_dir.join("Firmware");
+        std::fs::create_dir_all(&fw).unwrap();
+        let multi_identity_manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>BuildIdentities</key>
+  <array>
+    <dict>
+      <key>ApBoardID</key><string>0x04</string>
+      <key>ApChipID</key><string>0x8120</string>
+      <key>Manifest</key>
+      <dict>
+        <key>PersonalizedDMG</key>
+        <dict><key>Info</key><dict><key>Path</key><string>011-11111-001.dmg</string></dict></dict>
+        <key>LoadableTrustCache</key>
+        <dict><key>Info</key><dict><key>Path</key><string>Firmware/011-11111-001.dmg.trustcache</string></dict></dict>
+      </dict>
+    </dict>
+    <dict>
+      <key>ApBoardID</key><string>0x06</string>
+      <key>ApChipID</key><string>0x8140</string>
+      <key>Manifest</key>
+      <dict>
+        <key>PersonalizedDMG</key>
+        <dict><key>Info</key><dict><key>Path</key><string>022-22070-072.dmg</string></dict></dict>
+        <key>LoadableTrustCache</key>
+        <dict><key>Info</key><dict><key>Path</key><string>Firmware/022-22070-072.dmg.trustcache</string></dict></dict>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>"#;
+        std::fs::write(restore_dir.join("BuildManifest.plist"), multi_identity_manifest).unwrap();
+        std::fs::write(restore_dir.join("011-11111-001.dmg"), b"a16-dmg").unwrap();
+        std::fs::write(fw.join("011-11111-001.dmg.trustcache"), b"a16-tc").unwrap();
+        std::fs::write(restore_dir.join("022-22070-072.dmg"), b"a18-dmg").unwrap();
+        std::fs::write(fw.join("022-22070-072.dmg.trustcache"), b"a18-tc").unwrap();
+        let (bm2, img2, tc2) =
+            resolve_personalized_ddi_files(xcode.path(), Some(0x06), Some(0x8140)).unwrap();
+        assert_eq!(bm2, restore_dir.join("BuildManifest.plist"));
+        assert_eq!(img2, restore_dir.join("022-22070-072.dmg"));
+        assert_eq!(tc2, fw.join("022-22070-072.dmg.trustcache"));
+
+        // 3. Missing BuildManifest.plist fails closed.
+        let no_manifest = tempfile::tempdir().unwrap();
+        std::fs::write(no_manifest.path().join("Image.dmg"), b"dmg").unwrap();
+        std::fs::write(no_manifest.path().join("Image.dmg.trustcache"), b"tc").unwrap();
+        assert!(resolve_personalized_ddi_files(no_manifest.path(), None, None).is_err());
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(resolve_personalized_ddi_files(empty.path(), None, None).is_err());
+    }
+
+    #[test]
+    fn connection_config_resolves_dynamic_tailnet_ports() {
+        let embedded = ConnectionConfig {
+            tailnet_ip: Some("100.88.12.34:54321".into()),
+            ..Default::default()
+        };
+        let target = embedded.resolved_tailnet_target().unwrap().unwrap();
+        assert_eq!(target.remote_pairing_port, 54321);
+        assert_eq!(
+            target.remote_pairing_port_source,
+            RemotePairingPortSource::Explicit
+        );
+
+        let overridden = ConnectionConfig {
+            tailnet_ip: Some("100.88.12.34:54321".into()),
+            wifi_port: Some(59999),
+            ..Default::default()
+        };
+        let target2 = overridden.resolved_tailnet_target().unwrap().unwrap();
+        assert_eq!(target2.remote_pairing_port, 59999);
+        assert_eq!(
+            target2.remote_pairing_port_source,
+            RemotePairingPortSource::Explicit
+        );
+
+        // Empty or whitespace-only AGENT_IPHONE_TAILNET_PORT must NOT shadow AGENT_IPHONE_WIFI_PORT.
+        assert_eq!(parse_tailnet_env_port(Some(""), Some("55123")), Some(55123));
+        assert_eq!(
+            parse_tailnet_env_port(Some("   \t "), Some(" 55124 ")),
+            Some(55124)
+        );
+        assert_eq!(
+            parse_tailnet_env_port(Some("54321"), Some("55123")),
+            Some(54321)
+        );
+        assert_eq!(parse_tailnet_env_port(None, Some("55125")), Some(55125));
+        assert_eq!(parse_tailnet_env_port(Some(""), Some("   ")), None);
+        assert_eq!(parse_tailnet_env_port(None, None), None);
+    }
+
+    #[test]
+    fn temp_pasteboard_write_requires_matched_readback_and_skip_restore_checks_full_items() {
+        let matched_receipt = PasteboardWriteReceipt {
+            expected: "hello".into(),
+            observed: Some("hello".into()),
+            normalized_observed: Some("hello".into()),
+            matched: true,
+            trimmed_smart_insert: false,
+            attempts: 1,
+            write_seq: 1,
+            read_seq: 1,
+        };
+        let mismatched_receipt = PasteboardWriteReceipt {
+            expected: "hello".into(),
+            observed: Some("stale".into()),
+            normalized_observed: Some("stale".into()),
+            matched: false,
+            trimmed_smart_insert: false,
+            attempts: 3,
+            write_seq: 1,
+            read_seq: 3,
+        };
+
+        // Verified write -> paste_ready = true.
+        assert!(
+            evaluate_temp_pasteboard_write_decision(Ok(matched_receipt), "auto", "hello").unwrap()
+        );
+
+        // Mismatched readback in auto mode with ASCII -> fall back to HID (paste_ready = false), never Cmd+V!
+        assert!(
+            !evaluate_temp_pasteboard_write_decision(
+                Ok(mismatched_receipt.clone()),
+                "auto",
+                "hello"
+            )
+            .unwrap()
+        );
+
+        // Mismatched readback in explicit pasteboard mode or non-ASCII -> fail closed!
+        let err_explicit = evaluate_temp_pasteboard_write_decision(
+            Ok(mismatched_receipt.clone()),
+            "pasteboard",
+            "hello",
+        )
+        .unwrap_err();
+        assert!(err_explicit.to_string().contains("PASTEBOARD_WRITE_VERIFY_FAILED"));
+
+        let err_unicode =
+            evaluate_temp_pasteboard_write_decision(Ok(mismatched_receipt), "auto", "안녕하세요")
+                .unwrap_err();
+        assert!(err_unicode.to_string().contains("PASTEBOARD_WRITE_VERIFY_FAILED"));
+
+        // Skip-restore requires BOTH verified paste_ready AND exact multi-item plain-text identity.
+        let exact_backup = PasteboardBackup {
+            change_count: Some(1),
+            text: Some("hello".into()),
+            items: vec![PasteboardWriteItem::from_text("hello")],
+            had_non_restorable_promised_items: false,
+            truncated_by_size_limit: false,
+            total_bytes: 15,
+        };
+        assert!(should_skip_clipboard_restore(true, &exact_backup, "hello"));
+        assert!(
+            !should_skip_clipboard_restore(false, &exact_backup, "hello"),
+            "must NOT skip restore if temporary paste write was not verified"
+        );
+        let mut rich_backup = exact_backup.clone();
+        rich_backup.items[0].types.push("public.html".into());
+        rich_backup.items[0]
+            .data
+            .push(("public.html".into(), b"<b>hello</b>".to_vec()));
+        assert!(!should_skip_clipboard_restore(true, &rich_backup, "hello"));
+    }
+
+    #[test]
+    fn reconciles_personalized_ddi_mounted_state_and_coalesces_push_probes() {
+        assert!(!personalized_ddi_is_present(None, &[]));
+        assert!(!personalized_ddi_is_present(Some(&[]), &[]));
+        assert!(personalized_ddi_is_present(Some(&[0xAA, 0xBB]), &[]));
+
+        let mut d = plist::Dictionary::new();
+        d.insert("MountPath".into(), plist::Value::String("/System/Developer".into()));
+        assert!(personalized_ddi_is_present(None, &[plist::Value::Dictionary(d)]));
+
+        let mut dev = plist::Dictionary::new();
+        dev.insert("MountPath".into(), plist::Value::String("/Developer".into()));
+        dev.insert("ImageType".into(), plist::Value::String("Developer".into()));
+        assert!(!personalized_ddi_is_present(None, &[plist::Value::Dictionary(dev)]));
+
+        // Coalescing probe preserves per-signal generations independently so a blanking event
+        // never clobbers the lock generation (and vice versa).
+        let mut pending = PendingPushProbe::default();
+        assert!(pending.take().is_none());
+        pending.schedule(3, 1, true, false);
+        pending.schedule(3, 2, false, true);
+        let taken = pending.take().unwrap();
+        assert_eq!(taken.lock_generation, 3);
+        assert_eq!(taken.backlight_generation, 2);
+        assert!(taken.want_lock);
+        assert!(taken.want_backlight);
+        assert!(pending.take().is_none());
+
+        // 3-state RSD mount reconciliation distinguishes Mounted, NotMounted, and QueryFailed.
+        assert_eq!(
+            decide_post_rsd_mount_action(PersonalizedDdiMountCheck::Mounted, true),
+            PostRsdMountAction::AlreadyMounted
+        );
+        assert_eq!(
+            decide_post_rsd_mount_action(PersonalizedDdiMountCheck::NotMounted, true),
+            PostRsdMountAction::FallbackToUsb
+        );
+        assert_eq!(
+            decide_post_rsd_mount_action(PersonalizedDdiMountCheck::NotMounted, false),
+            PostRsdMountAction::ReturnOriginalError
+        );
+        assert_eq!(
+            decide_post_rsd_mount_action(
+                PersonalizedDdiMountCheck::QueryFailed("timeout".into()),
+                true
+            ),
+            PostRsdMountAction::FailReconciliationUnknown("timeout".into())
+        );
+        assert_eq!(
+            decide_post_rsd_mount_action(
+                PersonalizedDdiMountCheck::QueryFailed("timeout".into()),
+                false
+            ),
+            PostRsdMountAction::ReturnOriginalError
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ddi_file_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"12345").unwrap();
+        let bytes = read_bounded_ddi_file(&small, 5, "test").await.unwrap();
+        assert_eq!(bytes, b"12345");
+
+        let oversized = dir.path().join("big.bin");
+        std::fs::write(&oversized, b"123456").unwrap();
+        let err = read_bounded_ddi_file(&oversized, 5, "test")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn detects_coredevice_error_10004_and_extracts_code() {
+        let real_ios_27_detail = r#"Dictionary({"NSLocalizedDescription": String("The process identifier of the launched application could not be determined. It may have already terminated."), "code": Integer(10004), "domain": String("com.apple.dt.CoreDeviceError")})"#;
+        assert!(is_coredevice_error_10004_message(real_ios_27_detail));
+        assert_eq!(extract_coredevice_error_code(real_ios_27_detail), Some(10004));
+
+        assert!(is_coredevice_error_10004_message(
+            "CoreDeviceError domain code 10004"
+        ));
+        assert!(!is_coredevice_error_10004_message(
+            "CoreDeviceError domain code 100042"
+        ));
+        assert!(!is_coredevice_error_10004_message("connection reset by peer"));
+
+        let mapped = map_launch_idevice_error(
+            "kr.co.ypbooks.mapp",
+            idevice::IdeviceError::CoreDevice(
+                idevice::services::core_device::CoreDeviceError::DeviceError(
+                    real_ios_27_detail.into(),
+                ),
+            ),
+        );
+        match mapped {
+            ProtocolError::AppLaunchFailed {
+                ref bundle_id,
+                code,
+                ..
+            } => {
+                assert_eq!(bundle_id, "kr.co.ypbooks.mapp");
+                assert_eq!(code, Some(10004));
+            }
+            other => panic!("expected AppLaunchFailed, got {other:?}"),
+        }
+        assert!(is_coredevice_launch_pid_error(&mapped));
+
+        let mapped_locked = map_launch_idevice_error(
+            "kr.co.ypbooks.mapp",
+            idevice::IdeviceError::CoreDevice(
+                idevice::services::core_device::CoreDeviceError::DeviceError(
+                    "Unable to launch because device is locked".into(),
+                ),
+            ),
+        );
+        assert!(matches!(mapped_locked, ProtocolError::DeviceLocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn launch_app_kill_existing_retries_once_with_false_on_coredevice_10004() {
+        struct MockLauncher {
+            results: std::collections::VecDeque<ProtocolResult<u32>>,
+            seen_kill_existing: Vec<bool>,
+        }
+
+        impl LaunchAppAttempt for MockLauncher {
+            async fn try_launch(&mut self, kill_existing: bool) -> ProtocolResult<u32> {
+                self.seen_kill_existing.push(kill_existing);
+                self.results.pop_front().unwrap()
+            }
+        }
+
+        let err_10004 = || ProtocolError::AppLaunchFailed {
+            bundle_id: "kr.co.ypbooks.mapp".into(),
+            code: Some(10004),
+            message: "The process identifier of the launched application could not be determined. It may have already terminated.".into(),
+        };
+
+        // 1. kill_existing=true hits 10004 -> retries once with kill_existing=false and succeeds!
+        let mut mock_ok = MockLauncher {
+            results: std::collections::VecDeque::from([Err(err_10004()), Ok(4321)]),
+            seen_kill_existing: Vec::new(),
+        };
+        let pid = launch_app_with_kill_existing_retry(&mut mock_ok, true, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(pid, 4321);
+        assert_eq!(mock_ok.seen_kill_existing, vec![true, false]);
+
+        // 2. Both attempts return 10004 -> stops after exactly 1 retry and surfaces AppLaunchFailed.
+        let mut mock_both_fail = MockLauncher {
+            results: std::collections::VecDeque::from([Err(err_10004()), Err(err_10004())]),
+            seen_kill_existing: Vec::new(),
+        };
+        let err = launch_app_with_kill_existing_retry(&mut mock_both_fail, true, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::AppLaunchFailed {
+                code: Some(10004),
+                ..
+            }
+        ));
+        assert_eq!(mock_both_fail.seen_kill_existing, vec![true, false]);
+
+        // 3. kill_existing=false hitting 10004 does NOT retry.
+        let mut mock_no_kill = MockLauncher {
+            results: std::collections::VecDeque::from([Err(err_10004())]),
+            seen_kill_existing: Vec::new(),
+        };
+        let err = launch_app_with_kill_existing_retry(&mut mock_no_kill, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(is_coredevice_launch_pid_error(&err));
+        assert_eq!(mock_no_kill.seen_kill_existing, vec![false]);
+
+        // 4. Transport Timeout does NOT retry blindly.
+        let mut mock_timeout = MockLauncher {
+            results: std::collections::VecDeque::from([Err(ProtocolError::Timeout(
+                "launch timed out".into(),
+            ))]),
+            seen_kill_existing: Vec::new(),
+        };
+        let err = launch_app_with_kill_existing_retry(&mut mock_timeout, true, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::Timeout(_)));
+        assert_eq!(mock_timeout.seen_kill_existing, vec![true]);
+    }
+}

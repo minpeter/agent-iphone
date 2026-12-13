@@ -1,0 +1,25 @@
+# cargo-audit configuration (cargo reads `.cargo/audit.toml`).
+#
+# Both ignores below are "compiled in, not reachable" rather than "not fixed".
+# Each one is greppable here and explained in SECURITY.md; delete the entry as
+# soon as the upstream dependency allows a real bump.
+
+[advisories]
+ignore = [
+    # rsa < 0.10.0 — GHSA-c38w-74pg-36hr / CVE-2023-49092 (Marvin Attack).
+    # Reached only through idevice 0.1.68 (`pair` + `remote_pairing`, both
+    # mandatory), which pins `^0.9`; the fix is a semver-major 0.10.0.
+    # The attack needs an RSA decryption oracle: idevice only generates
+    # keypairs, signs pairing CA/device certs and parses public keys, and its
+    # pairing `decrypt()` calls are ChaCha20-Poly1305.
+    "RUSTSEC-2023-0071",
+
+    # curve25519-dalek 4.1.3 — RUSTSEC-2026-0620 (AVX-512 scalar-mult bug).
+    # Reached through idevice -> ed25519-dalek 2.x, which pins `^4`; the fix
+    # (>= 5.1.0) is a semver-major upstream has not taken.
+    # Affected builds need the AVX-512 backend: for 4.0.0-4.1.3 that requires
+    # compiling with nightly. We ship stable-only builds (rustc stable, CI
+    # stable), where the backend is never compiled in, so the code path cannot
+    # execute. serial / fiat / AVX2 backends are unaffected.
+    "RUSTSEC-2026-0620",
+]

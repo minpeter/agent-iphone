@@ -1,0 +1,67 @@
+name: Rust CI (Layer Gate / Linux / macOS / Windows)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+
+jobs:
+  architecture-and-scripts:
+    name: Architecture Layer Gate & Script Checks
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enforce 5-layer crate DAG & unsafe audit
+        run: python3 scripts/check-layers.py
+
+      - name: Validate shell & Python tooling scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          bash -n scripts/install.sh
+          python3 -m py_compile scripts/check-layers.py scripts/bench_suite.py
+
+      - name: Run mock benchmark harness smoke check
+        run: python3 scripts/bench_suite.py --mode mock --iterations 3 --warmup 1 --synthetic
+
+  check-and-test:
+    name: ${{ matrix.name }}
+    needs: architecture-and-scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (Tesseract + QuickJS)
+            platform: linux
+          - name: macOS arm64 (Native Apple Vision OCR + QuickJS)
+            platform: macos
+          - name: Windows x86_64 (Named Pipe IPC + QuickJS)
+            platform: windows
+    runs-on: ${{ (matrix.platform == 'linux' && (vars.RUNNER_LINUX || 'ubuntu-latest')) || (matrix.platform == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_WINDOWS || 'windows-latest') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Enforce 5-layer crate DAG & unsafe audit
+        run: python3 scripts/check-layers.py
+
+      - name: Check workspace (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & fixture parity tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release -p agent-iphone --bins

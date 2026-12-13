@@ -1,0 +1,6271 @@
+//! Reusable MCP JSON-RPC 2.0 stdio/HTTP server dispatching the `phone_*` tool suite
+//! to `agent_iphone_core::PhoneClient`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agent_iphone_core::{
+    AndroidAdbDriver, BatchOptions, ConnectionConfig, CoreError, CoreResult, DeviceFleetRouter,
+    ExploreOptions, FileDomain, FileTransport, FillSecretRequest, FleetClientFactory,
+    FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver, MacroRecording,
+    MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction, PhoneBackend, PhoneClient,
+    PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions, SecretHandle, SyslogFilter,
+    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
+    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts, run_script,
+};
+use serde_json::{Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+use crate::audio::{
+    AudioTranscriber, AudioTranscriberConfig, DEFAULT_SILENCE_GATE_DBFS, confine_audio_path,
+    server_whisper_bin_from_env, server_whisper_model_from_env,
+};
+use crate::schema_compat::{SchemaProfile, validate_catalog};
+#[cfg(test)]
+use crate::schemas::{build_compact_tool_definitions, build_tool_definitions};
+use crate::schemas::{
+    AppsParams, AudioParams, AxParams, BatchParams, CompactControlParams, CompactDescribeParams,
+    ConnectParams, ControlLockParams, CrashesParams, DevicesParams, DiagnoseParams, DndParams,
+    DoctorParams, FillSecretParams, FindParams, ManageWorkflowsParams, McpToolDefinition,
+    ObserveParams, PauseParams, PullParams, PushParams, ReadParams, RecordParams, ScriptParams,
+    SyslogParams, ToolProfile, WaitAuthParams, WaitParams, WaitReadyParams,
+    build_tool_definitions_for_profiles, filter_tools,
+};
+use crate::workflows::{
+    DARWIN_EVENTS_RESOURCE_URI, FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, WorkflowGroup,
+    WorkflowRegistry, build_darwin_events_resource_read, build_live_mirror_resource_read,
+    darwin_events_resource_descriptor, live_mirror_resource_descriptor,
+    tools_list_changed_notification,
+};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+struct InFlightRequest {
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Reusable MCP server wrapping an `Arc<PhoneClient>` and multi-device `DeviceFleetRouter`
+/// with optional daemon IPC routing, concurrent stdio request dispatch, and
+/// `notifications/cancelled` abort support.
+pub struct McpServer {
+    client: Arc<PhoneClient>,
+    fleet: Arc<DeviceFleetRouter>,
+    tools: Vec<McpToolDefinition>,
+    workflows: WorkflowRegistry,
+    frame_leases: FrameLeaseManager,
+    schema_profile: SchemaProfile,
+    tool_profile: ToolProfile,
+    default_session_key: String,
+    ephemeral_session_key: bool,
+    daemon_endpoint: Option<PathBuf>,
+    in_flight: std::sync::Mutex<HashMap<String, InFlightRequest>>,
+    next_flight_token: AtomicU64,
+    subscribed_resources: Arc<std::sync::Mutex<HashSet<String>>>,
+    supports_resource_push: Arc<AtomicBool>,
+}
+
+fn next_mcp_session_key() -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("mcp-{}-{nanos}-{seq}", std::process::id())
+}
+
+impl McpServer {
+    pub fn new(client: Arc<PhoneClient>, tool_filter: Option<&[String]>) -> Self {
+        Self::with_schema_profile(client, tool_filter, SchemaProfile::Gemini)
+    }
+
+    pub fn with_schema_profile(
+        client: Arc<PhoneClient>,
+        tool_filter: Option<&[String]>,
+        schema_profile: SchemaProfile,
+    ) -> Self {
+        Self::with_profiles(client, tool_filter, schema_profile, ToolProfile::Full)
+    }
+
+    pub fn with_profiles(
+        client: Arc<PhoneClient>,
+        tool_filter: Option<&[String]>,
+        schema_profile: SchemaProfile,
+        tool_profile: ToolProfile,
+    ) -> Self {
+        let control_enabled = client.policy().allow_control;
+        let defs = filter_tools(
+            build_tool_definitions_for_profiles(control_enabled, schema_profile, tool_profile),
+            tool_filter,
+        );
+        let violations = validate_catalog(&defs, schema_profile);
+        if !violations.is_empty() {
+            tracing::warn!(
+                profile = schema_profile.as_str(),
+                tool_profile = tool_profile.as_str(),
+                count = violations.len(),
+                "MCP tool schema catalog validation reported violations"
+            );
+        }
+        let (default_session_key, ephemeral_session_key) =
+            match std::env::var(agent_iphone_core::SESSION_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(explicit) => (explicit, false),
+                None => (next_mcp_session_key(), true),
+            };
+        let base_runtime_dir = client.base_runtime_dir().to_path_buf();
+        let factory_base_dir = base_runtime_dir.clone();
+        let factory_parent = Arc::clone(&client);
+        let factory: FleetClientFactory = Arc::new(move |requested_udid: &str| {
+            let dev_dir = device_runtime_dir_for(&factory_base_dir, requested_udid)?;
+            let backend: Arc<dyn PhoneBackend> = if factory_parent.backend().is_mock() {
+                Arc::new(MockPhoneBackend::default())
+            } else {
+                match factory_parent.backend().platform() {
+                    "android" => Arc::new(AndroidAdbDriver::new(Some(requested_udid.to_string()))),
+                    "ios_simulator" => {
+                        Arc::new(IosSimulatorDriver::new(requested_udid.to_string()))
+                    }
+                    _ => Arc::new(IosCoreDeviceBackend::new(ConnectionConfig {
+                        udid: Some(requested_udid.to_string()),
+                        ..Default::default()
+                    })),
+                }
+            };
+            Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
+        });
+        let fleet = Arc::new(
+            DeviceFleetRouter::new(Arc::clone(&client), None)
+                .with_base_runtime_dir(base_runtime_dir)
+                .with_factory(factory),
+        );
+        Self {
+            client,
+            fleet,
+            tools: defs,
+            workflows: WorkflowRegistry::all_enabled(),
+            frame_leases: FrameLeaseManager::default(),
+            schema_profile,
+            tool_profile,
+            default_session_key,
+            ephemeral_session_key,
+            daemon_endpoint: None,
+            in_flight: std::sync::Mutex::new(HashMap::new()),
+            next_flight_token: AtomicU64::new(1),
+            subscribed_resources: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            supports_resource_push: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Replace the multi-device [`DeviceFleetRouter`] used for per-UDID concurrent tool routing.
+    pub fn with_fleet_router(mut self, fleet: Arc<DeviceFleetRouter>) -> Self {
+        self.fleet = fleet;
+        self
+    }
+
+    /// Access the active multi-device [`DeviceFleetRouter`].
+    pub fn fleet(&self) -> &Arc<DeviceFleetRouter> {
+        &self.fleet
+    }
+
+    /// Route eligible MCP tool calls through the running local daemon IPC endpoint,
+    /// falling back to direct in-process `PhoneClient` execution only if the daemon is unreachable.
+    pub fn with_daemon_endpoint(mut self, endpoint: PathBuf) -> Self {
+        self.daemon_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Optionally configure a daemon IPC endpoint for tool routing.
+    pub fn with_optional_daemon_endpoint(mut self, endpoint: Option<PathBuf>) -> Self {
+        self.daemon_endpoint = endpoint;
+        self
+    }
+
+    /// Override the default per-process `session_key` attached when callers omit `session_key`.
+    pub fn with_default_session_key(mut self, session_key: impl Into<String>) -> Self {
+        self.default_session_key = session_key.into();
+        self
+    }
+
+    pub fn default_session_key(&self) -> &str {
+        &self.default_session_key
+    }
+
+    pub fn daemon_endpoint(&self) -> Option<&Path> {
+        self.daemon_endpoint.as_deref()
+    }
+
+    fn resolve_session_key(&self, explicit: Option<String>) -> Option<String> {
+        explicit
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(self.default_session_key.clone()))
+    }
+
+    pub const fn schema_profile(&self) -> SchemaProfile {
+        self.schema_profile
+    }
+
+    pub const fn tool_profile(&self) -> ToolProfile {
+        self.tool_profile
+    }
+
+    pub fn tools(&self) -> &[McpToolDefinition] {
+        &self.tools
+    }
+
+    /// Return the currently active tool definitions filtered by [`WorkflowRegistry`].
+    pub fn active_tools(&self) -> Vec<McpToolDefinition> {
+        self.workflows.filter_definitions(&self.tools)
+    }
+
+    /// Access the dynamic workflow registry.
+    pub fn workflows(&self) -> &WorkflowRegistry {
+        &self.workflows
+    }
+
+    /// Access the 5-second frame lease manager for the `ui://agent-iphone/live-mirror` sidebar.
+    pub fn frame_leases(&self) -> &FrameLeaseManager {
+        &self.frame_leases
+    }
+
+    /// Cancel an in-flight JSON-RPC request by its MCP `requestId` (`notifications/cancelled`).
+    pub fn cancel_request(&self, request_id: &Value) -> bool {
+        let key = canonical_request_id(request_id);
+        let entry = self.in_flight.lock().unwrap().remove(&key);
+        if let Some(entry) = entry {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn abort_all_in_flight(&self) {
+        let entries: Vec<InFlightRequest> = {
+            let mut map = self.in_flight.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for entry in entries {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
+    }
+
+    /// Spawn the fleet-wide idle `DisplayService`/virtual-HID watchdog (`AGENT_IPHONE_IDLE_STREAM_TIMEOUT`,
+    /// default 45s) for this MCP server so iOS Camera, Face ID, and software keyboard recover
+    /// automatically during idle pauses even when running in-process without a separate daemon.
+    pub fn spawn_idle_watchdog(&self) -> tokio::task::JoinHandle<()> {
+        let daemon_cfg = agent_iphone_core::DaemonConfig::from_env();
+        self.fleet.spawn_idle_watchdog(
+            daemon_cfg.idle_stream_timeout_s,
+            daemon_cfg.idle_keep_awake_timeout_s,
+        )
+    }
+
+    /// Best-effort bounded teardown invoked when the MCP server exits (stdin EOF, `SIGINT`,
+    /// `SIGTERM`, or `SIGHUP`): aborts in-flight tool tasks, releases any control lock held under
+    /// this process's auto-generated ephemeral `mcp-<pid>-...` session key, and puts all active
+    /// in-process `DisplayService` streams and keep-awake tasks to sleep.
+    pub async fn teardown_on_shutdown(&self) {
+        self.abort_all_in_flight();
+        let ephemeral_key = self
+            .ephemeral_session_key
+            .then_some(self.default_session_key.as_str());
+        if let (Some(sk), Some(endpoint)) = (ephemeral_key, self.daemon_endpoint.as_ref()) {
+            let _ = agent_iphone_core::call_ipc_with_timeout(
+                endpoint,
+                "control_lock",
+                serde_json::json!({
+                    "operation": "release",
+                    "session_key": sk,
+                    "end_keep_awake": true,
+                }),
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.fleet.teardown_all_on_process_exit(ephemeral_key),
+        )
+        .await;
+    }
+
+    /// Run the concurrent JSON-RPC 2.0 MCP server loop over stdin/stdout until EOF or a process
+    /// termination signal (`SIGINT`, `SIGTERM`, `SIGHUP`), tearing down any active `DisplayService`
+    /// stream and ephemeral control lock cleanly before exit.
+    ///
+    /// Every request is dispatched in its own Tokio task so a slow device RPC or long-lived
+    /// `phone_control_lock(wait)` / `phone_wait_ready` call never blocks `ping`,
+    /// `phone_capabilities`, `phone_control_lock(status/release)`, or `notifications/cancelled`.
+    pub async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
+        self.register_agent_pid_guard();
+        let srv_for_io = Arc::clone(&self);
+        tokio::select! {
+            res = srv_for_io.run_io(tokio::io::stdin(), tokio::io::stdout()) => res,
+            _ = agent_iphone_core::wait_for_shutdown_signal() => {
+                self.teardown_on_shutdown().await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Record this MCP server PID (and any non-shell parent AI agent host PID) in
+    /// `<runtime_dir>/active_agent_pids.json` (`0600`) so `env -i` subprocesses cannot self-approve/resume.
+    pub fn register_agent_pid_guard(&self) {
+        let _ = agent_iphone_core::register_active_agent_pids_in_dir(
+            &self.runtime_dir(),
+            std::process::id(),
+        );
+    }
+
+    /// Run the concurrent JSON-RPC 2.0 MCP server loop over arbitrary async streams (also used
+    /// by integration tests with in-memory `tokio::io::duplex` pipes).
+    pub async fn run_io<R, W>(self: Arc<Self>, reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        self.supports_resource_push.store(true, Ordering::Release);
+        let _watchdog = AbortOnDrop(self.spawn_idle_watchdog());
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let initial_push_rx = self.client.subscribe_push_events().await;
+        let _push_task = AbortOnDrop({
+            let weak_server = Arc::downgrade(&self);
+            let writer_for_push = Arc::clone(&writer);
+            tokio::spawn(async move {
+                let mut push_rx = initial_push_rx;
+                loop {
+                    let Some(server) = weak_server.upgrade() else {
+                        break;
+                    };
+                    if push_rx.is_none() {
+                        push_rx = server.client.subscribe_push_events().await;
+                        if push_rx.is_none() {
+                            drop(server);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    }
+                    drop(server);
+                    let recv_res = match push_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => continue,
+                    };
+                    match recv_res {
+                        Ok(ev) => {
+                            let Some(server) = weak_server.upgrade() else {
+                                break;
+                            };
+                            let mut uris: Vec<String> = {
+                                let guard = server.subscribed_resources.lock().unwrap();
+                                guard.iter().cloned().collect()
+                            };
+                            uris.sort();
+                            for uri in uris {
+                                let notif = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/resources/updated",
+                                    "params": {
+                                        "uri": uri,
+                                        "meta": {
+                                            "notification": ev.notification,
+                                            "seq": ev.seq,
+                                            "stateValue": ev.state_value,
+                                        }
+                                    }
+                                });
+                                if write_json_line(&writer_for_push, &notif).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            push_rx = None;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            })
+        });
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+
+        let loop_res: std::io::Result<()> = async {
+            while buf_reader.read_line(&mut line).await? > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+
+                let req: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err_resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                        });
+                        write_json_line(&writer, &err_resp).await?;
+                        line.clear();
+                        continue;
+                    }
+                };
+                line.clear();
+
+                let id = req.get("id").cloned();
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let params = req
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+
+                let Some(req_id) = id else {
+                    // JSON-RPC notification (no response expected).
+                    if method == "notifications/cancelled" {
+                        if let Some(cancel_id) =
+                            params.get("requestId").or_else(|| params.get("request_id"))
+                        {
+                            self.cancel_request(cancel_id);
+                        }
+                    }
+                    continue;
+                };
+
+                let key = canonical_request_id(&req_id);
+                let token = self.next_flight_token.fetch_add(1, Ordering::Relaxed);
+                let cancelled = Arc::new(AtomicBool::new(false));
+
+                // Hold the short synchronous map lock across `tokio::spawn` + insert so a fast task
+                // can never race ahead of registration before `finish_in_flight` runs.
+                let mut map = self.in_flight.lock().unwrap();
+                let server = Arc::clone(&self);
+                let writer_clone = Arc::clone(&writer);
+                let key_for_task = key.clone();
+                let cancelled_for_task = Arc::clone(&cancelled);
+                let handle = tokio::spawn(Box::pin(async move {
+                    let resp =
+                        Box::pin(server.handle_parsed_request(req_id, &method, params)).await;
+                    let should_write = {
+                        let mut guard = server.in_flight.lock().unwrap();
+                        let was_cancelled = cancelled_for_task.load(Ordering::Acquire);
+                        if guard.get(&key_for_task).is_some_and(|e| e.token == token) {
+                            guard.remove(&key_for_task);
+                        }
+                        !was_cancelled
+                    };
+                    if should_write {
+                        let _ = write_json_line(&writer_clone, &resp).await;
+                        if method == "tools/call"
+                            && resp
+                                .get("result")
+                                .and_then(|r| r.get("content"))
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(|c| c.get("text"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|txt| txt.contains("\"list_changed\": true"))
+                        {
+                            let _ = write_json_line(
+                                &writer_clone,
+                                &tools_list_changed_notification(),
+                            )
+                            .await;
+                        }
+                    }
+                }));
+                if let Some(prev) = map.insert(
+                    key,
+                    InFlightRequest {
+                        token,
+                        cancelled,
+                        handle,
+                    },
+                ) {
+                    prev.cancelled.store(true, Ordering::Release);
+                    prev.handle.abort();
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        drop(_push_task);
+        drop(_watchdog);
+        self.teardown_on_shutdown().await;
+        loop_res
+    }
+
+    /// Process a single JSON-RPC 2.0 request line. Returns `None` for notifications.
+    pub async fn handle_json_line(&self, line: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                }));
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = req
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+
+        let Some(req_id) = id else {
+            if method == "notifications/cancelled" {
+                if let Some(cancel_id) =
+                    params.get("requestId").or_else(|| params.get("request_id"))
+                {
+                    self.cancel_request(cancel_id);
+                }
+            }
+            return None;
+        };
+
+        Some(self.handle_parsed_request(req_id, method, params).await)
+    }
+
+    async fn handle_parsed_request(&self, req_id: Value, method: &str, params: Value) -> Value {
+        let result = match method {
+            "initialize" => Ok(serde_json::json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": true },
+                    "resources": {
+                        "subscribe": self.supports_resource_push.load(Ordering::Acquire),
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "agent-iphone",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            })),
+            "ping" => Ok(serde_json::json!({})),
+            "tools/list" => Ok(serde_json::json!({ "tools": self.active_tools() })),
+            "resources/list" => Ok(serde_json::json!({
+                "resources": [
+                    live_mirror_resource_descriptor(),
+                    darwin_events_resource_descriptor(),
+                ]
+            })),
+            "resources/read" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if uri == LIVE_MIRROR_RESOURCE_URI {
+                    let lease = self.frame_leases.acquire_or_renew();
+                    let opts = ObserveOptions {
+                        elements_mode: Some("none".into()),
+                        include_image: true,
+                        image_format: Some("jpeg".into()),
+                        image_quality: Some(70),
+                        max_dim: Some(640),
+                        ..Default::default()
+                    };
+                    let (frame_b64, mime) = match self.client.observe(&opts).await {
+                        Ok(obs) => match obs.inline_image {
+                            Some(img) => (Some(img.data), img.mime_type),
+                            None => (None, "image/jpeg".to_string()),
+                        },
+                        Err(_) => (None, "image/jpeg".to_string()),
+                    };
+                    Ok(build_live_mirror_resource_read(
+                        &lease,
+                        frame_b64.as_deref(),
+                        &mime,
+                    ))
+                } else if uri == DARWIN_EVENTS_RESOURCE_URI {
+                    let status = match Box::pin(self.client.status()).await {
+                        Ok(v) => v,
+                        Err(err) => err.to_json_envelope(),
+                    };
+                    let active_udids = self.fleet.list_active_udids();
+                    let timestamp_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    Ok(build_darwin_events_resource_read(
+                        &status,
+                        &active_udids,
+                        timestamp_ms,
+                    ))
+                } else {
+                    Err(serde_json::json!({
+                        "code": -32602,
+                        "message": format!("Unknown resource URI: {uri}")
+                    }))
+                }
+            }
+            "resources/subscribe" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if uri == LIVE_MIRROR_RESOURCE_URI || uri == DARWIN_EVENTS_RESOURCE_URI {
+                    if !self.supports_resource_push.load(Ordering::Acquire) {
+                        Err(serde_json::json!({
+                            "code": -32601,
+                            "message": "resources/subscribe requires a streaming stdio MCP transport"
+                        }))
+                    } else {
+                        self.subscribed_resources
+                            .lock()
+                            .unwrap()
+                            .insert(uri.to_string());
+                        Ok(serde_json::json!({}))
+                    }
+                } else {
+                    Err(serde_json::json!({
+                        "code": -32602,
+                        "message": format!("Unknown or missing resource URI: {uri}")
+                    }))
+                }
+            }
+            "resources/unsubscribe" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if uri == LIVE_MIRROR_RESOURCE_URI || uri == DARWIN_EVENTS_RESOURCE_URI {
+                    self.subscribed_resources.lock().unwrap().remove(uri);
+                    Ok(serde_json::json!({}))
+                } else {
+                    Err(serde_json::json!({
+                        "code": -32602,
+                        "message": format!("Unknown or missing resource URI: {uri}")
+                    }))
+                }
+            }
+            "tools/call" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                Ok(self.call_tool(name, args).await)
+            }
+            other => Err(serde_json::json!({
+                "code": -32601,
+                "message": format!("Method not found: {other}")
+            })),
+        };
+
+        match result {
+            Ok(res) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": res,
+            }),
+            Err(err) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": err,
+            }),
+        }
+    }
+
+    /// Invoke one of the enabled `phone_*` MCP tools and return an MCP `CallToolResult` JSON object.
+    pub async fn call_tool(&self, name: &str, args: Value) -> Value {
+        if !self.tools.iter().any(|t| t.name == name) || !self.workflows.is_tool_enabled(name) {
+            return tool_error_result(&CoreError::coded(
+                "UNKNOWN_TOOL",
+                format!("Tool {name:?} is not enabled on this server"),
+            ));
+        }
+
+        let steering_udid = args
+            .get("udid")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                args.get("params")
+                    .and_then(|p| p.get("udid"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToString::to_string);
+
+        match Box::pin(self.dispatch_tool(name, args)).await {
+            Ok((mut payload, inline_image)) => {
+                strip_inline_image_field(&mut payload);
+                let steering_client = self
+                    .fleet
+                    .resolve(steering_udid.as_deref())
+                    .unwrap_or_else(|_| Arc::clone(&self.client));
+                steering_client.steering().attach_to_response(&mut payload);
+                let mut content = vec![serde_json::json!({
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                })];
+                if let Some(img) = inline_image {
+                    content.push(serde_json::json!({
+                        "type": "image",
+                        "data": img.data,
+                        "mimeType": img.mime_type,
+                    }));
+                }
+                let is_error = payload.get("ok").and_then(Value::as_bool) == Some(false);
+                serde_json::json!({
+                    "content": content,
+                    "isError": is_error,
+                })
+            }
+            Err(err) => tool_error_result(&err),
+        }
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.client
+            .policy()
+            .pause_state_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                self.client
+                    .quarantine()
+                    .root_dir()
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(agent_iphone_core::resolve_runtime_dir)
+    }
+
+    async fn dispatch_tool(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        // Normalize compact-profile wrapper tools (`phone_describe`, `phone_eval`,
+        // `phone_control`) BEFORE daemon IPC dispatch and local control-policy checks
+        // so `--profile compact` works identically whether a background daemon is
+        // running or not (avoiding `UNKNOWN_METHOD` over daemon IPC).
+        match name {
+            "phone_describe" => {
+                let p: CompactDescribeParams = serde_json::from_value(args)?;
+                let mut inner = p.params.unwrap_or_default();
+                if let Some(sk) = p.session_key {
+                    inner.entry("session_key").or_insert(Value::String(sk));
+                }
+                if let Some(udid) = p.udid {
+                    inner.entry("udid").or_insert(Value::String(udid));
+                }
+                let inner_udid = inner
+                    .get("udid")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let op = p.op.trim().to_ascii_lowercase();
+                match op.as_str() {
+                    "webview" => {
+                        if !self.workflows.is_tool_enabled("phone_read") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=webview)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let mode = inner
+                            .get("mode")
+                            .or_else(|| inner.get("action"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("list")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if matches!(mode.as_str(), "eval" | "evaluate") {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                "phone_describe(op=webview) is read-only and supports list, dom, console, or network (use phone_act action='webview_eval' to evaluate JS)",
+                            ));
+                        }
+                        let bundle_id = inner
+                            .get("bundle_id")
+                            .or_else(|| inner.get("app_id"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let arg = inner
+                            .get("arg")
+                            .or_else(|| inner.get("selector"))
+                            .or_else(|| inner.get("expression"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let collect_ms = inner
+                            .get("collect_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1500);
+                        let res = Box::pin(self.dispatch_webview_readonly(
+                            &mode,
+                            bundle_id.as_deref(),
+                            arg.as_deref(),
+                            collect_ms,
+                            inner_udid.as_deref(),
+                        ))
+                        .await?;
+                        return Ok((res, None));
+                    }
+                    "files" | "ls" => {
+                        if !self.workflows.is_tool_enabled("phone_pull") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=files)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let domain_str = inner
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let ident = inner
+                            .get("identifier")
+                            .or_else(|| inner.get("bundle_id"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let remote_path = inner
+                            .get("remote_path")
+                            .or_else(|| inner.get("path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("/")
+                            .to_string();
+                        let res = Box::pin(self.dispatch_list_files(
+                            domain_str.as_deref(),
+                            ident.as_deref(),
+                            &remote_path,
+                            inner_udid.as_deref(),
+                        ))
+                        .await?;
+                        return Ok((res, None));
+                    }
+                    "traffic" => {
+                        if !self.workflows.is_tool_enabled("phone_diagnose") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=traffic)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let duration_secs = inner
+                            .get("duration_secs")
+                            .or_else(|| inner.get("duration"))
+                            .or_else(|| inner.get("capture_traffic_secs"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(5.0);
+                        let max_packets = inner
+                            .get("max_packets")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize)
+                            .unwrap_or(500);
+                        let output_path = inner
+                            .get("output_path")
+                            .or_else(|| inner.get("pcap_output_path"))
+                            .or_else(|| inner.get("pcap_path"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let process_filter = inner
+                            .get("process_filter")
+                            .or_else(|| inner.get("process"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let res = Box::pin(self.dispatch_traffic_capture(
+                            duration_secs,
+                            max_packets,
+                            output_path.as_deref(),
+                            process_filter.as_deref(),
+                            inner_udid.as_deref(),
+                        ))
+                        .await?;
+                        return Ok((res, None));
+                    }
+                    "history" => {
+                        if !self.workflows.is_tool_enabled("phone_read") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=history)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let res = Box::pin(self.dispatch_screen_history(inner_udid.as_deref()))
+                            .await?;
+                        return Ok((res, None));
+                    }
+                    "appearance" => {
+                        if !self.workflows.is_tool_enabled("phone_status") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=appearance)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let mut rpc_args = serde_json::json!({ "action": "get" });
+                        if let Some(ref u) = inner_udid {
+                            rpc_args["udid"] = Value::String(u.clone());
+                        }
+                        if let Some(ref endpoint) = self.daemon_endpoint
+                            && let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                                endpoint,
+                                "phone_appearance",
+                                &rpc_args,
+                            ))
+                            .await
+                        {
+                            return res;
+                        }
+                        let client = self.fleet.resolve(inner_udid.as_deref())?;
+                        let res = Box::pin(client.get_appearance()).await?;
+                        return Ok((res, None));
+                    }
+                    "location_scenarios" => {
+                        if !self.workflows.is_tool_enabled("phone_status") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=location_scenarios)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let mut rpc_args = serde_json::json!({ "action": "scenarios" });
+                        if let Some(ref u) = inner_udid {
+                            rpc_args["udid"] = Value::String(u.clone());
+                        }
+                        if let Some(ref endpoint) = self.daemon_endpoint
+                            && let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                                endpoint,
+                                "phone_location",
+                                &rpc_args,
+                            ))
+                            .await
+                        {
+                            return res;
+                        }
+                        let client = self.fleet.resolve(inner_udid.as_deref())?;
+                        let res = Box::pin(client.list_location_scenarios()).await?;
+                        return Ok((res, None));
+                    }
+                    "live_activities" | "live-activities" => {
+                        if !self.workflows.is_tool_enabled("phone_read") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=live_activities)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let res =
+                            Box::pin(self.dispatch_live_activities(inner_udid.as_deref())).await?;
+                        return Ok((res, None));
+                    }
+                    "mitm" | "mitm_proxy" => {
+                        if !self.workflows.is_tool_enabled("phone_diagnose") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=mitm)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let action = inner
+                            .get("action")
+                            .or_else(|| inner.get("mitm_action"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("status")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !matches!(action.as_str(), "" | "status" | "exchanges") {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                "phone_describe(op=mitm) is read-only and only supports status or exchanges (use phone_control op='mitm' to start, stop, or export_ca)",
+                            ));
+                        }
+                        let read_action = if action.is_empty() {
+                            "status"
+                        } else {
+                            action.as_str()
+                        };
+                        let res = Box::pin(self.dispatch_mitm_proxy(
+                            read_action,
+                            None,
+                            None,
+                            false,
+                            inner_udid.as_deref(),
+                        ))
+                        .await?;
+                        return Ok((res, None));
+                    }
+                    _ => {}
+                }
+                let target = match op.as_str() {
+                    "devices" => "phone_devices",
+                    "capabilities" => "phone_capabilities",
+                    "status" => "phone_status",
+                    "apps" => "phone_apps",
+                    "icons" => "phone_icons",
+                    "ax" => "phone_ax",
+                    "read" => "phone_read",
+                    "find" => "phone_find",
+                    "crashes" => "phone_crashes",
+                    "doctor" => "phone_doctor",
+                    "diagnose" => "phone_diagnose",
+                    "syslog" => "phone_syslog",
+                    other => {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("Unknown phone_describe op: {other:?}"),
+                        ));
+                    }
+                };
+                if !self.workflows.is_tool_enabled(target) {
+                    return Err(CoreError::coded(
+                        "UNKNOWN_TOOL",
+                        format!("Tool {target:?} is disabled by workflow group policy"),
+                    ));
+                }
+                return Box::pin(self.dispatch_tool(target, Value::Object(inner))).await;
+            }
+            "phone_eval" => {
+                if !self.workflows.is_tool_enabled("phone_script") {
+                    return Err(CoreError::coded(
+                        "UNKNOWN_TOOL",
+                        "Tool \"phone_script\" is disabled by workflow group policy",
+                    ));
+                }
+                return Box::pin(self.dispatch_tool("phone_script", args)).await;
+            }
+            "phone_control" => {
+                let p: CompactControlParams = serde_json::from_value(args)?;
+                let op = p.op.trim().to_ascii_lowercase();
+                let mut inner = p.params.unwrap_or_default();
+                if let Some(sk) = p.session_key {
+                    inner.entry("session_key").or_insert(Value::String(sk));
+                }
+                if let Some(udid) = p.udid {
+                    inner.entry("udid").or_insert(Value::String(udid));
+                }
+                let check_enabled = |target: &str| -> CoreResult<()> {
+                    if !self.workflows.is_tool_enabled(target) {
+                        return Err(CoreError::coded(
+                            "UNKNOWN_TOOL",
+                            format!("Tool {target:?} is disabled by workflow group policy"),
+                        ));
+                    }
+                    Ok(())
+                };
+                return match op.as_str() {
+                    "lock" => {
+                        check_enabled("phone_control_lock")?;
+                        Box::pin(self.dispatch_tool("phone_control_lock", Value::Object(inner)))
+                            .await
+                    }
+                    "pause" => {
+                        check_enabled("phone_pause")?;
+                        Box::pin(self.dispatch_tool("phone_pause", Value::Object(inner))).await
+                    }
+                    "resume" => Err(CoreError::coded(
+                        "RESUME_LOCAL_CLI_ONLY",
+                        "Resuming a paused session is restricted to the local operator CLI (`agent-iphone resume`) and cannot be invoked over MCP",
+                    )),
+                    "wait" => {
+                        check_enabled("phone_wait")?;
+                        Box::pin(self.dispatch_tool("phone_wait", Value::Object(inner))).await
+                    }
+                    "wait_auth" => {
+                        check_enabled("phone_wait_auth")?;
+                        Box::pin(self.dispatch_tool("phone_wait_auth", Value::Object(inner))).await
+                    }
+                    "wait_ready" => {
+                        check_enabled("phone_wait_ready")?;
+                        Box::pin(self.dispatch_tool("phone_wait_ready", Value::Object(inner)))
+                            .await
+                    }
+                    "connect" => {
+                        check_enabled("phone_connect")?;
+                        Box::pin(self.dispatch_tool("phone_connect", Value::Object(inner))).await
+                    }
+                    "record" => {
+                        check_enabled("phone_record")?;
+                        Box::pin(self.dispatch_tool("phone_record", Value::Object(inner))).await
+                    }
+                    "flow" => {
+                        check_enabled("phone_batch")?;
+                        if !inner.contains_key("flow_yaml") {
+                            if let Some(v) = inner
+                                .remove("content")
+                                .or_else(|| inner.remove("yaml"))
+                                .or_else(|| inner.remove("flow"))
+                            {
+                                inner.insert("flow_yaml".into(), v);
+                            }
+                        }
+                        Box::pin(self.dispatch_tool("phone_batch", Value::Object(inner))).await
+                    }
+                    "explore" => {
+                        check_enabled("phone_batch")?;
+                        inner.entry("explore").or_insert(Value::Bool(true));
+                        Box::pin(self.dispatch_tool("phone_batch", Value::Object(inner))).await
+                    }
+                    "pilot" => {
+                        check_enabled("phone_batch")?;
+                        if !inner.contains_key("pilot_goal") {
+                            if let Some(v) = inner.remove("goal").or_else(|| inner.remove("text")) {
+                                inner.insert("pilot_goal".into(), v);
+                            }
+                        }
+                        for (short_key, full_key) in [
+                            ("provider", "pilot_provider"),
+                            ("base_url", "pilot_base_url"),
+                            ("model", "pilot_model"),
+                            ("api_key_handle", "pilot_api_key_handle"),
+                        ] {
+                            if !inner.contains_key(full_key) {
+                                if let Some(v) = inner.remove(short_key) {
+                                    inner.insert(full_key.into(), v);
+                                }
+                            }
+                        }
+                        let has_goal = inner
+                            .get("pilot_goal")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_goal {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                "phone_control(op=pilot) requires a non-empty `pilot_goal` (or `goal`/`text`) parameter",
+                            ));
+                        }
+                        Box::pin(self.dispatch_tool("phone_batch", Value::Object(inner))).await
+                    }
+                    "mitm" | "mitm_proxy" => {
+                        check_enabled("phone_diagnose")?;
+                        let action = inner
+                            .get("action")
+                            .or_else(|| inner.get("mitm_action"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("status")
+                            .to_string();
+                        let listen_addr = inner
+                            .get("listen_addr")
+                            .or_else(|| inner.get("listen"))
+                            .or_else(|| inner.get("mitm_listen"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let export_dir = inner
+                            .get("export_dir")
+                            .or_else(|| inner.get("mitm_export_dir"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let clear = inner
+                            .get("clear")
+                            .or_else(|| inner.get("mitm_clear"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let udid = inner
+                            .get("udid")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let res = Box::pin(self.dispatch_mitm_proxy(
+                            &action,
+                            listen_addr.as_deref(),
+                            export_dir.as_deref(),
+                            clear,
+                            udid.as_deref(),
+                        ))
+                        .await?;
+                        Ok((res, None))
+                    }
+                    "estop" => {
+                        check_enabled("phone_control_lock")?;
+                        let action = inner
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("status")
+                            .to_ascii_lowercase();
+                        if matches!(action.as_str(), "clear" | "reset") {
+                            return Err(CoreError::coded(
+                                "ESTOP_CLEAR_LOCAL_CLI_ONLY",
+                                "Clearing an emergency stop is restricted to the local operator CLI (`agent-iphone estop --clear`) and cannot be invoked over MCP",
+                            ));
+                        }
+                        if let Some(ref endpoint) = self.daemon_endpoint {
+                            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                                endpoint,
+                                "phone_estop",
+                                &Value::Object(inner.clone()),
+                            ))
+                            .await
+                            {
+                                return res;
+                            }
+                        }
+                        let target_client = self
+                            .fleet
+                            .resolve(inner.get("udid").and_then(Value::as_str))?;
+                        let state = match action.as_str() {
+                            "trigger" | "set" => {
+                                let reason = inner
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("mcp estop")
+                                    .to_string();
+                                target_client.trigger_estop(reason)?
+                            }
+                            _ => target_client.estop_status()?,
+                        };
+                        Ok((serde_json::to_value(state)?, None))
+                    }
+                    other => Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Unknown phone_control op: {other:?}"),
+                    )),
+                };
+            }
+            _ => {}
+        }
+
+        self.enforce_local_control_policy(name, &args)?;
+
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(endpoint, name, &args)).await {
+                return res;
+            }
+        }
+        self.dispatch_tool_local(name, args).await
+    }
+
+    async fn dispatch_webview_readonly(
+        &self,
+        mode: &str,
+        bundle_id: Option<&str>,
+        arg: Option<&str>,
+        collect_ms: u64,
+        udid: Option<&str>,
+    ) -> CoreResult<Value> {
+        let mode_low = mode.trim().to_ascii_lowercase();
+        if !matches!(
+            mode_low.as_str(),
+            "" | "list" | "targets" | "dom" | "console" | "network"
+        ) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "unsupported read-only webview mode {mode:?}; expected list, dom, console, or network"
+                ),
+            ));
+        }
+        let action_str = if mode_low.is_empty() {
+            "list"
+        } else {
+            mode_low.as_str()
+        };
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            rpc_args.insert("action".into(), Value::String(action_str.to_string()));
+            if let Some(bid) = bundle_id.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("bundle_id".into(), Value::String(bid.to_string()));
+            }
+            if let Some(a) = arg.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("arg".into(), Value::String(a.to_string()));
+            }
+            rpc_args.insert("collect_ms".into(), Value::from(collect_ms));
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_webview",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        if matches!(action_str, "dom" | "console" | "network") {
+            Box::pin(client.webview_inspect_rich(action_str, bundle_id, arg, collect_ms)).await
+        } else {
+            Box::pin(client.webview("list", bundle_id, None, None, true, None)).await
+        }
+    }
+
+    async fn dispatch_list_files(
+        &self,
+        domain_str: Option<&str>,
+        identifier: Option<&str>,
+        remote_path: &str,
+        udid: Option<&str>,
+    ) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            if let Some(d) = domain_str.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("domain".into(), Value::String(d.to_string()));
+            }
+            if let Some(id) = identifier.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("identifier".into(), Value::String(id.to_string()));
+            }
+            rpc_args.insert("remote_path".into(), Value::String(remote_path.to_string()));
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_list_files",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        let domain = domain_str
+            .and_then(FileDomain::parse)
+            .unwrap_or(FileDomain::AppDataContainer);
+        Box::pin(client.list_files(domain, identifier, remote_path)).await
+    }
+
+    async fn dispatch_traffic_capture(
+        &self,
+        duration_secs: f64,
+        max_packets: usize,
+        output_path: Option<&str>,
+        process_filter: Option<&str>,
+        udid: Option<&str>,
+    ) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            rpc_args.insert("duration_secs".into(), serde_json::json!(duration_secs));
+            rpc_args.insert("max_packets".into(), Value::from(max_packets));
+            if let Some(out) = output_path.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("output_path".into(), Value::String(out.to_string()));
+            }
+            if let Some(pf) = process_filter.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("process_filter".into(), Value::String(pf.to_string()));
+            }
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_traffic",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Box::pin(client.capture_traffic(duration_secs, max_packets, output_path, process_filter))
+            .await
+    }
+
+    async fn dispatch_screen_history(&self, udid: Option<&str>) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_history",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Ok(screen_history_json(&client))
+    }
+
+    async fn dispatch_live_activities(&self, udid: Option<&str>) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_live_activities",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Box::pin(client.live_activities()).await
+    }
+
+    async fn dispatch_mitm_proxy(
+        &self,
+        action: &str,
+        listen_addr: Option<&str>,
+        export_dir: Option<&str>,
+        clear: bool,
+        udid: Option<&str>,
+    ) -> CoreResult<Value> {
+        let op = action.trim().to_ascii_lowercase();
+        if (matches!(op.as_str(), "start" | "stop") || clear) && !self.client.policy().allow_control {
+            return Err(CoreError::coded(
+                "CONTROL_DISABLED",
+                "Mutating MITM proxy lifecycle requires --allow-control.",
+            ));
+        }
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            rpc_args.insert("action".into(), Value::String(action.to_string()));
+            if let Some(la) = listen_addr.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("listen_addr".into(), Value::String(la.to_string()));
+            }
+            if let Some(ed) = export_dir.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("export_dir".into(), Value::String(ed.to_string()));
+            }
+            rpc_args.insert("clear".into(), Value::Bool(clear));
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_mitm_proxy",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Box::pin(client.mitm_proxy(action, listen_addr, export_dir, clear)).await
+    }
+
+    async fn dispatch_diagnose_extended(
+        &self,
+        p: DiagnoseParams,
+        client: Arc<PhoneClient>,
+    ) -> CoreResult<Value> {
+        let want_traffic = p.capture_traffic_secs.is_some();
+        let want_webview = p
+            .webview_mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let want_files = p
+            .list_files_domain
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || p.list_files_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let want_history = p.include_screen_history.unwrap_or(false);
+        let want_live_activities = p.include_live_activities.unwrap_or(false);
+        let want_mitm = p
+            .mitm_action
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_specialized = want_traffic
+            || want_webview
+            || want_files
+            || want_history
+            || want_live_activities
+            || want_mitm;
+
+        if !has_specialized {
+            return Box::pin(client.diagnose(p.output_path.as_deref())).await;
+        }
+
+        let want_base_report =
+            p.output_path.is_some() || p.wifi.is_some() || p.duration_s.is_some();
+        let udid = p.udid.as_deref();
+
+        let mut payload = if want_base_report {
+            if let Some(ref endpoint) = self.daemon_endpoint {
+                let mut rpc_args = Map::new();
+                if let Some(ref out) = p.output_path {
+                    rpc_args.insert("output_path".into(), Value::String(out.clone()));
+                }
+                if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                    rpc_args.insert("udid".into(), Value::String(u.to_string()));
+                }
+                match Box::pin(self.try_dispatch_via_daemon(
+                    endpoint,
+                    "phone_diagnose",
+                    &Value::Object(rpc_args),
+                ))
+                .await
+                {
+                    Some(res) => res.map(|(v, _)| v)?,
+                    None => Box::pin(client.diagnose(p.output_path.as_deref())).await?,
+                }
+            } else {
+                Box::pin(client.diagnose(p.output_path.as_deref())).await?
+            }
+        } else {
+            serde_json::json!({ "ok": true })
+        };
+
+        if let Some(secs) = p.capture_traffic_secs {
+            let traffic = Box::pin(self.dispatch_traffic_capture(
+                secs,
+                p.max_packets.unwrap_or(500),
+                p.pcap_output_path.as_deref(),
+                p.process_filter.as_deref(),
+                udid,
+            ))
+            .await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("traffic".into(), traffic);
+            }
+        }
+
+        if let Some(ref mode) = p.webview_mode
+            && !mode.trim().is_empty()
+        {
+            let webview = Box::pin(self.dispatch_webview_readonly(
+                mode,
+                p.bundle_id.as_deref(),
+                p.webview_arg.as_deref(),
+                p.webview_collect_ms.unwrap_or(1500),
+                udid,
+            ))
+            .await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("webview".into(), webview);
+            }
+        }
+
+        if want_files {
+            let remote_path = p.list_files_path.as_deref().unwrap_or("/");
+            let files = Box::pin(self.dispatch_list_files(
+                p.list_files_domain.as_deref(),
+                p.bundle_id.as_deref(),
+                remote_path,
+                udid,
+            ))
+            .await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("files".into(), files);
+            }
+        }
+
+        if want_history {
+            let history = Box::pin(self.dispatch_screen_history(udid)).await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("screen_history".into(), history);
+            }
+        }
+
+        if want_live_activities {
+            let la = Box::pin(self.dispatch_live_activities(udid)).await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("live_activities".into(), la);
+            }
+        }
+
+        if let Some(ref act) = p.mitm_action
+            && !act.trim().is_empty()
+        {
+            let mitm = Box::pin(self.dispatch_mitm_proxy(
+                act,
+                p.mitm_listen.as_deref(),
+                p.mitm_export_dir.as_deref(),
+                p.mitm_clear.unwrap_or(false),
+                udid,
+            ))
+            .await?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("mitm_proxy".into(), mitm);
+            }
+        }
+
+        Ok(payload)
+    }
+
+    fn enforce_local_control_policy(&self, name: &str, args: &Value) -> CoreResult<()> {
+        if self.client.policy().allow_control {
+            return Ok(());
+        }
+        let denied = match name {
+            "phone_act" | "phone_batch" | "phone_pilot" | "phone_push" | "phone_fill_secret" => {
+                true
+            }
+            "phone_doctor" => args
+                .get("install_ddi")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            "phone_ddi" => args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|a| matches!(a.as_str(), "mount" | "install")),
+            "phone_diagnose" => {
+                let mutating_action = args
+                    .get("mitm_action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|a| matches!(a.as_str(), "start" | "stop"));
+                let clearing = args
+                    .get("mitm_clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                mutating_action || clearing
+            }
+            "phone_mitm_proxy" => {
+                let mutating_action = args
+                    .get("action")
+                    .or_else(|| args.get("mitm_action"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|a| matches!(a.as_str(), "start" | "stop"));
+                let clearing = args
+                    .get("clear")
+                    .or_else(|| args.get("mitm_clear"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                mutating_action || clearing
+            }
+            "phone_dnd" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                action != "status"
+            }
+            "phone_control_lock" => {
+                let op = args
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                let auto_acquire = args
+                    .get("auto_acquire")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                op == "acquire" || (matches!(op.as_str(), "wait" | "watch") && auto_acquire)
+            }
+            "phone_wait_ready" => args
+                .get("auto_acquire")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if denied {
+            return Err(CoreError::coded(
+                "CONTROL_DISABLED",
+                "Mutating device control requires --allow-control.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn try_dispatch_via_daemon(
+        &self,
+        endpoint: &Path,
+        name: &str,
+        args: &Value,
+    ) -> Option<CoreResult<(Value, Option<InlineImageBlock>)>> {
+        if let Err(err) = self.enforce_local_control_policy(name, args) {
+            return Some(Err(err));
+        }
+
+        // MCP-instance workflow management and local whisper.cpp audio pipelines execute on the
+        // MCP server (`phone_audio` capture routes its device stream step via `phone_audio_capture`).
+        if matches!(name, "phone_manage_workflows" | "phone_audio") {
+            return None;
+        }
+
+        // `phone_doctor(install_ddi=true)` executes locally against the fleet client for Cryptex DDI.
+        if name == "phone_doctor"
+            && args
+                .get("install_ddi")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return None;
+        }
+
+        // Extended `phone_diagnose` modes (`capture_traffic_secs`, `webview_mode`, `list_files_*`,
+        // `include_screen_history`, `include_live_activities`, `mitm_action`) compose daemon
+        // sub-RPCs inside `dispatch_diagnose_extended`.
+        if name == "phone_diagnose"
+            && (args.get("capture_traffic_secs").is_some_and(|v| !v.is_null())
+                || args
+                    .get("webview_mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                || args
+                    .get("list_files_domain")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                || args
+                    .get("list_files_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                || args
+                    .get("include_screen_history")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || args
+                    .get("include_live_activities")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || args
+                    .get("mitm_action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return None;
+        }
+
+        // Purely local script listing/inspection, read-only scripts, or scripts subject to
+        // `--require-human-approval` run in-process so a stricter MCP server never escalates
+        // through a daemon started without `--allow-control` or `--require-human-approval`.
+        if name == "phone_script" {
+            let list_only = args
+                .get("list_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let show = args.get("show").and_then(Value::as_str).is_some();
+            if list_only
+                || show
+                || !self.client.policy().allow_control
+                || self.client.policy().require_human_approval
+            {
+                return None;
+            }
+        }
+
+        let mut params = match args.as_object() {
+            Some(map) => map.clone(),
+            None => Map::new(),
+        };
+        // Strip explicit JSON `null` fields so serde `#[serde(default)]` on daemon RPC structs
+        // behaves identically to local `Option<T>` MCP parameter structs.
+        params.retain(|_, v| !v.is_null());
+
+        let mut rpc_method = name;
+
+        // Route `phone_pull(list_only=true)` to daemon `phone_list_files`.
+        if name == "phone_pull"
+            && params
+                .get("list_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            rpc_method = "phone_list_files";
+        }
+
+        // Route extended `phone_batch` sub-modes (`pilot_goal`, `flow_yaml`, `explore`, `macro_recording`).
+        if name == "phone_batch" {
+            if params.contains_key("macro_recording") {
+                return None;
+            }
+            if let Some(pilot_goal) = params
+                .get("pilot_goal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                if self.client.policy().require_human_approval {
+                    return None;
+                }
+                params.insert("goal".into(), Value::String(pilot_goal));
+                rpc_method = "phone_pilot";
+            } else if let Some(flow_yaml) = params
+                .get("flow_yaml")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                if self.client.policy().require_human_approval {
+                    return None;
+                }
+                params.insert("content".into(), Value::String(flow_yaml));
+                rpc_method = "phone_flow";
+            } else if params
+                .get("explore")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                if let Some(bid) = params.remove("bundle_id") {
+                    params.entry("confinement_bundle_id").or_insert(bid);
+                }
+                rpc_method = "phone_explore";
+            }
+        }
+
+        // Monotonically enforce `--require-human-approval` and `--require-passkey` across daemon
+        // IPC even if the shared background daemon was launched without those flags (`B2`/`M2`).
+        if self.client.policy().require_human_approval
+            && matches!(
+                rpc_method,
+                "phone_act" | "phone_batch" | "phone_fill_secret" | "phone_webview"
+            )
+        {
+            params.insert("require_human_approval".into(), Value::Bool(true));
+        }
+        // Monotonically enforce `--require-passkey` across EVERY forwarded daemon RPC (including
+        // `phone_act`, `phone_batch`, `phone_fill_secret`, `phone_webview`, `phone_pilot`,
+        // `phone_flow`, `phone_script`, `phone_explore`); `dispatch_ipc_method` strips the flag
+        // before inner method deserialization and scopes `FORCE_REQUIRE_PASSKEY`.
+        if self.client.always_require_passkey() {
+            params.insert("require_passkey".into(), Value::Bool(true));
+        }
+
+        // Ensure per-process session isolation across MCP processes talking to the shared daemon.
+        if matches!(
+            rpc_method,
+            "phone_control_lock"
+                | "phone_wait_ready"
+                | "phone_observe"
+                | "phone_act"
+                | "phone_batch"
+                | "phone_pilot"
+                | "phone_flow"
+                | "phone_explore"
+                | "phone_wait"
+                | "phone_wait_auth"
+                | "phone_push"
+                | "phone_fill_secret"
+                | "phone_dnd"
+                | "phone_script"
+        ) {
+            let explicit = params
+                .get("session_key")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if let Some(sk) = self.resolve_session_key(explicit) {
+                params.insert("session_key".into(), Value::String(sk));
+            }
+        }
+
+        // Preserve MCP's default `include_image: true` across observation-producing tools.
+        if matches!(
+            rpc_method,
+            "phone_observe" | "phone_batch" | "phone_wait" | "phone_wait_auth"
+        ) && params.get("include_image").is_none_or(Value::is_null)
+        {
+            params.insert("include_image".into(), Value::Bool(true));
+        }
+
+        // Resolve relative client paths to absolute paths before forwarding to the daemon process.
+        if matches!(rpc_method, "phone_push" | "phone_pull" | "phone_act") {
+            if let Some(raw) = params.get("local_path").and_then(Value::as_str) {
+                if !raw.trim().is_empty() {
+                    params.insert("local_path".into(), Value::String(resolve_abs_path(raw)));
+                }
+            }
+        }
+        if rpc_method == "phone_diagnose" {
+            if let Some(raw) = params.get("output_path").and_then(Value::as_str) {
+                if !raw.trim().is_empty() {
+                    params.insert("output_path".into(), Value::String(resolve_abs_path(raw)));
+                }
+            }
+        }
+        if rpc_method == "phone_ddi" {
+            if let Some(raw) = params.get("ddi_dir").and_then(Value::as_str) {
+                if !raw.trim().is_empty() {
+                    params.insert("ddi_dir".into(), Value::String(resolve_abs_path(raw)));
+                }
+            }
+        }
+
+        match call_ipc(endpoint, rpc_method, Value::Object(params)).await {
+            Ok(mut payload) => {
+                if matches!(rpc_method, "phone_capabilities" | "phone_status")
+                    && !self.client.policy().allow_control
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("control_enabled".into(), Value::Bool(false));
+                    }
+                }
+                let img = extract_top_or_nested_inline_image(&mut payload);
+                Some(Ok((payload, img)))
+            }
+            Err(err) if is_daemon_unreachable(&err) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    async fn dispatch_tool_local(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        self.enforce_local_control_policy(name, &args)?;
+
+        let requested_udid: Option<String> = args
+            .get("udid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let client = if matches!(
+            name,
+            "phone_devices" | "phone_connect" | "phone_manage_workflows"
+        ) {
+            Arc::clone(&self.client)
+        } else {
+            self.fleet.resolve(requested_udid.as_deref())?
+        };
+
+        match name {
+            "phone_devices" => {
+                let p: DevicesParams = serde_json::from_value(args).unwrap_or_default();
+                let res = client
+                    .devices_with_options(p.include_mdns.unwrap_or(false))
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_capabilities" => Ok((client.capabilities().await, None)),
+            "phone_status" => Ok((Box::pin(client.status()).await?, None)),
+            "phone_control_lock" => {
+                let p: ControlLockParams = serde_json::from_value(args)?;
+                let raw_op = p
+                    .operation
+                    .as_deref()
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                let sk = self.resolve_session_key(p.session_key);
+                if matches!(raw_op.as_str(), "wait" | "watch") {
+                    let resp = Box::pin(client.wait_control_lock(&WaitLockOptions {
+                        session_key: sk,
+                        owner: p.owner,
+                        reason: p.reason,
+                        ttl: p.ttl,
+                        auto_acquire: p.auto_acquire.unwrap_or(false),
+                        timeout: p.timeout,
+                        interval: p.interval,
+                    }))
+                    .await?;
+                    Ok((serde_json::to_value(resp)?, None))
+                } else {
+                    let resp = client
+                        .control_lock(
+                            &raw_op,
+                            sk.as_deref(),
+                            p.owner.as_deref(),
+                            p.reason.as_deref(),
+                            p.ttl,
+                            p.end_keep_awake.unwrap_or(false),
+                        )
+                        .await?;
+                    Ok((serde_json::to_value(resp)?, None))
+                }
+            }
+            "phone_apps" => {
+                let p: AppsParams = serde_json::from_value(args)?;
+                let apps = client
+                    .apps(
+                        p.query.as_deref(),
+                        p.include_hidden.unwrap_or(false),
+                        p.include_internal.unwrap_or(false),
+                    )
+                    .await?;
+                Ok((
+                    serde_json::json!({ "ok": true, "count": apps.len(), "apps": apps }),
+                    None,
+                ))
+            }
+            "phone_icons" => {
+                let icons = client.icons().await?;
+                Ok((
+                    serde_json::json!({ "ok": true, "count": icons.len(), "icons": icons }),
+                    None,
+                ))
+            }
+            "phone_ax" => {
+                let p: AxParams = serde_json::from_value(args)?;
+                Ok((client.ax_walk(p.max_elements).await?, None))
+            }
+            "phone_push" => {
+                let p: PushParams = serde_json::from_value(args)?;
+                let domain = p
+                    .domain
+                    .as_deref()
+                    .and_then(FileDomain::parse)
+                    .unwrap_or(FileDomain::Temporary);
+                let transport = if p.transport.as_deref() == Some("afc") {
+                    FileTransport::Afc
+                } else {
+                    FileTransport::Coredevice
+                };
+                let sk = self.resolve_session_key(p.session_key);
+                let res = client
+                    .push_file(
+                        &PathBuf::from(&p.local_path),
+                        &p.remote_path,
+                        domain,
+                        p.identifier.as_deref(),
+                        transport,
+                        sk.as_deref(),
+                    )
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_pull" => {
+                let p: PullParams = serde_json::from_value(args)?;
+                if p.list_only.unwrap_or(false) {
+                    let domain = p
+                        .domain
+                        .as_deref()
+                        .and_then(FileDomain::parse)
+                        .unwrap_or(FileDomain::AppDataContainer);
+                    let res = Box::pin(client.list_files(
+                        domain,
+                        p.identifier.as_deref(),
+                        &p.remote_path,
+                    ))
+                    .await?;
+                    return Ok((res, None));
+                }
+                let local_path = p
+                    .local_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "phone_pull requires `local_path` unless `list_only=true`.",
+                        )
+                    })?;
+                let domain = p
+                    .domain
+                    .as_deref()
+                    .and_then(FileDomain::parse)
+                    .unwrap_or(FileDomain::Temporary);
+                let transport = if p.transport.as_deref() == Some("afc") {
+                    FileTransport::Afc
+                } else {
+                    FileTransport::Coredevice
+                };
+                let res = client
+                    .pull_file(
+                        &p.remote_path,
+                        &PathBuf::from(local_path),
+                        p.overwrite.unwrap_or(false),
+                        domain,
+                        p.identifier.as_deref(),
+                        transport,
+                    )
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_observe" => {
+                let p: ObserveParams = serde_json::from_value(args)?;
+                let opts = ObserveOptions {
+                    output_path: p.output_path,
+                    method: p.method,
+                    elements_mode: p.elements_mode,
+                    ocr_lang: p.ocr_lang,
+                    max_dim: p.max_dim,
+                    region: p.region.map(|r| RegionCrop {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                    }),
+                    grid: p.grid.unwrap_or(false),
+                    grid_step: p.grid_step,
+                    som: p.som.unwrap_or(false),
+                    include_diff: p.include_diff.unwrap_or(false),
+                    point_coords: p.point_coords.unwrap_or(false),
+                    include_image: p.include_image.unwrap_or(true),
+                    image_format: p.image_format,
+                    image_quality: p.image_quality,
+                    wait_stable: p.wait_stable.unwrap_or(false),
+                    stable_timeout: p.stable_timeout,
+                    stable_settle: p.stable_settle,
+                    stable_poll_interval: p.stable_poll_interval,
+                    stable_threshold: p.stable_threshold,
+                    session_key: self.resolve_session_key(p.session_key),
+                };
+                let mut obs = Box::pin(client.observe(&opts)).await?;
+                let img = obs.inline_image.take();
+                Ok((serde_json::to_value(obs)?, img))
+            }
+            "phone_act" => {
+                let mut clean_args = args;
+                if let Some(obj) = clean_args.as_object_mut() {
+                    obj.remove("udid");
+                    obj.retain(|_, v| !v.is_null());
+                }
+                let mut act: PhoneAction = serde_json::from_value(clean_args)?;
+                act.session_key = self.resolve_session_key(act.session_key);
+                let mut res = Box::pin(client.act(&act)).await?;
+                let img = extract_nested_inline_image(&mut res);
+                Ok((res, img))
+            }
+            "phone_batch" => {
+                let p: BatchParams = serde_json::from_value(args)?;
+                let sk = self.resolve_session_key(p.session_key);
+                if let Some(pilot_goal) = p
+                    .pilot_goal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let provider_raw = p
+                        .pilot_provider
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("openai");
+                    let provider = PilotProvider::parse(provider_raw).ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!(
+                                "unsupported pilot_provider {provider_raw:?}; expected openai or anthropic"
+                            ),
+                        )
+                    })?;
+                    let default_base = match provider {
+                        PilotProvider::OpenAiCompatible => "https://api.openai.com/v1",
+                        PilotProvider::AnthropicMessages => "https://api.anthropic.com",
+                    };
+                    let env_base = std::env::var(agent_iphone_core::PILOT_BASE_URL_ENV)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let base_url = p
+                        .pilot_base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or(env_base)
+                        .unwrap_or_else(|| default_base.to_string());
+                    let model = p
+                        .pilot_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("gpt-4o");
+                    let mut cfg = PilotConfig::new(pilot_goal, provider, &base_url, model);
+                    let effective_handle = p
+                        .pilot_api_key_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            std::env::var(agent_iphone_core::PILOT_API_KEY_HANDLE_ENV)
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(ref handle) = effective_handle {
+                        cfg = cfg.with_api_key_handle(handle);
+                    }
+                    // B1: Untrusted MCP callers MUST pass strict endpoint & secret-handle policy
+                    // BEFORE any secret resolution or device observation occurs.
+                    agent_iphone_core::validate_pilot_config_policy(&cfg)?;
+                    if let Some(ms) = p.max_steps {
+                        cfg = cfg.with_max_steps(ms);
+                    }
+                    if let Some(dur_s) = p.max_duration_secs
+                        && dur_s.is_finite()
+                        && dur_s > 0.0
+                    {
+                        cfg = cfg.with_max_duration(Duration::from_secs_f64(dur_s));
+                    }
+                    if let Some(ref sk_val) = sk {
+                        cfg = cfg.with_session_key(sk_val);
+                    }
+                    cfg = cfg.with_confirm_risky(p.confirm_risky.unwrap_or(false));
+                    cfg = cfg.with_require_passkey(self.client.always_require_passkey());
+                    let res = Box::pin(client.run_pilot(&cfg)).await?;
+                    return Ok((res, None));
+                }
+                if let Some(flow_yaml) = p
+                    .flow_yaml
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let flow_args: HashMap<String, String> = p
+                        .args
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let s = v
+                                .as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| v.to_string());
+                            (k, s)
+                        })
+                        .collect();
+                    let opts = FlowRunOptions {
+                        args: flow_args,
+                        stop_on_error: p.stop_on_error.unwrap_or(true),
+                        session_key: sk,
+                        confirm_risky: p.confirm_risky.unwrap_or(false),
+                    };
+                    let res = Box::pin(client.run_flow(&flow_yaml, opts)).await?;
+                    return Ok((res, None));
+                }
+                if let Some(macro_val) = p.macro_recording {
+                    let mut recording: MacroRecording = serde_json::from_value(macro_val)?;
+                    let require_human = client.policy().require_human_approval;
+                    for step in &mut recording.steps {
+                        if step.action.session_key.is_none() {
+                            step.action.session_key = sk.clone();
+                        }
+                        if require_human {
+                            step.action.require_human_approval = true;
+                        }
+                    }
+                    let outcome = Box::pin(MacroReplayer::new(&client).replay(&recording)).await?;
+                    let completed = outcome.is_completed();
+                    let mut val = serde_json::to_value(&outcome)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(completed));
+                    }
+                    return Ok((val, None));
+                }
+                if p.explore.unwrap_or(false) {
+                    let defaults = ExploreOptions::default();
+                    let opts = ExploreOptions {
+                        max_steps: p.max_steps.unwrap_or(defaults.max_steps),
+                        max_depth: p.max_depth.unwrap_or(defaults.max_depth),
+                        confinement_bundle_id: p.bundle_id,
+                        session_key: sk,
+                        step_delay_ms: defaults.step_delay_ms,
+                    };
+                    let res = Box::pin(client.explore_ui(opts)).await?;
+                    return Ok((res, None));
+                }
+                let steps: Vec<Value> = p.steps.into_iter().map(Value::Object).collect();
+                let mut res = Box::pin(client.batch_with_options(
+                    &steps,
+                    p.args.as_ref(),
+                    &BatchOptions {
+                        stop_on_error: p.stop_on_error.unwrap_or(true),
+                        observe_after: p.observe_after.unwrap_or(false),
+                        observe_elements: p.observe_elements,
+                        som: p.som.unwrap_or(false),
+                        point_coords: p.point_coords.unwrap_or(false),
+                        include_image: p.include_image.unwrap_or(true),
+                        list_elements_at_end: p.list_elements_at_end.unwrap_or(false),
+                        require_human_approval: client.policy().require_human_approval,
+                        session_key: sk,
+                    },
+                ))
+                .await?;
+                let img = extract_nested_inline_image(&mut res);
+                Ok((res, img))
+            }
+            "phone_pause" => {
+                let p: PauseParams = serde_json::from_value(args)?;
+                Ok((client.pause(p.reason).await?, None))
+            }
+            "phone_wait" => {
+                let p: WaitParams = serde_json::from_value(args)?;
+                let opts = WaitOptions {
+                    text: p.text,
+                    label: p.label,
+                    identifier: p.identifier,
+                    gone_text: p.gone_text,
+                    screen_changed: p.screen_changed.unwrap_or(false),
+                    since_observation_id: p.since_observation_id,
+                    timeout: p.timeout,
+                    interval: p.interval,
+                    method: p.method,
+                    ocr_lang: p.ocr_lang,
+                    max_dim: p.max_dim,
+                    point_coords: p.point_coords.unwrap_or(false),
+                    include_image: p.include_image.unwrap_or(true),
+                    image_format: p.image_format,
+                    image_quality: p.image_quality,
+                    session_key: self.resolve_session_key(p.session_key),
+                };
+                let mut res = Box::pin(client.wait(&opts)).await?;
+                let img = extract_nested_inline_image(&mut res);
+                Ok((res, img))
+            }
+            "phone_wait_auth" => {
+                let p: WaitAuthParams = serde_json::from_value(args)?;
+                let opts = WaitAuthOptions {
+                    timeout: p.timeout,
+                    interval: p.interval,
+                    threshold: p.threshold,
+                    settle: p.settle,
+                    settle_threshold: p.settle_threshold,
+                    ignore_top_ratio: p.ignore_top_ratio,
+                    pixel_delta: p.pixel_delta,
+                    output_path: p.output_path,
+                    method: p.method,
+                    max_dim: p.max_dim,
+                    until_unlocked: p.until_unlocked.unwrap_or(false),
+                    settle_delay: p.settle_delay,
+                    point_coords: p.point_coords.unwrap_or(false),
+                    include_image: p.include_image.unwrap_or(true),
+                    image_format: p.image_format,
+                    image_quality: p.image_quality,
+                    session_key: self.resolve_session_key(p.session_key),
+                };
+                let mut res = Box::pin(client.wait_auth(&opts)).await?;
+                let img = extract_nested_inline_image(&mut res);
+                Ok((res, img))
+            }
+            "phone_wait_ready" => {
+                let p: WaitReadyParams = serde_json::from_value(args)?;
+                let opts = WaitReadyOptions {
+                    timeout: p.timeout,
+                    interval: p.interval,
+                    wait_lock: p.wait_lock.unwrap_or(true),
+                    wait_unlocked: p.wait_unlocked.unwrap_or(true),
+                    wait_unpaused: p.wait_unpaused.unwrap_or(true),
+                    gone_bundle_id: p.gone_bundle_id,
+                    gone_bundle_ids: p.gone_bundle_ids.unwrap_or_default(),
+                    gone_app: p.gone_app,
+                    gone_apps: p.gone_apps.unwrap_or_default(),
+                    auto_acquire: p.auto_acquire.unwrap_or(false),
+                    owner: p.owner,
+                    reason: p.reason,
+                    ttl: p.ttl,
+                    session_key: self.resolve_session_key(p.session_key),
+                };
+                Ok((Box::pin(client.wait_ready(&opts)).await?, None))
+            }
+            "phone_doctor" => {
+                let p: DoctorParams = serde_json::from_value(args)?;
+                let udid = requested_udid.as_deref();
+                let mut res = if let Some(ref endpoint) = self.daemon_endpoint {
+                    let mut doc_args = Map::new();
+                    if let Some(rs) = p.reset_stream {
+                        doc_args.insert("reset_stream".into(), Value::Bool(rs));
+                    }
+                    if let Some(dc) = p.device_checks {
+                        doc_args.insert("device_checks".into(), Value::Bool(dc));
+                    }
+                    if let Some(fw) = p.fix_wifi {
+                        doc_args.insert("fix_wifi".into(), Value::Bool(fw));
+                    }
+                    if let Some(tt) = p.touch_test {
+                        doc_args.insert("touch_test".into(), Value::Bool(tt));
+                    }
+                    if let Some(u) = udid {
+                        doc_args.insert("udid".into(), Value::String(u.to_string()));
+                    }
+                    match Box::pin(self.try_dispatch_via_daemon(
+                        endpoint,
+                        "phone_doctor",
+                        &Value::Object(doc_args),
+                    ))
+                    .await
+                    {
+                        Some(r) => r.map(|(v, _)| v)?,
+                        None => {
+                            Box::pin(client.doctor(
+                                p.reset_stream.unwrap_or(false),
+                                p.device_checks.unwrap_or(false),
+                            ))
+                            .await?
+                        }
+                    }
+                } else {
+                    Box::pin(client.doctor(
+                        p.reset_stream.unwrap_or(false),
+                        p.device_checks.unwrap_or(false),
+                    ))
+                    .await?
+                };
+                if p.install_ddi.unwrap_or(false) {
+                    let ddi_dir_opt = p
+                        .ddi_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let (ddi_install, ddi_status) = if let Some(ref endpoint) = self.daemon_endpoint
+                    {
+                        let mut mount_args = Map::new();
+                        mount_args.insert("action".into(), Value::String("mount".into()));
+                        if let Some(dir) = ddi_dir_opt {
+                            mount_args.insert("ddi_dir".into(), Value::String(dir.to_string()));
+                        }
+                        if let Some(u) = udid {
+                            mount_args.insert("udid".into(), Value::String(u.to_string()));
+                        }
+                        match Box::pin(self.try_dispatch_via_daemon(
+                            endpoint,
+                            "phone_ddi",
+                            &Value::Object(mount_args),
+                        ))
+                        .await
+                        {
+                            Some(mount_res) => {
+                                let installed = mount_res.map(|(v, _)| v)?;
+                                let mut status_args = Map::new();
+                                status_args.insert("action".into(), Value::String("status".into()));
+                                if let Some(u) = udid {
+                                    status_args.insert("udid".into(), Value::String(u.to_string()));
+                                }
+                                let status = match Box::pin(self.try_dispatch_via_daemon(
+                                    endpoint,
+                                    "phone_ddi",
+                                    &Value::Object(status_args),
+                                ))
+                                .await
+                                {
+                                    Some(st_res) => st_res.map(|(v, _)| v)?,
+                                    None => Box::pin(client.ddi_status()).await?,
+                                };
+                                (installed, status)
+                            }
+                            None => {
+                                let installed = Box::pin(
+                                    client.auto_mount_ddi(ddi_dir_opt.map(Path::new), None),
+                                )
+                                .await?;
+                                let status = Box::pin(client.ddi_status()).await?;
+                                (installed, status)
+                            }
+                        }
+                    } else {
+                        let installed =
+                            Box::pin(client.auto_mount_ddi(ddi_dir_opt.map(Path::new), None))
+                                .await?;
+                        let status = Box::pin(client.ddi_status()).await?;
+                        (installed, status)
+                    };
+                    if let Some(obj) = res.as_object_mut() {
+                        if let Some(mc) = ddi_status.get("mounted_cryptexes").cloned() {
+                            obj.insert("mounted_cryptexes".into(), mc);
+                        }
+                        obj.insert("ddi_install".into(), ddi_install);
+                        obj.insert("ddi_status".into(), ddi_status);
+                    }
+                }
+                Ok((res, None))
+            }
+            "phone_read" => {
+                let p: ReadParams = serde_json::from_value(args)?;
+                let res = client
+                    .read(
+                        p.app_only.unwrap_or(false),
+                        p.include_offscreen.unwrap_or(false),
+                        p.full.unwrap_or(false),
+                        p.raw.unwrap_or(false),
+                        p.max_age_ms,
+                    )
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_find" => {
+                let p: FindParams = serde_json::from_value(args)?;
+                let res = client
+                    .find(&p.selector, p.include_offscreen.unwrap_or(false), p.limit)
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_syslog" => {
+                let p: SyslogParams = serde_json::from_value(args)?;
+                let filter = SyslogFilter {
+                    after: p.after,
+                    pid: p.pid,
+                    processes: p.processes.unwrap_or_default(),
+                    apps: p.apps.unwrap_or_default(),
+                    level: p.level,
+                    grep: p.grep,
+                    max: p.max,
+                };
+                Ok((client.syslog(&p.action, &filter).await?, None))
+            }
+            "phone_record" => {
+                let p: RecordParams = serde_json::from_value(args)?;
+                Ok((
+                    client
+                        .record(
+                            &p.action,
+                            p.output_path.as_deref(),
+                            p.display_id,
+                            p.rotation,
+                            p.max_seconds,
+                        )
+                        .await?,
+                    None,
+                ))
+            }
+            "phone_script" => {
+                let p: ScriptParams = serde_json::from_value(args)?;
+                if p.list_only.unwrap_or(false) {
+                    let scripts = list_scripts();
+                    return Ok((serde_json::json!({ "ok": true, "scripts": scripts }), None));
+                }
+                if let Some(ref show_name) = p.show {
+                    let found = find_script(show_name).ok_or_else(|| {
+                        CoreError::coded(
+                            "NOT_FOUND",
+                            format!("saved script {show_name:?} not found"),
+                        )
+                    })?;
+                    return Ok((serde_json::json!({ "ok": true, "script": found }), None));
+                }
+                let code = if let Some(c) = p.code.or(p.script) {
+                    c
+                } else if let Some(ref n) = p.name {
+                    find_script(n)
+                        .ok_or_else(|| {
+                            CoreError::coded("NOT_FOUND", format!("saved script {n:?} not found"))
+                        })?
+                        .source
+                } else {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Provide `code`, `name`, `list_only=true`, or `show`.",
+                    ));
+                };
+                let res = run_script(
+                    Arc::clone(&client),
+                    code,
+                    ScriptRunOptions {
+                        args: p.args.unwrap_or_default(),
+                        timeout_s: p.timeout_s,
+                        memory_mb: p.memory_mb,
+                        session_key: self.resolve_session_key(p.session_key),
+                    },
+                )
+                .await?;
+                Ok((serde_json::to_value(res)?, None))
+            }
+            "phone_dnd" => {
+                let p: DndParams = serde_json::from_value(args)?;
+                let sk = self.resolve_session_key(p.session_key);
+                let res = client
+                    .dnd(
+                        &p.action,
+                        p.focus.as_deref(),
+                        p.control.as_deref(),
+                        sk.as_deref(),
+                    )
+                    .await?;
+                Ok((res, None))
+            }
+            "phone_connect" => {
+                let p: ConnectParams = serde_json::from_value(args)?;
+                let res = Box::pin(client.connect_with_tailnet(
+                    p.action.as_deref().unwrap_or("list"),
+                    p.ip.as_deref(),
+                    p.port,
+                    p.udid.as_deref(),
+                    p.tailnet_ip.as_deref(),
+                ))
+                .await?;
+                Ok((res, None))
+            }
+            "phone_diagnose" => {
+                let p: DiagnoseParams = serde_json::from_value(args)?;
+                let res = Box::pin(self.dispatch_diagnose_extended(p, client)).await?;
+                Ok((res, None))
+            }
+            "phone_crashes" => {
+                let p: CrashesParams = serde_json::from_value(args)?;
+                let limit = p.limit.unwrap_or(20);
+                let include_retired = p.include_retired.unwrap_or(false);
+                let mut result = Box::pin(client.crashes(limit)).await?;
+                if let Some(obj) = result.as_object_mut() {
+                    if let Some(ref proc_filter) = p.process {
+                        let needle = proc_filter.trim().to_ascii_lowercase();
+                        if !needle.is_empty() {
+                            for key in ["reports", "crashes"] {
+                                if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                                    arr.retain(|entry| {
+                                        entry
+                                            .get("process")
+                                            .or_else(|| entry.get("name"))
+                                            .or_else(|| entry.get("file"))
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+                                    });
+                                    let new_count = arr.len();
+                                    obj.insert("count".into(), Value::from(new_count));
+                                }
+                            }
+                        }
+                    }
+                    obj.entry("platform".to_string())
+                        .or_insert_with(|| Value::String(client.platform().to_string()));
+                    obj.insert(
+                        "process_filter".into(),
+                        p.process.map(Value::String).unwrap_or(Value::Null),
+                    );
+                    obj.insert("limit".into(), Value::from(limit));
+                    obj.insert("include_retired".into(), Value::Bool(include_retired));
+                }
+                Ok((result, None))
+            }
+            "phone_fill_secret" => {
+                let p: FillSecretParams = serde_json::from_value(args)?;
+                let handle = SecretHandle::parse_uri(&p.handle)?;
+                let req = FillSecretRequest {
+                    handle,
+                    clear: p.clear.unwrap_or(false),
+                    submit: p.submit.unwrap_or(false),
+                    type_method: p.type_method,
+                    session_key: self.resolve_session_key(p.session_key),
+                    approval_card_id: p.approval_card_id,
+                    require_human_approval: client.policy().require_human_approval,
+                };
+                Ok((client.fill_secret(&req).await?, None))
+            }
+            "phone_manage_workflows" => {
+                let p: ManageWorkflowsParams = serde_json::from_value(args)?;
+                let action = p
+                    .action
+                    .unwrap_or_else(|| "list".into())
+                    .trim()
+                    .to_ascii_lowercase();
+                let parsed_groups: Vec<WorkflowGroup> = match p.workflows {
+                    Some(raw_list) => {
+                        let mut out = Vec::with_capacity(raw_list.len());
+                        for item in raw_list {
+                            let g = WorkflowGroup::parse(&item)
+                                .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?;
+                            out.push(g);
+                        }
+                        out
+                    }
+                    None => Vec::new(),
+                };
+                let list_changed = match action.as_str() {
+                    "list" | "status" => false,
+                    "enable" => self.workflows.enable(&parsed_groups),
+                    "disable" => self.workflows.disable(&parsed_groups),
+                    "set" => self.workflows.set_enabled(&parsed_groups),
+                    other => {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!(
+                                "Unsupported phone_manage_workflows action {other:?}; expected list, enable, disable, or set"
+                            ),
+                        ));
+                    }
+                };
+                let mut summary = self.workflows.summary_json(&self.tools);
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("ok".into(), Value::Bool(true));
+                    obj.insert("action".into(), Value::String(action));
+                    obj.insert("list_changed".into(), Value::Bool(list_changed));
+                    if list_changed {
+                        obj.insert(
+                            "notification".into(),
+                            tools_list_changed_notification(),
+                        );
+                    }
+                }
+                Ok((summary, None))
+            }
+            "phone_audio" => {
+                if args.get("whisper_bin").is_some() || args.get("model_path").is_some() {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "whisper_bin and model_path are not permitted in MCP phone_audio arguments; configure AGENT_IPHONE_WHISPER_BIN and AGENT_IPHONE_WHISPER_MODEL on the server",
+                    ));
+                }
+                let p: AudioParams = serde_json::from_value(args)?;
+                let action = p
+                    .action
+                    .unwrap_or_else(|| {
+                        if p.audio_path.is_some() {
+                            "transcribe".into()
+                        } else {
+                            "status".into()
+                        }
+                    })
+                    .trim()
+                    .to_ascii_lowercase();
+                let silence_gate_dbfs = p.silence_gate_db.unwrap_or(DEFAULT_SILENCE_GATE_DBFS);
+                let whisper_bin = server_whisper_bin_from_env();
+                let model_path = server_whisper_model_from_env();
+
+                if action == "status" {
+                    return Ok((
+                        serde_json::json!({
+                            "ok": true,
+                            "action": "status",
+                            "silence_gate_dbfs": silence_gate_dbfs,
+                            "whisper_available": whisper_bin.is_some(),
+                            "model_configured": model_path.is_some(),
+                            "live_capture_supported": true,
+                        }),
+                        None,
+                    ));
+                }
+
+                let transcriber = AudioTranscriber::new(AudioTranscriberConfig {
+                    whisper_bin,
+                    model_path,
+                    silence_gate_dbfs,
+                    language: p.language,
+                    ..Default::default()
+                });
+
+                let client_runtime_dir = client.runtime_dir().to_path_buf();
+
+                if matches!(action.as_str(), "capture" | "capture_and_transcribe") {
+                    let mut cap_args = serde_json::json!({
+                        "duration_secs": p.duration_secs,
+                        "output_path": p.output_path.or(p.audio_path),
+                    });
+                    if let Some(ref u) = requested_udid {
+                        cap_args["udid"] = Value::String(u.clone());
+                    }
+                    let mut cap_json = if let Some(ref endpoint) = self.daemon_endpoint {
+                        match Box::pin(self.try_dispatch_via_daemon(
+                            endpoint,
+                            "phone_audio_capture",
+                            &cap_args,
+                        ))
+                        .await
+                        {
+                            Some(Ok((val, _))) => val,
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                Box::pin(client.capture_system_audio(
+                                    p.duration_secs,
+                                    cap_args.get("output_path").and_then(Value::as_str),
+                                ))
+                                .await?
+                            }
+                        }
+                    } else {
+                        Box::pin(client.capture_system_audio(
+                            p.duration_secs,
+                            cap_args.get("output_path").and_then(Value::as_str),
+                        ))
+                        .await?
+                    };
+
+                    let wav_str = cap_json
+                        .get("wav_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            CoreError::coded("AUDIO_ERROR", "capture_system_audio omitted wav_path")
+                        })?
+                        .to_string();
+                    let confined_wav = confine_audio_path(&wav_str, &client_runtime_dir)
+                        .map_err(|msg| CoreError::coded("PATH_NOT_ALLOWED", msg))?;
+                    let audio_res = if action == "capture_and_transcribe" {
+                        Box::pin(transcriber.transcribe_wav_file(&confined_wav)).await
+                    } else {
+                        transcriber.check_wav_silence(&confined_wav)
+                    }
+                    .map_err(|e| CoreError::coded("AUDIO_ERROR", e.to_string()))?;
+
+                    if let Some(obj) = cap_json.as_object_mut() {
+                        obj.insert("action".into(), Value::String(action));
+                        obj.insert("silent".into(), Value::Bool(audio_res.silent));
+                        obj.insert("rms_dbfs".into(), serde_json::json!(audio_res.rms_dbfs));
+                        obj.insert(
+                            "silence_gate_dbfs".into(),
+                            serde_json::json!(audio_res.silence_gate_dbfs),
+                        );
+                        obj.insert("text".into(), Value::String(audio_res.text));
+                        obj.insert("backend".into(), Value::String(audio_res.backend));
+                    }
+                    return Ok((cap_json, None));
+                }
+
+                let audio_path = p.audio_path.ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "phone_audio requires 'audio_path' for check_silence or transcribe",
+                    )
+                })?;
+                let confined_path = confine_audio_path(&audio_path, &client_runtime_dir)
+                    .map_err(|msg| CoreError::coded("PATH_NOT_ALLOWED", msg))?;
+                let res = match action.as_str() {
+                    "check_silence" => transcriber.check_wav_silence(&confined_path),
+                    "transcribe" => Box::pin(transcriber.transcribe_wav_file(&confined_path)).await,
+                    other => {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!(
+                                "Unsupported phone_audio action {other:?}; expected status, check_silence, transcribe, capture, or capture_and_transcribe"
+                            ),
+                        ));
+                    }
+                }
+                .map_err(|e| CoreError::coded("AUDIO_ERROR", e.to_string()))?;
+                Ok((serde_json::to_value(res)?, None))
+            }
+            other => Err(CoreError::coded(
+                "UNKNOWN_TOOL",
+                format!("Unsupported MCP tool: {other}"),
+            )),
+        }
+    }
+}
+
+fn screen_history_json(client: &PhoneClient) -> Value {
+    let history = client.screen_history();
+    let screens = history.screens();
+    let transitions = history.transitions();
+    let loop_diagnosis = history.detect_stuck_or_loop();
+    serde_json::json!({
+        "ok": true,
+        "count": screens.len(),
+        "screens": screens,
+        "transitions": transitions,
+        "loop_diagnosis": loop_diagnosis,
+    })
+}
+
+fn tool_error_result(err: &CoreError) -> Value {
+    let env = err.to_json_envelope();
+    serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&env).unwrap_or_else(|_| err.to_string()),
+        }],
+        "isError": true,
+    })
+}
+
+fn strip_inline_image_field(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("inline_image");
+        if let Some(obs) = obj.get_mut("observation").and_then(Value::as_object_mut) {
+            obs.remove("inline_image");
+        }
+    }
+}
+
+fn extract_nested_inline_image(val: &mut Value) -> Option<InlineImageBlock> {
+    let obs = val.get_mut("observation")?.as_object_mut()?;
+    let raw = obs.remove("inline_image")?;
+    serde_json::from_value(raw).ok()
+}
+
+fn extract_top_or_nested_inline_image(val: &mut Value) -> Option<InlineImageBlock> {
+    if let Some(raw) = val
+        .as_object_mut()
+        .and_then(|obj| obj.remove("inline_image"))
+    {
+        if let Ok(img) = serde_json::from_value(raw) {
+            return Some(img);
+        }
+    }
+    extract_nested_inline_image(val)
+}
+
+fn resolve_abs_path(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return raw.to_string();
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        raw.to_string()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p).display().to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn canonical_request_id(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        other => format!("j:{other}"),
+    }
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin>(
+    writer: &tokio::sync::Mutex<W>,
+    payload: &Value,
+) -> std::io::Result<()> {
+    let mut out = serde_json::to_string(payload).unwrap_or_default();
+    out.push('\n');
+    let mut guard = writer.lock().await;
+    guard.write_all(out.as_bytes()).await?;
+    guard.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPECTED_29_TOOLS: &[&str] = &[
+        "phone_devices",
+        "phone_capabilities",
+        "phone_status",
+        "phone_control_lock",
+        "phone_apps",
+        "phone_icons",
+        "phone_ax",
+        "phone_push",
+        "phone_pull",
+        "phone_observe",
+        "phone_act",
+        "phone_batch",
+        "phone_pause",
+        "phone_wait",
+        "phone_wait_auth",
+        "phone_wait_ready",
+        "phone_doctor",
+        "phone_read",
+        "phone_find",
+        "phone_syslog",
+        "phone_record",
+        "phone_script",
+        "phone_dnd",
+        "phone_connect",
+        "phone_diagnose",
+        "phone_crashes",
+        "phone_fill_secret",
+        "phone_manage_workflows",
+        "phone_audio",
+    ];
+
+    #[test]
+    fn exposes_exact_29_mcp_tool_schemas() {
+        let defs = build_tool_definitions(true);
+        assert_eq!(defs.len(), 29);
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, EXPECTED_29_TOOLS);
+        for d in &defs {
+            assert!(
+                d.input_schema.is_object(),
+                "schema for {} must be JSON object",
+                d.name
+            );
+        }
+    }
+
+    #[test]
+    fn compact_profile_exposes_exact_5_tools() {
+        let defs = build_compact_tool_definitions(true);
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "phone_describe",
+                "phone_observe",
+                "phone_act",
+                "phone_eval",
+                "phone_control"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_profile_routes_describe_eval_and_control_and_full_handles_crashes_and_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = Arc::new(agent_iphone_core::InMemorySecretProvider::new());
+        mem.insert("APP_PIN", b"2468".to_vec());
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_secret_provider(mem),
+        );
+
+        let compact = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+        assert_eq!(compact.tools().len(), 5);
+        let desc = compact
+            .call_tool("phone_describe", serde_json::json!({ "op": "status" }))
+            .await;
+        assert_eq!(desc["isError"], false);
+        let ctrl = compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "estop", "params": { "action": "status" } }),
+            )
+            .await;
+        assert_eq!(ctrl["isError"], false);
+
+        let full = McpServer::new(client, None);
+        let crashes = full
+            .call_tool("phone_crashes", serde_json::json!({ "limit": 5 }))
+            .await;
+        // Wired to real `PhoneClient::crashes(limit)` — the mock store's sample
+        // reports come back instead of a hardcoded empty list.
+        assert_eq!(crashes["isError"], false);
+        let crashes_body: Value =
+            serde_json::from_str(crashes["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(crashes_body["source"], "mock_afc");
+        assert_eq!(crashes_body["count"], 2);
+        let fill = full
+            .call_tool(
+                "phone_fill_secret",
+                serde_json::json!({ "handle": "memory://APP_PIN", "submit": true }),
+            )
+            .await;
+        assert_eq!(fill["isError"], false);
+        assert!(!fill.to_string().contains("2468"));
+    }
+
+    #[tokio::test]
+    async fn handles_initialize_tools_list_and_mock_tool_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        let init = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        let list = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
+
+        let obs = server
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mode": "none", "include_image": true }),
+            )
+            .await;
+        assert_eq!(obs["isError"], false);
+        assert_eq!(obs["content"].as_array().unwrap().len(), 2);
+        assert_eq!(obs["content"][1]["type"], "image");
+        assert_eq!(obs["content"][1]["mimeType"], "image/jpeg");
+
+        let find = server
+            .call_tool("phone_find", serde_json::json!({ "selector": "General" }))
+            .await;
+        assert_eq!(find["isError"], false);
+
+        // phone_control_lock wait + auto_acquire
+        let wait_acq = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "wait",
+                    "auto_acquire": true,
+                    "owner": "mcp-worker",
+                    "reason": "test",
+                    "session_key": "mcp-s1",
+                    "timeout": 2.0
+                }),
+            )
+            .await;
+        assert_eq!(wait_acq["isError"], false);
+        let parsed_acq: Value =
+            serde_json::from_str(wait_acq["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_acq["ok"], true);
+        assert_eq!(parsed_acq["acquired"], true);
+
+        // Competing session times out with isError: true and LOCK_WAIT_TIMEOUT
+        let wait_to = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "wait",
+                    "session_key": "mcp-s2",
+                    "timeout": 0.1,
+                    "interval": 0.05
+                }),
+            )
+            .await;
+        assert_eq!(wait_to["isError"], true);
+        let parsed_to: Value =
+            serde_json::from_str(wait_to["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_to["error"], "LOCK_WAIT_TIMEOUT");
+
+        // Release and verify phone_wait_ready
+        let rel = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "release", "session_key": "mcp-s1", "end_keep_awake": true }),
+            )
+            .await;
+        assert_eq!(rel["isError"], false);
+
+        let ready = server
+            .call_tool(
+                "phone_wait_ready",
+                serde_json::json!({
+                    "auto_acquire": true,
+                    "owner": "mcp-s2",
+                    "reason": "ready-now",
+                    "session_key": "mcp-s2",
+                    "timeout": 2.0
+                }),
+            )
+            .await;
+        assert_eq!(ready["isError"], false);
+        let parsed_ready: Value =
+            serde_json::from_str(ready["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_ready["ok"], true);
+        assert_eq!(parsed_ready["ready"], true);
+        assert_eq!(parsed_ready["acquired"], true);
+
+        let _ = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "release", "session_key": "mcp-s2", "end_keep_awake": true }),
+            )
+            .await;
+    }
+
+    #[test]
+    fn all_25_mcp_tool_schemas_are_gemini_and_openapi_safe() {
+        fn check_node(node: &Value, path: &str) {
+            assert!(
+                !node.is_boolean(),
+                "boolean schema not allowed by Gemini/OpenAPI at {path}: {node}"
+            );
+            let Some(obj) = node.as_object() else {
+                return;
+            };
+            assert!(
+                !obj.contains_key("$ref") && !obj.contains_key("definitions"),
+                "unresolved $ref/definitions at {path}: {node}"
+            );
+            assert!(
+                !obj.contains_key("anyOf") && !obj.contains_key("oneOf"),
+                "nullable combiner not unwrapped at {path}: {node}"
+            );
+            if let Some(ty) = obj.get("type") {
+                assert!(
+                    ty.is_string(),
+                    "non-string type (e.g. nullable array) at {path}: {ty}"
+                );
+                if ty.as_str() == Some("array") {
+                    let items = obj
+                        .get("items")
+                        .unwrap_or_else(|| panic!("array missing items at {path}"));
+                    let items_obj = items
+                        .as_object()
+                        .unwrap_or_else(|| panic!("array items must be object at {path}: {items}"));
+                    assert!(
+                        items_obj.get("type").and_then(Value::as_str).is_some(),
+                        "array items must have string type at {path}: {items}"
+                    );
+                    check_node(items, &format!("{path}.items"));
+                }
+            }
+            if let Some(addl) = obj.get("additionalProperties") {
+                assert!(
+                    !addl.is_boolean(),
+                    "boolean additionalProperties at {path}: {addl}"
+                );
+            }
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    check_node(v, &format!("{path}.properties.{k}"));
+                }
+            }
+        }
+
+        let tools = build_tool_definitions(true);
+        assert_eq!(tools.len(), 29);
+        for t in &tools {
+            check_node(&t.input_schema, &t.name);
+        }
+        let compact = build_compact_tool_definitions(true);
+        assert_eq!(compact.len(), 5);
+        for t in &compact {
+            check_node(&t.input_schema, &t.name);
+        }
+        let batch = tools.iter().find(|t| t.name == "phone_batch").unwrap();
+        assert_eq!(
+            batch.input_schema["properties"]["steps"]["items"]["type"],
+            "object"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_server_auto_binds_default_session_key_when_omitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        let acq = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "implicit-session-test",
+                    "reason": "test default session_key"
+                }),
+            )
+            .await;
+        assert_eq!(acq["isError"], false, "acquire failed: {acq}");
+        let parsed_acq: Value =
+            serde_json::from_str(acq["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_acq["ok"], true);
+        assert_eq!(parsed_acq["control_lock"]["mine"], true);
+
+        let act = server
+            .call_tool("phone_act", serde_json::json!({ "action": "home" }))
+            .await;
+        assert_eq!(act["isError"], false, "act failed: {act}");
+
+        let rel = server
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "release", "end_keep_awake": true }),
+            )
+            .await;
+        assert_eq!(rel["isError"], false, "release failed: {rel}");
+        let parsed_rel: Value =
+            serde_json::from_str(rel["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed_rel["control_lock"].is_null());
+    }
+
+    #[tokio::test]
+    async fn run_io_dispatches_concurrently_and_cancels_in_flight_tool_via_notification() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        // Hold the control lock under another session so `wait` blocks until cancelled.
+        client
+            .control_lock(
+                "acquire",
+                Some("other-session"),
+                Some("blocker"),
+                Some("holding lock"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let server = Arc::new(McpServer::new(client.clone(), None));
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(16 * 1024);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(16 * 1024);
+
+        let srv_handle = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { srv.run_io(stdin_rx, stdout_tx).await }
+        });
+
+        let mut out_lines = BufReader::new(stdout_rx);
+
+        // 1. Send a long-running blocking tool call (id = 1).
+        let req_wait = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "phone_control_lock",
+                "arguments": {
+                    "operation": "wait",
+                    "session_key": "waiter-1",
+                    "timeout": 30.0,
+                    "interval": 5.0
+                }
+            }
+        });
+        stdin_tx
+            .write_all(format!("{req_wait}\n").as_bytes())
+            .await
+            .unwrap();
+
+        // 2. Immediately send non-blocking requests (ping, phone_capabilities, phone_control_lock status).
+        let req_ping =
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": {} });
+        let req_caps = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "phone_capabilities", "arguments": {} }
+        });
+        let req_lock_status = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "phone_control_lock",
+                "arguments": { "operation": "status", "session_key": "waiter-1" }
+            }
+        });
+        for r in [&req_ping, &req_caps, &req_lock_status] {
+            stdin_tx
+                .write_all(format!("{r}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        stdin_tx.flush().await.unwrap();
+
+        // All 3 fast requests must complete immediately while id=1 is still waiting.
+        let mut received: HashMap<i64, Value> = HashMap::new();
+        for _ in 0..3 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut line))
+                .await
+                .expect("concurrent non-blocking request must respond immediately")
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let id = v["id"].as_i64().unwrap();
+            assert_ne!(id, 1, "id=1 should still be blocked waiting on lock");
+            received.insert(id, v);
+        }
+        assert!(received.contains_key(&2));
+        assert_eq!(received[&3]["result"]["isError"], false);
+        assert_eq!(received[&4]["result"]["isError"], false);
+
+        // 3. Cancel request id=1 via MCP `notifications/cancelled`.
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1, "reason": "client timeout" }
+        });
+        stdin_tx
+            .write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        // Wait briefly and verify the waiter task was aborted and unregistered, then send a follow-up ping.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let req_ping2 =
+            serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "ping", "params": {} });
+        stdin_tx
+            .write_all(format!("{req_ping2}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut line))
+            .await
+            .expect("follow-up ping after cancellation must respond")
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v["id"], 5,
+            "cancelled request id=1 must not emit a response; got {v}"
+        );
+
+        // Close stdin and verify server exits cleanly.
+        drop(stdin_tx);
+        tokio::time::timeout(Duration::from_secs(2), srv_handle)
+            .await
+            .expect("run_io must exit cleanly on stdin EOF")
+            .unwrap()
+            .unwrap();
+
+        let _ = client
+            .control_lock("release", Some("other-session"), None, None, None, true)
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_servers_route_through_daemon_ipc_for_fifo_lock_handoff_images_and_policy() {
+        use agent_iphone_core::{RpcDispatcher, call_ipc, serve_ipc_until};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = tmp.path().join("mcp-daemon.sock");
+
+        // Shared daemon process with --allow-control (disable rate limit so rapid test assertions never flake).
+        let mut daemon_policy = agent_iphone_core::ControlPolicy::new(true, false);
+        daemon_policy.min_action_interval_ms = 0.0;
+        let daemon_client = Arc::new(
+            PhoneClient::new(
+                Arc::new(agent_iphone_core::MockPhoneBackend::default()),
+                daemon_policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = endpoint.clone();
+        let disp: Arc<dyn RpcDispatcher> = daemon_client.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_ipc_until(ep_srv, disp, async {
+                let _ = shut_rx.await;
+            })
+            .await;
+        });
+
+        for _ in 0..40 {
+            if call_ipc(&endpoint, "daemon_status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Two separate MCP server instances (simulating two separate `agent-iphone-mcp` processes)
+        // with distinct default_session_key values, both pointing at the shared daemon socket.
+        let local_a =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("unused-a")));
+        let local_b =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("unused-b")));
+        let mcp_a = Arc::new(
+            McpServer::new(local_a, None)
+                .with_daemon_endpoint(endpoint.clone())
+                .with_default_session_key("mcp-proc-a"),
+        );
+        let mcp_b = Arc::new(
+            McpServer::new(local_b, None)
+                .with_daemon_endpoint(endpoint.clone())
+                .with_default_session_key("mcp-proc-b"),
+        );
+
+        // 1. Process A acquires lock without explicit session_key (default_session_key forwarded).
+        let acq_a = mcp_a
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "thread-a",
+                    "reason": "ordering",
+                    "ttl": 60
+                }),
+            )
+            .await;
+        assert_eq!(acq_a["isError"], false, "acq_a failed: {acq_a}");
+        let parsed_a: Value =
+            serde_json::from_str(acq_a["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_a["control_lock"]["mine"], true);
+
+        // 2. Process B waits with auto_acquire=true and a 10s interval; must wake via daemon's
+        //    shared LockCoordinator the instant Process A releases!
+        let mcp_b_wait = Arc::clone(&mcp_b);
+        let task_b = tokio::spawn(async move {
+            mcp_b_wait
+                .call_tool(
+                    "phone_control_lock",
+                    serde_json::json!({
+                        "operation": "wait",
+                        "auto_acquire": true,
+                        "owner": "thread-b",
+                        "reason": "passkey",
+                        "ttl": 60,
+                        "timeout": 5.0,
+                        "interval": 10.0
+                    }),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let t0 = Instant::now();
+        let rel_a = mcp_a
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "release" }),
+            )
+            .await;
+        assert_eq!(rel_a["isError"], false, "rel_a failed: {rel_a}");
+
+        let wait_b = tokio::time::timeout(Duration::from_secs(2), task_b)
+            .await
+            .expect("Process B must wake immediately via daemon LockCoordinator")
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(wait_b["isError"], false, "wait_b failed: {wait_b}");
+        let parsed_b: Value =
+            serde_json::from_str(wait_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_b["ok"], true);
+        assert_eq!(parsed_b["acquired"], true);
+        assert_eq!(parsed_b["release_reason"], "released");
+        assert_eq!(parsed_b["control_lock"]["owner"], "thread-b");
+        assert_eq!(parsed_b["control_lock"]["mine"], true);
+
+        // 3. Process B calls phone_observe over daemon IPC -> inline JPEG image block preserved!
+        let obs_b = mcp_b
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mode": "none", "include_image": true }),
+            )
+            .await;
+        assert_eq!(obs_b["isError"], false, "obs_b failed: {obs_b}");
+        assert_eq!(obs_b["content"].as_array().unwrap().len(), 2);
+        assert_eq!(obs_b["content"][1]["type"], "image");
+        assert_eq!(obs_b["content"][1]["mimeType"], "image/jpeg");
+
+        // 4. Process A is rejected by daemon while Process B owns the lock (session isolation!).
+        let denied_a = mcp_a
+            .call_tool("phone_act", serde_json::json!({ "action": "home" }))
+            .await;
+        assert_eq!(denied_a["isError"], true);
+        let parsed_denied: Value =
+            serde_json::from_str(denied_a["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_denied["error"], "CONTROL_LOCKED");
+
+        // 5. phone_script routes cleanly over daemon IPC.
+        let script_b = mcp_b
+            .call_tool(
+                "phone_script",
+                serde_json::json!({ "code": "const st = phone.status(); ({ udid: st.udid });" }),
+            )
+            .await;
+        assert_eq!(script_b["isError"], false, "script_b failed: {script_b}");
+
+        // 6. Read-only MCP server pointing at --allow-control daemon MUST reject mutations
+        //    AND mask `control_enabled: false` on both `phone_status` and `phone_capabilities`.
+        let ro_local = Arc::new(
+            PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("unused-ro")),
+        );
+        let mcp_ro = McpServer::new(ro_local, None)
+            .with_daemon_endpoint(endpoint.clone())
+            .with_default_session_key("mcp-proc-ro");
+        let ro_act = mcp_ro
+            .call_tool("phone_act", serde_json::json!({ "action": "home" }))
+            .await;
+        assert_eq!(ro_act["isError"], true);
+        let parsed_ro: Value =
+            serde_json::from_str(ro_act["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_ro["error"], "CONTROL_DISABLED");
+
+        for tool_name in ["phone_status", "phone_capabilities"] {
+            let res = mcp_ro.call_tool(tool_name, serde_json::json!({})).await;
+            assert_eq!(res["isError"], false, "{tool_name} failed: {res}");
+            let parsed: Value =
+                serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                parsed["control_enabled"], false,
+                "read-only MCP must mask control_enabled=false on {tool_name}"
+            );
+        }
+
+        // 7. Explicit JSON `null` optional fields must not wipe sibling args or fail over daemon IPC.
+        let obs_null = mcp_b
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({
+                    "elements_mode": "none",
+                    "som": true,
+                    "grid": null,
+                    "include_image": true
+                }),
+            )
+            .await;
+        assert_eq!(obs_null["isError"], false, "obs_null failed: {obs_null}");
+        assert_eq!(obs_null["content"].as_array().unwrap().len(), 2);
+
+        let lock_null = mcp_b
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "wait",
+                    "auto_acquire": null,
+                    "timeout": 0.2
+                }),
+            )
+            .await;
+        assert_eq!(lock_null["isError"], false, "lock_null failed: {lock_null}");
+
+        // Explicit `null` bool fields on `phone_act` must succeed in BOTH daemon and local MCP modes.
+        let act_null_daemon = mcp_b
+            .call_tool(
+                "phone_act",
+                serde_json::json!({ "action": "home", "observe_after": null, "som": null }),
+            )
+            .await;
+        assert_eq!(
+            act_null_daemon["isError"], false,
+            "act_null_daemon failed: {act_null_daemon}"
+        );
+
+        let local_rw = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("local-null-act")),
+        );
+        let mcp_local = McpServer::new(local_rw, None);
+        let act_null_local = mcp_local
+            .call_tool(
+                "phone_act",
+                serde_json::json!({ "action": "home", "observe_after": null, "clear": null }),
+            )
+            .await;
+        assert_eq!(
+            act_null_local["isError"], false,
+            "act_null_local failed: {act_null_local}"
+        );
+
+        let _ = mcp_b
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "release", "end_keep_awake": true }),
+            )
+            .await;
+
+        // Omitted/null JSON-RPC params over direct daemon IPC must still succeed for defaultable RPCs,
+        // and `batch` steps / `script` alias with explicit `null` fields must deserialize cleanly.
+        let obs_omitted = agent_iphone_core::call_ipc(&endpoint, "observe", Value::Null)
+            .await
+            .expect("observe with Value::Null params should succeed");
+        assert_eq!(obs_omitted["ok"], true);
+
+        let batch_null = agent_iphone_core::call_ipc(
+            &endpoint,
+            "batch",
+            serde_json::json!({
+                "steps": [
+                    { "action": "observe", "elements_mode": "none", "som": true, "grid": null },
+                    { "action": null, "kind": "home", "observe_after": null }
+                ]
+            }),
+        )
+        .await
+        .expect("batch with null step fields should succeed");
+        assert_eq!(batch_null["ok"], true);
+        assert_eq!(batch_null["steps_executed"], 2);
+
+        let script_alias = agent_iphone_core::call_ipc(
+            &endpoint,
+            "script",
+            serde_json::json!({ "code": null, "script": "2 + 3" }),
+        )
+        .await
+        .expect("script alias with code=null should succeed");
+        assert_eq!(script_alias["ok"], true);
+        assert_eq!(script_alias["value"], 5);
+
+        let _ = shut_tx.send(());
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn mcp_server_request_futures_stay_small() {
+        let client = Arc::new(PhoneClient::ios(
+            agent_iphone_protocol::ConnectionConfig::default(),
+            false,
+            false,
+        ));
+        let server = McpServer::new(client, None);
+        let call_fut = server.call_tool("phone_status", serde_json::json!({}));
+        let call_size = std::mem::size_of_val(&call_fut);
+        assert!(
+            call_size <= 16 * 1024,
+            "McpServer::call_tool future too large: {call_size} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_workflows_ui_live_mirror_resource_and_phone_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        // 1. Dynamic workflow toggle via phone_manage_workflows
+        let disable = server
+            .call_tool(
+                "phone_manage_workflows",
+                serde_json::json!({ "action": "disable", "workflows": ["diagnostics", "audio"] }),
+            )
+            .await;
+        assert_eq!(disable["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(disable["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["list_changed"], true);
+        assert_eq!(
+            parsed["notification"]["method"],
+            "notifications/tools/list_changed"
+        );
+        assert!(!server.active_tools().iter().any(|t| t.name == "phone_audio"));
+
+        // Disabled tool returns UNKNOWN_TOOL
+        let blocked = server
+            .call_tool("phone_audio", serde_json::json!({ "action": "status" }))
+            .await;
+        assert_eq!(blocked["isError"], true);
+
+        // Re-enable audio workflow and invoke phone_audio
+        let reenable = server
+            .call_tool(
+                "phone_manage_workflows",
+                serde_json::json!({ "action": "enable", "workflows": ["audio"] }),
+            )
+            .await;
+        assert_eq!(reenable["isError"], false);
+
+        let wav_path = tmp.path().join("silent.wav");
+        std::fs::write(&wav_path, crate::audio::encode_wav_pcm16(16_000, 1, &vec![0i16; 1600]))
+            .unwrap();
+        let audio = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "transcribe",
+                    "audio_path": wav_path.display().to_string(),
+                }),
+            )
+            .await;
+        assert_eq!(audio["isError"], false, "audio failed: {audio}");
+        let parsed_audio: Value =
+            serde_json::from_str(audio["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_audio["silent"], true);
+        assert_eq!(parsed_audio["backend"], "silence_gate");
+
+        // 2. Codex ui://agent-iphone/live-mirror resources/list and resources/read
+        let res_list = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            res_list["result"]["resources"][0]["uri"],
+            LIVE_MIRROR_RESOURCE_URI
+        );
+        assert_eq!(
+            res_list["result"]["resources"][0]["_meta"]["ui"]["visibility"],
+            serde_json::json!(["app"])
+        );
+
+        let res_read = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"ui://agent-iphone/live-mirror"}}"#,
+            )
+            .await
+            .unwrap();
+        let content = &res_read["result"]["contents"][0];
+        assert_eq!(content["uri"], LIVE_MIRROR_RESOURCE_URI);
+        assert_eq!(content["_meta"]["ui"]["visibility"], serde_json::json!(["app"]));
+        assert_eq!(content["_meta"]["frameLease"]["duration_secs"], 5);
+        assert!(server.frame_leases().is_leased());
+    }
+
+    #[tokio::test]
+    async fn phone_audio_rejects_whisper_bin_model_path_and_external_paths() {
+        let runtime_tmp = tempfile::tempdir().unwrap();
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(runtime_tmp.path().to_path_buf()),
+        );
+        let server = McpServer::new(client, None);
+
+        // 1. Schema must NOT expose whisper_bin or model_path
+        let audio_tool = server
+            .active_tools()
+            .into_iter()
+            .find(|t| t.name == "phone_audio")
+            .expect("phone_audio tool");
+        let props = audio_tool.input_schema["properties"].as_object().unwrap();
+        assert!(!props.contains_key("whisper_bin"));
+        assert!(!props.contains_key("model_path"));
+
+        // 2. Passing whisper_bin or model_path must be rejected
+        let rce_attempt = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "status",
+                    "whisper_bin": "/bin/sh",
+                }),
+            )
+            .await;
+        assert_eq!(rce_attempt["isError"], true);
+        let rce_body: Value =
+            serde_json::from_str(rce_attempt["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rce_body["error"], "INVALID_PARAMS");
+
+        let model_attempt = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "status",
+                    "model_path": "/etc/passwd",
+                }),
+            )
+            .await;
+        assert_eq!(model_attempt["isError"], true);
+
+        // 3. External file outside runtime_dir must be rejected with PATH_NOT_ALLOWED
+        let outside_wav = outside_tmp.path().join("external.wav");
+        std::fs::write(
+            &outside_wav,
+            crate::audio::encode_wav_pcm16(16_000, 1, &vec![0i16; 1600]),
+        )
+        .unwrap();
+        let ext_res = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "check_silence",
+                    "audio_path": outside_wav.display().to_string(),
+                }),
+            )
+            .await;
+        assert_eq!(ext_res["isError"], true);
+        let ext_body: Value =
+            serde_json::from_str(ext_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ext_body["error"], "PATH_NOT_ALLOWED");
+
+        // 4. Parent traversal ('..') must be rejected with PATH_NOT_ALLOWED
+        let trav_res = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "check_silence",
+                    "audio_path": "../escape.wav",
+                }),
+            )
+            .await;
+        assert_eq!(trav_res["isError"], true);
+        let trav_body: Value =
+            serde_json::from_str(trav_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(trav_body["error"], "PATH_NOT_ALLOWED");
+
+        // 5. Symlink inside runtime_dir pointing outside must be rejected with PATH_NOT_ALLOWED
+        #[cfg(unix)]
+        {
+            let link_path = runtime_tmp.path().join("link.wav");
+            std::os::unix::fs::symlink(&outside_wav, &link_path).unwrap();
+            let sym_res = server
+                .call_tool(
+                    "phone_audio",
+                    serde_json::json!({
+                        "action": "check_silence",
+                        "audio_path": link_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert_eq!(sym_res["isError"], true);
+            let sym_body: Value =
+                serde_json::from_str(sym_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(sym_body["error"], "PATH_NOT_ALLOWED");
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_control_rejects_self_resume_and_self_estop_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::with_profiles(client, None, SchemaProfile::Gemini, ToolProfile::Compact);
+
+        // Pause is allowed over MCP
+        let paused = server
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "pause", "params": { "reason": "human takeover" } }),
+            )
+            .await;
+        assert_eq!(paused["isError"], false, "pause failed: {paused}");
+
+        // Resume MUST be rejected with RESUME_LOCAL_CLI_ONLY
+        let resumed = server
+            .call_tool("phone_control", serde_json::json!({ "op": "resume" }))
+            .await;
+        assert_eq!(resumed["isError"], true);
+        let resumed_body: Value =
+            serde_json::from_str(resumed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(resumed_body["error"], "RESUME_LOCAL_CLI_ONLY");
+
+        // Triggering estop is allowed over MCP
+        let triggered = server
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "safety" } }),
+            )
+            .await;
+        assert_eq!(triggered["isError"], false, "estop trigger failed: {triggered}");
+
+        // Clearing or resetting estop MUST be rejected with ESTOP_CLEAR_LOCAL_CLI_ONLY
+        for action in ["clear", "reset"] {
+            let cleared = server
+                .call_tool(
+                    "phone_control",
+                    serde_json::json!({ "op": "estop", "params": { "action": action } }),
+                )
+                .await;
+            assert_eq!(cleared["isError"], true);
+            let cleared_body: Value =
+                serde_json::from_str(cleared["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(cleared_body["error"], "ESTOP_CLEAR_LOCAL_CLI_ONLY");
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_human_said_is_injected_into_mcp_tool_responses() {
+        // The steering queue is a file in the runtime dir, so a shared default dir
+        // makes this test race with any other test that calls a tool: whoever gets
+        // there first drains the queue and `human_said` comes back empty.
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(Arc::clone(&client), None);
+
+        client.steering().say("Stop and confirm with me first");
+        client.steering().say("Check the recipient name");
+
+        let res = server
+            .call_tool("phone_capabilities", serde_json::json!({}))
+            .await;
+        assert_eq!(res["isError"], false);
+        let body: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let said = body["human_said"].as_array().expect("human_said array");
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0]["text"], "Stop and confirm with me first");
+        assert_eq!(said[1]["text"], "Check the recipient name");
+
+        // Queue is drained; next tool call should not repeat human_said
+        let res2 = server
+            .call_tool("phone_capabilities", serde_json::json!({}))
+            .await;
+        let body2: Value =
+            serde_json::from_str(res2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body2.get("human_said").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compact_profile_tools_dispatch_cleanly_over_live_daemon_ipc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon.sock");
+        let daemon_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let sock_for_daemon = sock_path.clone();
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::ipc::serve_ipc_until(sock_for_daemon, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+
+        // Wait for Unix socket bind
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists(), "daemon socket failed to bind");
+
+        // Local client in MCP server has control DISABLED, while daemon has control ENABLED,
+        // proving calls actually route over daemon IPC when allowed, and enforce local policy!
+        let mcp_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::with_profiles(
+            mcp_client,
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        )
+        .with_daemon_endpoint(sock_path.clone());
+
+        let desc_status = server
+            .call_tool("phone_describe", serde_json::json!({ "op": "status" }))
+            .await;
+        assert_eq!(desc_status["isError"], false, "phone_describe(status) failed: {desc_status}");
+
+        let desc_find = server
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "find", "params": { "selector": "General" } }),
+            )
+            .await;
+        assert_eq!(desc_find["isError"], false, "phone_describe(find) failed: {desc_find}");
+
+        let ctrl_lock = server
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "lock", "params": { "operation": "status" } }),
+            )
+            .await;
+        assert_eq!(ctrl_lock["isError"], false, "phone_control(lock) failed: {ctrl_lock}");
+
+        let ctrl_estop = server
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "daemon-ipc-test" } }),
+            )
+            .await;
+        assert_eq!(ctrl_estop["isError"], false, "phone_control(estop) failed: {ctrl_estop}");
+        assert!(daemon_client.estop_status().unwrap().active);
+
+        let eval_list = server
+            .call_tool("phone_eval", serde_json::json!({ "list_only": true }))
+            .await;
+        assert_eq!(eval_list["isError"], false, "phone_eval(list_only) failed: {eval_list}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phone_audio_live_capture_and_manage_workflows_work_over_daemon_ipc() {
+        use agent_iphone_core::{ControlPolicy, LiveAudioPacket, MockPhoneBackend, PhoneBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon.sock");
+        let backend = Arc::new(MockPhoneBackend::default());
+        backend
+            .mock_audio_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let daemon_client = Arc::new(
+            PhoneClient::new(
+                Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+                ControlPolicy::new(true, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let sock_for_daemon = sock_path.clone();
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::ipc::serve_ipc_until(sock_for_daemon, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists());
+
+        let mcp_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(mcp_client, None).with_daemon_endpoint(sock_path);
+
+        // 1. phone_manage_workflows MUST run locally without UNKNOWN_METHOD from daemon
+        let wf = server
+            .call_tool("phone_manage_workflows", serde_json::json!({ "action": "list" }))
+            .await;
+        assert_eq!(wf["isError"], false, "phone_manage_workflows failed: {wf}");
+
+        // 2. 0-packet silent stream -> digital_silence_zero_packets (-120 dBFS, silent=true)
+        let silent_cap = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "capture",
+                    "duration_secs": 0.12,
+                    "output_path": "silent_capture.wav",
+                }),
+            )
+            .await;
+        assert_eq!(silent_cap["isError"], false, "silent capture failed: {silent_cap}");
+        let silent_body: Value =
+            serde_json::from_str(silent_cap["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(silent_body["silent"], true);
+        assert_eq!(silent_body["packets_captured"], 0);
+        assert_eq!(silent_body["decode_method"], "digital_silence_zero_packets");
+
+        // 3. Live CoreDevice RFC 3551 RTP L16 (PT 11, 44.1 kHz mono big-endian PCM16) streamed during capture -> audible WAV!
+        let tx = backend.mock_audio_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let mut pcm_payload = Vec::with_capacity(3200);
+            for _ in 0..1600 {
+                pcm_payload.extend_from_slice(&14_000i16.to_be_bytes());
+            }
+            let _ = tx.send(LiveAudioPacket {
+                sequence_number: 1,
+                timestamp: 44100,
+                payload_type: 11,
+                payload: pcm_payload,
+                raw_rtp: vec![],
+            });
+        });
+
+        let audible_cap = server
+            .call_tool(
+                "phone_audio",
+                serde_json::json!({
+                    "action": "capture",
+                    "duration_secs": 0.15,
+                    "output_path": "audible_capture.wav",
+                }),
+            )
+            .await;
+        assert_eq!(audible_cap["isError"], false, "audible capture failed: {audible_cap}");
+        let audible_body: Value =
+            serde_json::from_str(audible_cap["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(audible_body["silent"], false, "audible body: {audible_body}");
+        assert_eq!(audible_body["packets_captured"], 1);
+        assert_eq!(audible_body["decode_method"], "native_rtp_l16");
+        assert!(audible_body["rms_dbfs"].as_f64().unwrap() > -15.0);
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r4_gemini_b2_require_human_approval_enforced_over_less_strict_daemon_and_compact_workflows() {
+        use agent_iphone_core::{ApprovalDecisionKind, InMemorySecretProvider};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon-r4.sock");
+        let mem = Arc::new(InMemorySecretProvider::new());
+        mem.insert("PIN", b"9999".to_vec());
+
+        // Daemon is started WITHOUT `--require-human-approval`
+        let daemon_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_secret_provider(Arc::clone(&mem) as Arc<dyn agent_iphone_core::SecretProvider>),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let sock_bg = sock_path.clone();
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::serve_ipc_until(sock_bg, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists());
+
+        // MCP server IS started WITH `--require-human-approval` and connected to that daemon!
+        let mcp_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_secret_provider(mem)
+                .with_require_human_approval(true),
+        );
+        let server = McpServer::new(Arc::clone(&mcp_client), None)
+            .with_daemon_endpoint(sock_path.clone());
+
+        // 1. `phone_act` with `confirm_risky: true` MUST STILL be blocked with `APPROVAL_REQUIRED`!
+        let act_res = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "tap",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "coord_space": "normalized",
+                    "label": "송금",
+                    "confirm_risky": true,
+                }),
+            )
+            .await;
+        assert_eq!(act_res["isError"], true, "expected APPROVAL_REQUIRED: {act_res}");
+        let act_err: Value =
+            serde_json::from_str(act_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(act_err["error"], "APPROVAL_REQUIRED");
+        assert_eq!(act_err["details"]["require_human_approval"], true);
+        let card_id = act_err["details"]["approval_card_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. `phone_fill_secret` over daemon IPC MUST ALSO require human approval!
+        let fill_res = server
+            .call_tool(
+                "phone_fill_secret",
+                serde_json::json!({ "handle": "memory://PIN" }),
+            )
+            .await;
+        assert_eq!(fill_res["isError"], true);
+        let fill_err: Value =
+            serde_json::from_str(fill_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fill_err["error"], "APPROVAL_REQUIRED");
+
+        // 3. `phone_batch` with a risky step over daemon IPC MUST ALSO require human approval!
+        let batch_res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "steps": [{
+                        "action": "tap",
+                        "x": 0.5,
+                        "y": 0.5,
+                        "coord_space": "normalized",
+                        "label": "송금",
+                        "confirm_risky": true
+                    }]
+                }),
+            )
+            .await;
+        assert_eq!(batch_res["isError"], true, "batch must fail risky step: {batch_res}");
+
+        // 4. After out-of-band operator approval, retrying `phone_act` with `approval_card_id` succeeds
+        //    (respecting the daemon's 50ms default min_action_interval_ms rate-limit window)!
+        daemon_client
+            .approval_broker()
+            .set_card_creator_for_test(&card_id, Some(999_992), Vec::new());
+        daemon_client
+            .decide_approval_operator(&card_id, ApprovalDecisionKind::AllowOnce, "human-op", None)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+        let approved_res = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "tap",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "coord_space": "normalized",
+                    "label": "송금",
+                    "confirm_risky": true,
+                    "approval_card_id": card_id,
+                }),
+            )
+            .await;
+        assert_eq!(approved_res["isError"], false, "approved retry failed: {approved_res}");
+
+        // 5. Compact profile respects disabled workflow groups (`diagnostics` disabled -> `phone_describe(op="doctor")` blocked).
+        let compact = McpServer::with_profiles(
+            mcp_client,
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        )
+        .with_daemon_endpoint(sock_path);
+        compact.workflows.disable(&[WorkflowGroup::Diagnostics]);
+        let disabled_doctor = compact
+            .call_tool("phone_describe", serde_json::json!({ "op": "doctor" }))
+            .await;
+        assert_eq!(disabled_doctor["isError"], true);
+        let disabled_err: Value =
+            serde_json::from_str(disabled_doctor["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(disabled_err["error"], "UNKNOWN_TOOL");
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    fn parse_tool_json(resp: &Value) -> Value {
+        serde_json::from_str(resp["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn stage_b1_catalog_validates_all_four_profiles_and_exposes_udid_on_per_device_tools() {
+        for tool_profile in [ToolProfile::Full, ToolProfile::Compact] {
+            for schema_profile in [
+                SchemaProfile::StrictMcp,
+                SchemaProfile::Gemini,
+                SchemaProfile::OpenAi,
+                SchemaProfile::OpenApi,
+            ] {
+                let catalog =
+                    build_tool_definitions_for_profiles(true, schema_profile, tool_profile);
+                let expected_len = match tool_profile {
+                    ToolProfile::Full => 29,
+                    ToolProfile::Compact => 5,
+                };
+                assert_eq!(catalog.len(), expected_len);
+                let violations = validate_catalog(&catalog, schema_profile);
+                assert!(
+                    violations.is_empty(),
+                    "profile {schema_profile:?} / {tool_profile:?} reported violations: {violations:?}"
+                );
+            }
+        }
+
+        // Every per-device tool in Full profile must expose `udid`
+        let full = build_tool_definitions(true);
+        let host_only = ["phone_devices", "phone_manage_workflows"];
+        for tool in &full {
+            if host_only.contains(&tool.name.as_str()) {
+                continue;
+            }
+            let props = tool.input_schema["properties"].as_object().unwrap();
+            assert!(
+                props.contains_key("udid"),
+                "per-device tool {} is missing `udid` schema property",
+                tool.name
+            );
+        }
+
+        // Every compact tool must expose `udid`
+        let compact = build_compact_tool_definitions(true);
+        for tool in &compact {
+            let props = tool.input_schema["properties"].as_object().unwrap();
+            assert!(
+                props.contains_key("udid"),
+                "compact tool {} is missing `udid` schema property",
+                tool.name
+            );
+        }
+
+        // Spot-check newly wired fields on phone_act, phone_pull, phone_doctor, phone_batch, phone_diagnose
+        let find_props = |name: &str| {
+            full.iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let act_props = find_props("phone_act");
+        for k in [
+            "uri",
+            "local_path",
+            "upgrade",
+            "latitude",
+            "longitude",
+            "appearance",
+            "locale",
+            "udid",
+        ] {
+            assert!(act_props.contains_key(k), "phone_act missing {k}");
+        }
+        let pull_props = find_props("phone_pull");
+        assert!(pull_props.contains_key("list_only"));
+        let doc_props = find_props("phone_doctor");
+        assert!(doc_props.contains_key("install_ddi"));
+        assert!(doc_props.contains_key("ddi_dir"));
+        let batch_props = find_props("phone_batch");
+        for k in [
+            "flow_yaml",
+            "macro_recording",
+            "explore",
+            "max_steps",
+            "max_depth",
+            "bundle_id",
+        ] {
+            assert!(batch_props.contains_key(k), "phone_batch missing {k}");
+        }
+        let diag_props = find_props("phone_diagnose");
+        for k in [
+            "capture_traffic_secs",
+            "max_packets",
+            "pcap_output_path",
+            "process_filter",
+            "webview_mode",
+            "list_files_domain",
+            "list_files_path",
+            "bundle_id",
+            "include_screen_history",
+        ] {
+            assert!(diag_props.contains_key(k), "phone_diagnose missing {k}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_b1_multi_device_concurrent_fleet_routing_isolates_state_per_udid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = Arc::new(McpServer::new(Arc::clone(&default_client), None));
+
+        // 1. Concurrent `tools/call` against 2 distinct UDIDs dynamically resolved via fleet factory.
+        let (acq1, acq2) = tokio::join!(
+            server.call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "worker-1",
+                    "reason": "device-1-task",
+                    "session_key": "sess-1",
+                    "udid": "00008140-DEV1"
+                })
+            ),
+            server.call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "worker-2",
+                    "reason": "device-2-task",
+                    "session_key": "sess-2",
+                    "udid": "00008140-DEV2"
+                })
+            ),
+        );
+        assert_eq!(acq1["isError"], false, "acq1 failed: {acq1}");
+        assert_eq!(acq2["isError"], false, "acq2 failed: {acq2}");
+        assert_eq!(parse_tool_json(&acq1)["control_lock"]["owner"], "worker-1");
+        assert_eq!(parse_tool_json(&acq2)["control_lock"]["owner"], "worker-2");
+
+        // Verify isolated per-UDID runtime directories and active fleet UDIDs.
+        let client1 = server.fleet().resolve(Some("00008140-DEV1")).unwrap();
+        let client2 = server.fleet().resolve(Some("00008140-DEV2")).unwrap();
+        assert!(!Arc::ptr_eq(&client1, &client2));
+        assert_eq!(
+            client1.runtime_dir(),
+            tmp.path().join("devices").join("00008140-DEV1")
+        );
+        assert_eq!(
+            client2.runtime_dir(),
+            tmp.path().join("devices").join("00008140-DEV2")
+        );
+        assert_eq!(
+            server.fleet().list_active_udids(),
+            vec!["00008140-DEV1", "00008140-DEV2"]
+        );
+
+        // 2. Mutate appearance on DEV1 ONLY; DEV2 remains "light".
+        let set_dark = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "set_appearance",
+                    "appearance": "dark",
+                    "session_key": "sess-1",
+                    "udid": "00008140-DEV1"
+                }),
+            )
+            .await;
+        assert_eq!(set_dark["isError"], false, "set_dark failed: {set_dark}");
+        assert_eq!(client1.get_appearance().await.unwrap()["appearance"], "dark");
+        assert_eq!(client2.get_appearance().await.unwrap()["appearance"], "light");
+
+        // 3. Trigger E-STOP on DEV1 ONLY via compact server sharing the same fleet router.
+        let compact = McpServer::with_profiles(
+            Arc::clone(&default_client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        )
+        .with_fleet_router(Arc::clone(server.fleet()));
+
+        let desc_app1 = compact
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "appearance", "udid": "00008140-DEV1" }),
+            )
+            .await;
+        let desc_app2 = compact
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "appearance", "udid": "00008140-DEV2" }),
+            )
+            .await;
+        assert_eq!(parse_tool_json(&desc_app1)["appearance"], "dark");
+        assert_eq!(parse_tool_json(&desc_app2)["appearance"], "light");
+
+        let estop1 = compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({
+                    "op": "estop",
+                    "udid": "00008140-DEV1",
+                    "params": { "action": "trigger", "reason": "dev1-halt" }
+                }),
+            )
+            .await;
+        assert_eq!(estop1["isError"], false, "estop1 failed: {estop1}");
+
+        // DEV1 is blocked by E-STOP while DEV2 keeps running actions concurrently!
+        let act_dev1 = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "home",
+                    "session_key": "sess-1",
+                    "udid": "00008140-DEV1"
+                }),
+            )
+            .await;
+        assert_eq!(act_dev1["isError"], true);
+        assert_eq!(parse_tool_json(&act_dev1)["error"], "DEVICE_ESTOPPED");
+
+        let act_dev2 = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "home",
+                    "session_key": "sess-2",
+                    "udid": "00008140-DEV2"
+                }),
+            )
+            .await;
+        assert_eq!(act_dev2["isError"], false, "act_dev2 failed: {act_dev2}");
+
+        // 4. Path traversal UDID fails closed with INVALID_UDID.
+        let bad_udid = server
+            .call_tool(
+                "phone_status",
+                serde_json::json!({ "udid": "../escape" }),
+            )
+            .await;
+        assert_eq!(bad_udid["isError"], true);
+        assert_eq!(parse_tool_json(&bad_udid)["error"], "INVALID_UDID");
+    }
+
+    #[tokio::test]
+    async fn stage_b1_phone_act_pull_list_and_doctor_ddi_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::new(agent_iphone_core::MockPhoneBackend::default()),
+                policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let server = McpServer::new(Arc::clone(&client), None);
+
+        // 1. open_url
+        let open_url = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "open_url",
+                    "uri": "https://example.com/docs"
+                }),
+            )
+            .await;
+        assert_eq!(open_url["isError"], false, "open_url failed: {open_url}");
+        let open_body = parse_tool_json(&open_url);
+        assert_eq!(open_body["url"], "https://example.com/docs");
+        assert_eq!(open_body["bundle_id"], "com.apple.mobilesafari");
+
+        // 2. install_app
+        let ipa_path = tmp.path().join("demo.ipa");
+        std::fs::write(&ipa_path, b"PK\x03\x04mock-ipa").unwrap();
+        let install = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "install_app",
+                    "local_path": ipa_path.display().to_string(),
+                    "upgrade": true,
+                    "confirm_risky": true
+                }),
+            )
+            .await;
+        assert_eq!(install["isError"], false, "install_app failed: {install}");
+        assert_eq!(parse_tool_json(&install)["install"]["bundle_id"], "com.mock.installed");
+
+        // 3. uninstall_app (third-party allowed with confirm_risky; com.apple.* blocked!)
+        let uninstall = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "uninstall_app",
+                    "bundle_id": "com.example.demo",
+                    "confirm_risky": true
+                }),
+            )
+            .await;
+        assert_eq!(uninstall["isError"], false, "uninstall_app failed: {uninstall}");
+        assert_eq!(parse_tool_json(&uninstall)["uninstalled"], true);
+
+        let sys_uninstall = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "uninstall_app",
+                    "bundle_id": "com.apple.Preferences",
+                    "confirm_risky": true
+                }),
+            )
+            .await;
+        assert_eq!(sys_uninstall["isError"], true);
+        assert_eq!(parse_tool_json(&sys_uninstall)["error"], "BLOCKED_SYSTEM_APP");
+
+        // 4. set_location & clear_location
+        let set_loc = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "set_location",
+                    "latitude": 37.5665,
+                    "longitude": 126.9780
+                }),
+            )
+            .await;
+        assert_eq!(set_loc["isError"], false, "set_location failed: {set_loc}");
+        assert_eq!(parse_tool_json(&set_loc)["latitude"], 37.5665);
+
+        let clear_loc = server
+            .call_tool("phone_act", serde_json::json!({ "action": "clear_location" }))
+            .await;
+        assert_eq!(clear_loc["isError"], false, "clear_location failed: {clear_loc}");
+        assert_eq!(parse_tool_json(&clear_loc)["location_cleared"], true);
+
+        // 5. set_appearance & launch_app with locale
+        let set_app = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "set_appearance",
+                    "appearance": "dark"
+                }),
+            )
+            .await;
+        assert_eq!(set_app["isError"], false, "set_appearance failed: {set_app}");
+        assert_eq!(client.get_appearance().await.unwrap()["appearance"], "dark");
+
+        let launch_loc = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "launch_app",
+                    "bundle_id": "com.apple.Preferences",
+                    "locale": "ko_KR"
+                }),
+            )
+            .await;
+        assert_eq!(launch_loc["isError"], false, "launch_app locale failed: {launch_loc}");
+
+        // 6. phone_pull with list_only=true -> house_arrest / list_files
+        let ls = server
+            .call_tool(
+                "phone_pull",
+                serde_json::json!({
+                    "remote_path": "/",
+                    "list_only": true,
+                    "domain": "app_data",
+                    "identifier": "com.example.demo"
+                }),
+            )
+            .await;
+        assert_eq!(ls["isError"], false, "phone_pull(list_only) failed: {ls}");
+        let ls_body = parse_tool_json(&ls);
+        assert_eq!(ls_body["count"], 3);
+        assert_eq!(ls_body["entries"][0], "Documents");
+
+        // 7. phone_doctor with install_ddi=true (offline loopback auto-mount & explicit ddi_dir)
+        let valid_manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>BuildIdentities</key><array><dict><key>Manifest</key><dict><key>Cryptex1,AppOS</key><dict/></dict></dict></array></dict></plist>"#;
+
+        // Serve a local loopback DDI mirror so zero-config auto-mount tests stay 100% offline
+        // without hitting GitHub or violating default pinned SHA-256 verification.
+        let ddi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ddi_mirror_addr = ddi_listener.local_addr().unwrap();
+        let manifest_bytes = valid_manifest.as_bytes().to_vec();
+        let ddi_mirror_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = ddi_listener.accept().await else {
+                    break;
+                };
+                let manifest_c = manifest_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let body: Vec<u8> = if path.ends_with("/BuildManifest.plist") {
+                        manifest_c
+                    } else {
+                        b"mock-ddi-artifact".to_vec()
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes())
+                        .await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &body).await;
+                });
+            }
+        });
+        let auto_res = client
+            .auto_mount_ddi(None, Some(&format!("http://{ddi_mirror_addr}")))
+            .await
+            .expect("offline loopback auto_mount_ddi should succeed");
+        assert_eq!(auto_res["installed"], true);
+        assert_eq!(auto_res["auto_fetched"], true);
+        ddi_mirror_task.abort();
+
+        let ddi_dir = tmp.path().join("ddi-restore");
+        std::fs::create_dir_all(&ddi_dir).unwrap();
+        std::fs::write(ddi_dir.join("BuildManifest.plist"), valid_manifest).unwrap();
+        for fname in [
+            "Image.dmg",
+            "Image.dmg.trustcache",
+            "Image.dmg.cryptex_info",
+            "Image.dmg.root_hash",
+        ] {
+            std::fs::write(ddi_dir.join(fname), b"mock-ddi-artifact").unwrap();
+        }
+        let doc_install = server
+            .call_tool(
+                "phone_doctor",
+                serde_json::json!({
+                    "install_ddi": true,
+                    "ddi_dir": ddi_dir.display().to_string()
+                }),
+            )
+            .await;
+        assert_eq!(doc_install["isError"], false, "doctor install failed: {doc_install}");
+        let doc_i_body = parse_tool_json(&doc_install);
+        assert_eq!(doc_i_body["ddi_install"]["installed"], true);
+        assert_eq!(doc_i_body["ddi_status"]["mounted"], true);
+        assert!(
+            !doc_i_body["mounted_cryptexes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Read-only server must reject phone_doctor(install_ddi=true) both with and without ddi_dir.
+        let ro_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")));
+        let ro_server = McpServer::new(ro_client, None);
+        for args in [
+            serde_json::json!({ "install_ddi": true }),
+            serde_json::json!({
+                "install_ddi": true,
+                "ddi_dir": ddi_dir.display().to_string()
+            }),
+        ] {
+            let ro_install = ro_server.call_tool("phone_doctor", args).await;
+            assert_eq!(ro_install["isError"], true);
+            assert_eq!(parse_tool_json(&ro_install)["error"], "CONTROL_DISABLED");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_b1_phone_batch_flows_macros_and_explore_enforce_control_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::new(agent_iphone_core::MockPhoneBackend::default()),
+                policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let server = McpServer::new(Arc::clone(&client), None);
+
+        // 1. Declarative Maestro YAML flow via phone_batch(flow_yaml=...)
+        let yaml_flow = "appId: com.apple.Preferences\n---\n- launchApp\n- assertVisible: \"{{TARGET}}\"\n- home\n";
+        let flow_res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "flow_yaml": yaml_flow,
+                    "args": { "TARGET": "General" }
+                }),
+            )
+            .await;
+        assert_eq!(flow_res["isError"], false, "flow_yaml failed: {flow_res}");
+        let flow_body = parse_tool_json(&flow_res);
+        assert_eq!(flow_body["ok"], true);
+        assert_eq!(flow_body["completed_steps"], 3);
+        assert_eq!(flow_body["total_steps"], 3);
+
+        // 2. Deterministic MacroRecording replay via phone_batch(macro_recording=...)
+        let mut rec = agent_iphone_core::MacroRecording::new("smoke-macro", "go home");
+        rec.steps.push(agent_iphone_core::MacroStep {
+            action: PhoneAction {
+                action: Some("home".into()),
+                ..Default::default()
+            },
+            description: Some("press home".into()),
+            delay_ms: None,
+            expect_label: None,
+            expect_bundle_id: None,
+        });
+        let macro_res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "macro_recording": serde_json::to_value(&rec).unwrap()
+                }),
+            )
+            .await;
+        assert_eq!(macro_res["isError"], false, "macro_recording failed: {macro_res}");
+        let macro_body = parse_tool_json(&macro_res);
+        assert_eq!(macro_body["ok"], true);
+        assert_eq!(macro_body["status"], "completed");
+        assert_eq!(macro_body["steps_executed"], 1);
+
+        // 3. Bounded BFS UI exploration via phone_batch(explore=true)
+        let exp_res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "explore": true,
+                    "max_steps": 2,
+                    "max_depth": 1,
+                    "bundle_id": "com.apple.Preferences"
+                }),
+            )
+            .await;
+        assert_eq!(exp_res["isError"], false, "explore failed: {exp_res}");
+        let exp_body = parse_tool_json(&exp_res);
+        assert_eq!(exp_body["ok"], true);
+        assert!(!exp_body["visited_screens"].as_array().unwrap().is_empty());
+
+        // 4. Read-only MCP server blocks phone_batch for flow_yaml, macro_recording, and explore!
+        let ro_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")));
+        let ro_server = McpServer::new(ro_client, None);
+        for payload in [
+            serde_json::json!({ "flow_yaml": yaml_flow }),
+            serde_json::json!({ "macro_recording": serde_json::to_value(&rec).unwrap() }),
+            serde_json::json!({ "explore": true, "max_steps": 1 }),
+        ] {
+            let blocked = ro_server.call_tool("phone_batch", payload).await;
+            assert_eq!(blocked["isError"], true);
+            assert_eq!(parse_tool_json(&blocked)["error"], "CONTROL_DISABLED");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_b1_phone_diagnose_and_compact_describe_expose_files_traffic_webview_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let full = McpServer::new(Arc::clone(&client), None);
+        let compact = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+
+        // Seed screen_history with an observation
+        let obs = full
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mode": "none", "include_image": false }),
+            )
+            .await;
+        assert_eq!(obs["isError"], false);
+
+        // 1. phone_diagnose combined specialized probes: traffic + webview(dom) + files + screen_history
+        let diag = full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({
+                    "capture_traffic_secs": 0.2,
+                    "max_packets": 10,
+                    "pcap_output_path": "diag.pcap",
+                    "process_filter": "Safari",
+                    "webview_mode": "dom",
+                    "bundle_id": "com.apple.mobilesafari",
+                    "list_files_domain": "app_data",
+                    "list_files_path": "/",
+                    "include_screen_history": true
+                }),
+            )
+            .await;
+        assert_eq!(diag["isError"], false, "phone_diagnose failed: {diag}");
+        let diag_body = parse_tool_json(&diag);
+        assert_eq!(diag_body["ok"], true);
+        assert_eq!(diag_body["traffic"]["packetsCaptured"], 1);
+        assert!(tmp.path().join("diag.pcap").exists());
+        assert_eq!(diag_body["webview"]["mode"], "dom");
+        assert!(diag_body["webview"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("Mock WebView DOM"));
+        assert_eq!(diag_body["files"]["count"], 3);
+        assert!(diag_body["screen_history"]["count"].as_u64().unwrap() >= 1);
+
+        // Verify webview console & network modes on phone_diagnose, and rejection of mutating eval
+        for mode in ["list", "console", "network"] {
+            let wv = full
+                .call_tool(
+                    "phone_diagnose",
+                    serde_json::json!({ "webview_mode": mode }),
+                )
+                .await;
+            assert_eq!(wv["isError"], false, "webview_mode={mode} failed: {wv}");
+        }
+        let wv_eval_denied = full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "webview_mode": "eval" }),
+            )
+            .await;
+        assert_eq!(wv_eval_denied["isError"], true);
+        assert_eq!(parse_tool_json(&wv_eval_denied)["error"], "INVALID_PARAMS");
+
+        // 2. Compact phone_describe reaches 100% of new read-only capabilities
+        for (op, params, check_key) in [
+            ("files", serde_json::json!({ "domain": "app_data", "remote_path": "/" }), "entries"),
+            ("ls", serde_json::json!({ "path": "/" }), "entries"),
+            ("webview", serde_json::json!({ "mode": "list" }), "targets"),
+            ("webview", serde_json::json!({ "mode": "dom" }), "html"),
+            ("webview", serde_json::json!({ "mode": "console" }), "entries"),
+            ("webview", serde_json::json!({ "mode": "network" }), "entries"),
+            ("traffic", serde_json::json!({ "duration_secs": 0.1, "max_packets": 5 }), "packetsCaptured"),
+            ("history", serde_json::json!({}), "screens"),
+            ("appearance", serde_json::json!({}), "appearance"),
+            ("location_scenarios", serde_json::json!({}), "scenarios"),
+        ] {
+            let res = compact
+                .call_tool(
+                    "phone_describe",
+                    serde_json::json!({ "op": op, "params": params }),
+                )
+                .await;
+            assert_eq!(res["isError"], false, "phone_describe(op={op}) failed: {res}");
+            let body = parse_tool_json(&res);
+            assert!(
+                body.get(check_key).is_some(),
+                "phone_describe(op={op}) missing {check_key}: {body}"
+            );
+        }
+
+        // Compact phone_describe(op="webview", mode="eval") must be refused (read-only)
+        let compact_eval_denied = compact
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "webview", "params": { "mode": "eval" } }),
+            )
+            .await;
+        assert_eq!(compact_eval_denied["isError"], true);
+        assert_eq!(parse_tool_json(&compact_eval_denied)["error"], "INVALID_PARAMS");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_b1_daemon_ipc_fleet_routing_forwards_udid_and_new_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fleet-daemon.sock");
+        let base_dir = tmp.path().join("daemon-rt");
+
+        let make_client = |dir: PathBuf| {
+            let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+            policy.min_action_interval_ms = 0.0;
+            Arc::new(
+                PhoneClient::new(
+                    Arc::new(agent_iphone_core::MockPhoneBackend::default()),
+                    policy,
+                )
+                .with_runtime_dir(dir),
+            )
+        };
+        let default_daemon = make_client(base_dir.join("default"));
+        let factory_base = base_dir.clone();
+        let daemon_fleet = Arc::new(
+            DeviceFleetRouter::new(Arc::clone(&default_daemon), None)
+                .with_base_runtime_dir(base_dir)
+                .with_factory(Arc::new(move |udid: &str| {
+                    let dev_dir = device_runtime_dir_for(&factory_base, udid)?;
+                    Ok(make_client(dev_dir))
+                })),
+        );
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let sock_bg = sock_path.clone();
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_fleet.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::ipc::serve_ipc_until(sock_bg, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists());
+
+        let local_client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")),
+        );
+        let full = McpServer::new(Arc::clone(&local_client), None)
+            .with_daemon_endpoint(sock_path.clone());
+        let compact = McpServer::with_profiles(
+            local_client,
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        )
+        .with_daemon_endpoint(sock_path);
+
+        // Set dark mode on DEV1 via daemon IPC; DEV2 stays light!
+        let set1 = full
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "set_appearance",
+                    "appearance": "dark",
+                    "udid": "00008140-DEV1"
+                }),
+            )
+            .await;
+        assert_eq!(set1["isError"], false, "daemon set_appearance failed: {set1}");
+
+        let app1 = compact
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "appearance", "udid": "00008140-DEV1" }),
+            )
+            .await;
+        let app2 = compact
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "appearance", "udid": "00008140-DEV2" }),
+            )
+            .await;
+        assert_eq!(parse_tool_json(&app1)["appearance"], "dark");
+        assert_eq!(parse_tool_json(&app2)["appearance"], "light");
+
+        // Run Maestro YAML flow, list_files, traffic, and webview(dom) over daemon IPC with udid
+        let flow = full
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "flow_yaml": "appId: com.apple.Preferences\n---\n- home\n",
+                    "udid": "00008140-DEV2"
+                }),
+            )
+            .await;
+        assert_eq!(flow["isError"], false, "daemon phone_flow failed: {flow}");
+        assert_eq!(parse_tool_json(&flow)["completed_steps"], 1);
+
+        let pull_ls = full
+            .call_tool(
+                "phone_pull",
+                serde_json::json!({
+                    "remote_path": "/",
+                    "list_only": true,
+                    "udid": "00008140-DEV1"
+                }),
+            )
+            .await;
+        assert_eq!(pull_ls["isError"], false, "daemon phone_pull(list_only) failed: {pull_ls}");
+        assert_eq!(parse_tool_json(&pull_ls)["count"], 3);
+
+        let diag = full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({
+                    "capture_traffic_secs": 0.1,
+                    "webview_mode": "dom",
+                    "include_screen_history": true,
+                    "udid": "00008140-DEV2"
+                }),
+            )
+            .await;
+        assert_eq!(diag["isError"], false, "daemon phone_diagnose failed: {diag}");
+        let diag_body = parse_tool_json(&diag);
+        assert_eq!(diag_body["traffic"]["packetsCaptured"], 1);
+        assert_eq!(diag_body["webview"]["mode"], "dom");
+        assert!(diag_body["screen_history"]["screens"].is_array());
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[test]
+    fn r2_fix1_mcp_fleet_factory_preserves_platform_and_global_safety_controls() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Android parent -> secondary fleet device must use AndroidAdbDriver ("android"), NOT iOS!
+        let android_parent = Arc::new(
+            PhoneClient::new(
+                Arc::new(AndroidAdbDriver::new(Some("emu-primary".into()))),
+                agent_iphone_core::ControlPolicy::new(true, false),
+            )
+            .with_runtime_dir(tmp.path().join("android")),
+        );
+        let android_srv = McpServer::new(Arc::clone(&android_parent), None);
+        let android_secondary = android_srv.fleet().resolve(Some("emu-secondary")).unwrap();
+        assert_eq!(android_secondary.backend().platform(), "android");
+        assert_eq!(
+            android_secondary.base_runtime_dir(),
+            android_parent.base_runtime_dir()
+        );
+        android_parent.kill_switch().trip("global mcp panic");
+        assert!(android_secondary.kill_switch().is_tripped());
+
+        // Simulator parent -> secondary fleet device must use IosSimulatorDriver ("ios_simulator")!
+        let sim_parent = Arc::new(
+            PhoneClient::new(
+                Arc::new(IosSimulatorDriver::new("SIM-PRIMARY")),
+                agent_iphone_core::ControlPolicy::new(true, false),
+            )
+            .with_runtime_dir(tmp.path().join("sim")),
+        );
+        let sim_srv = McpServer::new(Arc::clone(&sim_parent), None);
+        let sim_secondary = sim_srv.fleet().resolve(Some("SIM-SECONDARY")).unwrap();
+        assert_eq!(sim_secondary.backend().platform(), "ios_simulator");
+    }
+
+    #[test]
+    fn stage_b1_wave2_all_four_schema_profiles_validate_full_and_compact_with_new_fields() {
+        for tool_profile in [ToolProfile::Full, ToolProfile::Compact] {
+            for schema_profile in [
+                SchemaProfile::StrictMcp,
+                SchemaProfile::Gemini,
+                SchemaProfile::OpenAi,
+                SchemaProfile::OpenApi,
+            ] {
+                let catalog =
+                    build_tool_definitions_for_profiles(true, schema_profile, tool_profile);
+                let expected_len = match tool_profile {
+                    ToolProfile::Full => 29,
+                    ToolProfile::Compact => 5,
+                };
+                assert_eq!(catalog.len(), expected_len);
+                let violations = validate_catalog(&catalog, schema_profile);
+                assert!(
+                    violations.is_empty(),
+                    "profile {schema_profile:?} / {tool_profile:?} reported violations: {violations:?}"
+                );
+            }
+        }
+
+        let full = build_tool_definitions(true);
+        let batch_props = full
+            .iter()
+            .find(|t| t.name == "phone_batch")
+            .unwrap()
+            .input_schema["properties"]
+            .as_object()
+            .unwrap();
+        for field in [
+            "pilot_goal",
+            "pilot_provider",
+            "pilot_base_url",
+            "pilot_model",
+            "pilot_api_key_handle",
+            "max_duration_secs",
+        ] {
+            assert!(batch_props.contains_key(field), "phone_batch missing {field}");
+        }
+
+        let diag_props = full
+            .iter()
+            .find(|t| t.name == "phone_diagnose")
+            .unwrap()
+            .input_schema["properties"]
+            .as_object()
+            .unwrap();
+        for field in [
+            "include_live_activities",
+            "mitm_action",
+            "mitm_listen",
+            "mitm_export_dir",
+            "mitm_clear",
+        ] {
+            assert!(diag_props.contains_key(field), "phone_diagnose missing {field}");
+        }
+
+        assert!(WorkflowGroup::Input.description().contains("VLM"));
+        assert!(WorkflowGroup::Diagnostics.description().contains("MITM"));
+        assert!(WorkflowGroup::Diagnostics.description().contains("Live Activities"));
+    }
+
+    #[tokio::test]
+    async fn stage_b1_wave2_resources_subscribe_and_darwin_push_notifications_over_duplex_io() {
+        use agent_iphone_protocol::{DarwinNotificationName, DarwinPushEvent};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::clone(&mock) as Arc<dyn PhoneBackend>,
+                agent_iphone_core::ControlPolicy::new(true, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let server = Arc::new(McpServer::new(client, None));
+
+        // 1. Single-shot handle_json_line (HTTP / WAN relay) honestly reports subscribe == false
+        //    and refuses resources/subscribe until a streaming stdio/duplex transport is active.
+        let init_single_shot = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            init_single_shot["result"]["capabilities"]["resources"]["subscribe"],
+            false
+        );
+        let non_stream_sub = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":101,"method":"resources/subscribe","params":{"uri":"iphone://events/darwin"}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_stream_sub["error"]["code"], -32601);
+
+        // 2. resources/list exposes both live-mirror and darwin events
+        let list = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}"#)
+            .await
+            .unwrap();
+        let resources = list["result"]["resources"].as_array().unwrap();
+        let uris: Vec<&str> = resources
+            .iter()
+            .filter_map(|r| r.get("uri").and_then(Value::as_str))
+            .collect();
+        assert!(uris.contains(&LIVE_MIRROR_RESOURCE_URI));
+        assert!(uris.contains(&DARWIN_EVENTS_RESOURCE_URI));
+
+        // 3. resources/read serves iphone://events/darwin JSON content
+        let read_darwin = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"iphone://events/darwin"}}"#,
+            )
+            .await
+            .unwrap();
+        let darwin_content = &read_darwin["result"]["contents"][0];
+        assert_eq!(darwin_content["uri"], DARWIN_EVENTS_RESOURCE_URI);
+        assert_eq!(darwin_content["mimeType"], "application/json");
+        let parsed_darwin: Value =
+            serde_json::from_str(darwin_content["text"].as_str().unwrap()).unwrap();
+        assert!(parsed_darwin.get("status").is_some());
+        assert!(parsed_darwin["active_fleet_udids"].is_array());
+        assert!(parsed_darwin["timestamp_ms"].as_u64().unwrap() > 0);
+
+        // 4. Unknown URI rejected with -32602
+        let bad_sub = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":{"uri":"iphone://unknown"}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sub["error"]["code"], -32602);
+
+        // 5. Run over in-memory duplex stream, subscribe to both URIs, emit mock push, verify notifications
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(16 * 1024);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(16 * 1024);
+        let srv_handle = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { srv.run_io(stdin_rx, stdout_tx).await }
+        });
+        let mut out_lines = BufReader::new(stdout_rx);
+
+        // Over streaming run_io transport, initialize honestly advertises subscribe == true.
+        stdin_tx
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+        let mut init_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut init_line))
+            .await
+            .expect("streaming initialize response must arrive")
+            .unwrap();
+        let init_resp: Value = serde_json::from_str(&init_line).unwrap();
+        assert_eq!(init_resp["id"], 9);
+        assert_eq!(
+            init_resp["result"]["capabilities"]["resources"]["subscribe"],
+            true
+        );
+
+        for (id, uri) in [
+            (10, LIVE_MIRROR_RESOURCE_URI),
+            (11, DARWIN_EVENTS_RESOURCE_URI),
+        ] {
+            let sub = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "resources/subscribe",
+                "params": { "uri": uri }
+            });
+            stdin_tx
+                .write_all(format!("{sub}\n").as_bytes())
+                .await
+                .unwrap();
+            stdin_tx.flush().await.unwrap();
+
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut line))
+                .await
+                .expect("subscribe response must arrive")
+                .unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["id"], id);
+            assert_eq!(resp["result"], serde_json::json!({}));
+        }
+
+        // Emit synthetic DarwinPushEvent
+        mock.emit_mock_push(DarwinPushEvent {
+            notification: DarwinNotificationName::SpringBoardLockState,
+            state_value: Some(0),
+            aod_state: None,
+            seq: 42,
+        });
+
+        let mut received_uris = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut line))
+                .await
+                .expect("notifications/resources/updated must arrive")
+                .unwrap();
+            let notif: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(notif["method"], "notifications/resources/updated");
+            assert_eq!(notif["params"]["meta"]["notification"], "spring_board_lock_state");
+            assert_eq!(notif["params"]["meta"]["seq"], 42);
+            assert_eq!(notif["params"]["meta"]["stateValue"], 0);
+            received_uris.push(notif["params"]["uri"].as_str().unwrap().to_string());
+        }
+        assert!(received_uris.contains(&LIVE_MIRROR_RESOURCE_URI.to_string()));
+        assert!(received_uris.contains(&DARWIN_EVENTS_RESOURCE_URI.to_string()));
+
+        // Unsubscribe live-mirror; next event should only fire for darwin events URI
+        let unsub = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/unsubscribe",
+            "params": { "uri": LIVE_MIRROR_RESOURCE_URI }
+        });
+        stdin_tx
+            .write_all(format!("{unsub}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+        let mut unsub_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), out_lines.read_line(&mut unsub_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let unsub_resp: Value = serde_json::from_str(&unsub_line).unwrap();
+        assert_eq!(unsub_resp["id"], 12);
+        assert_eq!(unsub_resp["result"], serde_json::json!({}));
+
+        mock.emit_mock_push(DarwinPushEvent {
+            notification: DarwinNotificationName::FrontmostAppChanged,
+            state_value: None,
+            aod_state: None,
+            seq: 43,
+        });
+        let mut second_notif_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            out_lines.read_line(&mut second_notif_line),
+        )
+        .await
+        .expect("second push notification must arrive")
+        .unwrap();
+        let second_notif: Value = serde_json::from_str(&second_notif_line).unwrap();
+        assert_eq!(second_notif["method"], "notifications/resources/updated");
+        assert_eq!(second_notif["params"]["uri"], DARWIN_EVENTS_RESOURCE_URI);
+        assert_eq!(second_notif["params"]["meta"]["seq"], 43);
+
+        // Close stdin and ensure run_io aborts background push task and exits cleanly
+        drop(stdin_tx);
+        tokio::time::timeout(Duration::from_secs(2), srv_handle)
+            .await
+            .expect("run_io must exit cleanly after EOF")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_b1_wave2_live_activities_in_compact_describe_and_phone_diagnose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.elements.push(agent_iphone_protocol::AxElement {
+                id: "di-live-1".into(),
+                role: "group".into(),
+                label: Some("Uber arriving in 3 min".into()),
+                value: None,
+                identifier: Some("SBSystemApertureContainerView".into()),
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 100.0,
+                    y: 12.0,
+                    w: 193.0,
+                    h: 36.0,
+                }),
+                traits: vec![],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 55,
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.element_count = scr.elements.len();
+        }
+
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::clone(&mock) as Arc<dyn PhoneBackend>,
+                agent_iphone_core::ControlPolicy::new(false, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let full = McpServer::new(Arc::clone(&client), None);
+        let compact = McpServer::with_profiles(
+            client,
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+
+        let desc = compact
+            .call_tool("phone_describe", serde_json::json!({ "op": "live_activities" }))
+            .await;
+        assert_eq!(desc["isError"], false, "describe live_activities failed: {desc}");
+        let desc_body = parse_tool_json(&desc);
+        assert_eq!(desc_body["ok"], true);
+        assert!(desc_body["count"].as_u64().unwrap() >= 1);
+        assert!(
+            desc_body["activities"]
+                .to_string()
+                .contains("Uber arriving in 3 min")
+        );
+
+        let diag = full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "include_live_activities": true }),
+            )
+            .await;
+        assert_eq!(diag["isError"], false, "diagnose live_activities failed: {diag}");
+        let diag_body = parse_tool_json(&diag);
+        assert_eq!(diag_body["live_activities"]["ok"], true);
+        assert!(diag_body["live_activities"]["count"].as_u64().unwrap() >= 1);
+        assert!(
+            diag_body["live_activities"]["activities"]
+                .to_string()
+                .contains("Uber arriving in 3 min")
+        );
+
+        // Read-only phone_describe(op="mitm") allows status, refuses mutating start/stop
+        let mitm_ro = compact
+            .call_tool("phone_describe", serde_json::json!({ "op": "mitm" }))
+            .await;
+        assert_eq!(mitm_ro["isError"], false, "describe mitm status failed: {mitm_ro}");
+        assert_eq!(parse_tool_json(&mitm_ro)["running"], false);
+
+        for forbidden_act in ["start", "stop"] {
+            let denied = compact
+                .call_tool(
+                    "phone_describe",
+                    serde_json::json!({ "op": "mitm", "params": { "action": forbidden_act } }),
+                )
+                .await;
+            assert_eq!(denied["isError"], true);
+            assert_eq!(parse_tool_json(&denied)["error"], "INVALID_PARAMS");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_b1_wave2_mitm_proxy_ddi_zero_config_and_pilot_policy_and_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Read-only server MUST enforce CONTROL_DISABLED on mitm_action="start",
+        //    phone_doctor(install_ddi=true) with ddi_dir: None, and pilot!
+        let ro_client = Arc::new(
+            PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")),
+        );
+        let ro_full = McpServer::new(Arc::clone(&ro_client), None);
+        let ro_compact = McpServer::with_profiles(
+            ro_client,
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+
+        let ro_mitm = ro_full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({
+                    "mitm_action": "start",
+                    "mitm_listen": "127.0.0.1:0"
+                }),
+            )
+            .await;
+        assert_eq!(ro_mitm["isError"], true);
+        assert_eq!(parse_tool_json(&ro_mitm)["error"], "CONTROL_DISABLED");
+
+        let ro_ddi = ro_full
+            .call_tool("phone_doctor", serde_json::json!({ "install_ddi": true }))
+            .await;
+        assert_eq!(ro_ddi["isError"], true);
+        assert_eq!(parse_tool_json(&ro_ddi)["error"], "CONTROL_DISABLED");
+
+        let ro_ctrl_mitm = ro_compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "mitm", "params": { "action": "start" } }),
+            )
+            .await;
+        assert_eq!(ro_ctrl_mitm["isError"], true);
+        assert_eq!(parse_tool_json(&ro_ctrl_mitm)["error"], "CONTROL_DISABLED");
+
+        let ro_pilot = ro_compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "pilot", "params": { "pilot_goal": "open Settings" } }),
+            )
+            .await;
+        assert_eq!(ro_pilot["isError"], true);
+        assert_eq!(parse_tool_json(&ro_pilot)["error"], "CONTROL_DISABLED");
+
+        // 2. Control-enabled server runs mitm_action="start" -> "status" -> "stop" end-to-end
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let rw_client = Arc::new(
+            PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+                .with_runtime_dir(tmp.path().join("rw")),
+        );
+        let rw_full = McpServer::new(Arc::clone(&rw_client), None);
+        let rw_compact = McpServer::with_profiles(
+            Arc::clone(&rw_client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+
+        let started = rw_full
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({
+                    "mitm_action": "start",
+                    "mitm_listen": "127.0.0.1:0",
+                    "mitm_export_dir": "mitm-export"
+                }),
+            )
+            .await;
+        assert_eq!(started["isError"], false, "mitm start failed: {started}");
+        let start_body = parse_tool_json(&started);
+        assert_eq!(start_body["mitm_proxy"]["running"], true);
+        assert!(start_body["mitm_proxy"]["listen_addr"].as_str().is_some());
+
+        let status = rw_full
+            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "status" }))
+            .await;
+        assert_eq!(status["isError"], false, "mitm status failed: {status}");
+        assert_eq!(parse_tool_json(&status)["mitm_proxy"]["running"], true);
+
+        let stopped = rw_full
+            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "stop" }))
+            .await;
+        assert_eq!(stopped["isError"], false, "mitm stop failed: {stopped}");
+        assert_eq!(parse_tool_json(&stopped)["mitm_proxy"]["running"], false);
+
+        // Compact phone_control(op="mitm") lifecycle
+        let c_start = rw_compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({
+                    "op": "mitm",
+                    "params": { "action": "start", "listen_addr": "127.0.0.1:0" }
+                }),
+            )
+            .await;
+        assert_eq!(c_start["isError"], false, "compact mitm start failed: {c_start}");
+        assert_eq!(parse_tool_json(&c_start)["running"], true);
+
+        let c_stop = rw_compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "mitm", "params": { "action": "stop" } }),
+            )
+            .await;
+        assert_eq!(c_stop["isError"], false, "compact mitm stop failed: {c_stop}");
+        assert_eq!(parse_tool_json(&c_stop)["running"], false);
+
+        // 3. VLM Pilot end-to-end against a local loopback mock OpenAI endpoint (both phone_batch & phone_control)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let vlm_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"content":"{\"thought\":\"goal already satisfied\",\"status\":\"done\",\"result\":\"complete\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let batch_pilot = rw_full
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "pilot_goal": "verify home screen",
+                    "pilot_provider": "openai",
+                    "pilot_base_url": base_url,
+                    "pilot_model": "gpt-4o",
+                    "max_steps": 2,
+                    "max_duration_secs": 15.0
+                }),
+            )
+            .await;
+        assert_eq!(batch_pilot["isError"], false, "batch pilot failed: {batch_pilot}");
+        let bp_body = parse_tool_json(&batch_pilot);
+        assert_eq!(bp_body["ok"], true);
+        assert_eq!(bp_body["outcome"]["kind"], "completed");
+
+        let compact_pilot = rw_compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({
+                    "op": "pilot",
+                    "params": {
+                        "text": "verify home screen compact",
+                        "pilot_provider": "openai",
+                        "pilot_base_url": base_url,
+                        "pilot_model": "gpt-4o",
+                        "max_steps": 2
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(compact_pilot["isError"], false, "compact pilot failed: {compact_pilot}");
+        assert_eq!(parse_tool_json(&compact_pilot)["ok"], true);
+
+        let _ = vlm_srv.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_b1_wave2_daemon_ipc_forwards_ddi_live_activities_mitm_and_pilot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("wave2-daemon.sock");
+        let daemon_dir = tmp.path().join("daemon-rt");
+
+        let mock = Arc::new(MockPhoneBackend::default());
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.elements.push(agent_iphone_protocol::AxElement {
+                id: "di-ipc-1".into(),
+                role: "group".into(),
+                label: Some("Timer 01:23".into()),
+                value: None,
+                identifier: Some("SBSystemApertureContainerView".into()),
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 100.0,
+                    y: 12.0,
+                    w: 193.0,
+                    h: 36.0,
+                }),
+                traits: vec![],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 55,
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.element_count = scr.elements.len();
+        }
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let daemon_client = Arc::new(
+            PhoneClient::new(Arc::clone(&mock) as Arc<dyn PhoneBackend>, policy)
+                .with_runtime_dir(daemon_dir.clone()),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let sock_bg = sock_path.clone();
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::ipc::serve_ipc_until(sock_bg, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sock_path.exists());
+
+        let local_client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")),
+        );
+        let server = McpServer::new(local_client, None).with_daemon_endpoint(sock_path.clone());
+
+        // 1. phone_doctor(install_ddi=true) forwards via daemon phone_ddi and merges ddi_install + ddi_status
+        let ddi_dir = tmp.path().join("ddi-ipc");
+        std::fs::create_dir_all(&ddi_dir).unwrap();
+        let doc = server
+            .call_tool(
+                "phone_doctor",
+                serde_json::json!({
+                    "install_ddi": true,
+                    "ddi_dir": ddi_dir.display().to_string()
+                }),
+            )
+            .await;
+        assert_eq!(doc["isError"], false, "daemon doctor install_ddi failed: {doc}");
+        let doc_body = parse_tool_json(&doc);
+        assert_eq!(doc_body["ddi_install"]["installed"], true);
+        assert_eq!(doc_body["ddi_status"]["mounted"], true);
+
+        // 2. phone_diagnose(include_live_activities=true, mitm_action="start") forwards via daemon IPC
+        let diag = server
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({
+                    "include_live_activities": true,
+                    "mitm_action": "start",
+                    "mitm_listen": "127.0.0.1:0"
+                }),
+            )
+            .await;
+        assert_eq!(diag["isError"], false, "daemon diagnose failed: {diag}");
+        let diag_body = parse_tool_json(&diag);
+        assert!(
+            diag_body["live_activities"]["activities"]
+                .to_string()
+                .contains("Timer 01:23")
+        );
+        assert_eq!(diag_body["mitm_proxy"]["running"], true);
+
+        let stop = server
+            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "stop" }))
+            .await;
+        assert_eq!(stop["isError"], false);
+        assert_eq!(parse_tool_json(&stop)["mitm_proxy"]["running"], false);
+
+        // 3. phone_batch(pilot_goal=...) & compact phone_control(op="pilot") forward via daemon phone_pilot
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vlm_addr = listener.local_addr().unwrap();
+        let vlm_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"content":"{\"thought\":\"daemon pilot done\",\"status\":\"done\",\"result\":\"ipc-ok\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let base_url = format!("http://{vlm_addr}/v1");
+
+        let pilot_full = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "pilot_goal": "verify daemon pilot",
+                    "pilot_provider": "openai",
+                    "pilot_base_url": base_url,
+                    "pilot_model": "gpt-4o",
+                    "max_steps": 2
+                }),
+            )
+            .await;
+        assert_eq!(pilot_full["isError"], false, "daemon phone_pilot failed: {pilot_full}");
+        assert_eq!(parse_tool_json(&pilot_full)["ok"], true);
+
+        let compact = McpServer::with_profiles(
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-compact"))),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        )
+        .with_daemon_endpoint(sock_path);
+        let pilot_compact = compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({
+                    "op": "pilot",
+                    "params": {
+                        "pilot_goal": "verify compact daemon pilot",
+                        "pilot_provider": "openai",
+                        "pilot_base_url": base_url,
+                        "pilot_model": "gpt-4o",
+                        "max_steps": 2
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            pilot_compact["isError"], false,
+            "compact daemon phone_pilot failed: {pilot_compact}"
+        );
+        assert_eq!(parse_tool_json(&pilot_compact)["ok"], true);
+
+        let _ = vlm_srv.await;
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn r6_mcp_require_passkey_propagates_monotonically_to_permissive_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("shared-rt");
+        let sock_path = rt_dir.join("daemon.sock");
+
+        // Permissive daemon: `always_require_passkey == false`, `require_human_approval == false`.
+        let daemon_client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(rt_dir.clone()),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
+        let sp_clone = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::ipc::serve_ipc_until(sp_clone, disp, async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+        });
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Strict MCP client launched with `--require-human-approval --require-passkey` forwarding
+        // to the permissive shared daemon MUST create a passkey-required approval card!
+        let strict_client = PhoneClient::mock(true, false)
+            .with_runtime_dir(rt_dir.clone())
+            .with_require_human_approval(true)
+            .with_always_require_passkey(true);
+        let mcp = McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
+
+        let res = mcp
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "tap",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "coord_space": "normalized",
+                    "label": "송금",
+                    "confirm_risky": true
+                }),
+            )
+            .await;
+        assert_eq!(res["isError"], true, "expected APPROVAL_REQUIRED: {res}");
+        let body = parse_tool_json(&res);
+        assert_eq!(body["error"], "APPROVAL_REQUIRED", "body={body}");
+        let card_id = body["details"]["approval_card_id"]
+            .as_str()
+            .expect("expected approval_card_id");
+        let card = daemon_client
+            .approval_broker()
+            .get_card(card_id)
+            .expect("card must exist in daemon broker");
+        assert!(
+            card.requires_passkey,
+            "daemon approval card MUST inherit --require-passkey monotonically from MCP client"
+        );
+        assert!(card.passkey_challenge_id.is_some());
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn r7_mcp_mitm_clear_requires_control_and_passkey_propagates_to_flow_explore() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("rt");
+        let sock_path = dir.path().join("daemon.sock");
+
+        let daemon_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(rt_dir.clone())
+                .with_always_require_passkey(false),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let daemon_task = {
+            let client = Arc::clone(&daemon_client);
+            let sock = sock_path.clone();
+            tokio::spawn(async move {
+                let _ = agent_iphone_core::serve_ipc_until(sock, client, async move {
+                    let _ = shutdown_rx.changed().await;
+                })
+                .await;
+            })
+        };
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 1. Read-only MCP client (`allow_control = false`) MUST block `mitm_clear: true` and
+        //    `mitm_action: "stop"` locally BEFORE forwarding to a control-enabled daemon!
+        let ro_client = PhoneClient::mock(false, false).with_runtime_dir(rt_dir.clone());
+        let ro_mcp = McpServer::new(Arc::new(ro_client), None).with_daemon_endpoint(sock_path.clone());
+        let diag_clear = ro_mcp
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "mitm_action": "status", "mitm_clear": true }),
+            )
+            .await;
+        assert_eq!(diag_clear["isError"], true);
+        assert_eq!(parse_tool_json(&diag_clear)["error"], "CONTROL_DISABLED");
+
+        let diag_stop = ro_mcp
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "mitm_action": "stop" }),
+            )
+            .await;
+        assert_eq!(diag_stop["isError"], true);
+        assert_eq!(parse_tool_json(&diag_stop)["error"], "CONTROL_DISABLED");
+
+        // 2. Strict MCP client (`--require-passkey`) MUST propagate `require_passkey: true` to
+        //    `phone_flow` (via `phone_batch(flow_yaml=...)`) as well, not just `phone_act`.
+        let strict_client = PhoneClient::mock(true, false)
+            .with_runtime_dir(rt_dir.clone())
+            .with_always_require_passkey(true);
+        let strict_mcp = McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
+        let flow_yaml = "- tapOn: \"송금\"\n";
+        let flow_res = strict_mcp
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({ "flow_yaml": flow_yaml }),
+            )
+            .await;
+        assert_eq!(flow_res["isError"], true, "expected APPROVAL_REQUIRED via phone_flow: {flow_res}");
+        let body = parse_tool_json(&flow_res);
+        assert_eq!(body["ok"], false, "body={body}");
+        assert_eq!(
+            body["step_results"][0]["error_code"], "APPROVAL_REQUIRED",
+            "body={body}"
+        );
+        let pending = daemon_client
+            .approval_broker()
+            .list_pending_checked()
+            .expect("list pending cards");
+        let card = pending
+            .iter()
+            .find(|c| c.summary.contains("송금") || c.binding.tool == "tap")
+            .expect("phone_flow must create a pending approval card in daemon broker");
+        assert!(
+            card.requires_passkey,
+            "phone_flow daemon approval card MUST inherit --require-passkey monotonically"
+        );
+        assert!(card.passkey_challenge_id.is_some());
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn r8_mcp_phone_script_preserves_require_passkey_across_quickjs_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("rt");
+        let sock_path = dir.path().join("daemon.sock");
+
+        // Permissive daemon (`always_require_passkey = false`) + strict MCP (`--require-passkey`).
+        let daemon_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(rt_dir.clone())
+                .with_always_require_passkey(false),
+        );
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let daemon_task = {
+            let client = Arc::clone(&daemon_client);
+            let sock = sock_path.clone();
+            tokio::spawn(async move {
+                let _ = agent_iphone_core::serve_ipc_until(sock, client, async move {
+                    let _ = shutdown_rx.changed().await;
+                })
+                .await;
+            })
+        };
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let strict_client = PhoneClient::mock(true, false)
+            .with_runtime_dir(rt_dir.clone())
+            .with_always_require_passkey(true);
+        let strict_mcp = McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
+
+        // Execute a QuickJS script that triggers a risky tap requiring human approval.
+        // Because QuickJS runs on a dedicated OS thread, `FORCE_REQUIRE_PASSKEY` must be bridged
+        // across the thread boundary so the created approval card enforces `requires_passkey = true`.
+        let script_res = strict_mcp
+            .call_tool(
+                "phone_script",
+                serde_json::json!({
+                    "code": "phone.act({ action: 'tap', x: 0.5, y: 0.5, coord_space: 'normalized', label: '송금' });"
+                }),
+            )
+            .await;
+        assert_eq!(script_res["isError"], true, "expected APPROVAL_REQUIRED via phone_script: {script_res}");
+        let pending = daemon_client
+            .approval_broker()
+            .list_pending_checked()
+            .expect("list pending cards");
+        let card = pending
+            .iter()
+            .find(|c| c.summary.contains("송금") || c.binding.tool == "tap")
+            .unwrap_or_else(|| {
+                panic!(
+                    "phone_script must create a pending approval card in daemon broker; script_res={script_res}, pending={pending:?}"
+                )
+            });
+        assert!(
+            card.requires_passkey,
+            "phone_script card created on QuickJS OS thread MUST preserve --require-passkey"
+        );
+        assert!(card.passkey_challenge_id.is_some());
+
+        let _ = shutdown_tx.send(true);
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn v6_mcp_dnd_schema_honesty_and_batch_with_options_wiring() {
+        let defs = build_tool_definitions(true);
+        let dnd_def = defs
+            .iter()
+            .find(|t| t.name == "phone_dnd")
+            .expect("phone_dnd tool definition");
+        assert!(
+            dnd_def.description.contains("DND_DEVICE_UNSUPPORTED"),
+            "phone_dnd description must document honest DND_DEVICE_UNSUPPORTED error: {}",
+            dnd_def.description
+        );
+        let dnd_action_desc = dnd_def.input_schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            dnd_action_desc.contains("DND_DEVICE_UNSUPPORTED")
+                && dnd_action_desc.contains("supported: false"),
+            "DndParams.action schema doc must honestly document status vs unsupported mutation: {dnd_action_desc}"
+        );
+
+        let batch_def = defs
+            .iter()
+            .find(|t| t.name == "phone_batch")
+            .expect("phone_batch tool definition");
+        let obs_after_desc = batch_def.input_schema["properties"]["observe_after"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            obs_after_desc.contains("observe_after_error"),
+            "BatchParams.observe_after schema doc must document observe_after_error preservation: {obs_after_desc}"
+        );
+
+        // Verify `phone_batch` routes through `batch_with_options` (preserving `list_elements_at_end`).
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+                .with_runtime_dir(dir.path().to_path_buf()),
+        );
+        let server = McpServer::new(client, None);
+        let res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "steps": [{ "action": "home" }],
+                    "list_elements_at_end": true
+                }),
+            )
+            .await;
+        assert_eq!(res["isError"], false, "expected batch ok: {res}");
+        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(
+            body.get("elements_at_end").is_some(),
+            "phone_batch must wire list_elements_at_end through batch_with_options: {body}"
+        );
+
+        // Verify `phone_dnd` honest status vs `DND_DEVICE_UNSUPPORTED` mutation (`C3.6`).
+        let dnd_status_res = server
+            .call_tool("phone_dnd", serde_json::json!({ "action": "status" }))
+            .await;
+        assert_eq!(dnd_status_res["isError"], false, "status should succeed: {dnd_status_res}");
+        let dnd_status: Value =
+            serde_json::from_str(dnd_status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dnd_status["ok"], true);
+        assert_eq!(dnd_status["supported"], false);
+        assert_eq!(dnd_status["applied_to_device"], false);
+
+        let dnd_mut_res = server
+            .call_tool(
+                "phone_dnd",
+                serde_json::json!({ "action": "on", "focus": "Work" }),
+            )
+            .await;
+        assert_eq!(
+            dnd_mut_res["isError"], true,
+            "mutating phone_dnd must fail closed: {dnd_mut_res}"
+        );
+        let dnd_mut: Value =
+            serde_json::from_str(dnd_mut_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dnd_mut["error"], "DND_DEVICE_UNSUPPORTED");
+
+        // Verify `phone_batch(observe_after=true)` preserves executed `results` + `observe_after_error` (`C4.4`).
+        let batch_obs_err_res = server
+            .call_tool(
+                "phone_batch",
+                serde_json::json!({
+                    "steps": [{ "action": "home" }],
+                    "observe_after": true,
+                    "observe_elements": "invalid_elements_mode"
+                }),
+            )
+            .await;
+        assert_eq!(
+            batch_obs_err_res["isError"], true,
+            "failed observe_after must set MCP isError=true: {batch_obs_err_res}"
+        );
+        let batch_body: Value =
+            serde_json::from_str(batch_obs_err_res["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(batch_body["ok"], false);
+        assert_eq!(batch_body["steps_executed"], 1);
+        assert_eq!(
+            batch_body["results"].as_array().map(|a| a.len()),
+            Some(1),
+            "executed step results MUST be preserved on observe_after failure: {batch_body}"
+        );
+        assert_eq!(batch_body["observe_after_error"]["error"], "INVALID_PARAMS");
+    }
+
+    #[tokio::test]
+    async fn mcp_run_io_eof_releases_ephemeral_lock_and_sleeps_active_display_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = agent_iphone_core::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
+                .with_runtime_dir(dir.path().to_path_buf()),
+        );
+        let server = Arc::new(McpServer::new(Arc::clone(&client), None));
+
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(8192);
+        let (stdout_rx, stdout_tx) = tokio::io::duplex(8192);
+        let srv_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { srv.run_io(stdin_rx, stdout_tx).await }
+        });
+
+        let mut reader = tokio::io::BufReader::new(stdout_rx);
+        let mut line = String::new();
+
+        // 1. Acquire the control lock under the server's ephemeral session key.
+        let acq = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "phone_control_lock",
+                "arguments": {
+                    "operation": "acquire",
+                    "owner": "mcp-eof-test",
+                    "reason": "verify auto cleanup",
+                    "ttl": 300
+                }
+            }
+        });
+        stdin_tx
+            .write_all(format!("{acq}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let acq_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(acq_resp["result"]["isError"], false, "acquire failed: {acq_resp}");
+
+        // 2. Perform a HID tap so the DisplayService/virtual HID stream is marked active.
+        let tap = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "phone_act",
+                "arguments": {
+                    "action": "tap",
+                    "x": 100,
+                    "y": 200
+                }
+            }
+        });
+        stdin_tx
+            .write_all(format!("{tap}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let tap_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(tap_resp["result"]["isError"], false, "tap failed: {tap_resp}");
+
+        // 3. Drop stdin (simulating host client exit / EOF) without calling lock release.
+        drop(stdin_tx);
+        srv_task.await.unwrap().expect("run_io must exit cleanly on EOF");
+
+        // 4. Verify ephemeral control lock was released and DisplayService was put to sleep!
+        let lock_status = client
+            .control_lock("status", None, None, None, None, false)
+            .await
+            .unwrap();
+        assert!(
+            lock_status.control_lock.is_none(),
+            "ephemeral MCP control lock MUST be released on stdin EOF: {lock_status:?}"
+        );
+        let sleep_count = backend
+            .actions
+            .lock()
+            .await
+            .iter()
+            .filter(|a| a.kind == "sleep_hid_and_display")
+            .count();
+        assert!(
+            sleep_count >= 1,
+            "active DisplayService/HID stream MUST be slept on MCP EOF (got {sleep_count})"
+        );
+    }
+}

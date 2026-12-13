@@ -1,0 +1,37 @@
+# Python bytecode, caches & compiled Cython extensions
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & packaging
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Runtime screenshots, logs, sockets, and audit trails
+*.png
+*.jpg
+*.jpeg
+*.log
+*.jsonl
+*.sock
+*.pid
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Changesets CLI dependencies
+/node_modules/
+
+# Rust Cargo build artifacts
+/target/
+

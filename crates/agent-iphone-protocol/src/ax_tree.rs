@@ -1,0 +1,1351 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 HyunSeob (adapted from HyunSeob/iphone-cli; remains under the MIT License)
+
+//! Accessibility tree dumps from `remoteAXService` and screen element builder.
+//!
+//! 1:1 Rust port of `src/agent_iphone/ax_tree.py` / `HyunSeob/iphone-cli` (MIT),
+//! verified against the real iPhone 16 Pro LockScreen & Calculator binary fixtures
+//! in `tests/fixtures/ax/` and `tests/fixtures/iphone_cli/`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as JsonValue};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::ax_archive::{self, KaValue};
+use crate::error::{ProtocolError, ProtocolResult};
+
+// Numbered accessibility attributes observed on iOS 27.x.
+pub const ATTR_LABEL: i64 = 3;
+pub const ATTR_CHILDREN: i64 = 8;
+pub const ATTR_VISIBLE_CHILDREN: i64 = 9;
+pub const ATTR_FRAME: i64 = 21;
+pub const ATTR_HINT: i64 = 23;
+pub const ATTR_IDENTIFIER: i64 = 25;
+pub const ATTR_IS_ELEMENT: i64 = 26;
+pub const ATTR_LABEL_PLAIN: i64 = 33;
+pub const ATTR_ROLE: i64 = 45;
+pub const ATTR_ROLE_DESCRIPTION: i64 = 46;
+pub const ATTR_VALUE: i64 = 53;
+pub const ATTR_TRAITS: i64 = 77;
+
+// UIAccessibilityTraits bits.
+pub const BUTTON_TRAIT: u64 = 1 << 0;
+pub const LINK_TRAIT: u64 = 1 << 1;
+pub const IMAGE_TRAIT: u64 = 1 << 2;
+pub const SELECTED_TRAIT: u64 = 1 << 3;
+pub const PLAYS_SOUND_TRAIT: u64 = 1 << 4;
+pub const KEYBOARD_KEY_TRAIT: u64 = 1 << 5;
+pub const STATIC_TEXT_TRAIT: u64 = 1 << 6;
+pub const SUMMARY_TRAIT: u64 = 1 << 7;
+pub const NOT_ENABLED_TRAIT: u64 = 1 << 8;
+pub const UPDATES_FREQUENTLY_TRAIT: u64 = 1 << 9;
+pub const SEARCH_FIELD_TRAIT: u64 = 1 << 10;
+pub const STARTS_MEDIA_TRAIT: u64 = 1 << 11;
+pub const ADJUSTABLE_TRAIT: u64 = 1 << 12;
+pub const DIRECT_INTERACTION_TRAIT: u64 = 1 << 13;
+pub const CAUSES_PAGE_TURN_TRAIT: u64 = 1 << 14;
+pub const TAB_BAR_TRAIT: u64 = 1 << 15;
+pub const HEADER_TRAIT: u64 = 1 << 16;
+pub const TEXT_ENTRY_TRAIT: u64 = 1 << 18;
+pub const IS_EDITING_TRAIT: u64 = 1 << 21;
+pub const SECURE_TEXT_TRAIT: u64 = 1 << 24;
+pub const BACK_BUTTON_TRAIT: u64 = 1 << 27;
+pub const TAB_BUTTON_TRAIT: u64 = 1 << 28;
+pub const TOGGLE_TRAIT: u64 = 1 << 53;
+
+const TRAIT_NAMES: &[(u64, &str)] = &[
+    (BUTTON_TRAIT, "button"),
+    (LINK_TRAIT, "link"),
+    (IMAGE_TRAIT, "image"),
+    (SELECTED_TRAIT, "selected"),
+    (PLAYS_SOUND_TRAIT, "plays_sound"),
+    (KEYBOARD_KEY_TRAIT, "keyboard_key"),
+    (STATIC_TEXT_TRAIT, "static_text"),
+    (SUMMARY_TRAIT, "summary"),
+    (NOT_ENABLED_TRAIT, "not_enabled"),
+    (UPDATES_FREQUENTLY_TRAIT, "updates_frequently"),
+    (SEARCH_FIELD_TRAIT, "search_field"),
+    (STARTS_MEDIA_TRAIT, "starts_media"),
+    (ADJUSTABLE_TRAIT, "adjustable"),
+    (DIRECT_INTERACTION_TRAIT, "direct_interaction"),
+    (CAUSES_PAGE_TURN_TRAIT, "causes_page_turn"),
+    (TAB_BAR_TRAIT, "tab_bar"),
+    (HEADER_TRAIT, "header"),
+    (TEXT_ENTRY_TRAIT, "text_entry"),
+    (IS_EDITING_TRAIT, "editing"),
+    (SECURE_TEXT_TRAIT, "secure_text"),
+    (BACK_BUTTON_TRAIT, "back_button"),
+    (TAB_BUTTON_TRAIT, "tab_button"),
+    (TOGGLE_TRAIT, "toggle"),
+];
+
+pub const REQUEST_GLOBAL: i64 = 2;
+pub const REQUEST_SINGLE: i64 = 3;
+pub const REQUEST_APPLICATION: i64 = 4;
+pub const REQUEST_BATCH: i64 = 5;
+/// Native AX `Action` request type (`AXPTranslatorRequest.requestType = 7`).
+pub const REQUEST_ACTION: i64 = 7;
+/// Native AX `SetAttribute` request type (`AXPTranslatorRequest.requestType = 8`).
+pub const REQUEST_SET_ATTRIBUTE: i64 = 8;
+
+/// Standard iOS Accessibility actions supported by `AXPTranslatorRequest` (`requestType = 7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxAction {
+    Activate,
+    Increment,
+    Decrement,
+    ScrollToVisible,
+    ShowMenu,
+    MagicTap,
+    Custom(i64),
+}
+
+impl AxAction {
+    pub const fn action_type_code(self) -> i64 {
+        match self {
+            Self::Activate => 1,
+            Self::Increment => 2,
+            Self::Decrement => 3,
+            Self::ScrollToVisible => 4,
+            Self::ShowMenu => 5,
+            Self::MagicTap => 6,
+            Self::Custom(code) => code,
+        }
+    }
+}
+
+/// Known UIAccessibilityTrait names set in `bits`, in bit order.
+pub fn trait_names(bits: u64) -> Vec<String> {
+    TRAIT_NAMES
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, name)| (*name).to_string())
+        .collect()
+}
+
+/// Canonical role name for an accessibility element.
+pub fn role_name(role: Option<i64>, bits: u64, is_application: bool, has_text: bool) -> &'static str {
+    if is_application || role == Some(1) {
+        return "application";
+    }
+    if bits & SECURE_TEXT_TRAIT != 0 {
+        return "secure_text_field";
+    }
+    if bits & SEARCH_FIELD_TRAIT != 0 {
+        return "search_field";
+    }
+    if bits & TEXT_ENTRY_TRAIT != 0 {
+        return "text_field";
+    }
+    if bits & TOGGLE_TRAIT != 0 || role == Some(3) {
+        return "switch";
+    }
+    if bits & KEYBOARD_KEY_TRAIT != 0 {
+        return "key";
+    }
+    if bits & TAB_BUTTON_TRAIT != 0 {
+        return "tab";
+    }
+    if bits & ADJUSTABLE_TRAIT != 0 {
+        return "adjustable";
+    }
+    if bits & LINK_TRAIT != 0 {
+        return "link";
+    }
+    if bits & BUTTON_TRAIT != 0 || role == Some(2) {
+        return "button";
+    }
+    if bits & HEADER_TRAIT != 0 {
+        return "header";
+    }
+    if bits & IMAGE_TRAIT != 0 {
+        return "image";
+    }
+    if bits & STATIC_TEXT_TRAIT != 0 {
+        return "text";
+    }
+    if bits & TAB_BAR_TRAIT != 0 {
+        return "tab_bar";
+    }
+    if has_text { "text" } else { "other" }
+}
+
+/// Kind of accessibility tree dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DumpKind {
+    Initial,
+    Additional,
+    Other,
+}
+
+/// Element key `(pid, object_id)` assigned by iOS's accessibility translator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ObjKey {
+    pub pid: i64,
+    pub object_id: u64,
+}
+
+impl ObjKey {
+    pub fn from_ka(value: &KaValue) -> Option<Self> {
+        let KaValue::Object(obj) = value else {
+            return None;
+        };
+        if obj.class_name != "AXPTranslationObject" {
+            return None;
+        }
+        let pid = obj.get("pid").and_then(KaValue::as_i64)?;
+        let object_id = obj.get("objectID").and_then(KaValue::as_u64)?;
+        Some(Self { pid, object_id })
+    }
+}
+
+/// Raw attributes for one element inside a dump.
+#[derive(Debug, Clone, Default)]
+pub struct RawElement {
+    pub is_application: bool,
+    pub attrs: BTreeMap<i64, KaValue>,
+    pub singles: BTreeMap<i64, KaValue>,
+}
+
+/// One parsed accessibility tree dump preserving first-appearance element order.
+#[derive(Debug, Clone)]
+pub struct Dump {
+    pub kind: DumpKind,
+    pub dump_type: String,
+    pub applications: Vec<ObjKey>,
+    pub order: Vec<ObjKey>,
+    pub elements: BTreeMap<ObjKey, RawElement>,
+}
+
+impl Dump {
+    pub fn new(kind: DumpKind, dump_type: String) -> Self {
+        Self {
+            kind,
+            dump_type,
+            applications: Vec::new(),
+            order: Vec::new(),
+            elements: BTreeMap::new(),
+        }
+    }
+
+    pub fn touch(&mut self, key: ObjKey) -> &mut RawElement {
+        if !self.elements.contains_key(&key) {
+            self.order.push(key);
+            self.elements.insert(key, RawElement::default());
+        }
+        self.elements.get_mut(&key).unwrap()
+    }
+
+    /// Merge missing attributes from an `Additional` dump into this dump.
+    pub fn absorb(&mut self, other: &Dump) {
+        for (key, more) in &other.elements {
+            let Some(raw) = self.elements.get_mut(key) else {
+                continue;
+            };
+            for (n, v) in &more.attrs {
+                raw.attrs.entry(*n).or_insert_with(|| v.clone());
+            }
+            for (n, v) in &more.singles {
+                raw.singles.entry(*n).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    /// True when `other` describes the exact same set of element keys.
+    pub fn same_elements(&self, other: &Dump) -> bool {
+        self.elements.len() == other.elements.len()
+            && self.elements.keys().all(|k| other.elements.contains_key(k))
+    }
+
+    pub fn from_response(result: &KaValue) -> ProtocolResult<Self> {
+        let entries = result
+            .get("treeDump")
+            .and_then(KaValue::as_array)
+            .ok_or_else(|| ProtocolError::AxParse("payload has no treeDump".to_string()))?;
+        let dump_type = result
+            .get("treeDumpType")
+            .and_then(KaValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let kind = match dump_type.as_str() {
+            "AXPTreeDumpTypeInitialDump" => DumpKind::Initial,
+            "AXPTreeDumpTypeAdditionalData" => DumpKind::Additional,
+            _ => DumpKind::Other,
+        };
+        let mut dump = Dump::new(kind, dump_type);
+        for entry in entries {
+            let request = entry
+                .get("associatedRequestType")
+                .and_then(KaValue::as_i64);
+            let attribute = entry
+                .get("attribute")
+                .and_then(KaValue::as_i64)
+                .unwrap_or(0);
+            let data = entry.get("resultData");
+            let subject = entry
+                .get("associatedTranslationObject")
+                .and_then(ObjKey::from_ka);
+
+            match request {
+                Some(REQUEST_APPLICATION) => {
+                    if let Some(key) = data.and_then(ObjKey::from_ka) {
+                        dump.touch(key).is_application = true;
+                        if !dump.applications.contains(&key) {
+                            dump.applications.push(key);
+                        }
+                    }
+                }
+                Some(REQUEST_BATCH) => {
+                    if let (Some(subj), Some(KaValue::Dict(pairs))) = (subject, data) {
+                        let raw = dump.touch(subj);
+                        for (k, v) in pairs {
+                            if let Some(n) = k.as_i64() {
+                                raw.attrs.insert(n, v.clone());
+                            }
+                        }
+                    }
+                }
+                Some(REQUEST_SINGLE) => {
+                    if let (Some(subj), Some(val)) = (subject, data) {
+                        dump.touch(subj).singles.insert(attribute, val.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(dump)
+    }
+}
+
+/// Answer to a single-attribute `processDataFromHost:` request.
+#[derive(Debug, Clone)]
+pub struct AxAnswer {
+    pub key: Option<ObjKey>,
+    pub attribute: i64,
+    pub value: KaValue,
+}
+
+/// Decoded payload from `processDataFromRemoteDevice:`.
+#[derive(Debug, Clone)]
+pub enum AxPayload {
+    Dump(Dump),
+    Answer(AxAnswer),
+    Notification(i64),
+}
+
+fn unwrap_layers(data: &[u8]) -> ProtocolResult<KaValue> {
+    let mut current = ax_archive::decode(data)?;
+    for _ in 0..4 {
+        if let KaValue::Data(bytes) = &current {
+            if ax_archive::looks_like_archive(bytes) {
+                current = ax_archive::decode(bytes)?;
+                continue;
+            }
+        }
+        return Ok(current);
+    }
+    Err(ProtocolError::AxParse(
+        "too many nested archive layers".to_string(),
+    ))
+}
+
+/// Parse one `processDataFromRemoteDevice:` payload buffer.
+pub fn parse_payload(data: &[u8]) -> ProtocolResult<AxPayload> {
+    let root = unwrap_layers(data)?;
+    if !root.has("resultData") {
+        return Err(ProtocolError::AxParse(
+            "payload is not a translator response".to_string(),
+        ));
+    }
+    let result = root.get("resultData").unwrap();
+    if !result.has("treeDump") {
+        let notif = root
+            .get("notification")
+            .and_then(KaValue::as_i64)
+            .unwrap_or(0);
+        if notif != 0 {
+            return Ok(AxPayload::Notification(notif));
+        }
+        return Ok(AxPayload::Answer(AxAnswer {
+            key: root
+                .get("associatedTranslationObject")
+                .and_then(ObjKey::from_ka),
+            attribute: root.get("attribute").and_then(KaValue::as_i64).unwrap_or(0),
+            value: result.clone(),
+        }));
+    }
+    Ok(AxPayload::Dump(Dump::from_response(result)?))
+}
+
+/// Parse a payload that must be a tree dump.
+pub fn parse_dump(data: &[u8]) -> ProtocolResult<Dump> {
+    match parse_payload(data)? {
+        AxPayload::Dump(d) => Ok(d),
+        AxPayload::Notification(code) => Err(ProtocolError::AxParse(format!(
+            "payload is notification {code}, not a tree dump"
+        ))),
+        AxPayload::Answer(_) => Err(ProtocolError::AxParse(
+            "payload is a translator answer, not a tree dump".to_string(),
+        )),
+    }
+}
+
+/// Logical-point frame `{x, y, w, h}`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AxRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn parse_numbers(s: &str) -> Option<Vec<f64>> {
+    let replaced = s.replace(['{', '}', ','], " ");
+    let mut nums = Vec::new();
+    for part in replaced.split_whitespace() {
+        let v: f64 = part.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        nums.push(v);
+    }
+    Some(nums)
+}
+
+impl AxRect {
+    /// Parse `NSStringFromCGRect` `"{{x, y}, {w, h}}"` rounded to 0.1 point.
+    pub fn parse(s: &str) -> Option<Self> {
+        let nums = parse_numbers(s)?;
+        if nums.len() != 4 {
+            return None;
+        }
+        Some(Self {
+            x: round1(nums[0]),
+            y: round1(nums[1]),
+            w: round1(nums[2]),
+            h: round1(nums[3]),
+        })
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+
+    pub fn area(&self) -> f64 {
+        self.w.max(0.0) * self.h.max(0.0)
+    }
+
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.w).min(other.x + other.w);
+        let y2 = (self.y + self.h).min(other.y + other.h);
+        if x2 > x1 && y2 > y1 {
+            Some(Self {
+                x: x1,
+                y: y1,
+                w: x2 - x1,
+                h: y2 - y1,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse an `NSStringFromCGPoint` string `"{x, y}"`.
+pub fn parse_point_string(s: &str) -> Option<(f64, f64)> {
+    let nums = parse_numbers(s)?;
+    if nums.len() != 2 {
+        return None;
+    }
+    Some((nums[0], nums[1]))
+}
+
+/// Stable 8-hex-digit element handle matching `ax_tree.py::element_handle`.
+pub fn element_handle(key: ObjKey) -> String {
+    let oid = key.object_id;
+    let h = (oid ^ (oid >> 32) ^ ((key.pid as u64).wrapping_shl(17)))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{:08x}", h >> 32)
+}
+
+/// One accessibility element in a built screen reading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxElement {
+    pub id: String,
+    pub role: String,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub identifier: Option<String>,
+    pub hint: Option<String>,
+    pub frame: Option<AxRect>,
+    pub traits: Vec<String>,
+    pub enabled: bool,
+    pub selected: bool,
+    pub focused: bool,
+    pub parent: Option<String>,
+    pub depth: usize,
+    pub pid: i64,
+    pub on_screen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Map<String, JsonValue>>,
+    #[serde(skip)]
+    pub key: Option<ObjKey>,
+}
+
+/// Application root element in an accessibility reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxAppInfo {
+    pub name: Option<String>,
+    pub pid: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+}
+
+/// Complete accessibility screen reading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxScreen {
+    pub width: f64,
+    pub height: f64,
+    pub apps: Vec<AxAppInfo>,
+    pub elements: Vec<AxElement>,
+    pub element_count: usize,
+}
+
+pub type ElementSignature = (String, Option<String>, Option<String>, Option<(i64, i64, i64, i64)>);
+
+impl AxScreen {
+    pub fn by_id(&self, id: &str) -> Option<&AxElement> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+
+    pub fn element_at(&self, x: f64, y: f64) -> Option<&AxElement> {
+        let mut best: Option<&AxElement> = None;
+        let mut best_area = f64::INFINITY;
+        for el in &self.elements {
+            if el.role == "application" {
+                continue;
+            }
+            let Some(f) = el.frame else { continue };
+            if !f.contains(x, y) {
+                continue;
+            }
+            let area = f.area();
+            if area < best_area {
+                best = Some(el);
+                best_area = area;
+            }
+        }
+        best
+    }
+
+    pub fn signature(&self) -> Vec<ElementSignature> {
+        self.elements
+            .iter()
+            .map(|el| {
+                let rounded = el.frame.map(|f| {
+                    (
+                        f.x.round() as i64,
+                        f.y.round() as i64,
+                        f.w.round() as i64,
+                        f.h.round() as i64,
+                    )
+                });
+                (el.role.clone(), el.label.clone(), el.value.clone(), rounded)
+            })
+            .collect()
+    }
+
+    pub fn summary(&self, max_labels: usize) -> JsonValue {
+        let labels: Vec<&str> = self
+            .elements
+            .iter()
+            .filter(|e| e.role != "application")
+            .filter_map(|e| e.label.as_deref())
+            .take(max_labels)
+            .collect();
+        let apps: Vec<&str> = self
+            .apps
+            .iter()
+            .filter_map(|a| a.name.as_deref())
+            .collect();
+        serde_json::json!({
+            "apps": apps,
+            "element_count": self.elements.len(),
+            "labels": labels,
+        })
+    }
+}
+
+pub fn same_screen(a: &AxScreen, b: &AxScreen) -> bool {
+    a.signature() == b.signature()
+}
+
+fn nfc(s: Option<String>) -> Option<String> {
+    s.map(|v| v.nfc().collect())
+}
+
+fn value_text(v: Option<&KaValue>) -> Option<String> {
+    match v? {
+        KaValue::String(s) => Some(s.clone()),
+        KaValue::Object(_) => v?.plain_text().map(ToString::to_string),
+        KaValue::Int(n) => Some(n.to_string()),
+        KaValue::UInt(n) => Some(n.to_string()),
+        KaValue::Float(f) => Some(format!("{f}")),
+        _ => None,
+    }
+}
+
+fn trimmed_text(v: Option<&KaValue>) -> Option<String> {
+    let s = value_text(v)?;
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+fn frame_of(raw: &RawElement) -> Option<AxRect> {
+    let rect_str = raw
+        .attrs
+        .get(&ATTR_FRAME)
+        .and_then(|v| v.get("NS.rectval"))
+        .and_then(KaValue::as_str)?;
+    AxRect::parse(rect_str)
+}
+
+fn children_of(raw: &RawElement, include_offscreen: bool) -> Vec<ObjKey> {
+    let pick = |attr: i64| -> Vec<ObjKey> {
+        raw.attrs
+            .get(&attr)
+            .and_then(KaValue::as_array)
+            .map(|items| items.iter().filter_map(ObjKey::from_ka).collect())
+            .unwrap_or_default()
+    };
+    let (first, second) = if include_offscreen {
+        (ATTR_CHILDREN, ATTR_VISIBLE_CHILDREN)
+    } else {
+        (ATTR_VISIBLE_CHILDREN, ATTR_CHILDREN)
+    };
+    let res = pick(first);
+    if !res.is_empty() { res } else { pick(second) }
+}
+
+fn raw_json(raw: &RawElement) -> Map<String, JsonValue> {
+    let mut map = Map::new();
+    for (n, v) in &raw.attrs {
+        map.insert(n.to_string(), ax_archive::to_json(v));
+    }
+    for (n, v) in &raw.singles {
+        map.insert(format!("single_{n}"), ax_archive::to_json(v));
+    }
+    map
+}
+
+/// Build an ordered `AxScreen` from a parsed `Dump`.
+pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> AxScreen {
+    let mut width = 0.0f64;
+    let mut height = 0.0f64;
+    for key in &dump.applications {
+        if let Some(app_raw) = dump.elements.get(key) {
+            if let Some(f) = frame_of(app_raw) {
+                width = width.max(f.x + f.w);
+                height = height.max(f.y + f.h);
+            }
+        }
+    }
+    let bounds = AxRect {
+        x: 0.0,
+        y: 0.0,
+        w: width,
+        h: height,
+    };
+    let has_bounds = bounds.area() > 0.0;
+
+    let mut seen: HashSet<ObjKey> = HashSet::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(ObjKey, Option<String>, usize)> = dump
+        .applications
+        .iter()
+        .rev()
+        .copied()
+        .map(|k| (k, None, 0))
+        .collect();
+    let mut orphans_checked = false;
+
+    let mut apps = Vec::new();
+    let mut elements = Vec::new();
+
+    loop {
+        if stack.is_empty() {
+            if orphans_checked {
+                break;
+            }
+            orphans_checked = true;
+            let orphans: Vec<ObjKey> = dump
+                .order
+                .iter()
+                .copied()
+                .filter(|k| !seen.contains(k))
+                .collect();
+            if orphans.is_empty() {
+                break;
+            }
+            for k in orphans.into_iter().rev() {
+                stack.push((k, None, 1));
+            }
+            continue;
+        }
+
+        let (key, parent, depth) = stack.pop().unwrap();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(element) = dump.elements.get(&key) else {
+            continue;
+        };
+
+        let bits = element
+            .attrs
+            .get(&ATTR_TRAITS)
+            .and_then(KaValue::as_u64)
+            .unwrap_or(0);
+        let role_num = element.attrs.get(&ATTR_ROLE).and_then(KaValue::as_i64);
+        let frame = frame_of(element);
+
+        let mut handle = element_handle(key);
+        while used_ids.contains(&handle) {
+            handle.push('x');
+        }
+        used_ids.insert(handle.clone());
+
+        for child in children_of(element, include_offscreen).into_iter().rev() {
+            stack.push((child, Some(handle.clone()), depth + 1));
+        }
+
+        let label = nfc(
+            trimmed_text(element.attrs.get(&ATTR_LABEL))
+                .or_else(|| trimmed_text(element.attrs.get(&ATTR_LABEL_PLAIN))),
+        );
+        if element.is_application {
+            apps.push(AxAppInfo {
+                name: label.clone(),
+                pid: key.pid,
+                bundle_id: None,
+            });
+        }
+
+        let on_screen = match frame {
+            Some(f) => {
+                if has_bounds {
+                    f.intersection(&bounds).is_some()
+                } else {
+                    f.area() > 0.0
+                }
+            }
+            None => element.is_application,
+        };
+        if !on_screen && !include_offscreen && !element.is_application {
+            continue;
+        }
+
+        let value = nfc(value_text(element.attrs.get(&ATTR_VALUE)));
+        let has_text = label.is_some()
+            || value
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
+        elements.push(AxElement {
+            id: handle,
+            role: role_name(role_num, bits, element.is_application, has_text).to_string(),
+            label,
+            value,
+            identifier: nfc(trimmed_text(element.attrs.get(&ATTR_IDENTIFIER))),
+            hint: nfc(trimmed_text(element.attrs.get(&ATTR_HINT))),
+            frame,
+            traits: trait_names(bits),
+            enabled: (bits & NOT_ENABLED_TRAIT) == 0,
+            selected: (bits & SELECTED_TRAIT) != 0,
+            focused: (bits & IS_EDITING_TRAIT) != 0,
+            parent,
+            depth,
+            pid: key.pid,
+            on_screen,
+            raw: if include_raw {
+                Some(raw_json(element))
+            } else {
+                None
+            },
+            key: Some(key),
+        });
+    }
+
+    let element_count = elements.len();
+    AxScreen {
+        width,
+        height,
+        apps,
+        elements,
+        element_count,
+    }
+}
+
+fn class_entry(name: &str, chain: &[&str]) -> plist::Value {
+    let mut dict = plist::Dictionary::new();
+    dict.insert("$classname".into(), plist::Value::String(name.into()));
+    dict.insert(
+        "$classes".into(),
+        plist::Value::Array(
+            chain
+                .iter()
+                .map(|c| plist::Value::String((*c).into()))
+                .collect(),
+        ),
+    );
+    plist::Value::Dictionary(dict)
+}
+
+fn encode_keyed_archive(objects: Vec<plist::Value>) -> ProtocolResult<Vec<u8>> {
+    let mut top = plist::Dictionary::new();
+    top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+
+    let mut archive = plist::Dictionary::new();
+    archive.insert("$version".into(), plist::Value::Integer(100_000.into()));
+    archive.insert("$archiver".into(), plist::Value::String("NSKeyedArchiver".into()));
+    archive.insert("$top".into(), plist::Value::Dictionary(top));
+    archive.insert("$objects".into(), plist::Value::Array(objects));
+
+    let mut buf = Vec::new();
+    plist::to_writer_binary(&mut buf, &plist::Value::Dictionary(archive))?;
+    Ok(buf)
+}
+
+/// Build the `AXPTranslatorRequest` binary payload for `processDataFromHost:`
+/// asking the phone for a single attribute of one element.
+pub fn attribute_request(key: ObjKey, attribute: i64) -> ProtocolResult<Vec<u8>> {
+    let mut request = plist::Dictionary::new();
+    request.insert("requestType".into(), plist::Value::Integer(2.into()));
+    request.insert("attributeType".into(), plist::Value::Integer(attribute.into()));
+    request.insert("actionType".into(), plist::Value::Integer(0.into()));
+    request.insert("clientType".into(), plist::Value::Integer(0.into()));
+    request.insert("translation".into(), plist::Value::Uid(plist::Uid::new(2)));
+    request.insert("parameters".into(), plist::Value::Uid(plist::Uid::new(0)));
+    request.insert("$class".into(), plist::Value::Uid(plist::Uid::new(5)));
+
+    let mut translation = plist::Dictionary::new();
+    translation.insert("pid".into(), plist::Value::Integer(key.pid.into()));
+    translation.insert("objectID".into(), plist::Value::Uid(plist::Uid::new(3)));
+    translation.insert("isApplicationElement".into(), plist::Value::Boolean(false));
+    translation.insert("didPopuldateAppInfo".into(), plist::Value::Boolean(true));
+    translation.insert("rawElementData".into(), plist::Value::Uid(plist::Uid::new(0)));
+    translation.insert("bridgeDelegateToken".into(), plist::Value::Uid(plist::Uid::new(0)));
+    translation.insert("$class".into(), plist::Value::Uid(plist::Uid::new(4)));
+
+    let inner = encode_keyed_archive(vec![
+        plist::Value::String("$null".into()),
+        plist::Value::Dictionary(request),
+        plist::Value::Dictionary(translation),
+        plist::Value::Integer(key.object_id.into()),
+        class_entry("AXPTranslationObject", &["AXPTranslationObject", "NSObject"]),
+        class_entry("AXPTranslatorRequest", &["AXPTranslatorRequest", "NSObject"]),
+    ])?;
+
+    let mut wrapper = plist::Dictionary::new();
+    wrapper.insert("NS.data".into(), plist::Value::Data(inner));
+    wrapper.insert("$class".into(), plist::Value::Uid(plist::Uid::new(2)));
+
+    encode_keyed_archive(vec![
+        plist::Value::String("$null".into()),
+        plist::Value::Dictionary(wrapper),
+        class_entry("NSMutableData", &["NSMutableData", "NSData", "NSObject"]),
+    ])
+}
+
+/// Build an `AXPTranslatorRequest` binary payload with `requestType = 7` (`Action`)
+/// to invoke a native accessibility action on one element (`processDataFromHost:`).
+pub fn action_request(
+    key: ObjKey,
+    action: AxAction,
+    parameters: Option<plist::Value>,
+) -> ProtocolResult<Vec<u8>> {
+    build_translator_request(key, REQUEST_ACTION, 0, action.action_type_code(), parameters)
+}
+
+/// Build an `AXPTranslatorRequest` binary payload with `requestType = 8` (`SetAttribute`)
+/// to mutate an accessibility attribute (e.g. `ATTR_VALUE`) directly on one element.
+pub fn set_attribute_request(
+    key: ObjKey,
+    attribute: i64,
+    value: plist::Value,
+) -> ProtocolResult<Vec<u8>> {
+    let mut params = plist::Dictionary::new();
+    params.insert("value".into(), value);
+    build_translator_request(
+        key,
+        REQUEST_SET_ATTRIBUTE,
+        attribute,
+        0,
+        Some(plist::Value::Dictionary(params)),
+    )
+}
+
+fn build_translator_request(
+    key: ObjKey,
+    request_type: i64,
+    attribute_type: i64,
+    action_type: i64,
+    parameters: Option<plist::Value>,
+) -> ProtocolResult<Vec<u8>> {
+    let mut objects = vec![plist::Value::String("$null".into())];
+    // Placeholder indices:
+    // 1 = request, 2 = translation, 3 = object_id, 4 = AXPTranslationObject class, 5 = AXPTranslatorRequest class, optional 6 = parameters
+    let params_uid = if parameters.is_some() { 6 } else { 0 };
+
+    let mut request = plist::Dictionary::new();
+    request.insert("requestType".into(), plist::Value::Integer(request_type.into()));
+    request.insert(
+        "attributeType".into(),
+        plist::Value::Integer(attribute_type.into()),
+    );
+    request.insert("actionType".into(), plist::Value::Integer(action_type.into()));
+    request.insert("clientType".into(), plist::Value::Integer(0.into()));
+    request.insert("translation".into(), plist::Value::Uid(plist::Uid::new(2)));
+    request.insert(
+        "parameters".into(),
+        plist::Value::Uid(plist::Uid::new(params_uid)),
+    );
+    request.insert("$class".into(), plist::Value::Uid(plist::Uid::new(5)));
+
+    let mut translation = plist::Dictionary::new();
+    translation.insert("pid".into(), plist::Value::Integer(key.pid.into()));
+    translation.insert("objectID".into(), plist::Value::Uid(plist::Uid::new(3)));
+    translation.insert("isApplicationElement".into(), plist::Value::Boolean(false));
+    translation.insert("didPopuldateAppInfo".into(), plist::Value::Boolean(true));
+    translation.insert("rawElementData".into(), plist::Value::Uid(plist::Uid::new(0)));
+    translation.insert(
+        "bridgeDelegateToken".into(),
+        plist::Value::Uid(plist::Uid::new(0)),
+    );
+    translation.insert("$class".into(), plist::Value::Uid(plist::Uid::new(4)));
+
+    objects.push(plist::Value::Dictionary(request));
+    objects.push(plist::Value::Dictionary(translation));
+    objects.push(plist::Value::Integer(key.object_id.into()));
+    objects.push(class_entry(
+        "AXPTranslationObject",
+        &["AXPTranslationObject", "NSObject"],
+    ));
+    objects.push(class_entry(
+        "AXPTranslatorRequest",
+        &["AXPTranslatorRequest", "NSObject"],
+    ));
+    if let Some(p) = parameters {
+        objects.push(p);
+    }
+
+    let inner = encode_keyed_archive(objects)?;
+
+    let mut wrapper = plist::Dictionary::new();
+    wrapper.insert("NS.data".into(), plist::Value::Data(inner));
+    wrapper.insert("$class".into(), plist::Value::Uid(plist::Uid::new(2)));
+
+    encode_keyed_archive(vec![
+        plist::Value::String("$null".into()),
+        plist::Value::Dictionary(wrapper),
+        class_entry("NSMutableData", &["NSMutableData", "NSData", "NSObject"]),
+    ])
+}
+
+type InFlightFragments = (u16, Vec<Option<Vec<u8>>>);
+
+/// Reassembles multi-chunk / fragmented DTX `remoteAXService` payloads keyed by DTX message ID.
+#[derive(Debug, Default)]
+pub struct MultiChunkAxAssembler {
+    in_flight: BTreeMap<u32, InFlightFragments>,
+}
+
+impl MultiChunkAxAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push one fragment (`fragment_id` in `0..fragment_count`).
+    ///
+    /// Returns `Some(complete_bytes)` once all fragments for `message_id` have arrived.
+    pub fn push_fragment(
+        &mut self,
+        message_id: u32,
+        fragment_id: u16,
+        fragment_count: u16,
+        payload: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        if fragment_count <= 1 {
+            return Some(payload);
+        }
+        let idx = fragment_id as usize;
+        let total = fragment_count as usize;
+        if idx >= total {
+            return None;
+        }
+        let entry = self
+            .in_flight
+            .entry(message_id)
+            .or_insert_with(|| (fragment_count, vec![None; total]));
+        if entry.0 != fragment_count || entry.1.len() != total {
+            *entry = (fragment_count, vec![None; total]);
+        }
+        entry.1[idx] = Some(payload);
+        if entry.1.iter().all(Option::is_some) {
+            let (_, parts) = self.in_flight.remove(&message_id)?;
+            let total_len: usize = parts.iter().flatten().map(Vec::len).sum();
+            let mut assembled = Vec::with_capacity(total_len);
+            for part in parts.into_iter().flatten() {
+                assembled.extend_from_slice(&part);
+            }
+            Some(assembled)
+        } else {
+            None
+        }
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+}
+
+/// Row-anchored, scroll-surviving accessibility element reference (`#8b`).
+///
+/// Survives table/list scroll shifts even when `ObjKey`, element handles (`id`),
+/// array indices, and vertical `AxRect` coordinates all change, by anchoring on
+/// `(role, identifier, label)` plus a hash of the element's same-row sibling context.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowAnchorRef {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub sibling_context_hash: String,
+}
+
+impl RowAnchorRef {
+    /// Capture a scroll-surviving [`RowAnchorRef`] for `element` within `screen`.
+    pub fn from_element(screen: &AxScreen, element: &AxElement) -> Self {
+        Self {
+            role: element.role.clone(),
+            identifier: element.identifier.clone(),
+            label: element.label.clone(),
+            sibling_context_hash: compute_sibling_context_hash(screen, element),
+        }
+    }
+}
+
+/// Compute a stable 16-hex-char SHA-256 fingerprint of an element's sibling context
+/// (siblings sharing the same `parent` and `depth`, excluding the element itself).
+pub fn compute_sibling_context_hash(screen: &AxScreen, element: &AxElement) -> String {
+    let mut hasher = Sha256::new();
+    let mut sibling_count = 0usize;
+
+    if let Some(parent_id) = element.parent.as_deref() {
+        for sib in &screen.elements {
+            if sib.id == element.id || sib.depth != element.depth {
+                continue;
+            }
+            if sib.parent.as_deref() != Some(parent_id) {
+                continue;
+            }
+            sibling_count += 1;
+            hasher.update(sib.role.as_bytes());
+            hasher.update([0x1f]);
+            if let Some(id) = sib.identifier.as_deref() {
+                hasher.update(id.as_bytes());
+            }
+            hasher.update([0x1f]);
+            if let Some(label) = sib.label.as_deref() {
+                hasher.update(label.as_bytes());
+            }
+            hasher.update([0x1e]);
+        }
+    }
+
+    if sibling_count == 0 {
+        hasher.update(b"no-siblings:");
+        hasher.update(element.role.as_bytes());
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Resolve a [`RowAnchorRef`] against a freshly captured [`AxScreen`], matching stably
+/// across scroll shifts and tree re-indexing.
+///
+/// Matching priority:
+/// 1. Exact `role` + `identifier` + `label` + `sibling_context_hash`
+/// 2. Exact `role` + non-empty `identifier` + `sibling_context_hash` (e.g. dynamic label text)
+/// 3. Exact `role` + non-empty `label` + `sibling_context_hash` (disambiguates identical controls
+///    across rows using sibling labels)
+/// 4. Exact `role` + non-empty `identifier` + `label` when sibling context changed slightly
+pub fn resolve_row_anchor<'a>(
+    screen: &'a AxScreen,
+    anchor: &RowAnchorRef,
+) -> Option<&'a AxElement> {
+    let mut best: Option<(u32, &'a AxElement)> = None;
+
+    for el in &screen.elements {
+        if el.role != anchor.role {
+            continue;
+        }
+
+        let id_match = match (&anchor.identifier, &el.identifier) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let label_match = match (&anchor.label, &el.label) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let sib_hash = compute_sibling_context_hash(screen, el);
+        let sib_match = sib_hash == anchor.sibling_context_hash;
+
+        let score = if id_match && label_match && sib_match {
+            400
+        } else if anchor.identifier.is_some() && id_match && sib_match {
+            300
+        } else if anchor.label.is_some() && label_match && sib_match {
+            250
+        } else if anchor.identifier.is_some() && id_match && label_match {
+            200
+        } else if anchor.identifier.is_some() && id_match {
+            150
+        } else {
+            continue;
+        };
+
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, el));
+        }
+    }
+
+    best.map(|(_, el)| el)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests/fixtures")
+    }
+
+    #[test]
+    fn parses_calculator_initial_and_additional_fixtures() {
+        let dir = fixtures_dir().join("iphone_cli");
+        let init_bytes = std::fs::read(dir.join("calculator-initial.bin")).unwrap();
+        let add_bytes = std::fs::read(dir.join("calculator-additional.bin")).unwrap();
+
+        let mut init = parse_dump(&init_bytes).unwrap();
+        let add = parse_dump(&add_bytes).unwrap();
+        assert_eq!(init.kind, DumpKind::Initial);
+        assert_eq!(add.kind, DumpKind::Additional);
+        assert!(init.same_elements(&add));
+
+        let screen_initial = build_screen(&init, false, false);
+        assert!(screen_initial.width > 0.0 && screen_initial.height > 0.0);
+        assert!(screen_initial.element_count > 15);
+        assert!(screen_initial.elements.iter().any(|e| e.role == "key" || e.role == "button"));
+
+        init.absorb(&add);
+        let screen_full = build_screen(&init, false, false);
+        let ids_count = screen_full
+            .elements
+            .iter()
+            .filter(|e| e.identifier.is_some())
+            .count();
+        assert!(ids_count > 0, "additional pass should populate accessibilityIdentifiers");
+        assert!(same_screen(&screen_initial, &screen_full));
+    }
+
+    #[test]
+    fn parses_iphone16pro_lockscreen_fixtures() {
+        let dir = fixtures_dir().join("ax");
+        let init_bytes = std::fs::read(dir.join("iphone16pro-lockscreen-initial.bin")).unwrap();
+        let add_bytes = std::fs::read(dir.join("iphone16pro-lockscreen-additional.bin")).unwrap();
+
+        let mut init = parse_dump(&init_bytes).unwrap();
+        let add = parse_dump(&add_bytes).unwrap();
+        assert_eq!(init.kind, DumpKind::Initial);
+        assert_eq!(add.kind, DumpKind::Additional);
+        init.absorb(&add);
+
+        let screen = build_screen(&init, false, true);
+        assert!(screen.width > 0.0 && screen.height > 0.0);
+        assert!(screen.element_count > 0);
+        assert!(screen.elements.iter().all(|e| e.raw.is_some()));
+    }
+
+    #[test]
+    fn builds_and_roundtrips_attribute_request_archive() {
+        let key = ObjKey {
+            pid: 4242,
+            object_id: 0x1234_5678_9ABC_DEF0,
+        };
+        let bytes = attribute_request(key, ATTR_VALUE).unwrap();
+        assert!(ax_archive::looks_like_archive(&bytes));
+        let outer = ax_archive::decode(&bytes).unwrap();
+        let inner_bytes = outer.as_data().expect("outer NSMutableData");
+        let inner = ax_archive::decode(inner_bytes).unwrap();
+        assert_eq!(inner.get("requestType").and_then(KaValue::as_i64), Some(2));
+        assert_eq!(
+            inner.get("attributeType").and_then(KaValue::as_i64),
+            Some(ATTR_VALUE)
+        );
+        let tr = inner.get("translation").unwrap();
+        assert_eq!(ObjKey::from_ka(tr), Some(key));
+    }
+
+    #[test]
+    fn builds_action_and_set_attribute_requests_and_assembles_multi_chunk_payloads() {
+        let key = ObjKey {
+            pid: 99,
+            object_id: 0xABCD,
+        };
+        let act_bytes = action_request(key, AxAction::Activate, None).unwrap();
+        let outer = ax_archive::decode(&act_bytes).unwrap();
+        let inner = ax_archive::decode(outer.as_data().unwrap()).unwrap();
+        assert_eq!(
+            inner.get("requestType").and_then(KaValue::as_i64),
+            Some(REQUEST_ACTION)
+        );
+        assert_eq!(inner.get("actionType").and_then(KaValue::as_i64), Some(1));
+
+        let set_bytes =
+            set_attribute_request(key, ATTR_VALUE, plist::Value::String("hello".into())).unwrap();
+        let outer2 = ax_archive::decode(&set_bytes).unwrap();
+        let inner2 = ax_archive::decode(outer2.as_data().unwrap()).unwrap();
+        assert_eq!(
+            inner2.get("requestType").and_then(KaValue::as_i64),
+            Some(REQUEST_SET_ATTRIBUTE)
+        );
+        assert_eq!(
+            inner2.get("attributeType").and_then(KaValue::as_i64),
+            Some(ATTR_VALUE)
+        );
+
+        let mut asm = MultiChunkAxAssembler::new();
+        assert!(asm.push_fragment(42, 1, 3, b"world".to_vec()).is_none());
+        assert!(asm.push_fragment(42, 0, 3, b"hello ".to_vec()).is_none());
+        assert_eq!(asm.in_flight_count(), 1);
+        let full = asm.push_fragment(42, 2, 3, b"!".to_vec()).unwrap();
+        assert_eq!(full, b"hello world!");
+        assert_eq!(asm.in_flight_count(), 0);
+    }
+
+    fn mk_el(
+        id: &str,
+        role: &str,
+        label: Option<&str>,
+        identifier: Option<&str>,
+        parent: Option<&str>,
+        depth: usize,
+        y: f64,
+    ) -> AxElement {
+        AxElement {
+            id: id.to_string(),
+            role: role.to_string(),
+            label: label.map(ToString::to_string),
+            value: None,
+            identifier: identifier.map(ToString::to_string),
+            hint: None,
+            frame: Some(AxRect {
+                x: 16.0,
+                y,
+                w: 360.0,
+                h: 44.0,
+            }),
+            traits: Vec::new(),
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: parent.map(ToString::to_string),
+            depth,
+            pid: 100,
+            on_screen: true,
+            raw: None,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn row_anchor_survives_scroll_and_disambiguates_identical_row_controls() {
+        let before_scroll = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![
+                mk_el("row-a", "other", None, None, Some("list"), 1, 100.0),
+                mk_el("lbl-a", "text", Some("Wi-Fi"), None, Some("row-a"), 2, 100.0),
+                mk_el("sw-a", "switch", Some("Toggle"), None, Some("row-a"), 2, 100.0),
+                mk_el("row-b", "other", None, None, Some("list"), 1, 160.0),
+                mk_el("lbl-b", "text", Some("Bluetooth"), None, Some("row-b"), 2, 160.0),
+                mk_el("sw-b", "switch", Some("Toggle"), None, Some("row-b"), 2, 160.0),
+            ],
+            element_count: 6,
+        };
+
+        let bt_switch = before_scroll.by_id("sw-b").unwrap();
+        let anchor = RowAnchorRef::from_element(&before_scroll, bt_switch);
+
+        // After scroll: completely new element IDs, shifted y coordinates, extra rows prepended.
+        let after_scroll = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![
+                mk_el("new-row-0", "other", None, None, Some("new-list"), 1, 40.0),
+                mk_el("new-lbl-0", "text", Some("Airplane Mode"), None, Some("new-row-0"), 2, 40.0),
+                mk_el("new-sw-0", "switch", Some("Toggle"), None, Some("new-row-0"), 2, 40.0),
+                mk_el("new-row-1", "other", None, None, Some("new-list"), 1, 100.0),
+                mk_el("new-lbl-1", "text", Some("Wi-Fi"), None, Some("new-row-1"), 2, 100.0),
+                mk_el("new-sw-1", "switch", Some("Toggle"), None, Some("new-row-1"), 2, 100.0),
+                mk_el("new-row-2", "other", None, None, Some("new-list"), 1, 160.0),
+                mk_el("new-lbl-2", "text", Some("Bluetooth"), None, Some("new-row-2"), 2, 160.0),
+                mk_el("new-sw-2", "switch", Some("Toggle"), None, Some("new-row-2"), 2, 160.0),
+            ],
+            element_count: 9,
+        };
+
+        let resolved = resolve_row_anchor(&after_scroll, &anchor).expect("should resolve Bluetooth toggle");
+        assert_eq!(resolved.id, "new-sw-2");
+    }
+}

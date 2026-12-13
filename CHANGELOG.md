@@ -1,0 +1,163 @@
+# Changelog
+
+## Unreleased
+
+### Minor Changes
+
+- `batch` / `phone_batch` now support declarative flow steps, matching what the README always claimed:
+  - `read_list` returns an ordered AX element list with `@eN` refs (`role`, `label`, `exact`,
+    `app_only`, `include_offscreen`, `full`, `limit`, `max_age_ms`) and can `store` the result as a
+    template variable (`{{rows.elements.2.value}}`) for later steps.
+  - `assert` fails the step with `ASSERT_FAILED` (including a `details.condition` / `details.state`
+    echo) unless `label` / `text` / `identifier` / `role` / `ref` / `count_gte` holds, with optional
+    `timeout` polling.
+  - `when` evaluates the same predicate and runs `then` or `else` nested steps, capped at
+    `FLOW_MAX_DEPTH` (8) with `FLOW_DEPTH_EXCEEDED` beyond that.
+  - `@eN` refs from `read_list` resolve for later `tap` / `press` steps in the same flow (label →
+    identifier → point coordinates), so no fresh `observe` is needed between read and act.
+  - CLI gains `--args-json`, `--continue-on-error`, and `--list-elements-at-end`; MCP gains
+    `list_elements_at_end` and documents the step forms in the `phone_batch` schema.
+- `agent-iphone daemon start --detach` forks a session-scoped daemon, waits for the socket to answer,
+  and returns — so `syslog`, keep-awake, and control-lock state survive across CLI invocations
+  without a separate systemd unit.
+- The mock backend ships two deterministic crash reports, so `crashes` / `phone_crashes` /
+  `repl crashes` are exercisable offline instead of always returning `CRASH_REPORTS_UNAVAILABLE`.
+- README/SKILL/llms.txt now document the flow steps that actually exist, `daemon start --detach`, and
+  the `PATH_NOT_ALLOWED` confinement for `push` host paths.
+
+- Embed a pure-Rust usbmux over USB (`agent-iphone-mux`), so Linux no longer needs the `usbmuxd`
+  package, daemon, or service:
+  - `agent-iphone` starts an embedded muxer on `$XDG_RUNTIME_DIR/agent-iphone/usbmuxd.sock` on first
+    device access and speaks the Apple multiplex protocol (version handshake, setup, fake-TCP) to the
+    USB endpoints directly. macOS and Windows keep using their platform muxer by default.
+  - A usbmuxd-compatible socket is served alongside it (`ListDevices`, `Listen`, `ReadBUID`,
+    `ReadSystemBUID`, `ReadPairRecord`, `SavePairRecord`, `DeletePairRecord`, `Connect` with raw tunnel
+    handoff), so stock `libusbmuxd` tools work against `USBMUXD_SOCKET_ADDRESS=UNIX:<socket>`.
+  - USB lockdownd pairing records move to `~/.config/agent-iphone/pair-records/` at `0600`, replacing
+    root-owned `/var/lib/lockdown`.
+  - New `AGENT_IPHONE_MUX` (`auto` / `embedded` / `system`) and `AGENT_IPHONE_USBMUXD_SOCKET`
+    (`UNIX:/path` or `host:port`) controls, and `agent-iphone doctor` now reports the active backend
+    under `checks.mux`.
+  - `contrib/90-agent-iphone.rules` grants the seat user access to Apple USB nodes via
+    `TAG+="uaccess"`; without it the kernel default leaves them `root:root 0664`.
+  - A second process attaches to the muxer already running for the same user instead of competing for
+    the USB interface, and the embedded muxer steps aside for a system `usbmuxd` that holds the device
+    rather than reporting an empty device list.
+  - The muxer can listen on loopback TCP (`AGENT_IPHONE_MUX_TRANSPORT=tcp`) as well as a unix socket,
+    which is the transport a Windows host would use.
+- `agent-iphone unlock --passcode <handle>` unlocks a Home button (Touch ID) iPhone with an
+  operator-held numeric passcode:
+  - It wakes the display with a long Home press, clicks Home on the lit lock screen to raise the
+    Touch ID sheet, opens the keypad with its passcode button, and taps the digits at centres read
+    once from the keypad, because a tree read between taps can come back partial while the entry
+    dots animate.
+  - The passcode comes from an opaque secret handle (`env://`, `keychain://`, ...), never from argv.
+    A rejected passcode returns `PASSCODE_REJECTED` and is never retried; success needs two readings
+    in a row without lock UI.
+  - CLI-only and in-process like `fill-secret`. It honours the kill switch, quarantine, taint, pause
+    and `--allow-control`, and refuses under `--require-human-approval`.
+
+### Patch Changes
+
+- `agent-iphone-mux` builds on macOS again: `nusb::DeviceInfo::busnum()` exists only on Linux, so the
+  bus number now comes from `bus_id()` (two hex digits) elsewhere.
+- `home` presses for 150 ms instead of 60 ms. A Home button (Touch ID) model ignores Home presses of
+  120 ms or less, locked or unlocked, so `home` / `button home` did nothing on an iPhone SE (2nd gen,
+  iOS 27.2.1); 150 ms registers as a click there.
+
+## 0.2.0
+
+### Minor Changes
+
+- 28a7f9f: Add Windows host support and prebuilt `win_amd64` wheels (CPython 3.11–3.14):
+  
+  - Port session `ControlLock` to Win32 `LockFileEx` / `UnlockFileEx` with shared/exclusive non-blocking semantics and atomic retry on Windows.
+  - Support authenticated loopback TCP IPC for the persistent daemon and `DaemonClient` on Windows alongside Unix domain sockets on Linux/macOS, plus Windows detached daemon spawn flags.
+  - Add `%LOCALAPPDATA%\agent-iphone\runtime` runtime path resolution, Windows `doctor`/`setup` checks for Apple Mobile Device Service (`127.0.0.1:27015`), Windows Tesseract path detection, and Windows font fallbacks.
+  - Expand CI, release checks (`vision.*.pyd`), and PyPI release matrix from 12 to 16 wheel targets (`linux x86_64`, `linux aarch64`, `macos arm64`, `windows amd64` × CPython 3.11–3.14).
+
+### Patch Changes
+
+- 200e24a: Fix USB setup on macOS when connecting a single iPhone without passing `--udid`.
+
+## 0.1.10
+
+### Patch Changes
+
+- Add macOS host support and prebuilt Apple Silicon (`macosx_arm64`) wheels across CPython 3.11–3.14 alongside the Linux wheel matrix.
+- d14277a: Settle pasteboard and batch post-action captures before taking screenshots, document session control locks in `SKILL.md` and `PYPI.md`, and keep control-lock daemon test socket paths within the macOS `AF_UNIX` limit.
+- 462e9b4: Prepare PyPI releases through a reviewable version and changelog pull request.
+
+## [0.1.9] - 2026-12-05
+
+### Added
+- CLI and MCP sessions can acquire, inspect, renew, and release a shared iPhone control lock. Other sessions can see the owner, reason, and expiry while a task holds the device.
+
+## [0.1.8] - 2026-12-05
+
+### Added
+- **AX visual-highlight frame recovery & `ax_press` control** (`agent-iphone ax --include-frames`, `phone_ax(include_frames=true)`, `agent-iphone act --action ax_press`, `phone_act(action="ax_press")`): recovers pixel bounding boxes via Accessibility Inspector's `set_show_visuals(True)` frame diff and taps matched elements (including reshuffled secure keypads and capture-blocked screens) in one session.
+- **Virtual HID keyboard release on pause / `wait_auth` / idle sleep**: `CoreDeviceBackend.release_hid()` and `sleep_stream()` detach `UniversalHIDService` without stopping the daemon or RSD tunnel so the iOS software keyboard immediately reappears for human typing and lazily re-acquires on the next action. `daemon status` / `ping` now reports `hid_active`, and `pause` reports `hid_released`.
+
+### Fixed
+- **Non-intrusive iOS 27 display keep-awake (`IndigoHIDService`)**: replaced the `UniversalHIDService` + `DisplayService` Shift heartbeat with `IndigoHIDService` Consumer Control Unassigned (`0x0C / 0x00`) every 12s while a session is engaged. Resets SpringBoard's `GlobalBacklightIdleTimer` during `pause`, `wait_auth`, `observe`, and post-`resume` gaps without opening `DisplayService` (Camera/Face ID remain unlocked), without registering a virtual keyboard (iOS software keyboard stays visible), and without sending `UIEvent` presses to foreground apps; stops automatically once `idle_stream_timeout_s` expires.
+
+## [0.1.7] - 2026-12-05
+
+### Changed
+- **Wheel-only Linux packaging with compiled native `agent_iphone.vision`**: compiles `src/agent_iphone/vision.py` via Cython into `agent_iphone/vision.*.so` for CPython 3.11–3.14 on `x86_64` and `aarch64` (`manylinux`), blocks `sdist` builds in `setup.py`, adds `PYPI.md`, and validates wheel-only release contents with `scripts/check_wheels.py` across the 8-target Linux CI matrix.
+
+## [0.1.6] - 2026-12-04
+
+### Added
+- **Neural vision + Set-of-Mark (`--som`)**: adds optional `agent-iphone[vision]` backend (RapidOCR + OmniParser ONNX icon detection) and `#3A5CFF` Cobalt Set-of-Mark bounding-box badges (`--som`, `som=true`) for `@e1..@eN` targeting, plus README Port Silver banner.
+- **Keep-awake daemon heartbeat**: initial periodic keep-awake loop in the daemon to reduce screen idle lockouts during active sessions.
+
+## [0.1.5] - 2026-12-04
+
+### Added
+- **AX ↔ OCR coordinate matching**: `phone_ax` now matches accessibility labels against the latest `phone_observe` elements and attaches `ref`, `bounds`, and `center` to matched items (plus a `matched` count and the source `observation_id`). This gives role-annotated elements tap coordinates without XCUITest.
+
+### Documented
+- Native AX frames are not exposed: attribute queries for `Frame`/`AXFrame`/`Rect`/`Position`/`Size` return nil, and `deviceFetchElementAtNormalizedDeviceCoordinate:` needs an archived `NSValue` `CGPoint` that `bpylist2` cannot emit with its fixed class map.
+
+## [0.1.4] - 2026-12-04
+
+### Added
+- **Home-screen layout** (`agent-iphone icons` / `phone_icons`): reads SpringBoard's icon state over a paired USB lockdown and returns page/slot/type/bundle/name for apps, widgets (with container bundle ids), and folder children. Verified on iOS 27.2.1 over USB; names missing from the state are resolved from `phone_apps`.
+
+## [0.1.3] - 2026-12-04
+
+### Added
+- **Accessibility element walk** (`agent-iphone ax` / `phone_ax`): drives the Accessibility Inspector's `axAuditDaemon` over DTX (no XCUITest/WDA) and returns real `label`/`role` pairs for the foreground app, e.g. `대화, 버튼`. Works over the no-root Wi-Fi RSD tunnel; frames are not exposed by the API, so it complements rather than replaces OCR coordinates.
+
+## [0.1.2] - 2026-12-04
+
+### Added
+- **Adaptive multi-scale OCR**: a 2x sharpened second pass merged with the native pass by IoU (higher confidence wins, low-confidence noise filtered). `"auto"` runs it only when the native pass finds fewer than 12 elements, so dense screens keep ~2s latency while sparse screens recover small labels (e.g. lock-screen clock/date: `5°36` → `08:36`).
+
+### Documented
+- iOS 27 RSD exposes accessibility (`axAuditDaemon`) and SpringBoard shim services, but they reject plist RPC and appear to be DTX/XPC; an AX-tree adapter remains future work.
+
+## [0.1.1] - 2026-12-04
+
+### Added
+- **AFC transport for `push`/`pull`** (`--transport afc`, `phone_push`/`phone_pull`): direct `/var/mobile/Media` access (DCIM, Books, Downloads) over a paired USB lockdown session, with 512 MiB guard, `..`/root rejection, and `0600` local writes.
+- `phone_apps` now reports `developer_app` and `container_accessible` (from CoreDevice `isDeveloperApp` / `isContainerAccessible`) so callers can tell which apps accept `--domain appDataContainer`.
+- README field notes: container-access gate, AFC pairing requirement, and the Indigo hardware-screenshot-combo limitation.
+
+## [0.1.0] - Initial Public Release
+
+### Added
+- **Linux-native CoreDevice bridge** (`agent-iphone` CLI + `agent-iphone-mcp` stdio/HTTP MCP server) for physical iOS 27+ iPhones over USB or no-root Wi-Fi (`pymobiledevice3` RemotePairing + CoreDevice), with zero macOS, Xcode, WebDriverAgent, jailbreak, or root requirement.
+- **Vision + OCR `@e1..@eN` interface**: lossless `ScreenCaptureService` PNG capture with bounded HEVC `DisplayService` fallback, local Tesseract OCR element extraction with dark-mode auto-inversion, structured observation diffs, stale-screen protection (`observation_id`), and `point_coords=true` 1:1 iOS logical-point inline JPEG sizing.
+- **Real-device reliability & HID input**: touch (`tap`, `double_tap`, `long_press`, `swipe`, `drag`), IME-safe Korean/Unicode text entry (`Pasteboard` + `Cmd+V` with HID scancode fallback), compound `fill`, hardware buttons/keys, `wait_stable` spinner settling, `wait-auth` Face ID/PIN settlement detection, `banner_guard` top push-notification dismissal, and `call_guard` incoming-call abort.
+- **Persistent background daemon**: single CoreDevice session shared across CLI and multiple MCP clients, keep-awake `PowerAssertion` heartbeat, lazy `DisplayService` wake (daemon boot and `ScreenCaptureService` observations never lock iPhone Camera) with 45s default idle stream auto-sleep (`AGENT_IPHONE_IDLE_STREAM_TIMEOUT`), and read-only-only auto-retry on transient tunnel drops (mutating `act`/`batch` never auto-replay).
+- **Security hardening**:
+  - Read-only by default (`--allow-control` / `AGENT_IPHONE_ALLOW_CONTROL=1`), enforced independently on MCP proxy clients.
+  - Operator-only `resume` (`phone_resume` excluded and rejected over MCP with `OPERATOR_ONLY`).
+  - Operator strict financial-app block (`AGENT_IPHONE_STRICT_BLOCK=1`) for `launch_app` / `terminate_app` bundle IDs.
+  - Private per-user `0700` runtime directory (`$XDG_RUNTIME_DIR/agent-iphone`) with `0600` files, symlink refusal, and MCP `output_path` confinement.
+  - Optional HTTP `/mcp` & `/health` server restricted to loopback by default, requiring Bearer token authentication (auto-generated into `0600` `http.token` when omitted), `Host`/`Origin` validation, and a 4 MiB body cap.
+- **File transfer primitives**: `agent-iphone push` / `pull` and `phone_push` / `phone_pull` over the CoreDevice file service — `temporary` scratch domain by default, app/group container domains when the host owns the app, 512 MiB transfer guard, path-escape rejection, and `0600` local writes.
+- **Onboarding & packaging**: `agent-iphone setup`, `agent-iphone doctor`, `--mock` offline tryout, `scripts/setup.sh` (Arch/Ubuntu/Debian/Fedora), `SKILL.md`, `SECURITY.md`, and `contrib/agent-iphone.service` user systemd template.

@@ -1,0 +1,81 @@
+Third-Party Notices
+===================
+
+`agent-iphone` is licensed under the **GNU Affero General Public License v3.0
+only (`AGPL-3.0-only`)** (see `LICENSE`), with separate commercial licensing
+available from `Woonggi Min (minpeter)`.
+
+The `HyunSeob/iphone-cli`-derived modules and parity test fixtures listed in
+Section 1 below remain licensed under the **MIT License** (see `LICENSE-MIT`
+and the full MIT license text below).
+
+`agent-iphone` includes Rust ports, adapted portions, and third-party
+components from the following open-source projects:
+
+-------------------------------------------------------------------------------
+1. HyunSeob/iphone-cli (https://github.com/HyunSeob/iphone-cli)
+-------------------------------------------------------------------------------
+
+Ported/adapted Rust modules and parity test fixtures (all remaining under the
+MIT License below):
+- crates/agent-iphone-protocol/src/ax_archive.rs
+- crates/agent-iphone-protocol/src/ax_tree.rs
+- crates/agent-iphone-protocol/src/mp4.rs
+- crates/agent-iphone-protocol/src/remote_ax.rs
+- crates/agent-iphone-core/src/selector.rs
+- tests/fixtures/iphone_cli/*
+
+MIT License
+
+Copyright (c) 2026 HyunSeob
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+2. jkcoxson/idevice (https://github.com/jkcoxson/idevice)
+-------------------------------------------------------------------------------
+
+Used as a Rust Cargo dependency (`idevice`) for CoreDevice, RemotePairing,
+USB/Wi-Fi userspace RSD tunnels, DisplayService, UniversalHID, Pasteboard,
+AppService, AFC, Syslog, and Developer Disk Image mounting services.
+
+License: MIT License
+Copyright (c) jkcoxson and idevice contributors
+Source: https://github.com/jkcoxson/idevice
+
+-------------------------------------------------------------------------------
+3. monkt/paddleocr-onnx (https://huggingface.co/monkt/paddleocr-onnx)
+-------------------------------------------------------------------------------
+
+When the optional `onnx` Cargo feature is enabled and the user invokes model
+download, `agent-iphone-vision` downloads ONNX OCR model weights at runtime
+from `monkt/paddleocr-onnx`. Model weights are not bundled in the source
+repository, crate tarballs, or prebuilt release archives.
+
+License: Apache License 2.0 (Apache-2.0)
+Source: https://huggingface.co/monkt/paddleocr-onnx
+
+-------------------------------------------------------------------------------
+4. option-ext (https://github.com/soc/option-ext)
+-------------------------------------------------------------------------------
+
+Transitive Rust Cargo dependency (via `dirs` / `directories-sys`).
+
+License: Mozilla Public License 2.0 (MPL-2.0)
+Source: https://github.com/soc/option-ext

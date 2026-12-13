@@ -1,0 +1,48 @@
+[package]
+name = "agent-iphone"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Single-binary drop-in CLI (`agent-iphone`) and MCP server (`agent-iphone-mcp`) for physical iPhone automation."
+
+[features]
+default = []
+onnx = ["agent-iphone-core/onnx", "agent-iphone-vision/onnx"]
+
+[[bin]]
+name = "agent-iphone"
+path = "src/main.rs"
+
+[[bin]]
+name = "agent-iphone-mcp"
+path = "src/bin/agent-iphone-mcp.rs"
+
+[dependencies]
+agent-iphone-protocol.workspace = true
+agent-iphone-vision.workspace = true
+agent-iphone-core.workspace = true
+agent-iphone-mcp.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dirs.workspace = true
+base64.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+agent-iphone-core = { path = "../agent-iphone-core", features = ["test-util"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

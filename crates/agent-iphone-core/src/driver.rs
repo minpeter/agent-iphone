@@ -6482,9 +6482,39 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).into_owned();
                 seen_bg.lock().await.push(req_str.clone());
                 let body = if req_str.starts_with("POST /session ") {
                     r#"{"sessionId":"wda-sim-sess-1","value":{"sessionId":"wda-sim-sess-1"}}"#
@@ -6497,6 +6527,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                     body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
         });
 

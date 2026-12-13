@@ -1,0 +1,220 @@
+name: Release (Rust Binaries - 5 Targets)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing vX.Y.Z tag to build and package"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_id }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_id: darwin-arm64
+            target: aarch64-apple-darwin
+            runner_kind: macos
+            build_mode: native
+            cargo_features: "--features onnx"
+            ext: tar.gz
+            bin_ext: ""
+          - artifact_id: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            runner_kind: linux
+            build_mode: native
+            cargo_features: "--features onnx"
+            ext: tar.gz
+            bin_ext: ""
+          - artifact_id: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            runner_kind: linux
+            build_mode: linux-cross
+            cargo_features: "--features onnx"
+            ext: tar.gz
+            bin_ext: ""
+          - artifact_id: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            runner_kind: linux
+            build_mode: xwin
+            cargo_features: "--features onnx"
+            ext: zip
+            bin_ext: ".exe"
+          - artifact_id: windows-arm64
+            target: aarch64-pc-windows-msvc
+            runner_kind: linux
+            build_mode: xwin
+            cargo_features: "--features onnx"
+            ext: zip
+            bin_ext: ".exe"
+    runs-on: ${{ (matrix.runner_kind == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_LINUX || 'ubuntu-latest') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.artifact_id }}-${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-compilation toolchain
+        if: matrix.build_mode == 'linux-cross'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            libc6-dev-arm64-cross
+
+      - name: Install cargo-xwin and LLVM/clang for Windows MSVC cross-builds
+        if: matrix.build_mode == 'xwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm zip
+          if ! command -v cargo-xwin >/dev/null 2>&1; then
+            cargo install --locked cargo-xwin
+          fi
+
+      - name: Build native release binaries
+        if: matrix.build_mode == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked ${{ matrix.cargo_features }} --target "${{ matrix.target }}" -p agent-iphone --bins
+
+      - name: Cross-build Linux arm64 release binaries
+        if: matrix.build_mode == 'linux-cross'
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked ${{ matrix.cargo_features }} --target "${{ matrix.target }}" -p agent-iphone --bins
+
+      - name: Cross-build Windows MSVC release binaries via cargo-xwin
+        if: matrix.build_mode == 'xwin'
+        shell: bash
+        env:
+          XWIN_ARCH: ${{ matrix.artifact_id == 'windows-arm64' && 'aarch64' || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          cargo xwin build --release --locked ${{ matrix.cargo_features }} --target "${{ matrix.target }}" -p agent-iphone --bins
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          NAME="agent-iphone-${TAG}-${{ matrix.artifact_id }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+          BIN_EXT="${{ matrix.bin_ext }}"
+
+          mkdir -p "dist/${NAME}"
+          cp "${BIN_DIR}/agent-iphone${BIN_EXT}" "dist/${NAME}/"
+          cp "${BIN_DIR}/agent-iphone-mcp${BIN_EXT}" "dist/${NAME}/"
+          cp LICENSE LICENSE-MIT THIRD_PARTY_NOTICES README.md "dist/${NAME}/"
+          if [[ -f SKILL.md ]]; then
+            cp SKILL.md "dist/${NAME}/"
+          fi
+
+          if [[ "${{ matrix.ext }}" == "tar.gz" ]]; then
+            tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          else
+            if command -v zip >/dev/null 2>&1; then
+              (cd dist && zip -rq "${NAME}.zip" "${NAME}")
+            else
+              python3 -c '
+          import os, sys, zipfile
+          root = sys.argv[1]
+          out = sys.argv[2]
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      arc = os.path.relpath(full, os.path.dirname(root))
+                      zf.write(full, arc)
+          ' "dist/${NAME}" "dist/${NAME}.zip"
+            fi
+          fi
+          ls -lh "dist/${NAME}.${{ matrix.ext }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_id }}
+          path: dist/*.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'python-final')) || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all 5 target archives & generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          cd dist
+
+          EXPECTED=(
+            "agent-iphone-${TAG}-darwin-arm64.tar.gz"
+            "agent-iphone-${TAG}-linux-x86_64.tar.gz"
+            "agent-iphone-${TAG}-linux-arm64.tar.gz"
+            "agent-iphone-${TAG}-windows-x86_64.zip"
+            "agent-iphone-${TAG}-windows-arm64.zip"
+          )
+
+          for archive in "${EXPECTED[@]}"; do
+            if [[ ! -f "${archive}" ]]; then
+              echo "ERROR: Missing expected release archive: ${archive}" >&2
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "agent-iphone ${TAG}" \
+              --generate-notes
+          fi

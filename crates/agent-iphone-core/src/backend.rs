@@ -1,0 +1,3778 @@
+//! Platform-neutral `PhoneBackend` trait, iOS CoreDevice implementation, and Mock backend.
+//!
+//! All iOS wire details live in `agent_iphone_protocol`; this trait and its types are
+//! intentionally platform-neutral so future backends (e.g. `agent-android` via ADB/UIAutomator)
+//! can plug straight into `PhoneClient`, Code Mode (`rquickjs`), and MCP with 1:1 parity.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agent_iphone_protocol::{
+    AppInfoEntry, AxAppInfo, AxElement, AxRect, AxScreen, CdpEvalResult, ConnectionConfig,
+    CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
+    DEFAULT_CRYPTEX_INSTALL_TIMEOUT, DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass,
+    DiscoveredDevice, DiscoveredWifiService, FileDomain, FileTransport, HardwareButton, IconEntry,
+    LiveActivityInfo, LiveAudioPacket, LiveHevcFrame, Orientation, PhysicalDeviceInfo,
+    PreflightReport, PreflightSnapshot, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
+    RSD_FEAT_START_MEDIA_STREAM, RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY,
+    RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus,
+    RsdServiceEntry, StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind,
+    WdaClientConfig, WdaHttpMethod, WdaHttpRequest, WdaSourceFormat, WebInspectorApp,
+    WebViewTarget, WifiServiceKind, build_wda_create_session_request,
+    build_wda_delete_session_request, build_wda_screenshot_request, build_wda_source_request,
+    build_wda_status_request, build_wda_tap_request, discover_devices,
+    discover_devices_with_options, evaluate_preflight, extract_live_activities,
+    list_crash_reports_afc, read_crash_report_afc, resolve_url_target_app, validate_url,
+};
+use async_trait::async_trait;
+use base64::Engine as _;
+use idevice::IdeviceService;
+use idevice::services::afc::AfcClient;
+use idevice::usbmuxd::Connection as UsbmuxConnection;
+use image::{ImageFormat, Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+use crate::error::{CoreError, CoreResult};
+
+/// Platform-neutral backend contract for controlling a physical or virtual mobile device.
+#[async_trait]
+pub trait PhoneBackend: Send + Sync {
+    /// Platform identifier (`"ios"`, `"android"`, `"mock"`).
+    fn platform(&self) -> &'static str;
+
+    /// True if this backend is a synthetic/mock test backend.
+    fn is_mock(&self) -> bool {
+        false
+    }
+
+    /// Synchronously known device UDID / serial (configured or cached), if available.
+    fn known_udid(&self) -> Option<String> {
+        None
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>>;
+    async fn list_devices_with_mdns(
+        &self,
+        _include_mdns: bool,
+    ) -> CoreResult<(Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>)> {
+        Ok((self.list_devices().await?, Vec::new()))
+    }
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo>;
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>>;
+    async fn list_apps(
+        &self,
+        include_hidden: bool,
+        include_internal: bool,
+        query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>>;
+    async fn resolve_process_bundle_ids(&self, _pids: &[u32]) -> CoreResult<HashMap<u32, String>> {
+        Ok(HashMap::new())
+    }
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        arguments: &[String],
+        kill_existing: bool,
+        environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32>;
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>>;
+    async fn icons(&self) -> CoreResult<Vec<IconEntry>>;
+    async fn rotate(&self, direction: &str) -> CoreResult<String>;
+
+    /// Touch & gesture primitives in normalized 16-bit HID coordinates `(0..65535)`.
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()>;
+    /// Tap with an explicit dwell/hold duration in seconds (default delegates to `tap` or `long_press`).
+    async fn tap_with_hold(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        if (hold_secs - DEFAULT_TAP_HOLD_SECS).abs() < 1e-6 {
+            self.tap(hx, hy).await
+        } else {
+            self.long_press(hx, hy, hold_secs).await
+        }
+    }
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()>;
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()>;
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()>;
+    async fn pinch(
+        &self,
+        cx: u16,
+        cy: u16,
+        scale: f64,
+        rotate_deg: f64,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()>;
+
+    /// Text & hardware input.
+    async fn type_text(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<String>;
+    /// Text input returning `(method_used, optional_clipboard_restore_warning)`.
+    /// Defaults to delegating to [`Self::type_text`] with `None` warning.
+    async fn type_text_detailed(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<(String, Option<String>)> {
+        Ok((self.type_text(text, type_method, clear, submit).await?, None))
+    }
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()>;
+    /// Press a hardware button, holding it for `hold_ms` (the side button needs a long press).
+    async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()>;
+
+    /// Power / virtual HID lifecycle.
+    async fn keep_awake_pulse(&self) -> CoreResult<()>;
+    async fn sleep_hid_and_display(&self) -> CoreResult<()>;
+    /// Force-connect (if no session is currently open) and stop any active or orphaned on-device
+    /// `DisplayService` media stream and virtual HID surface so iOS Camera, Face ID, and software
+    /// keyboard recover immediately.
+    async fn reset_display_stream(&self) -> CoreResult<()> {
+        self.sleep_hid_and_display().await
+    }
+    async fn display_status(&self) -> CoreResult<Value>;
+
+    /// Accessibility tree.
+    async fn read_ax(
+        &self,
+        max_age: Option<Duration>,
+        full: bool,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> CoreResult<(u64, AxScreen)>;
+
+    /// File transfer.
+    async fn push_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> CoreResult<u64>;
+    async fn pull_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        overwrite: bool,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> CoreResult<u64>;
+
+    /// System log streaming.
+    async fn syslog_start(&self, pid: Option<u32>) -> CoreResult<SyslogStatus>;
+    async fn syslog_read(&self, filter: &SyslogFilter) -> CoreResult<Vec<SyslogEntry>>;
+    async fn syslog_stop(&self) -> CoreResult<SyslogStatus>;
+    async fn syslog_status(&self) -> CoreResult<SyslogStatus>;
+
+    /// Native screen recording (HEVC MP4 without ffmpeg).
+    async fn record_start(
+        &self,
+        output_path: std::path::PathBuf,
+        display_id: i64,
+        rotation: u16,
+        max_seconds: Option<f64>,
+    ) -> CoreResult<RecordingStatus>;
+    async fn record_stop(&self) -> CoreResult<RecordingStatus>;
+    async fn record_status(&self) -> CoreResult<RecordingStatus>;
+
+    /// Optional 4-stage DDI / Developer Mode preflight diagnostics & live RSD capabilities.
+    async fn preflight(&self) -> CoreResult<Option<PreflightReport>> {
+        Ok(None)
+    }
+
+    /// Retrieve device crash reports via AFC (`CrashReports`).
+    ///
+    /// Implementations MUST return a structured error when crash report retrieval is
+    /// unavailable rather than silently returning an empty list.
+    async fn crashes(&self, _udid: Option<&str>, _limit: usize) -> CoreResult<Value> {
+        Err(CoreError::with_details(
+            "CRASH_REPORTS_UNAVAILABLE",
+            format!(
+                "Crash report retrieval is not implemented for platform {:?}.",
+                self.platform()
+            ),
+            Some("Connect a physical iOS device over USB with AFC enabled.".into()),
+            serde_json::json!({ "platform": self.platform() }),
+        ))
+    }
+
+    /// Monotonic tunnel generation counter (bumped whenever a fresh session is established).
+    fn tunnel_generation(&self) -> u64 {
+        0
+    }
+
+    /// Inspect live HEVC [`StreamHealth`] (including zero-decode [`MotionMeter`]) if a
+    /// CoreDevice `DisplayService` stream is currently active.
+    async fn live_stream_health(&self) -> CoreResult<Option<StreamHealth>> {
+        Ok(None)
+    }
+
+    /// Subscribe to live depacketized HEVC frames (`(cached_latest_keyframe, receiver)`) when
+    /// supported by the transport. Returns `Ok(None)` when live HEVC UDP streaming is unsupported.
+    async fn subscribe_hevc_stream(
+        &self,
+    ) -> CoreResult<
+        Option<(
+            Option<LiveHevcFrame>,
+            tokio::sync::broadcast::Receiver<LiveHevcFrame>,
+        )>,
+    > {
+        Ok(None)
+    }
+
+    /// Subscribe to live CoreDevice system audio RTP packets (`audio_udp`) when supported.
+    async fn subscribe_audio_stream(
+        &self,
+    ) -> CoreResult<Option<tokio::sync::broadcast::Receiver<LiveAudioPacket>>> {
+        Ok(None)
+    }
+
+    /// Enumerate inspectable Safari / `WKWebView` applications and page targets via
+    /// `com.apple.webinspector`.
+    async fn webview_list(&self) -> CoreResult<(Vec<WebInspectorApp>, Vec<WebViewTarget>)> {
+        Err(CoreError::coded(
+            "WEBVIEW_UNSUPPORTED",
+            format!(
+                "WebInspector / WebView inspection is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Evaluate JavaScript inside an inspectable Safari / `WKWebView` page target via CDP
+    /// `Runtime.evaluate`.
+    async fn webview_eval(
+        &self,
+        _app_id: Option<&str>,
+        _page_id: Option<u64>,
+        _expression: &str,
+        _await_promise: bool,
+    ) -> CoreResult<CdpEvalResult> {
+        Err(CoreError::coded(
+            "WEBVIEW_UNSUPPORTED",
+            format!(
+                "WebInspector / WebView evaluation is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Deep WebView inspection supporting `"dom"`, `"console"`, and `"network"`.
+    async fn webview_inspect_rich(
+        &self,
+        _mode: &str,
+        _bundle_id: Option<&str>,
+        _arg: Option<&str>,
+        _collect_ms: u64,
+    ) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "WEBVIEW_UNSUPPORTED",
+            format!(
+                "Rich WebInspector inspection is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Resolve the target application bundle ID for `url` without launching the app,
+    /// allowing pre-launch `ControlPolicy` enforcement on custom third-party URL schemes.
+    async fn resolve_url_bundle(
+        &self,
+        url: &str,
+        explicit_bundle_id: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        Ok(resolve_url_target_app(url, explicit_bundle_id, None)
+            .ok()
+            .map(|t| t.bundle_id))
+    }
+
+    /// Open a web or custom-scheme URL / deep link. Returns `(resolved_bundle_id, pid)`.
+    async fn open_url(&self, _url: &str, _bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!("open_url is not supported on backend {:?}.", self.platform()),
+        ))
+    }
+
+    /// Install or upgrade an app package (`.ipa`/`.app`/`.apk`).
+    async fn install_app(&self, _local_path: &Path, _upgrade: bool) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "install_app is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Uninstall an installed application by bundle/package identifier.
+    async fn uninstall_app(&self, _bundle_id: &str) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "uninstall_app is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Read active UI appearance (`"light"` or `"dark"`).
+    async fn get_appearance(&self) -> CoreResult<String> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "get_appearance is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Switch UI appearance (`"light"` or `"dark"`).
+    async fn set_appearance(&self, _style: &str) -> CoreResult<String> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_appearance is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Toggle Reduce Motion accessibility setting.
+    async fn set_reduce_motion(&self, _enabled: bool) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_reduce_motion is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Configure Dynamic Type text size.
+    async fn set_text_size(&self, _size: &str) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_text_size is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Pin simulated GPS coordinates `(latitude, longitude)`.
+    async fn set_location(&self, _latitude: f64, _longitude: f64) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_location is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Clear active simulated GPS location.
+    async fn clear_location(&self) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "clear_location is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// List built-in simulated location scenarios.
+    async fn list_location_scenarios(&self) -> CoreResult<Vec<String>> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "list_location_scenarios is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// List files in a remote device directory.
+    async fn list_files(
+        &self,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _remote_path: &str,
+    ) -> CoreResult<Vec<String>> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "list_files is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Capture live network packets via `pcapd` (optionally writing a `0600` `.pcap`).
+    async fn capture_traffic(
+        &self,
+        _duration: Duration,
+        _max_packets: usize,
+        _pcap_path: Option<&Path>,
+        _process_filter: Option<&str>,
+    ) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "capture_traffic is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Query mounted Cryptexes (including DeveloperDiskImage).
+    async fn mounted_cryptexes(&self) -> CoreResult<Vec<(String, String)>> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "mounted_cryptexes is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Personalize and mount a Cryptex1 DeveloperDiskImage bundle from `restore_dir`.
+    async fn install_cryptex_ddi_dir(&self, _restore_dir: &Path) -> CoreResult<(String, String)> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "install_cryptex_ddi_dir is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Personalize and mount a Personalized DeveloperDiskImage bundle (`iOS 17..=25`) over USB.
+    async fn install_personalized_ddi_dir(&self, _restore_dir: &Path) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "install_personalized_ddi_dir is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Read structured Dynamic Island and Lock Screen Live Activity cards.
+    async fn live_activities(&self) -> CoreResult<Vec<LiveActivityInfo>> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "live_activities is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Subscribe to live Darwin notification push events when available (enables zero-poll `<5ms`
+    /// wait wakeups and MCP `resources/subscribe` updates).
+    async fn subscribe_push_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> {
+        None
+    }
+}
+
+pub(crate) fn validate_coordinates(latitude: f64, longitude: f64) -> CoreResult<()> {
+    if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("latitude must be a finite number in -90.0..=90.0, got {latitude}"),
+        ));
+    }
+    if !longitude.is_finite() || !(-180.0..=180.0).contains(&longitude) {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("longitude must be a finite number in -180.0..=180.0, got {longitude}"),
+        ));
+    }
+    Ok(())
+}
+
+fn crash_content_to_json(content: &CrashReportContent) -> Value {
+    let mut obj = serde_json::to_value(&content.entry)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert(
+        "summary".into(),
+        serde_json::json!({
+            "app_name": content.summary.app_name,
+            "bundle_id": content.summary.bundle_id,
+            "os_version": content.summary.os_version,
+            "bug_type": content.summary.bug_type,
+            "exception_type": content.summary.exception_type,
+            "termination_reason": content.summary.termination_reason,
+            "termination_indicator": content.summary.termination_reason,
+            "timestamp": content.summary.timestamp,
+        }),
+    );
+    Value::Object(obj)
+}
+
+/// Drop guard around an active session mutex slot.
+///
+/// While `armed == true`, dropping the guard (for example when an in-flight RPC future is
+/// cancelled by client disconnect, MCP `notifications/cancelled`, or a timeout) immediately
+/// evicts the potentially half-framed/wedged session (`*guard = None`) before unlocking the
+/// mutex so the next caller always reconnects cleanly instead of inheriting a dead stream.
+struct SessionSlotGuard<'a, S> {
+    guard: tokio::sync::MutexGuard<'a, Option<S>>,
+    armed: bool,
+}
+
+impl<'a, S> SessionSlotGuard<'a, S> {
+    fn new(guard: tokio::sync::MutexGuard<'a, Option<S>>) -> Self {
+        Self { guard, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<S> Drop for SessionSlotGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.guard = None;
+        }
+    }
+}
+
+fn should_reset_session_on_protocol_error(err: &agent_iphone_protocol::ProtocolError) -> bool {
+    matches!(
+        err,
+        agent_iphone_protocol::ProtocolError::Connection(_)
+            | agent_iphone_protocol::ProtocolError::Timeout(_)
+            | agent_iphone_protocol::ProtocolError::Idevice(_)
+            | agent_iphone_protocol::ProtocolError::Io(_)
+    )
+}
+
+/// Execute an async operation against any mutex-protected session slot with:
+/// - bounded connect timeout,
+/// - bounded per-operation safety-net timeout,
+/// - automatic session eviction on timeout, transport error, or future cancellation.
+macro_rules! guarded_session_call {
+    (
+        $session:expr,
+        $generation:expr,
+        $op:expr,
+        $connect_timeout:expr,
+        $call_timeout:expr,
+        $connect:expr,
+        |$s:ident| $body:expr
+    ) => {{
+        async {
+            let connect_timeout: Duration = $connect_timeout;
+            let call_timeout: Duration = $call_timeout;
+            let guard = $session.lock().await;
+            let mut slot = SessionSlotGuard::new(guard);
+            if slot.guard.is_none() {
+                let sess = tokio::time::timeout(connect_timeout, Box::pin($connect))
+                    .await
+                    .map_err(|_| {
+                        CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
+                            "connect before {} timed out after {:.1}s",
+                            $op,
+                            connect_timeout.as_secs_f64()
+                        )))
+                    })??;
+                $generation.fetch_add(1, Ordering::SeqCst);
+                *slot.guard = Some(sess);
+            }
+            let res = {
+                let $s = slot.guard.as_mut().unwrap();
+                tokio::time::timeout(call_timeout, Box::pin($body)).await
+            };
+            match res {
+                Ok(Ok(val)) => {
+                    slot.disarm();
+                    Ok(val)
+                }
+                Ok(Err(err)) => {
+                    if !should_reset_session_on_protocol_error(&err) {
+                        slot.disarm();
+                    }
+                    Err(err.into())
+                }
+                Err(_) => {
+                    // Keep `slot` armed so Drop evicts the stalled session before releasing the mutex.
+                    Err(CoreError::Protocol(
+                        agent_iphone_protocol::ProtocolError::Timeout(format!(
+                            "{} timed out after {:.1}s (session reset)",
+                            $op,
+                            call_timeout.as_secs_f64()
+                        )),
+                    ))
+                }
+            }
+        }
+        .await
+    }};
+}
+
+/// Real iOS 27+ physical device backend powered by `agent-iphone-protocol` (`idevice`).
+pub struct IosCoreDeviceBackend {
+    config: ConnectionConfig,
+    session: Mutex<Option<ProtocolSession>>,
+    tunnel_generation: AtomicU64,
+}
+
+impl IosCoreDeviceBackend {
+    pub fn new(config: ConnectionConfig) -> Self {
+        Self {
+            config,
+            session: Mutex::new(None),
+            tunnel_generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Safety-net connect timeout (slightly above `ConnectionConfig::effective_timeout()`).
+    fn connect_timeout(&self) -> Duration {
+        self.config.effective_timeout() + Duration::from_secs(5)
+    }
+
+    /// Safety-net per-RPC timeout at the backend mutex boundary.
+    fn call_timeout(&self) -> Duration {
+        self.config.effective_timeout() + Duration::from_secs(10)
+    }
+
+    fn handle_session_result<T>(
+        guard: &mut Option<ProtocolSession>,
+        res: agent_iphone_protocol::ProtocolResult<T>,
+    ) -> CoreResult<T> {
+        match res {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if should_reset_session_on_protocol_error(&err) {
+                    *guard = None;
+                }
+                Err(err.into())
+            }
+        }
+    }
+}
+
+macro_rules! ios_call_timeout {
+    ($self:expr, $op:expr, $timeout:expr, |$s:ident| $body:expr) => {{
+        guarded_session_call!(
+            &$self.session,
+            &$self.tunnel_generation,
+            $op,
+            $self.connect_timeout(),
+            $timeout,
+            ProtocolSession::connect(&$self.config),
+            |$s| $body
+        )
+    }};
+}
+
+macro_rules! ios_call {
+    ($self:expr, $op:expr, |$s:ident| $body:expr) => {{
+        let timeout = $self.call_timeout();
+        ios_call_timeout!($self, $op, timeout, |$s| $body)
+    }};
+}
+
+impl IosCoreDeviceBackend {
+    /// Upgrade a bare timeout into `DEVICE_LOCKED` when the screen proves it.
+    ///
+    /// App services do not answer while the iPhone is on its lock screen, but no
+    /// machine-readable channel says so on every build (see
+    /// [`crate::lockscreen`]). Only a timeout is ever rewritten, and only when a
+    /// fresh frame shows lock-screen text, so this can improve an explanation
+    /// but never invent one.
+    async fn explain_timeout(&self, err: CoreError, operation: &str) -> CoreError {
+        if !matches!(
+            &err,
+            CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(_))
+        ) {
+            return err;
+        }
+        let screen = crate::lockscreen::probe_lock_screen(
+            || async { ios_call!(self, "screenshot", |s| s.screenshot(true)) },
+            Duration::from_secs(8),
+        )
+        .await;
+
+        match screen {
+            Some(true) => {
+                tracing::info!("{operation} timed out and the screen shows a lock screen");
+                CoreError::Protocol(agent_iphone_protocol::ProtocolError::DeviceLocked {
+                    operation: operation.to_string(),
+                })
+            }
+            // A frame arrived and it is not a lock screen, yet the app services
+            // are silent: the tunnel is healthy and something else on the device
+            // is holding them. iOS serialises app-service traffic per developer
+            // session, so a second host -- Xcode, another agent-iphone, a daemon
+            // left running over Wi-Fi -- looks exactly like a dead device.
+            Some(false) => {
+                tracing::info!("{operation} timed out while display and HID still answer");
+                CoreError::with_hint(
+                    "APPSERVICE_UNAVAILABLE",
+                    format!(
+                        "operation timed out: {operation} did not answer, but the display and HID \
+                         services did, so the tunnel is up and the app services are being held"
+                    ),
+                    "Either another host or process holds this iPhone's developer session \
+                     (iOS serialises app services per session) or the device's app service is \
+                     stuck. Check other machines for Xcode, `devicectl`, the MCP server or \
+                     `agent-iphone daemon start` -- especially over Wi-Fi, which \
+                     `agent-iphone devices` reports as transport `wifi`. If nothing else is \
+                     connected, restart the iPhone: that clears a stuck app service, and no \
+                     other service can clear it.",
+                )
+            }
+            None => err,
+        }
+    }
+
+    async fn mounted_cryptexes_impl(&self) -> CoreResult<Vec<(String, String)>> {
+        let connect_timeout = self.connect_timeout();
+        let call_timeout = self.call_timeout();
+        let guard = self.session.lock().await;
+        let mut slot = SessionSlotGuard::new(guard);
+        if slot.guard.is_none() {
+            let sess = tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
+                .await
+                .map_err(|_| {
+                    CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
+                        "connect before mounted_cryptexes timed out after {:.1}s",
+                        connect_timeout.as_secs_f64()
+                    )))
+                })??;
+            self.tunnel_generation.fetch_add(1, Ordering::SeqCst);
+            *slot.guard = Some(sess);
+        }
+        let mut sess = slot.guard.take().unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let join_res = tokio::time::timeout(
+            call_timeout,
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    let res = sess.mounted_cryptexes().await;
+                    (sess, res)
+                })
+            }),
+        )
+        .await;
+        match join_res {
+            Ok(Ok((sess, Ok(val)))) => {
+                *slot.guard = Some(sess);
+                slot.disarm();
+                Ok(val)
+            }
+            Ok(Ok((sess, Err(err)))) => {
+                if !should_reset_session_on_protocol_error(&err) {
+                    *slot.guard = Some(sess);
+                    slot.disarm();
+                }
+                Err(err.into())
+            }
+            Ok(Err(join_err)) => Err(CoreError::coded(
+                "INTERNAL",
+                format!("mounted_cryptexes task failed: {join_err}"),
+            )),
+            Err(_) => Err(CoreError::Protocol(
+                agent_iphone_protocol::ProtocolError::Timeout(format!(
+                    "mounted_cryptexes timed out after {:.1}s (session reset)",
+                    call_timeout.as_secs_f64()
+                )),
+            )),
+        }
+    }
+
+    async fn install_cryptex_ddi_dir_impl(
+        &self,
+        restore_dir: std::path::PathBuf,
+    ) -> CoreResult<(String, String)> {
+        let connect_timeout = self.connect_timeout();
+        let call_timeout = self
+            .call_timeout()
+            .max(DEFAULT_CRYPTEX_INSTALL_TIMEOUT + Duration::from_secs(15));
+        let guard = self.session.lock().await;
+        let mut slot = SessionSlotGuard::new(guard);
+        if slot.guard.is_none() {
+            let sess = tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
+                .await
+                .map_err(|_| {
+                    CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
+                        "connect before install_cryptex_ddi_dir timed out after {:.1}s",
+                        connect_timeout.as_secs_f64()
+                    )))
+                })??;
+            self.tunnel_generation.fetch_add(1, Ordering::SeqCst);
+            *slot.guard = Some(sess);
+        }
+        let mut sess = slot.guard.take().unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let join_res = tokio::time::timeout(
+            call_timeout,
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    let res = sess.install_cryptex_ddi_dir(&restore_dir).await;
+                    (sess, res)
+                })
+            }),
+        )
+        .await;
+        match join_res {
+            Ok(Ok((sess, Ok(val)))) => {
+                *slot.guard = Some(sess);
+                slot.disarm();
+                Ok(val)
+            }
+            Ok(Ok((sess, Err(err)))) => {
+                if !should_reset_session_on_protocol_error(&err) {
+                    *slot.guard = Some(sess);
+                    slot.disarm();
+                }
+                Err(err.into())
+            }
+            Ok(Err(join_err)) => Err(CoreError::coded(
+                "INTERNAL",
+                format!("install_cryptex_ddi_dir task failed: {join_err}"),
+            )),
+            Err(_) => Err(CoreError::Protocol(
+                agent_iphone_protocol::ProtocolError::Timeout(format!(
+                    "install_cryptex_ddi_dir timed out after {:.1}s (session reset)",
+                    call_timeout.as_secs_f64()
+                )),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl PhoneBackend for IosCoreDeviceBackend {
+    fn platform(&self) -> &'static str {
+        "ios"
+    }
+
+    fn known_udid(&self) -> Option<String> {
+        self.config
+            .udid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+        Ok(discover_devices(self.config.tunneld_addr.as_deref()).await)
+    }
+
+    async fn list_devices_with_mdns(
+        &self,
+        include_mdns: bool,
+    ) -> CoreResult<(Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>)> {
+        Ok(
+            discover_devices_with_options(self.config.tunneld_addr.as_deref(), include_mdns)
+                .await,
+        )
+    }
+
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
+        ios_call!(self, "status", |s| s.device_info())
+    }
+
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+        ios_call!(self, "screenshot", |s| s.screenshot(jpeg))
+    }
+
+    async fn list_apps(
+        &self,
+        include_hidden: bool,
+        include_internal: bool,
+        query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>> {
+        let called = ios_call!(self, "list_apps", |s| s.list_apps(
+            include_hidden,
+            include_internal,
+            query
+        ));
+        match called {
+            Ok(apps) => Ok(apps),
+            Err(err) => Err(self.explain_timeout(err, "list_apps").await),
+        }
+    }
+
+    async fn resolve_process_bundle_ids(&self, pids: &[u32]) -> CoreResult<HashMap<u32, String>> {
+        ios_call!(self, "resolve_process_bundle_ids", |s| s
+            .resolve_process_bundle_ids(pids))
+    }
+
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        arguments: &[String],
+        kill_existing: bool,
+        environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32> {
+        let called = ios_call!(self, "launch_app", |s| s.launch_app(
+            bundle_id,
+            arguments,
+            kill_existing,
+            environment
+        ));
+        match called {
+            Ok(pid) => Ok(pid),
+            Err(err) => Err(self.explain_timeout(err, "launch_app").await),
+        }
+    }
+
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+        let called = ios_call!(self, "terminate_app", |s| s.terminate_app(bundle_id));
+        match called {
+            Ok(pids) => Ok(pids),
+            Err(err) => Err(self.explain_timeout(err, "terminate_app").await),
+        }
+    }
+
+    async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+        ios_call!(self, "icons", |s| s.icons())
+    }
+
+    async fn rotate(&self, direction: &str) -> CoreResult<String> {
+        ios_call!(self, "rotate", |s| s.rotate(direction))
+    }
+
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        ios_call!(self, "tap", |s| s.hid_tap(hx, hy))
+    }
+
+    async fn tap_with_hold(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        let extra = safe_extra_duration(hold_secs, 20.0);
+        ios_call_timeout!(self, "tap_with_hold", self.call_timeout() + extra, |s| s
+            .hid_tap_with_hold(hx, hy, hold_secs))
+    }
+
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        ios_call!(self, "double_tap", |s| s.hid_double_tap(hx, hy))
+    }
+
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        let extra = safe_extra_duration(hold_secs, 20.0);
+        ios_call_timeout!(self, "long_press", self.call_timeout() + extra, |s| s
+            .hid_long_press(hx, hy, hold_secs))
+    }
+
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()> {
+        let extra = safe_extra_duration(duration_secs, 30.0);
+        ios_call_timeout!(self, "drag", self.call_timeout() + extra, |s| s.hid_drag(
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_secs,
+            steps
+        ))
+    }
+
+    async fn pinch(
+        &self,
+        cx: u16,
+        cy: u16,
+        scale: f64,
+        rotate_deg: f64,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()> {
+        let extra = safe_extra_duration(duration_secs, 30.0);
+        ios_call_timeout!(self, "pinch", self.call_timeout() + extra, |s| s.hid_pinch(
+            cx,
+            cy,
+            scale,
+            rotate_deg,
+            duration_secs,
+            steps
+        ))
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<String> {
+        self.type_text_detailed(text, type_method, clear, submit)
+            .await
+            .map(|(method, _)| method)
+    }
+
+    async fn type_text_detailed(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<(String, Option<String>)> {
+        // Reserve explicit headroom above `hid_type_text_detailed`'s internal `io_timeout + extra`
+        // so the inner timeout fires first and `hid_type_text_detailed` always completes its
+        // bounded clipboard restore/clear block (`Deep 3`) before `ios_call_timeout!` cancels it.
+        const PASTEBOARD_RESTORE_HEADROOM: Duration = Duration::from_secs(10);
+        let extra = Duration::from_millis((text.chars().count() as u64).min(300) * 100);
+        let outcome = ios_call_timeout!(
+            self,
+            "type_text",
+            self.call_timeout() + extra + PASTEBOARD_RESTORE_HEADROOM,
+            |s| s.hid_type_text_detailed(text, type_method, clear, submit)
+        )?;
+        Ok((outcome.method_used, outcome.clipboard_restore_warning))
+    }
+
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        let extra = Duration::from_millis((count.max(1) as u64).min(200) * 100);
+        ios_call_timeout!(self, "press_key", self.call_timeout() + extra, |s| s
+            .hid_press_key(key_spec, count))
+    }
+
+    async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+        ios_call!(self, "press_button", |s| s.hid_press_button_ms(
+            button, hold_ms
+        ))
+    }
+
+    async fn keep_awake_pulse(&self) -> CoreResult<()> {
+        ios_call_timeout!(self, "keep_awake_pulse", Duration::from_secs(12), |s| s
+            .keep_awake_pulse())
+    }
+
+    async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+        // Never block indefinitely on a hung session during lock release or SIGTERM shutdown,
+        // and avoid opening a brand-new tunnel when no session is currently active.
+        let guard = match tokio::time::timeout(Duration::from_secs(5), self.session.lock()).await {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(CoreError::Protocol(
+                    agent_iphone_protocol::ProtocolError::Timeout(
+                        "sleep_hid_and_display timed out waiting for session lock".into(),
+                    ),
+                ));
+            }
+        };
+        let mut slot = SessionSlotGuard::new(guard);
+        let Some(s) = slot.guard.as_mut() else {
+            slot.disarm();
+            return Ok(());
+        };
+        let res = tokio::time::timeout(Duration::from_secs(6), s.sleep_hid_and_display()).await;
+        match res {
+            Ok(proto_res) => {
+                slot.disarm();
+                Self::handle_session_result(&mut slot.guard, proto_res)
+            }
+            Err(_) => Err(CoreError::Protocol(
+                agent_iphone_protocol::ProtocolError::Timeout(
+                    "sleep_hid_and_display timed out after 6.0s (session reset)".into(),
+                ),
+            )),
+        }
+    }
+
+    async fn reset_display_stream(&self) -> CoreResult<()> {
+        ios_call_timeout!(
+            self,
+            "reset_display_stream",
+            Duration::from_secs(8),
+            |s| s.sleep_hid_and_display()
+        )
+    }
+
+    async fn display_status(&self) -> CoreResult<Value> {
+        ios_call!(self, "display_status", |s| s.display_status())
+    }
+
+    async fn read_ax(
+        &self,
+        max_age: Option<Duration>,
+        full: bool,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> CoreResult<(u64, AxScreen)> {
+        ios_call!(self, "read_ax", |s| s.read_ax_screen(
+            max_age,
+            full,
+            include_offscreen,
+            raw
+        ))
+    }
+
+    async fn push_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> CoreResult<u64> {
+        let timeout = self.call_timeout().max(Duration::from_secs(90));
+        ios_call_timeout!(self, "push_file", timeout, |s| s.push_file(
+            local_path,
+            remote_path,
+            domain,
+            identifier,
+            transport
+        ))
+    }
+
+    async fn pull_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        overwrite: bool,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        transport: FileTransport,
+    ) -> CoreResult<u64> {
+        let timeout = self.call_timeout().max(Duration::from_secs(90));
+        ios_call_timeout!(self, "pull_file", timeout, |s| s.pull_file(
+            remote_path,
+            local_path,
+            overwrite,
+            domain,
+            identifier,
+            transport
+        ))
+    }
+
+    async fn syslog_start(&self, pid: Option<u32>) -> CoreResult<SyslogStatus> {
+        ios_call!(self, "syslog_start", |s| s.start_syslog(pid))
+    }
+
+    async fn syslog_read(&self, filter: &SyslogFilter) -> CoreResult<Vec<SyslogEntry>> {
+        let guard = self.session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            Ok(s.read_syslog(filter).await)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn syslog_stop(&self) -> CoreResult<SyslogStatus> {
+        let mut guard = self.session.lock().await;
+        if let Some(s) = guard.as_mut() {
+            Ok(s.stop_syslog().await)
+        } else {
+            Ok(SyslogStatus {
+                running: false,
+                buffered_entries: 0,
+                buffered_bytes: 0,
+                max_entries: 0,
+                max_bytes: 0,
+                latest_seq: 0,
+                dropped_entries: 0,
+            })
+        }
+    }
+
+    async fn syslog_status(&self) -> CoreResult<SyslogStatus> {
+        let guard = self.session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            Ok(s.syslog_status().await)
+        } else {
+            Ok(SyslogStatus {
+                running: false,
+                buffered_entries: 0,
+                buffered_bytes: 0,
+                max_entries: 0,
+                max_bytes: 0,
+                latest_seq: 0,
+                dropped_entries: 0,
+            })
+        }
+    }
+
+    async fn record_start(
+        &self,
+        output_path: std::path::PathBuf,
+        display_id: i64,
+        rotation: u16,
+        max_seconds: Option<f64>,
+    ) -> CoreResult<RecordingStatus> {
+        ios_call!(self, "record_start", |s| s.start_recording(
+            output_path,
+            display_id,
+            rotation,
+            max_seconds
+        ))
+    }
+
+    async fn record_stop(&self) -> CoreResult<RecordingStatus> {
+        ios_call_timeout!(self, "record_stop", Duration::from_secs(15), |s| s
+            .stop_recording())
+    }
+
+    async fn record_status(&self) -> CoreResult<RecordingStatus> {
+        let guard = self.session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            Ok(s.recording_status().await)
+        } else {
+            Ok(RecordingStatus {
+                recording: false,
+                output_path: None,
+                frames: 0,
+                keyframes: 0,
+                rtp_packets: 0,
+                bytes_written: 0,
+                width: None,
+                height: None,
+                error: None,
+            })
+        }
+    }
+
+    async fn preflight(&self) -> CoreResult<Option<PreflightReport>> {
+        let report = ios_call!(self, "preflight", |s| async move {
+            Ok::<PreflightReport, agent_iphone_protocol::ProtocolError>(s.preflight_report().await)
+        })?;
+        Ok(Some(report))
+    }
+
+    async fn crashes(&self, udid: Option<&str>, limit: usize) -> CoreResult<Value> {
+        let effective_limit = limit.max(1);
+        let target_udid = udid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .udid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let filter = CrashFilter {
+            process: None,
+            limit: Some(effective_limit),
+            include_retired: false,
+        };
+
+        // 1. Primary universal path via CoreDevice session (works over Wi-Fi RSD AND USB)
+        //    with parsed `.ips` summaries (`exception_type`, `termination_indicator`, `bundle_id`, `os_version`).
+        let universal_timeout = self.call_timeout().max(Duration::from_secs(30));
+        if let Ok(contents) = ios_call_timeout!(self, "crashes", universal_timeout, |s| s
+            .list_crashes_universal(&filter, true))
+        {
+            let reports: Vec<Value> = contents.iter().map(crash_content_to_json).collect();
+            return Ok(serde_json::json!({
+                "ok": true,
+                "udid": target_udid,
+                "source": "universal_coredevice",
+                "count": reports.len(),
+                "limit": effective_limit,
+                "reports": reports,
+            }));
+        }
+
+        // 2. Fallback: direct USB usbmuxd AFC `/CrashReports` with parsed `.ips` summaries
+        //    for up to `limit.min(10)` entries.
+        let timeout = self.call_timeout();
+        let fut = async {
+            let mut mux = agent_iphone_protocol::muxd::connection()
+                .await
+                .map_err(|e| {
+                    CoreError::with_details(
+                        "CRASH_REPORTS_UNAVAILABLE",
+                        format!("usbmuxd unavailable for AFC crash report retrieval: {e}"),
+                        Some("Ensure usbmuxd is running and the iOS device is connected over USB or Wi-Fi CoreDevice.".into()),
+                        serde_json::json!({ "stage": "usbmuxd_connect", "udid": target_udid }),
+                    )
+                })?;
+            let devs = mux.get_devices().await.map_err(|e| {
+                CoreError::with_details(
+                    "CRASH_REPORTS_UNAVAILABLE",
+                    format!("failed to enumerate USB devices via usbmuxd: {e}"),
+                    Some("Check USB cable connection and device trust status.".into()),
+                    serde_json::json!({ "stage": "usbmuxd_list", "udid": target_udid }),
+                )
+            })?;
+            let target = devs
+                .into_iter()
+                .filter(|d| matches!(d.connection_type, UsbmuxConnection::Usb))
+                .find(|d| target_udid.is_none_or(|u| d.udid.eq_ignore_ascii_case(u)))
+                .ok_or_else(|| {
+                    CoreError::with_details(
+                        "CRASH_REPORTS_UNAVAILABLE",
+                        match target_udid {
+                            Some(u) => format!("USB device {u} not found for AFC crash report retrieval"),
+                            None => "No USB iOS device connected for AFC crash report retrieval".to_string(),
+                        },
+                        Some("Connect the target iOS device over USB or Wi-Fi CoreDevice to access CrashReports.".into()),
+                        serde_json::json!({ "stage": "device_lookup", "udid": target_udid }),
+                    )
+                })?;
+            let resolved_udid = target.udid.clone();
+            let provider = target.to_provider(agent_iphone_protocol::muxd::addr().await, "agent-iphone");
+            let mut afc = AfcClient::connect(&provider).await.map_err(|e| {
+                CoreError::with_details(
+                    "CRASH_REPORTS_UNAVAILABLE",
+                    format!("AFC connection failed for device {resolved_udid}: {e}"),
+                    Some("Unlock the device and ensure pairing/trust is valid.".into()),
+                    serde_json::json!({ "stage": "afc_connect", "udid": resolved_udid }),
+                )
+            })?;
+            let entries = list_crash_reports_afc(&mut afc, None, &filter)
+                .await
+                .map_err(|e| {
+                    CoreError::with_details(
+                        "CRASH_REPORTS_UNAVAILABLE",
+                        format!("Failed to list crash reports over AFC for {resolved_udid}: {e}"),
+                        None,
+                        serde_json::json!({ "stage": "afc_list_crashes", "udid": resolved_udid }),
+                    )
+                })?;
+            let max_summary_reads = effective_limit.min(10);
+            let mut reports = Vec::with_capacity(entries.len());
+            for (idx, entry) in entries.into_iter().enumerate() {
+                if idx < max_summary_reads
+                    && let Ok(content) = read_crash_report_afc(&mut afc, &entry.path).await
+                {
+                    reports.push(crash_content_to_json(&content));
+                    continue;
+                }
+                let fallback_content = CrashReportContent {
+                    summary: CrashReportSummary {
+                        app_name: entry.process_name.clone(),
+                        ..CrashReportSummary::default()
+                    },
+                    entry,
+                    raw_text: String::new(),
+                };
+                reports.push(crash_content_to_json(&fallback_content));
+            }
+            Ok::<Value, CoreError>(serde_json::json!({
+                "ok": true,
+                "udid": resolved_udid,
+                "source": "afc",
+                "count": reports.len(),
+                "limit": effective_limit,
+                "reports": reports,
+            }))
+        };
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            CoreError::with_details(
+                "CRASH_REPORTS_UNAVAILABLE",
+                format!(
+                    "AFC crash report retrieval timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                ),
+                None,
+                serde_json::json!({ "stage": "timeout", "udid": target_udid }),
+            )
+        })?
+    }
+
+    fn tunnel_generation(&self) -> u64 {
+        self.tunnel_generation.load(Ordering::SeqCst)
+    }
+
+    async fn live_stream_health(&self) -> CoreResult<Option<StreamHealth>> {
+        let guard = self.session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            Ok(s.live_stream_health().await)
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn subscribe_hevc_stream(
+        &self,
+    ) -> CoreResult<
+        Option<(
+            Option<LiveHevcFrame>,
+            tokio::sync::broadcast::Receiver<LiveHevcFrame>,
+        )>,
+    > {
+        match ios_call!(self, "subscribe_hevc_stream", |s| s.subscribe_hevc_stream()) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(CoreError::Protocol(agent_iphone_protocol::ProtocolError::Unsupported(_))) => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn subscribe_audio_stream(
+        &self,
+    ) -> CoreResult<Option<tokio::sync::broadcast::Receiver<LiveAudioPacket>>> {
+        match ios_call!(self, "subscribe_audio_stream", |s| s.subscribe_audio_stream()) {
+            Ok(rx) => Ok(Some(rx)),
+            Err(CoreError::Protocol(agent_iphone_protocol::ProtocolError::Unsupported(_))) => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn webview_list(&self) -> CoreResult<(Vec<WebInspectorApp>, Vec<WebViewTarget>)> {
+        ios_call!(self, "webview_list", |s| s.webview_targets())
+    }
+
+    async fn webview_eval(
+        &self,
+        app_id: Option<&str>,
+        page_id: Option<u64>,
+        expression: &str,
+        await_promise: bool,
+    ) -> CoreResult<CdpEvalResult> {
+        ios_call!(self, "webview_eval", |s| s.webview_eval(
+            app_id,
+            page_id,
+            expression,
+            await_promise
+        ))
+    }
+
+    async fn webview_inspect_rich(
+        &self,
+        mode: &str,
+        bundle_id: Option<&str>,
+        arg: Option<&str>,
+        collect_ms: u64,
+    ) -> CoreResult<Value> {
+        let extra = Duration::from_millis(collect_ms.clamp(50, 30_000)) + Duration::from_secs(10);
+        let timeout = self.call_timeout().max(extra);
+        ios_call_timeout!(self, "webview_inspect_rich", timeout, |s| s
+            .webview_inspect_rich(mode, bundle_id, arg, collect_ms))
+    }
+
+    async fn resolve_url_bundle(
+        &self,
+        url: &str,
+        explicit_bundle_id: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        let called = ios_call!(self, "resolve_url_bundle", |s| s
+            .resolve_url_bundle(url, explicit_bundle_id));
+        match called {
+            Ok(opt) => Ok(opt),
+            Err(err) => Err(self.explain_timeout(err, "resolve_url_bundle").await),
+        }
+    }
+
+    async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
+        let called = ios_call!(self, "open_url", |s| s.open_url(url, bundle_id));
+        match called {
+            Ok(pair) => Ok(pair),
+            Err(err) => Err(self.explain_timeout(err, "open_url").await),
+        }
+    }
+
+    async fn install_app(&self, local_path: &Path, upgrade: bool) -> CoreResult<Value> {
+        let timeout = self.call_timeout().max(Duration::from_secs(180));
+        let summary = ios_call_timeout!(self, "install_app", timeout, |s| s
+            .install_app(local_path, upgrade))?;
+        Ok(serde_json::to_value(summary)?)
+    }
+
+    async fn uninstall_app(&self, bundle_id: &str) -> CoreResult<()> {
+        let timeout = self.call_timeout().max(Duration::from_secs(60));
+        ios_call_timeout!(self, "uninstall_app", timeout, |s| s.uninstall_app(bundle_id))
+    }
+
+    async fn get_appearance(&self) -> CoreResult<String> {
+        ios_call!(self, "get_appearance", |s| s.get_appearance())
+    }
+
+    async fn set_appearance(&self, style: &str) -> CoreResult<String> {
+        ios_call!(self, "set_appearance", |s| s.set_appearance(style))
+    }
+
+    async fn set_reduce_motion(&self, enabled: bool) -> CoreResult<()> {
+        ios_call!(self, "set_reduce_motion", |s| s.set_reduce_motion(enabled))
+    }
+
+    async fn set_text_size(&self, size: &str) -> CoreResult<()> {
+        ios_call!(self, "set_text_size", |s| s.set_text_size(size))
+    }
+
+    async fn set_location(&self, latitude: f64, longitude: f64) -> CoreResult<()> {
+        validate_coordinates(latitude, longitude)?;
+        ios_call!(self, "set_location", |s| s
+            .set_simulated_location(latitude, longitude))
+    }
+
+    async fn clear_location(&self) -> CoreResult<()> {
+        ios_call!(self, "clear_location", |s| s.clear_simulated_location())
+    }
+
+    async fn list_location_scenarios(&self) -> CoreResult<Vec<String>> {
+        ios_call!(self, "list_location_scenarios", |s| s
+            .list_location_scenarios())
+    }
+
+    async fn list_files(
+        &self,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        remote_path: &str,
+    ) -> CoreResult<Vec<String>> {
+        ios_call!(self, "list_files", |s| s
+            .list_files(domain, identifier, remote_path))
+    }
+
+    async fn capture_traffic(
+        &self,
+        duration: Duration,
+        max_packets: usize,
+        pcap_path: Option<&Path>,
+        process_filter: Option<&str>,
+    ) -> CoreResult<Value> {
+        let timeout = self.call_timeout() + duration + Duration::from_secs(10);
+        let report = ios_call_timeout!(self, "capture_traffic", timeout, |s| s
+            .capture_traffic(duration, max_packets, pcap_path, process_filter))?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    async fn mounted_cryptexes(&self) -> CoreResult<Vec<(String, String)>> {
+        self.mounted_cryptexes_impl().await
+    }
+
+    async fn install_cryptex_ddi_dir(&self, restore_dir: &Path) -> CoreResult<(String, String)> {
+        self.install_cryptex_ddi_dir_impl(restore_dir.to_path_buf())
+            .await
+    }
+
+    async fn install_personalized_ddi_dir(&self, restore_dir: &Path) -> CoreResult<()> {
+        let dir = restore_dir.to_path_buf();
+        let timeout = self.call_timeout() + Duration::from_secs(120);
+        ios_call_timeout!(self, "install_personalized_ddi_dir", timeout, |s| {
+            s.install_personalized_ddi_dir(&dir)
+        })
+    }
+
+    async fn live_activities(&self) -> CoreResult<Vec<LiveActivityInfo>> {
+        ios_call!(self, "live_activities", |s| s.live_activities())
+    }
+
+    async fn subscribe_push_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> {
+        let guard = self.session.lock().await;
+        guard.as_ref().map(|s| s.subscribe_darwin_push())
+    }
+}
+
+/// Recorded mock action for deterministic verification in tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedAction {
+    pub kind: String,
+    pub detail: Value,
+}
+
+fn safe_extra_duration(secs: f64, max_secs: f64) -> Duration {
+    if secs.is_finite() {
+        Duration::from_secs_f64(secs.clamp(0.0, max_secs))
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Deterministic in-memory mock backend for CI, unit tests, and `--mock` CLI dry-runs.
+pub struct MockPhoneBackend {
+    pub actions: Arc<Mutex<Vec<RecordedAction>>>,
+    pub screen_color: Arc<Mutex<[u8; 3]>>,
+    pub ax_screen: Arc<Mutex<AxScreen>>,
+    pub locked: Arc<Mutex<Option<bool>>>,
+    pub process_bundle_ids: Arc<Mutex<HashMap<u32, String>>>,
+    pub crash_reports: Arc<Mutex<Option<Vec<CrashReportEntry>>>>,
+    pub screenshot_count: Arc<AtomicUsize>,
+    pub status_count: Arc<AtomicUsize>,
+    pub mock_stream_health: Arc<Mutex<Option<StreamHealth>>>,
+    pub mock_hevc_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pub mock_hevc_keyframe: Arc<std::sync::Mutex<Option<LiveHevcFrame>>>,
+    pub mock_hevc_tx: tokio::sync::broadcast::Sender<LiveHevcFrame>,
+    pub mock_audio_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pub mock_audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
+    pub mock_appearance: Arc<Mutex<String>>,
+    pub mock_reduce_motion: Arc<Mutex<bool>>,
+    pub mock_text_size: Arc<Mutex<String>>,
+    pub mock_location: Arc<Mutex<Option<(f64, f64)>>>,
+    pub custom_url_schemes: Arc<Mutex<HashMap<String, String>>>,
+    pub mock_push_tx: tokio::sync::broadcast::Sender<DarwinPushEvent>,
+    pub clipboard_restore_warning: Arc<Mutex<Option<String>>>,
+}
+
+impl Default for MockPhoneBackend {
+    fn default() -> Self {
+        let default_ax = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("Settings".to_string()),
+                pid: 1001,
+                bundle_id: Some("com.apple.Preferences".to_string()),
+            }],
+            elements: vec![
+                AxElement {
+                    id: "app00001".to_string(),
+                    role: "application".to_string(),
+                    label: Some("Settings".to_string()),
+                    value: None,
+                    identifier: Some("com.apple.Preferences".to_string()),
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 393.0,
+                        h: 852.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 0,
+                    pid: 1001,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "btn00001".to_string(),
+                    role: "button".to_string(),
+                    label: Some("General".to_string()),
+                    value: None,
+                    identifier: Some("GENERAL_ROW".to_string()),
+                    hint: Some("Opens general settings".to_string()),
+                    frame: Some(AxRect {
+                        x: 16.0,
+                        y: 200.0,
+                        w: 361.0,
+                        h: 44.0,
+                    }),
+                    traits: vec!["button".to_string()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app00001".to_string()),
+                    depth: 1,
+                    pid: 1001,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "btn00002".to_string(),
+                    role: "button".to_string(),
+                    label: Some("Wi-Fi, HomeNet".to_string()),
+                    value: Some("HomeNet".to_string()),
+                    identifier: Some("WIFI_ROW".to_string()),
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 16.0,
+                        y: 150.0,
+                        w: 361.0,
+                        h: 44.0,
+                    }),
+                    traits: vec!["button".to_string()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app00001".to_string()),
+                    depth: 1,
+                    pid: 1001,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ],
+            element_count: 3,
+        };
+        Self {
+            actions: Arc::new(Mutex::new(Vec::new())),
+            screen_color: Arc::new(Mutex::new([235, 238, 245])),
+            ax_screen: Arc::new(Mutex::new(default_ax)),
+            locked: Arc::new(Mutex::new(Some(false))),
+            process_bundle_ids: Arc::new(Mutex::new(HashMap::new())),
+            // Deterministic sample crash reports so `crashes` is exercisable offline.
+            crash_reports: Arc::new(Mutex::new(Some(vec![
+                CrashReportEntry {
+                    name: "MockSettings-2026-12-08-221455.ips".to_string(),
+                    path: "/var/mobile/Library/Logs/CrashReporter/MockSettings-2026-12-08-221455.ips"
+                        .to_string(),
+                    size_bytes: Some(18_432),
+                    modified_at: Some("2026-12-08T22:14:55Z".to_string()),
+                    process_name: Some("Settings".to_string()),
+                    is_ips: true,
+                },
+                CrashReportEntry {
+                    name: "MockCalculator-2026-12-08-190321.ips".to_string(),
+                    path: "/var/mobile/Library/Logs/CrashReporter/MockCalculator-2026-12-08-190321.ips"
+                        .to_string(),
+                    size_bytes: Some(9_216),
+                    modified_at: Some("2026-12-08T19:03:21Z".to_string()),
+                    process_name: Some("Calculator".to_string()),
+                    is_ips: true,
+                },
+            ]))),
+            screenshot_count: Arc::new(AtomicUsize::new(0)),
+            status_count: Arc::new(AtomicUsize::new(0)),
+            mock_stream_health: Arc::new(Mutex::new(None)),
+            mock_hevc_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mock_hevc_keyframe: Arc::new(std::sync::Mutex::new(None)),
+            mock_hevc_tx: tokio::sync::broadcast::channel(32).0,
+            mock_audio_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mock_audio_tx: tokio::sync::broadcast::channel(256).0,
+            mock_appearance: Arc::new(Mutex::new("light".to_string())),
+            mock_reduce_motion: Arc::new(Mutex::new(false)),
+            mock_text_size: Arc::new(Mutex::new("large".to_string())),
+            mock_location: Arc::new(Mutex::new(None)),
+            custom_url_schemes: Arc::new(Mutex::new(HashMap::new())),
+            mock_push_tx: tokio::sync::broadcast::channel(64).0,
+            clipboard_restore_warning: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl MockPhoneBackend {
+    /// Emit a synthetic [`DarwinPushEvent`] to wake zero-poll waiters or MCP subscribers in tests.
+    pub fn emit_mock_push(&self, ev: DarwinPushEvent) {
+        let _ = self.mock_push_tx.send(ev);
+    }
+
+    async fn record(&self, kind: &str, detail: Value) {
+        self.actions.lock().await.push(RecordedAction {
+            kind: kind.to_string(),
+            detail,
+        });
+    }
+
+    async fn ensure_unlocked(&self) -> CoreResult<()> {
+        if *self.locked.lock().await == Some(true) {
+            return Err(CoreError::coded(
+                "DEVICE_LOCKED",
+                "Mock iPhone is locked; unlock before sending HID input.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl PhoneBackend for MockPhoneBackend {
+    fn platform(&self) -> &'static str {
+        "mock"
+    }
+
+    fn is_mock(&self) -> bool {
+        true
+    }
+
+    fn known_udid(&self) -> Option<String> {
+        Some("MOCK-00008140-0000000000000001".to_string())
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+        Ok(vec![DiscoveredDevice {
+            udid: "MOCK-00008140-0000000000000001".to_string(),
+            connection_type: "Mock".to_string(),
+            transport: TransportKind::Mock,
+            name: Some("Mock iPhone 16 Pro".to_string()),
+            product_type: Some("iPhone17,1".to_string()),
+            ios_version: Some("27.3".to_string()),
+            address: None,
+            port: None,
+            paired: true,
+        }])
+    }
+
+    async fn list_devices_with_mdns(
+        &self,
+        include_mdns: bool,
+    ) -> CoreResult<(Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>)> {
+        let devs = self.list_devices().await?;
+        let mdns = if include_mdns {
+            vec![DiscoveredWifiService {
+                service_kind: WifiServiceKind::RemotePairing,
+                instance_name: "MOCK-00008140-0000000000000001._remotepairing._tcp.local."
+                    .to_string(),
+                host_target: Some("Mock-iPhone.local.".to_string()),
+                port: Some(49152),
+                ipv4_addrs: vec![std::net::Ipv4Addr::new(192, 168, 0, 14)],
+                ipv6_addrs: Vec::new(),
+                txt: BTreeMap::new(),
+                auth_tag: Some("mock-auth-tag".to_string()),
+                mac_address: None,
+                device_id: Some("MOCK-00008140-0000000000000001".to_string()),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok((devs, mdns))
+    }
+
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
+        self.status_count.fetch_add(1, Ordering::Relaxed);
+        let locked = *self.locked.lock().await;
+        Ok(PhysicalDeviceInfo {
+            connected: true,
+            udid: "MOCK-00008140-0000000000000001".to_string(),
+            device_name: Some("Mock iPhone 16 Pro".to_string()),
+            product_type: Some("iPhone17,1".to_string()),
+            device_class: DeviceClass::IPhone,
+            ios_version: Some("27.3".to_string()),
+            build_version: Some("24E5194c".to_string()),
+            transport: TransportKind::Mock,
+            screen_width: Some(1179),
+            screen_height: Some(2556),
+            point_width: Some(393),
+            point_height: Some(852),
+            scale: Some(3.0),
+            orientation: Orientation::Portrait,
+            locked,
+            lock_state_source: Some("mock".to_string()),
+            warnings: vec![],
+            developer_mode_enabled: Some(true),
+            ddi_mounted: Some(true),
+            rsd_services: vec![
+                "com.apple.coredevice.deviceinfo".into(),
+                "com.apple.coredevice.screencaptureservice".into(),
+                "com.apple.accessibility.axAuditDaemon.remoteAXService".into(),
+            ],
+        })
+    }
+
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+        self.screenshot_count.fetch_add(1, Ordering::Relaxed);
+        let color = *self.screen_color.lock().await;
+        let img = RgbImage::from_pixel(393, 852, Rgb(color));
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(
+            &mut cur,
+            if jpeg {
+                ImageFormat::Jpeg
+            } else {
+                ImageFormat::Png
+            },
+        )
+        .map_err(|e| crate::error::CoreError::Vision(e.into()))?;
+        Ok(cur.into_inner())
+    }
+
+    async fn list_apps(
+        &self,
+        _include_hidden: bool,
+        _include_internal: bool,
+        query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>> {
+        let all = vec![
+            AppInfoEntry {
+                bundle_id: "com.apple.Preferences".into(),
+                name: "Settings".into(),
+                version: Some("1.0".into()),
+                bundle_version: Some("1".into()),
+                is_removable: false,
+                is_first_party: true,
+                is_developer_app: false,
+                is_hidden: false,
+                is_internal: false,
+            },
+            AppInfoEntry {
+                bundle_id: "com.apple.calculator".into(),
+                name: "Calculator".into(),
+                version: Some("1.0".into()),
+                bundle_version: Some("1".into()),
+                is_removable: true,
+                is_first_party: true,
+                is_developer_app: false,
+                is_hidden: false,
+                is_internal: false,
+            },
+        ];
+        Ok(match query {
+            Some(q) if !q.is_empty() => {
+                let low = q.to_ascii_lowercase();
+                all.into_iter()
+                    .filter(|a| {
+                        a.name.to_ascii_lowercase().contains(&low)
+                            || a.bundle_id.to_ascii_lowercase().contains(&low)
+                    })
+                    .collect()
+            }
+            _ => all,
+        })
+    }
+
+    async fn resolve_process_bundle_ids(&self, pids: &[u32]) -> CoreResult<HashMap<u32, String>> {
+        let map = self.process_bundle_ids.lock().await;
+        Ok(pids
+            .iter()
+            .filter_map(|pid| map.get(pid).map(|bid| (*pid, bid.clone())))
+            .collect())
+    }
+
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        arguments: &[String],
+        _kill_existing: bool,
+        _environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32> {
+        self.record(
+            "launch_app",
+            serde_json::json!({ "bundle_id": bundle_id, "arguments": arguments }),
+        )
+        .await;
+        Ok(4242)
+    }
+
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+        self.record(
+            "terminate_app",
+            serde_json::json!({ "bundle_id": bundle_id }),
+        )
+        .await;
+        Ok(vec![4242])
+    }
+
+    async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+        Ok(vec![IconEntry {
+            page: 0,
+            slot: 0,
+            kind: "app".into(),
+            bundle_id: Some("com.apple.Preferences".into()),
+            name: Some("Settings".into()),
+            children: vec![],
+        }])
+    }
+
+    async fn rotate(&self, direction: &str) -> CoreResult<String> {
+        self.record("rotate", serde_json::json!({ "direction": direction }))
+            .await;
+        Ok(direction.to_string())
+    }
+
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "tap",
+            serde_json::json!({ "hx": hx, "hy": hy, "hold": DEFAULT_TAP_HOLD_SECS }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn tap_with_hold(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "tap",
+            serde_json::json!({ "hx": hx, "hy": hy, "hold": hold_secs }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record("double_tap", serde_json::json!({ "hx": hx, "hy": hy }))
+            .await;
+        Ok(())
+    }
+
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "long_press",
+            serde_json::json!({ "hx": hx, "hy": hy, "hold": hold_secs }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "drag",
+            serde_json::json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration": duration_secs, "steps": steps }),
+        )
+        .await;
+        {
+            let mut scr = self.ax_screen.lock().await;
+            let pw = scr.width.max(1.0);
+            let ph = scr.height.max(1.0);
+            let pt_y1 = (f64::from(y1) / 65535.0) * ph;
+            let pt_x2 = (f64::from(x2) / 65535.0) * pw;
+            for el in &mut scr.elements {
+                if el.role == "slider"
+                    && let Some(f) = el.frame
+                    && pt_y1 >= f.y - 12.0
+                    && pt_y1 <= f.y + f.h + 12.0
+                    && f.w > 1.0
+                {
+                    let ratio = ((pt_x2 - f.x) / f.w).clamp(0.0, 1.0);
+                    el.value = Some(format!("{:.0}%", ratio * 100.0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn pinch(
+        &self,
+        cx: u16,
+        cy: u16,
+        scale: f64,
+        rotate_deg: f64,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "pinch",
+            serde_json::json!({ "cx": cx, "cy": cy, "scale": scale, "rotate_deg": rotate_deg, "duration": duration_secs, "steps": steps }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<String> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "type_text",
+            serde_json::json!({ "text": text, "type_method": type_method, "clear": clear, "submit": submit }),
+        )
+        .await;
+        // Mirror the real backend's answer: `auto` and `pasteboard` go through the
+        // clipboard, only an explicit `hid` uses scancodes.
+        let method = if type_method.eq_ignore_ascii_case("hid") {
+            "hid"
+        } else {
+            "pasteboard"
+        };
+        Ok(method.to_string())
+    }
+
+    async fn type_text_detailed(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<(String, Option<String>)> {
+        let method = self.type_text(text, type_method, clear, submit).await?;
+        let warn = self.clipboard_restore_warning.lock().await.clone();
+        Ok((method, warn))
+    }
+
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "press_key",
+            serde_json::json!({ "key": key_spec, "count": count }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+        if !matches!(button, HardwareButton::Lock) {
+            self.ensure_unlocked().await?;
+        }
+        self.record(
+            "press_button",
+            serde_json::json!({ "button": format!("{button:?}"), "hold_ms": hold_ms }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn keep_awake_pulse(&self) -> CoreResult<()> {
+        self.record("keep_awake_pulse", serde_json::json!({})).await;
+        Ok(())
+    }
+
+    async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+        self.record("sleep_hid_and_display", serde_json::json!({}))
+            .await;
+        Ok(())
+    }
+
+    async fn reset_display_stream(&self) -> CoreResult<()> {
+        self.record("reset_display_stream", serde_json::json!({}))
+            .await;
+        self.record("sleep_hid_and_display", serde_json::json!({}))
+            .await;
+        Ok(())
+    }
+
+    async fn display_status(&self) -> CoreResult<Value> {
+        Ok(serde_json::json!({ "active": false, "mock": true }))
+    }
+
+    async fn read_ax(
+        &self,
+        _max_age: Option<Duration>,
+        _full: bool,
+        _include_offscreen: bool,
+        _raw: bool,
+    ) -> CoreResult<(u64, AxScreen)> {
+        Ok((1, self.ax_screen.lock().await.clone()))
+    }
+
+    async fn push_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        let sz = std::fs::metadata(local_path)?.len();
+        self.record(
+            "push_file",
+            serde_json::json!({ "remote_path": remote_path, "bytes": sz }),
+        )
+        .await;
+        Ok(sz)
+    }
+
+    async fn pull_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        _overwrite: bool,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        std::fs::write(local_path, b"mock-file-content")?;
+        self.record(
+            "pull_file",
+            serde_json::json!({ "remote_path": remote_path }),
+        )
+        .await;
+        Ok(17)
+    }
+
+    async fn syslog_start(&self, _pid: Option<u32>) -> CoreResult<SyslogStatus> {
+        Ok(SyslogStatus {
+            running: true,
+            buffered_entries: 0,
+            buffered_bytes: 0,
+            max_entries: 4096,
+            max_bytes: 16 * 1024 * 1024,
+            latest_seq: 0,
+            dropped_entries: 0,
+        })
+    }
+
+    async fn syslog_read(&self, _filter: &SyslogFilter) -> CoreResult<Vec<SyslogEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn syslog_stop(&self) -> CoreResult<SyslogStatus> {
+        Ok(SyslogStatus {
+            running: false,
+            buffered_entries: 0,
+            buffered_bytes: 0,
+            max_entries: 4096,
+            max_bytes: 16 * 1024 * 1024,
+            latest_seq: 0,
+            dropped_entries: 0,
+        })
+    }
+
+    async fn syslog_status(&self) -> CoreResult<SyslogStatus> {
+        self.syslog_stop().await
+    }
+
+    async fn record_start(
+        &self,
+        output_path: std::path::PathBuf,
+        _display_id: i64,
+        _rotation: u16,
+        _max_seconds: Option<f64>,
+    ) -> CoreResult<RecordingStatus> {
+        Ok(RecordingStatus {
+            recording: true,
+            output_path: Some(output_path),
+            frames: 0,
+            keyframes: 0,
+            rtp_packets: 0,
+            bytes_written: 0,
+            width: Some(393),
+            height: Some(852),
+            error: None,
+        })
+    }
+
+    async fn record_stop(&self) -> CoreResult<RecordingStatus> {
+        Ok(RecordingStatus {
+            recording: false,
+            output_path: None,
+            frames: 0,
+            keyframes: 0,
+            rtp_packets: 0,
+            bytes_written: 0,
+            width: None,
+            height: None,
+            error: None,
+        })
+    }
+
+    async fn record_status(&self) -> CoreResult<RecordingStatus> {
+        self.record_stop().await
+    }
+
+    async fn live_stream_health(&self) -> CoreResult<Option<StreamHealth>> {
+        Ok(self.mock_stream_health.lock().await.clone())
+    }
+
+    async fn subscribe_hevc_stream(
+        &self,
+    ) -> CoreResult<
+        Option<(
+            Option<LiveHevcFrame>,
+            tokio::sync::broadcast::Receiver<LiveHevcFrame>,
+        )>,
+    > {
+        if self.mock_hevc_enabled.load(Ordering::Acquire) {
+            let kf = self.mock_hevc_keyframe.lock().ok().and_then(|g| g.clone());
+            Ok(Some((kf, self.mock_hevc_tx.subscribe())))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn subscribe_audio_stream(
+        &self,
+    ) -> CoreResult<Option<tokio::sync::broadcast::Receiver<LiveAudioPacket>>> {
+        if self.mock_audio_enabled.load(Ordering::Acquire) {
+            Ok(Some(self.mock_audio_tx.subscribe()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn crashes(&self, udid: Option<&str>, limit: usize) -> CoreResult<Value> {
+        let guard = self.crash_reports.lock().await;
+        match guard.as_ref() {
+            Some(list) => {
+                let effective_limit = limit.max(1);
+                let reports: Vec<CrashReportEntry> =
+                    list.iter().take(effective_limit).cloned().collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "udid": udid.unwrap_or("MOCK-00008140-0000000000000001"),
+                    "source": "mock_afc",
+                    "count": reports.len(),
+                    "limit": effective_limit,
+                    "reports": reports,
+                }))
+            }
+            None => Err(CoreError::with_details(
+                "CRASH_REPORTS_UNAVAILABLE",
+                "No AFC crash report store configured on mock backend.",
+                Some("Populate MockPhoneBackend::crash_reports or connect a physical iOS device.".into()),
+                serde_json::json!({
+                    "udid": udid.unwrap_or("MOCK-00008140-0000000000000001"),
+                    "platform": "mock",
+                }),
+            )),
+        }
+    }
+
+    async fn preflight(&self) -> CoreResult<Option<PreflightReport>> {
+        let mut rsd_services = BTreeMap::new();
+        for (name, port, feats) in [
+            (RSD_SVC_REMOTE_AX, 50001, vec![]),
+            (
+                RSD_SVC_DISPLAY,
+                50002,
+                vec![RSD_FEAT_START_MEDIA_STREAM.to_owned()],
+            ),
+            (
+                RSD_SVC_UNIVERSAL_HID,
+                50003,
+                vec![RSD_FEAT_UNIVERSAL_HID.to_owned()],
+            ),
+            (
+                RSD_SVC_PASTEBOARD,
+                50004,
+                vec![RSD_FEAT_PASTEBOARD.to_owned()],
+            ),
+            (
+                RSD_SVC_APP_SERVICE,
+                50005,
+                vec![RSD_FEAT_LAUNCH_APP.to_owned()],
+            ),
+        ] {
+            rsd_services.insert(
+                name.to_owned(),
+                RsdServiceEntry {
+                    service_name: name.to_owned(),
+                    port,
+                    uses_remote_xpc: true,
+                    features: feats,
+                },
+            );
+        }
+        let report = evaluate_preflight(&PreflightSnapshot {
+            device_id: "MOCK-UDID-0001".to_owned(),
+            reachable: true,
+            paired_and_trusted: true,
+            os_version: Some("27.2.1".to_owned()),
+            developer_mode_enabled: Some(true),
+            ddi_mounted: true,
+            mounted_ddi_build_before: Some("27B52".to_owned()),
+            mounted_ddi_build_after: Some("27B52".to_owned()),
+            remount_owner: None,
+            cryptex_install_timed_out: false,
+            rsd_services,
+        });
+        Ok(Some(report))
+    }
+
+    fn tunnel_generation(&self) -> u64 {
+        1
+    }
+
+    async fn webview_list(&self) -> CoreResult<(Vec<WebInspectorApp>, Vec<WebViewTarget>)> {
+        let app = WebInspectorApp {
+            app_id: "PID:2001".to_string(),
+            bundle_id: "com.apple.mobilesafari".to_string(),
+            name: "Safari".to_string(),
+            is_active: true,
+            is_proxy: false,
+        };
+        let target = WebViewTarget {
+            app_id: "PID:2001".to_string(),
+            page_id: 1,
+            target_id: "PID:2001:1".to_string(),
+            title: "Mock Safari Page".to_string(),
+            url: "https://example.com/".to_string(),
+            target_type: "WIRTypeWebPage".to_string(),
+            is_active: true,
+        };
+        Ok((vec![app], vec![target]))
+    }
+
+    async fn webview_eval(
+        &self,
+        app_id: Option<&str>,
+        page_id: Option<u64>,
+        expression: &str,
+        await_promise: bool,
+    ) -> CoreResult<CdpEvalResult> {
+        self.record(
+            "webview_eval",
+            serde_json::json!({
+                "app_id": app_id,
+                "page_id": page_id,
+                "expression": expression,
+                "await_promise": await_promise,
+            }),
+        )
+        .await;
+        Ok(CdpEvalResult {
+            value: serde_json::json!(format!("mock_eval:{expression}")),
+            value_type: "string".to_string(),
+            was_thrown: false,
+            exception_description: None,
+        })
+    }
+
+    async fn webview_inspect_rich(
+        &self,
+        mode: &str,
+        bundle_id: Option<&str>,
+        arg: Option<&str>,
+        collect_ms: u64,
+    ) -> CoreResult<Value> {
+        let normalized = mode.trim().to_ascii_lowercase();
+        self.record(
+            "webview_inspect_rich",
+            serde_json::json!({
+                "mode": normalized,
+                "bundle_id": bundle_id,
+                "arg": arg,
+                "collect_ms": collect_ms,
+            }),
+        )
+        .await;
+        match normalized.as_str() {
+            "dom" => Ok(serde_json::json!({
+                "ok": true,
+                "mode": "dom",
+                "bundle_id": bundle_id.unwrap_or("com.apple.mobilesafari"),
+                "selector": arg,
+                "html": "<html><body><main>Mock WebView DOM</main></body></html>",
+            })),
+            "console" => Ok(serde_json::json!({
+                "ok": true,
+                "mode": "console",
+                "bundle_id": bundle_id.unwrap_or("com.apple.mobilesafari"),
+                "collect_ms": collect_ms,
+                "entries": [
+                    { "level": "info", "text": "mock console message" }
+                ],
+            })),
+            "network" => Ok(serde_json::json!({
+                "ok": true,
+                "mode": "network",
+                "bundle_id": bundle_id.unwrap_or("com.apple.mobilesafari"),
+                "collect_ms": collect_ms,
+                "entries": [
+                    { "method": "GET", "url": "https://example.com/api/health", "status": 200 }
+                ],
+            })),
+            other => Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("unsupported webview inspect mode {other:?}; expected dom, console, or network"),
+            )),
+        }
+    }
+
+    async fn resolve_url_bundle(
+        &self,
+        url: &str,
+        explicit_bundle_id: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        validate_url(url)?;
+        let schemes = self.custom_url_schemes.lock().await.clone();
+        let map_opt = (!schemes.is_empty()).then_some(&schemes);
+        Ok(resolve_url_target_app(url, explicit_bundle_id, map_opt)
+            .ok()
+            .map(|t| t.bundle_id))
+    }
+
+    async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
+        validate_url(url)?;
+        let schemes = self.custom_url_schemes.lock().await.clone();
+        let map_opt = (!schemes.is_empty()).then_some(&schemes);
+        let resolved_bundle = resolve_url_target_app(url, bundle_id, map_opt)
+            .map(|t| t.bundle_id)
+            .unwrap_or_else(|_| {
+                bundle_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("com.apple.mobilesafari")
+                    .to_string()
+            });
+        self.record(
+            "open_url",
+            serde_json::json!({
+                "url": url,
+                "bundle_id": resolved_bundle,
+            }),
+        )
+        .await;
+        {
+            let mut scr = self.ax_screen.lock().await;
+            if let Some(first) = scr.apps.first_mut() {
+                first.bundle_id = Some(resolved_bundle.clone());
+                first.name = Some(resolved_bundle.clone());
+            } else {
+                scr.apps.push(AxAppInfo {
+                    name: Some(resolved_bundle.clone()),
+                    pid: 4242,
+                    bundle_id: Some(resolved_bundle.clone()),
+                });
+            }
+        }
+        Ok((resolved_bundle, 4242))
+    }
+
+    async fn install_app(&self, local_path: &Path, upgrade: bool) -> CoreResult<Value> {
+        if !local_path.exists() {
+            return Err(CoreError::coded(
+                "FILE_NOT_FOUND",
+                format!("App package path does not exist: {}", local_path.display()),
+            ));
+        }
+        self.record(
+            "install_app",
+            serde_json::json!({
+                "local_path": local_path.to_string_lossy(),
+                "upgrade": upgrade,
+            }),
+        )
+        .await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "bundle_id": "com.mock.installed",
+            "upgraded": upgrade,
+        }))
+    }
+
+    async fn uninstall_app(&self, bundle_id: &str) -> CoreResult<()> {
+        self.record(
+            "uninstall_app",
+            serde_json::json!({ "bundle_id": bundle_id }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn get_appearance(&self) -> CoreResult<String> {
+        Ok(self.mock_appearance.lock().await.clone())
+    }
+
+    async fn set_appearance(&self, style: &str) -> CoreResult<String> {
+        let normalized = style.trim().to_ascii_lowercase();
+        if normalized != "light" && normalized != "dark" {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("invalid appearance style {style:?}; expected 'light' or 'dark'"),
+            ));
+        }
+        *self.mock_appearance.lock().await = normalized.clone();
+        self.record(
+            "set_appearance",
+            serde_json::json!({ "appearance": normalized }),
+        )
+        .await;
+        Ok(normalized)
+    }
+
+    async fn set_reduce_motion(&self, enabled: bool) -> CoreResult<()> {
+        *self.mock_reduce_motion.lock().await = enabled;
+        self.record(
+            "set_reduce_motion",
+            serde_json::json!({ "enabled": enabled }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn set_text_size(&self, size: &str) -> CoreResult<()> {
+        let trimmed = size.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "text size must not be empty",
+            ));
+        }
+        *self.mock_text_size.lock().await = trimmed.to_string();
+        self.record("set_text_size", serde_json::json!({ "size": trimmed }))
+            .await;
+        Ok(())
+    }
+
+    async fn set_location(&self, latitude: f64, longitude: f64) -> CoreResult<()> {
+        validate_coordinates(latitude, longitude)?;
+        *self.mock_location.lock().await = Some((latitude, longitude));
+        self.record(
+            "set_location",
+            serde_json::json!({ "latitude": latitude, "longitude": longitude }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn clear_location(&self) -> CoreResult<()> {
+        *self.mock_location.lock().await = None;
+        self.record("clear_location", serde_json::json!({})).await;
+        Ok(())
+    }
+
+    async fn list_location_scenarios(&self) -> CoreResult<Vec<String>> {
+        Ok(vec!["City Run".into(), "Freeway Drive".into()])
+    }
+
+    async fn list_files(
+        &self,
+        domain: FileDomain,
+        identifier: Option<&str>,
+        remote_path: &str,
+    ) -> CoreResult<Vec<String>> {
+        self.record(
+            "list_files",
+            serde_json::json!({
+                "domain": domain,
+                "identifier": identifier,
+                "remote_path": remote_path,
+            }),
+        )
+        .await;
+        Ok(vec!["Documents".into(), "Library".into(), "tmp".into()])
+    }
+
+    async fn capture_traffic(
+        &self,
+        duration: Duration,
+        max_packets: usize,
+        pcap_path: Option<&Path>,
+        process_filter: Option<&str>,
+    ) -> CoreResult<Value> {
+        self.record(
+            "capture_traffic",
+            serde_json::json!({
+                "duration_ms": duration.as_millis() as u64,
+                "max_packets": max_packets,
+                "pcap_path": pcap_path.map(|p| p.to_string_lossy().into_owned()),
+                "process_filter": process_filter,
+            }),
+        )
+        .await;
+        if let Some(path) = pcap_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Write standard 24-byte libpcap little-endian global header.
+            let header: [u8; 24] = [
+                0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            ];
+            std::fs::write(path, header)?;
+        }
+        Ok(serde_json::json!({
+            "packetsCaptured": 1,
+            "packetsFilteredOut": 0,
+            "bytesCaptured": 128,
+            "durationMs": duration.as_millis() as u64,
+            "pcapPath": pcap_path.map(|p| p.to_string_lossy().into_owned()),
+            "dnsQueries": ["api.example.com"],
+            "tlsSnis": ["api.example.com"],
+            "packets": [
+                {
+                    "timestampSecs": 1700000000,
+                    "timestampMicros": 0,
+                    "interface": "en0",
+                    "pid": 1001,
+                    "process": process_filter.unwrap_or("Safari"),
+                    "ipVersion": 4,
+                    "srcIp": "192.168.1.10",
+                    "dstIp": "93.184.216.34",
+                    "protocol": "TCP",
+                    "srcPort": 54321,
+                    "dstPort": 443,
+                    "payloadLen": 128,
+                    "tlsSni": "api.example.com"
+                }
+            ]
+        }))
+    }
+
+    async fn mounted_cryptexes(&self) -> CoreResult<Vec<(String, String)>> {
+        Ok(vec![(
+            "com.apple.mobile.DeveloperDiskImage".into(),
+            "24E5194c".into(),
+        )])
+    }
+
+    async fn install_cryptex_ddi_dir(&self, restore_dir: &Path) -> CoreResult<(String, String)> {
+        if !restore_dir.exists() {
+            return Err(CoreError::coded(
+                "FILE_NOT_FOUND",
+                format!("Cryptex restore directory does not exist: {}", restore_dir.display()),
+            ));
+        }
+        self.record(
+            "install_cryptex_ddi_dir",
+            serde_json::json!({ "restore_dir": restore_dir.to_string_lossy() }),
+        )
+        .await;
+        Ok((
+            "com.apple.mobile.DeveloperDiskImage".into(),
+            "24E5194c".into(),
+        ))
+    }
+
+    async fn install_personalized_ddi_dir(&self, restore_dir: &Path) -> CoreResult<()> {
+        if !restore_dir.exists() {
+            return Err(CoreError::coded(
+                "FILE_NOT_FOUND",
+                format!(
+                    "Personalized DDI restore directory does not exist: {}",
+                    restore_dir.display()
+                ),
+            ));
+        }
+        self.record(
+            "install_personalized_ddi_dir",
+            serde_json::json!({ "restore_dir": restore_dir.to_string_lossy() }),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn live_activities(&self) -> CoreResult<Vec<LiveActivityInfo>> {
+        let screen = self.ax_screen.lock().await;
+        Ok(extract_live_activities(&screen, &[]))
+    }
+
+    async fn subscribe_push_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> {
+        Some(self.mock_push_tx.subscribe())
+    }
+}
+
+/// Zero-Xcode iOS 17..=26 WebDriverAgent (WDA) HTTP/1.1 fallback [`PhoneBackend`].
+///
+/// Communicates directly over pure-Rust `tokio::net::TcpStream` using the request builders
+/// in [`agent_iphone_protocol::wda_fallback`].
+pub struct WdaHttpBackend {
+    config: WdaClientConfig,
+    session_id: Mutex<Option<String>>,
+    point_size: Mutex<(f64, f64)>,
+    ax_seq: AtomicU64,
+}
+
+impl WdaHttpBackend {
+    pub fn new(config: WdaClientConfig) -> Self {
+        Self {
+            config,
+            session_id: Mutex::new(None),
+            point_size: Mutex::new((393.0, 852.0)),
+            ax_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn from_url(base_url: impl Into<String>) -> CoreResult<Self> {
+        let cfg = WdaClientConfig::new(base_url)?;
+        Ok(Self::new(cfg))
+    }
+
+    pub fn config(&self) -> &WdaClientConfig {
+        &self.config
+    }
+
+    async fn execute_http(&self, req: &WdaHttpRequest) -> CoreResult<Value> {
+        let rest = if let Some(s) = req.url.strip_prefix("http://") {
+            s
+        } else if req.url.starts_with("https://") {
+            return Err(CoreError::coded(
+                "WDA_HTTPS_UNSUPPORTED",
+                "WdaHttpBackend expects a local http:// WDA forward endpoint (e.g. http://127.0.0.1:8100).",
+            ));
+        } else {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Invalid WDA URL {:?}", req.url),
+            ));
+        };
+
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let host_port = if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+
+        let body_bytes = match &req.body {
+            Some(v) => serde_json::to_vec(v)?,
+            None => Vec::new(),
+        };
+        let verb = match req.method {
+            WdaHttpMethod::Get => "GET",
+            WdaHttpMethod::Post => "POST",
+            WdaHttpMethod::Delete => "DELETE",
+        };
+
+        let raw_resp = tokio::time::timeout(req.timeout, async {
+            let mut stream = TcpStream::connect(&host_port).await?;
+            let mut wire = format!(
+                "{verb} {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n"
+            );
+            for (k, v) in &req.headers {
+                wire.push_str(k);
+                wire.push_str(": ");
+                wire.push_str(v);
+                wire.push_str("\r\n");
+            }
+            if req.body.is_some() || matches!(req.method, WdaHttpMethod::Post) {
+                wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+            }
+            wire.push_str("\r\n");
+            stream.write_all(wire.as_bytes()).await?;
+            if !body_bytes.is_empty() {
+                stream.write_all(&body_bytes).await?;
+            }
+            stream.flush().await?;
+            let mut buf = Vec::with_capacity(16 * 1024);
+            stream.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })
+        .await
+        .map_err(|_| {
+            CoreError::coded(
+                "WDA_TIMEOUT",
+                format!(
+                    "WDA HTTP {verb} {} timed out after {:.1}s",
+                    req.url,
+                    req.timeout.as_secs_f64()
+                ),
+            )
+        })?
+        .map_err(|e| {
+            CoreError::coded(
+                "WDA_CONNECTION_FAILED",
+                format!("WDA HTTP {verb} {} failed: {e}", req.url),
+            )
+        })?;
+
+        let Some(hdr_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err(CoreError::coded(
+                "WDA_PROTOCOL_ERROR",
+                "Malformed HTTP response from WDA (missing header terminator)",
+            ));
+        };
+        let hdr_str = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+        let mut lines = hdr_str.lines();
+        let status_line = lines.next().unwrap_or_default();
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let is_chunked = lines.any(|l| {
+            l.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && l.to_ascii_lowercase().contains("chunked")
+        });
+        let raw_body = &raw_resp[hdr_end + 4..];
+        let decoded_body = if is_chunked {
+            decode_http_chunked_body(raw_body)
+        } else {
+            raw_body.to_vec()
+        };
+
+        let parsed: Value = if decoded_body.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(&decoded_body).map_err(|e| {
+                CoreError::coded(
+                    "WDA_PROTOCOL_ERROR",
+                    format!("Invalid JSON from WDA (HTTP {status_code}): {e}"),
+                )
+            })?
+        };
+
+        if !(200..300).contains(&status_code) {
+            let msg = parsed
+                .get("value")
+                .and_then(|v| v.get("message").or_else(|| v.get("error")))
+                .and_then(Value::as_str)
+                .unwrap_or(status_line);
+            return Err(CoreError::coded(
+                "WDA_HTTP_ERROR",
+                format!("WDA HTTP {status_code} on {verb} {}: {msg}", req.url),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    async fn ensure_session(&self) -> CoreResult<String> {
+        if let Some(existing) = self.session_id.lock().await.clone() {
+            return Ok(existing);
+        }
+        let req = build_wda_create_session_request(&self.config, None);
+        let resp = self.execute_http(&req).await?;
+        let sid = resp
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                resp.get("value")
+                    .and_then(|v| v.get("sessionId"))
+                    .and_then(Value::as_str)
+            })
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "WDA_SESSION_FAILED",
+                    "WDA /session response did not include a sessionId",
+                )
+            })?
+            .to_string();
+        *self.session_id.lock().await = Some(sid.clone());
+        Ok(sid)
+    }
+
+    fn post_json(&self, path: &str, body: Value) -> WdaHttpRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("Accept".into(), "application/json".into());
+        headers.insert("Content-Type".into(), "application/json".into());
+        WdaHttpRequest {
+            method: WdaHttpMethod::Post,
+            url: self.config.endpoint_url(path),
+            headers,
+            body: Some(body),
+            timeout: self.config.request_timeout,
+        }
+    }
+
+    async fn hid_to_points(&self, hx: u16, hy: u16) -> (f64, f64) {
+        let (pw, ph) = *self.point_size.lock().await;
+        let x = (f64::from(hx) / 65535.0) * pw.max(1.0);
+        let y = (f64::from(hy) / 65535.0) * ph.max(1.0);
+        (x, y)
+    }
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
+        let hex_part = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 || pos + chunk_len > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
+    fn map_wda_role(raw_type: &str) -> String {
+        let low = raw_type.trim().to_ascii_lowercase();
+        let stripped = low.strip_prefix("xcuielementtype").unwrap_or(&low);
+        match stripped {
+            "application" => "application",
+            "window" => "window",
+            "button" => "button",
+            "statictext" => "text",
+            "textfield" => "text_field",
+            "securetextfield" => "secure_text_field",
+            "searchfield" => "search_field",
+            "switch" | "toggle" => "switch",
+            "slider" => "slider",
+            "tabbar" => "tab_bar",
+            "key" => "key",
+            "image" => "image",
+            "link" => "link",
+            other if !other.is_empty() => other,
+            _ => "other",
+        }
+        .to_string()
+    }
+
+    fn walk(
+        node: &Value,
+        parent: Option<&str>,
+        depth: usize,
+        next_idx: &mut usize,
+        apps: &mut Vec<AxAppInfo>,
+        elements: &mut Vec<AxElement>,
+        max_dims: &mut (f64, f64),
+    ) {
+        let id = format!("wda{:05}", *next_idx);
+        *next_idx += 1;
+        let raw_type = node
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("Other");
+        let role = map_wda_role(raw_type);
+        let label = node
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let identifier = node
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let value = node.get("value").and_then(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        });
+        let frame = node.get("rect").and_then(|r| {
+            let x = r.get("x")?.as_f64()?;
+            let y = r.get("y")?.as_f64()?;
+            let w = r.get("width")?.as_f64()?;
+            let h = r.get("height")?.as_f64()?;
+            max_dims.0 = max_dims.0.max(x + w);
+            max_dims.1 = max_dims.1.max(y + h);
+            Some(AxRect { x, y, w, h })
+        });
+        let enabled = node
+            .get("isEnabled")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+            .unwrap_or(true);
+        let visible = node
+            .get("isVisible")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+            .unwrap_or(true);
+        let focused = node
+            .get("isFocused")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+            .unwrap_or(false);
+
+        if role == "application" {
+            apps.push(AxAppInfo {
+                name: label.clone().or_else(|| identifier.clone()),
+                pid: 1,
+                bundle_id: node
+                    .get("bundleId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+
+        elements.push(AxElement {
+            id: id.clone(),
+            role,
+            label,
+            value,
+            identifier,
+            hint: None,
+            frame,
+            traits: Vec::new(),
+            enabled,
+            selected: false,
+            focused,
+            parent: parent.map(ToString::to_string),
+            depth,
+            pid: 1,
+            on_screen: visible,
+            raw: None,
+            key: None,
+        });
+
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                walk(
+                    child,
+                    Some(&id),
+                    depth + 1,
+                    next_idx,
+                    apps,
+                    elements,
+                    max_dims,
+                );
+            }
+        }
+    }
+
+    let tree_root = root.get("value").unwrap_or(root);
+    let mut apps = Vec::new();
+    let mut elements = Vec::new();
+    let mut next_idx = 1usize;
+    let mut max_dims = (393.0f64, 852.0f64);
+    walk(
+        tree_root,
+        None,
+        0,
+        &mut next_idx,
+        &mut apps,
+        &mut elements,
+        &mut max_dims,
+    );
+    let element_count = elements.len();
+    AxScreen {
+        width: max_dims.0,
+        height: max_dims.1,
+        apps,
+        elements,
+        element_count,
+    }
+}
+
+#[async_trait]
+impl PhoneBackend for WdaHttpBackend {
+    fn platform(&self) -> &'static str {
+        "ios"
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+        let info = self.status().await?;
+        Ok(vec![DiscoveredDevice {
+            udid: info.udid,
+            connection_type: "WDA HTTP".to_string(),
+            transport: TransportKind::Wifi,
+            name: info.device_name,
+            product_type: info.product_type,
+            ios_version: info.ios_version,
+            address: Some(self.config.base_url.clone()),
+            port: None,
+            paired: true,
+        }])
+    }
+
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
+        let req = build_wda_status_request(&self.config);
+        let resp = self.execute_http(&req).await?;
+        let val = resp.get("value").unwrap_or(&resp);
+        let ios_version = val
+            .get("os")
+            .and_then(|o| o.get("version"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let udid = val
+            .get("udid")
+            .or_else(|| val.get("ios").and_then(|i| i.get("udid")))
+            .and_then(Value::as_str)
+            .unwrap_or("wda-device")
+            .to_string();
+        let device_name = val
+            .get("os")
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let (pw, ph) = *self.point_size.lock().await;
+        Ok(PhysicalDeviceInfo {
+            connected: true,
+            udid,
+            device_name,
+            product_type: Some("WDA-iOS".into()),
+            device_class: DeviceClass::IPhone,
+            ios_version,
+            build_version: None,
+            transport: TransportKind::Wifi,
+            screen_width: Some((pw * 3.0).round() as u32),
+            screen_height: Some((ph * 3.0).round() as u32),
+            point_width: Some(pw.round() as u32),
+            point_height: Some(ph.round() as u32),
+            scale: Some(3.0),
+            orientation: Orientation::Portrait,
+            locked: Some(false),
+            lock_state_source: Some("wda_status".into()),
+            warnings: Vec::new(),
+            developer_mode_enabled: Some(true),
+            ddi_mounted: Some(true),
+            rsd_services: vec!["wda.http".into()],
+        })
+    }
+
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+        let sid = self.session_id.lock().await.clone();
+        let req = build_wda_screenshot_request(&self.config, sid.as_deref())?;
+        let resp = self.execute_http(&req).await?;
+        let b64 = resp
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::coded("WDA_PROTOCOL_ERROR", "WDA /screenshot missing base64 value"))?;
+        let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| CoreError::coded("WDA_PROTOCOL_ERROR", format!("Invalid base64 screenshot: {e}")))?;
+        if let Ok(img) = image::load_from_memory(&png_bytes) {
+            let pw = (f64::from(img.width()) / 3.0).max(320.0);
+            let ph = (f64::from(img.height()) / 3.0).max(480.0);
+            *self.point_size.lock().await = (pw, ph);
+            if jpeg {
+                let mut cur = Cursor::new(Vec::new());
+                img.write_to(&mut cur, ImageFormat::Jpeg)
+                    .map_err(|e| CoreError::Vision(e.into()))?;
+                return Ok(cur.into_inner());
+            }
+        }
+        Ok(png_bytes)
+    }
+
+    async fn list_apps(
+        &self,
+        _include_hidden: bool,
+        _include_internal: bool,
+        _query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        arguments: &[String],
+        _kill_existing: bool,
+        environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32> {
+        let sid = self.ensure_session().await?;
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/apps/launch"),
+            serde_json::json!({
+                "bundleId": bundle_id,
+                "arguments": arguments,
+                "environment": environment.cloned().unwrap_or_default(),
+            }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(1)
+    }
+
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+        let sid = self.ensure_session().await?;
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/apps/terminate"),
+            serde_json::json!({ "bundleId": bundle_id }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(vec![1])
+    }
+
+    async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn rotate(&self, direction: &str) -> CoreResult<String> {
+        let orient = match direction.trim().to_ascii_lowercase().as_str() {
+            "portrait" => "PORTRAIT",
+            "left" | "right" | "landscape" | "landscape_left" | "landscape_right" => "LANDSCAPE",
+            _ => {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!(
+                        "Unsupported WDA rotation orientation {direction:?}; expected 'portrait', 'landscape', 'left', or 'right'."
+                    ),
+                ));
+            }
+        };
+        let sid = self.ensure_session().await?;
+        let req = self.post_json(
+            &format!("/session/{sid}/orientation"),
+            serde_json::json!({ "orientation": orient }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(orient.to_string())
+    }
+
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        let sid = self.ensure_session().await?;
+        let (x, y) = self.hid_to_points(hx, hy).await;
+        let req = build_wda_tap_request(&self.config, &sid, x, y)?;
+        let _ = self.execute_http(&req).await?;
+        Ok(())
+    }
+
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        let sid = self.ensure_session().await?;
+        let (x, y) = self.hid_to_points(hx, hy).await;
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/doubleTap"),
+            serde_json::json!({ "x": x, "y": y }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(())
+    }
+
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        let sid = self.ensure_session().await?;
+        let (x, y) = self.hid_to_points(hx, hy).await;
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/touchAndHold"),
+            serde_json::json!({ "x": x, "y": y, "duration": hold_secs.clamp(0.1, 15.0) }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        _steps: usize,
+    ) -> CoreResult<()> {
+        let sid = self.ensure_session().await?;
+        let (fx, fy) = self.hid_to_points(x1, y1).await;
+        let (tx, ty) = self.hid_to_points(x2, y2).await;
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/dragfromtoforduration"),
+            serde_json::json!({
+                "fromX": fx,
+                "fromY": fy,
+                "toX": tx,
+                "toY": ty,
+                "duration": duration_secs.clamp(0.05, 10.0),
+            }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok(())
+    }
+
+    async fn pinch(
+        &self,
+        _cx: u16,
+        _cy: u16,
+        _scale: f64,
+        _rotate_deg: f64,
+        _duration_secs: f64,
+        _steps: usize,
+    ) -> CoreResult<()> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "Two-finger HID pinch requires native CoreDevice (iOS 27+) or an element-scoped WDA pinch.",
+        ))
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        _type_method: &str,
+        _clear: bool,
+        submit: bool,
+    ) -> CoreResult<String> {
+        let sid = self.ensure_session().await?;
+        let mut chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        if submit {
+            chars.push("\n".to_string());
+        }
+        let req = self.post_json(
+            &format!("/session/{sid}/wda/keys"),
+            serde_json::json!({ "value": chars }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok("wda_keys".to_string())
+    }
+
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        let lowered = key_spec.trim().to_ascii_lowercase();
+        let ch = match lowered.as_str() {
+            "enter" | "return" => "\n",
+            "backspace" | "delete" => "\u{8}",
+            "tab" => "\t",
+            other => other,
+        };
+        for _ in 0..count.max(1) {
+            let _ = self.type_text(ch, "wda", false, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn press_button(&self, button: HardwareButton, _hold_ms: u64) -> CoreResult<()> {
+        match button {
+            HardwareButton::Home => {
+                let req = self.post_json("/wda/homescreen", serde_json::json!({}));
+                let _ = self.execute_http(&req).await?;
+            }
+            HardwareButton::Lock => {
+                let req = self.post_json("/wda/lock", serde_json::json!({}));
+                let _ = self.execute_http(&req).await?;
+            }
+            HardwareButton::VolumeUp | HardwareButton::VolumeDown => {
+                let sid = self.ensure_session().await?;
+                let name = if matches!(button, HardwareButton::VolumeUp) {
+                    "volumeUp"
+                } else {
+                    "volumeDown"
+                };
+                let req = self.post_json(
+                    &format!("/session/{sid}/wda/pressButton"),
+                    serde_json::json!({ "name": name }),
+                );
+                let _ = self.execute_http(&req).await?;
+            }
+            other => {
+                return Err(CoreError::coded(
+                    "UNSUPPORTED",
+                    format!("Hardware button {other:?} is not supported over WDA HTTP fallback"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn keep_awake_pulse(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+        if let Some(sid) = self.session_id.lock().await.take()
+            && let Ok(req) = build_wda_delete_session_request(&self.config, &sid)
+        {
+            let _ = self.execute_http(&req).await;
+        }
+        Ok(())
+    }
+
+    async fn display_status(&self) -> CoreResult<Value> {
+        Ok(serde_json::json!({ "active": true, "transport": "wda_http" }))
+    }
+
+    async fn read_ax(
+        &self,
+        _max_age: Option<Duration>,
+        _full: bool,
+        _include_offscreen: bool,
+        _raw: bool,
+    ) -> CoreResult<(u64, AxScreen)> {
+        let sid = self.session_id.lock().await.clone();
+        let req = build_wda_source_request(&self.config, sid.as_deref(), WdaSourceFormat::Json)?;
+        let resp = self.execute_http(&req).await?;
+        let screen = parse_wda_json_tree_into_ax(&resp);
+        if screen.width > 0.0 && screen.height > 0.0 {
+            *self.point_size.lock().await = (screen.width, screen.height);
+        }
+        let seq = self.ax_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok((seq, screen))
+    }
+
+    async fn push_file(
+        &self,
+        _local_path: &Path,
+        _remote_path: &str,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "File push requires CoreDevice or USB AFC.",
+        ))
+    }
+
+    async fn pull_file(
+        &self,
+        _remote_path: &str,
+        _local_path: &Path,
+        _overwrite: bool,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "File pull requires CoreDevice or USB AFC.",
+        ))
+    }
+
+    async fn syslog_start(&self, _pid: Option<u32>) -> CoreResult<SyslogStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "Syslog streaming requires USB OsTraceRelay or CoreDevice RSD.",
+        ))
+    }
+
+    async fn syslog_read(&self, _filter: &SyslogFilter) -> CoreResult<Vec<SyslogEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn syslog_stop(&self) -> CoreResult<SyslogStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "Syslog streaming requires USB OsTraceRelay or CoreDevice RSD.",
+        ))
+    }
+
+    async fn syslog_status(&self) -> CoreResult<SyslogStatus> {
+        Ok(SyslogStatus {
+            running: false,
+            buffered_entries: 0,
+            buffered_bytes: 0,
+            max_entries: 0,
+            max_bytes: 0,
+            latest_seq: 0,
+            dropped_entries: 0,
+        })
+    }
+
+    async fn record_start(
+        &self,
+        _output_path: std::path::PathBuf,
+        _display_id: i64,
+        _rotation: u16,
+        _max_seconds: Option<f64>,
+    ) -> CoreResult<RecordingStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "Native HEVC MP4 recording requires CoreDevice DisplayService.",
+        ))
+    }
+
+    async fn record_stop(&self) -> CoreResult<RecordingStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "Native HEVC MP4 recording requires CoreDevice DisplayService.",
+        ))
+    }
+
+    async fn record_status(&self) -> CoreResult<RecordingStatus> {
+        Ok(RecordingStatus {
+            recording: false,
+            output_path: None,
+            frames: 0,
+            keyframes: 0,
+            rtp_packets: 0,
+            bytes_written: 0,
+            width: None,
+            height: None,
+            error: None,
+        })
+    }
+
+    async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
+        validate_url(url)?;
+        let sid = self.ensure_session().await?;
+        let req = self.post_json(
+            &format!("/session/{sid}/url"),
+            serde_json::json!({ "url": url }),
+        );
+        let _ = self.execute_http(&req).await?;
+        Ok((
+            bundle_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("com.apple.mobilesafari")
+                .to_string(),
+            0,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod session_guard_tests {
+    use super::*;
+    use agent_iphone_protocol::{ProtocolError, ProtocolResult};
+
+    struct FakeSession {
+        id: u64,
+    }
+
+    impl FakeSession {
+        async fn hang_list_apps(&mut self) -> ProtocolResult<Vec<String>> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+
+        async fn status(&mut self) -> ProtocolResult<u64> {
+            Ok(self.id)
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_recovers_from_hung_list_apps_timeout_and_allows_subsequent_status() {
+        let session: Mutex<Option<FakeSession>> = Mutex::new(None);
+        let generation = AtomicU64::new(0);
+        let next_id = AtomicU64::new(1);
+
+        let connect = || {
+            let id = next_id.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<FakeSession, ProtocolError>(FakeSession { id }) }
+        };
+
+        // Call 1: hung list_apps times out quickly, drops the tainted session, and releases mutex.
+        let err = guarded_session_call!(
+            &session,
+            &generation,
+            "list_apps",
+            Duration::from_millis(200),
+            Duration::from_millis(80),
+            connect(),
+            |s| s.hang_list_apps()
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "TIMEOUT");
+        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        assert!(
+            session.lock().await.is_none(),
+            "timed-out session must be evicted so next call reconnects cleanly"
+        );
+
+        // Call 2: subsequent status immediately reconnects (generation == 2) and succeeds.
+        let sid = guarded_session_call!(
+            &session,
+            &generation,
+            "status",
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            connect(),
+            |s| s.status()
+        )
+        .unwrap();
+        assert_eq!(sid, 2);
+        assert_eq!(generation.load(Ordering::SeqCst), 2);
+        assert!(session.lock().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn guarded_session_evicts_tainted_session_on_mid_flight_cancellation() {
+        let session = Arc::new(Mutex::new(None::<FakeSession>));
+        let generation = Arc::new(AtomicU64::new(0));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let sess_bg = Arc::clone(&session);
+        let gen_bg = Arc::clone(&generation);
+        let id_bg = Arc::clone(&next_id);
+        let started_bg = Arc::clone(&started);
+
+        let task = tokio::spawn(async move {
+            let connect = || {
+                let id = id_bg.fetch_add(1, Ordering::SeqCst);
+                async move { Ok::<FakeSession, ProtocolError>(FakeSession { id }) }
+            };
+            let _ = guarded_session_call!(
+                &sess_bg,
+                &gen_bg,
+                "list_apps",
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                connect(),
+                |s| async {
+                    started_bg.notify_one();
+                    s.hang_list_apps().await
+                }
+            );
+        });
+
+        // Wait until task holds the session mutex inside `hang_list_apps`, then abort it.
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            session.lock().await.is_none(),
+            "aborted in-flight RPC must evict the session and unlock the mutex"
+        );
+
+        let id_next = next_id.fetch_add(1, Ordering::SeqCst);
+        let sid = guarded_session_call!(
+            &session,
+            &generation,
+            "status",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            async move { Ok::<FakeSession, ProtocolError>(FakeSession { id: id_next }) },
+            |s| s.status()
+        )
+        .unwrap();
+        assert_eq!(sid, 2);
+        assert_eq!(generation.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn phone_client_heavy_futures_stay_small() {
+        use crate::service::{
+            ObserveOptions, PhoneAction, PhoneClient, WaitAuthOptions, WaitOptions,
+            WaitReadyOptions,
+        };
+
+        const MAX_FUT_BYTES: usize = 16 * 1024;
+        let client = PhoneClient::ios(ConnectionConfig::default(), false, false);
+        let obs_opts = ObserveOptions::default();
+        let act = PhoneAction::default();
+        let wait_opts = WaitOptions::default();
+        let wait_auth_opts = WaitAuthOptions::default();
+        let wait_ready_opts = WaitReadyOptions::default();
+
+        let checks: [(&str, usize); 10] = [
+            ("status", std::mem::size_of_val(&client.status())),
+            ("observe", std::mem::size_of_val(&client.observe(&obs_opts))),
+            ("act", std::mem::size_of_val(&client.act(&act))),
+            (
+                "batch",
+                std::mem::size_of_val(&client.batch(
+                    &[],
+                    None,
+                    true,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                )),
+            ),
+            ("wait", std::mem::size_of_val(&client.wait(&wait_opts))),
+            (
+                "wait_auth",
+                std::mem::size_of_val(&client.wait_auth(&wait_auth_opts)),
+            ),
+            (
+                "wait_ready",
+                std::mem::size_of_val(&client.wait_ready(&wait_ready_opts)),
+            ),
+            ("doctor", std::mem::size_of_val(&client.doctor(false, true))),
+            ("diagnose", std::mem::size_of_val(&client.diagnose(None))),
+            (
+                "connect",
+                std::mem::size_of_val(&client.connect("connect", Some("127.0.0.1"), None, None)),
+            ),
+        ];
+
+        for (name, size) in checks {
+            assert!(
+                size <= MAX_FUT_BYTES,
+                "PhoneClient::{name} future too large: {size} bytes (max {MAX_FUT_BYTES})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wda_rotate_rejects_unknown_and_upside_down_orientations() {
+        let wda = WdaHttpBackend::from_url("http://127.0.0.1:1").unwrap();
+        for bad in ["upside_down", "portrait_upside_down", "diagonal", "180", ""] {
+            let err = PhoneBackend::rotate(&wda, bad)
+                .await
+                .expect_err(&format!("invalid WDA rotation {bad:?} must fail"));
+            assert_eq!(err.code(), "INVALID_PARAMS");
+        }
+    }
+
+    #[test]
+    fn app_launch_failed_does_not_reset_active_protocol_session() {
+        let err = agent_iphone_protocol::ProtocolError::AppLaunchFailed {
+            bundle_id: "kr.co.ypbooks.mapp".into(),
+            code: Some(10004),
+            message: "PID could not be determined".into(),
+        };
+        assert!(!should_reset_session_on_protocol_error(&err));
+        assert!(should_reset_session_on_protocol_error(
+            &agent_iphone_protocol::ProtocolError::Timeout("timed out".into())
+        ));
+    }
+}

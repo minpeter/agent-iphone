@@ -1,0 +1,28 @@
+post_install() {
+  # The udev rule tags the iPhone with uaccess so the active session user can
+  # open /dev/bus/usb/... directly. Without a reload, plugging in afterwards
+  # still lands on root-only permissions.
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=usb --action=add
+
+  cat <<'EOF'
+agent-iphone is installed. There is no daemon to start and no usbmuxd needed.
+
+  agent-iphone devices                     # list connected iPhones
+  agent-iphone doctor                      # check USB, pairing and mux backend
+  agent-iphone pair                        # one-time pairing (unlock the iPhone)
+  agent-iphone --allow-control observe     # screenshot + labelled UI elements
+
+If `agent-iphone devices` reports no device, unplug and replug the cable so the
+new udev rule applies, and make sure the iPhone shows "Trust This Computer".
+EOF
+}
+
+post_upgrade() {
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=usb --action=add
+}
+
+pre_remove() {
+  udevadm control --reload-rules || true
+}

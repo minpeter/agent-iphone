@@ -1,0 +1,33 @@
+[package]
+name = "agent-iphone-mcp"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Reusable MCP JSON-RPC 2.0 stdio/HTTP server exposing the phone_* tool suite with compile-time schemas and stale-screen protection."
+
+[dependencies]
+agent-iphone-protocol.workspace = true
+agent-iphone-vision.workspace = true
+agent-iphone-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+base64.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+image.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agent-iphone-core = { path = "../agent-iphone-core", features = ["test-util"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

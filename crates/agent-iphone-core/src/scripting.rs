@@ -1,0 +1,907 @@
+//! Embedded QuickJS (`rquickjs`) Code Mode runtime for `phone_script`.
+//!
+//! Exposes a clean, platform-neutral `phone` global object (`phone.status()`,
+//! `phone.observe()`, `phone.read()`, `phone.find()`, `phone.tap()`, `phone.type()`,
+//! `phone.swipe()`, `phone.key()`, `phone.button()`, `phone.home()`, `phone.launch()`,
+//! `phone.sleep()`, `phone.log()`) plus global `args` and built-in saved scripts.
+//!
+//! Sandbox hardening:
+//! - Handle-registry + JS `WeakSet`-style `@eN` ref validation preventing forged refs
+//! - Configurable CPU time-slice interrupt handler (`60ms` slices by default)
+//! - Uncatchable `taint_abort` termination that aborts JS even inside `try { ... } catch {}`
+//!   when the session becomes tainted or paused for human takeover.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{CoreError, CoreResult};
+use crate::service::{ObserveOptions, PhoneAction, PhoneClient};
+
+/// Default QuickJS CPU time slice duration before yielding / checking sandbox invariants.
+pub const DEFAULT_CPU_SLICE_MS: u64 = 60;
+
+/// Sandbox hardening configuration for QuickJS script execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptSandboxConfig {
+    /// CPU time slice interval in milliseconds (default: `60ms`).
+    pub cpu_slice_ms: u64,
+    /// Optional total CPU budget in milliseconds (independent of wall-clock `timeout_s`).
+    pub max_cpu_ms: Option<u64>,
+    /// Enforce `@eN` handle-registry validation against refs observed in this script run.
+    pub validate_refs: bool,
+    /// Immediately trigger an uncatchable interrupt if the client session is tainted.
+    pub abort_on_taint: bool,
+    /// Immediately trigger an uncatchable interrupt if the client is paused for human takeover.
+    pub abort_on_pause: bool,
+}
+
+impl Default for ScriptSandboxConfig {
+    fn default() -> Self {
+        Self {
+            cpu_slice_ms: DEFAULT_CPU_SLICE_MS,
+            max_cpu_ms: None,
+            validate_refs: true,
+            abort_on_taint: true,
+            abort_on_pause: true,
+        }
+    }
+}
+
+/// Metadata and source of a saved or built-in automation script.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedScript {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub builtin: bool,
+}
+
+/// Built-in saved scripts shipped inside the binary.
+pub fn builtin_scripts() -> Vec<SavedScript> {
+    vec![
+        SavedScript {
+            name: "settings-version".into(),
+            description: "Read the connected device's iOS version and screen geometry.".into(),
+            source: r#"
+const st = phone.status();
+({ udid: st.udid, device_name: st.device_name, ios_version: st.ios_version, locked: st.locked });
+"#
+            .trim()
+            .into(),
+            builtin: true,
+        },
+        SavedScript {
+            name: "screen-summary".into(),
+            description: "Read the current accessibility tree and return top labels.".into(),
+            source: r#"
+const r = phone.read({ full: false });
+const labels = (r.elements || [])
+  .filter(e => e.role !== "application" && e.label)
+  .slice(0, args.limit || 20)
+  .map(e => ({ role: e.role, label: e.label }));
+({ apps: r.apps, count: r.element_count, labels });
+"#
+            .trim()
+            .into(),
+            builtin: true,
+        },
+        SavedScript {
+            name: "tap-label".into(),
+            description: "Find and tap an element matching args.label.".into(),
+            source: r#"
+if (!args.label) { throw new Error("args.label is required"); }
+phone.tap({ label: args.label, observe_after: !!args.observe_after });
+"#
+            .trim()
+            .into(),
+            builtin: true,
+        },
+    ]
+}
+
+/// List built-in and user-saved scripts from `~/.config/agent-iphone/scripts/*.js`.
+pub fn list_scripts() -> Vec<SavedScript> {
+    let mut all = builtin_scripts();
+    if let Some(cfg) = dirs::config_dir() {
+        let dir = cfg.join("agent-iphone").join("scripts");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("js") {
+                    if let (Some(stem), Ok(source)) = (
+                        p.file_stem().and_then(|s| s.to_str()),
+                        std::fs::read_to_string(&p),
+                    ) {
+                        all.push(SavedScript {
+                            name: stem.to_string(),
+                            description: format!("User script ({})", p.display()),
+                            source,
+                            builtin: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Lookup a saved or built-in script by name.
+pub fn find_script(name: &str) -> Option<SavedScript> {
+    list_scripts()
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Execution options for `run_script`.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptRunOptions {
+    pub args: Map<String, Value>,
+    pub timeout_s: Option<f64>,
+    pub memory_mb: Option<usize>,
+    pub session_key: Option<String>,
+}
+
+/// Execution result returned by `run_script`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRunResult {
+    pub ok: bool,
+    pub value: Value,
+    pub logs: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[cfg(feature = "scripting")]
+const QUICKJS_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(feature = "scripting")]
+struct CancelOnDrop {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "scripting")]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Collect observed element refs (`ref`, `id`, `@eN`) from an `observe`/`read`/`find` JSON payload.
+fn collect_observed_refs(val: &Value, registry: &mut HashSet<String>) {
+    match val {
+        Value::Object(map) => {
+            for key in ["ref", "element_ref", "id"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        registry.insert(trimmed.to_string());
+                        if let Some(stripped) = trimmed.strip_prefix('@') {
+                            registry.insert(stripped.to_string());
+                        } else if trimmed.starts_with('e')
+                            && trimmed[1..].chars().all(|c| c.is_ascii_digit())
+                        {
+                            registry.insert(format!("@{trimmed}"));
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if matches!(child, Value::Array(_) | Value::Object(_)) {
+                    collect_observed_refs(child, registry);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_observed_refs(item, registry);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "scripting")]
+pub async fn run_script(
+    client: Arc<PhoneClient>,
+    code: String,
+    opts: ScriptRunOptions,
+) -> CoreResult<ScriptRunResult> {
+    run_script_with_config(client, code, opts, ScriptSandboxConfig::default()).await
+}
+
+#[cfg(feature = "scripting")]
+pub async fn run_script_with_config(
+    client: Arc<PhoneClient>,
+    code: String,
+    opts: ScriptRunOptions,
+    sandbox: ScriptSandboxConfig,
+) -> CoreResult<ScriptRunResult> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let _cancel_guard = CancelOnDrop {
+        cancelled: Arc::clone(&cancelled),
+        notify: Arc::clone(&cancel_notify),
+    };
+    let cancelled_bg = Arc::clone(&cancelled);
+    let cancel_notify_bg = Arc::clone(&cancel_notify);
+    // Capture task-local `--require-passkey` propagation BEFORE crossing onto the dedicated
+    // QuickJS OS thread so `handle.block_on(...)` preserves strict passkey policy (`B2`/`M2`).
+    let force_require_passkey =
+        crate::approval::task_force_require_passkey() || client.always_require_passkey();
+
+    std::thread::Builder::new()
+        .name("quickjs-script".to_string())
+        .stack_size(QUICKJS_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_script_blocking(
+                    client,
+                    &code,
+                    opts,
+                    sandbox,
+                    handle,
+                    cancelled_bg,
+                    cancel_notify_bg,
+                    force_require_passkey,
+                )
+            }))
+            .unwrap_or_else(|_| Err(CoreError::coded("SCRIPT_PANIC", "script thread panicked")));
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            cancelled.store(true, Ordering::Release);
+            CoreError::coded("SCRIPT_INIT", format!("failed to spawn script thread: {e}"))
+        })?;
+    rx.await
+        .map_err(|e| CoreError::coded("SCRIPT_PANIC", format!("script task failed: {e}")))?
+}
+
+#[cfg(feature = "scripting")]
+fn run_host_future<F>(
+    handle: &tokio::runtime::Handle,
+    cancelled: &std::sync::atomic::AtomicBool,
+    cancel_notify: &tokio::sync::Notify,
+    deadline: Instant,
+    force_require_passkey: bool,
+    fut: F,
+) -> CoreResult<Value>
+where
+    F: std::future::Future<Output = CoreResult<Value>>,
+{
+    use std::sync::atomic::Ordering;
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::coded("SCRIPT_CANCELLED", "script was cancelled"));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CoreError::coded("SCRIPT_TIMEOUT", "script timed out"));
+    }
+    let run_inner = async {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CoreError::coded("SCRIPT_CANCELLED", "script was cancelled"));
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => Err(CoreError::coded("SCRIPT_CANCELLED", "script was cancelled")),
+            res = tokio::time::timeout(remaining, Box::pin(fut)) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(CoreError::coded("SCRIPT_TIMEOUT", "script timed out")),
+            },
+        }
+    };
+    if force_require_passkey {
+        handle.block_on(crate::approval::FORCE_REQUIRE_PASSKEY.scope(true, run_inner))
+    } else {
+        handle.block_on(run_inner)
+    }
+}
+
+#[cfg(feature = "scripting")]
+#[allow(clippy::too_many_arguments)]
+fn run_script_blocking(
+    client: Arc<PhoneClient>,
+    code: &str,
+    opts: ScriptRunOptions,
+    sandbox: ScriptSandboxConfig,
+    handle: tokio::runtime::Handle,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    force_require_passkey: bool,
+) -> CoreResult<ScriptRunResult> {
+    use rquickjs::{Context, Function, Object, Runtime};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let started = Instant::now();
+    let timeout_secs = opts
+        .timeout_s
+        .filter(|v| v.is_finite())
+        .unwrap_or(30.0)
+        .clamp(0.1, 300.0);
+    let timeout = Duration::from_secs_f64(timeout_secs);
+    let mem_bytes = opts.memory_mb.unwrap_or(64).clamp(4, 512) * 1024 * 1024;
+    let slice_duration = Duration::from_millis(sandbox.cpu_slice_ms.max(1));
+
+    let rt = Runtime::new()
+        .map_err(|e| CoreError::coded("SCRIPT_INIT", format!("QuickJS runtime init failed: {e}")))?;
+    rt.set_memory_limit(mem_bytes);
+    let deadline = Instant::now() + timeout;
+
+    // Uncatchable taint/pause abort flag + reason
+    let taint_aborted = Arc::new(AtomicBool::new(false));
+    let taint_abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cpu_budget_exceeded = Arc::new(AtomicBool::new(false));
+    let slice_started = Arc::new(Mutex::new(Instant::now()));
+    let accumulated_cpu = Arc::new(Mutex::new(Duration::ZERO));
+
+    let cancelled_irq = Arc::clone(&cancelled);
+    let client_irq = Arc::clone(&client);
+    let taint_aborted_irq = Arc::clone(&taint_aborted);
+    let taint_reason_irq = Arc::clone(&taint_abort_reason);
+    let cpu_exceeded_irq = Arc::clone(&cpu_budget_exceeded);
+    let slice_started_irq = Arc::clone(&slice_started);
+    let acc_cpu_irq = Arc::clone(&accumulated_cpu);
+    let abort_on_taint = sandbox.abort_on_taint;
+    let abort_on_pause = sandbox.abort_on_pause;
+    let max_cpu_ms = sandbox.max_cpu_ms;
+
+    // Returning `true` from QuickJS interrupt handler raises an uncatchable `Interrupted`
+    // termination that cannot be swallowed by `try { ... } catch (e) {}`.
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if taint_aborted_irq.load(Ordering::Acquire) {
+            return true;
+        }
+        if abort_on_taint && client_irq.is_tainted() {
+            *taint_reason_irq.lock().unwrap() =
+                Some("session is tainted (ActionEffect::Unknown)".to_string());
+            taint_aborted_irq.store(true, Ordering::Release);
+            return true;
+        }
+        if abort_on_pause {
+            let (paused, reason) = client_irq.policy().is_paused();
+            if paused {
+                let msg = reason
+                    .map(|r| format!("session paused for human takeover ({r})"))
+                    .unwrap_or_else(|| "session paused for human takeover".to_string());
+                *taint_reason_irq.lock().unwrap() = Some(msg);
+                taint_aborted_irq.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        if cancelled_irq.load(Ordering::Acquire) || Instant::now() > deadline {
+            return true;
+        }
+        // Configurable CPU time-slice check (default 60ms)
+        let now = Instant::now();
+        let mut slice_start = slice_started_irq.lock().unwrap();
+        let slice_elapsed = now.saturating_duration_since(*slice_start);
+        if slice_elapsed >= slice_duration {
+            let mut total_cpu = acc_cpu_irq.lock().unwrap();
+            *total_cpu += slice_elapsed;
+            *slice_start = now;
+            if let Some(budget_ms) = max_cpu_ms {
+                if total_cpu.as_millis() as u64 >= budget_ms {
+                    cpu_exceeded_irq.store(true, Ordering::Release);
+                    return true;
+                }
+            }
+            drop(total_cpu);
+            drop(slice_start);
+            std::thread::yield_now();
+        }
+        false
+    })));
+
+    let ctx = Context::full(&rt)
+        .map_err(|e| CoreError::coded("SCRIPT_INIT", format!("QuickJS context init failed: {e}")))?;
+
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_refs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let session_key = opts.session_key.clone();
+
+    let eval_result: CoreResult<Value> = ctx.with(|ctx| {
+        let globals = ctx.globals();
+
+        // Expose `args` global via JSON.parse
+        let args_json = serde_json::to_string(&Value::Object(opts.args))
+            .unwrap_or_else(|_| "{}".to_string());
+        let args_val: rquickjs::Value<'_> = ctx
+            .json_parse(args_json.as_bytes())
+            .map_err(|e| CoreError::coded("SCRIPT_ARGS", e.to_string()))?;
+        globals
+            .set("args", args_val)
+            .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+        // Bridge function `__host_call(method, jsonArgs) -> jsonResult`
+        let client_cb = Arc::clone(&client);
+        let logs_cb = Arc::clone(&logs);
+        let refs_cb = Arc::clone(&observed_refs);
+        let handle_cb = handle.clone();
+        let sk_cb = session_key.clone();
+        let cancelled_cb = Arc::clone(&cancelled);
+        let cancel_notify_cb = Arc::clone(&cancel_notify);
+        let taint_aborted_cb = Arc::clone(&taint_aborted);
+        let taint_reason_cb = Arc::clone(&taint_abort_reason);
+        let slice_started_cb = Arc::clone(&slice_started);
+        let validate_refs = sandbox.validate_refs;
+
+        let host_call = Function::new(ctx.clone(), move |method: String, raw_json: String| -> String {
+            if taint_aborted_cb.load(Ordering::Acquire) {
+                return serde_json::json!({ "__taint_abort": true, "__err": "script aborted due to taint/pause" }).to_string();
+            }
+            if abort_on_taint && client_cb.is_tainted() {
+                *taint_reason_cb.lock().unwrap() =
+                    Some("session is tainted (ActionEffect::Unknown)".to_string());
+                taint_aborted_cb.store(true, Ordering::Release);
+                return serde_json::json!({ "__taint_abort": true, "__err": "session is tainted" }).to_string();
+            }
+            if abort_on_pause {
+                let (paused, reason) = client_cb.policy().is_paused();
+                if paused {
+                    let msg = reason
+                        .map(|r| format!("session paused for human takeover ({r})"))
+                        .unwrap_or_else(|| "session paused for human takeover".to_string());
+                    *taint_reason_cb.lock().unwrap() = Some(msg.clone());
+                    taint_aborted_cb.store(true, Ordering::Release);
+                    return serde_json::json!({ "__taint_abort": true, "__err": msg }).to_string();
+                }
+            }
+            if cancelled_cb.load(Ordering::Acquire) {
+                return serde_json::json!({ "__err": "script was cancelled" }).to_string();
+            }
+            if Instant::now() > deadline {
+                return serde_json::json!({ "__err": "script timed out" }).to_string();
+            }
+            let parsed: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
+            let res: CoreResult<Value> = match method.as_str() {
+                "log" => {
+                    let msg = parsed
+                        .as_str()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| parsed.to_string());
+                    logs_cb.lock().unwrap().push(msg);
+                    Ok(Value::Null)
+                }
+                "sleep" => {
+                    let ms = parsed.as_u64().unwrap_or(100).min(30_000);
+                    run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            Ok(Value::Bool(true))
+                        },
+                    )
+                }
+                "status" => run_host_future(
+                    &handle_cb,
+                    &cancelled_cb,
+                    &cancel_notify_cb,
+                    deadline,
+                    force_require_passkey,
+                    client_cb.status(),
+                ),
+                "observe" => {
+                    let mut o: ObserveOptions = serde_json::from_value(parsed).unwrap_or_default();
+                    o.include_image = false;
+                    if o.session_key.is_none() {
+                        o.session_key = sk_cb.clone();
+                    }
+                    let out = run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        async {
+                            let obs = Box::pin(client_cb.observe(&o)).await?;
+                            Ok(serde_json::to_value(obs)?)
+                        },
+                    );
+                    if let Ok(ref val) = out {
+                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                    }
+                    out
+                }
+                "read" => {
+                    let full = parsed.get("full").and_then(Value::as_bool).unwrap_or(false);
+                    let app_only = parsed.get("app_only").and_then(Value::as_bool).unwrap_or(false);
+                    let off = parsed
+                        .get("include_offscreen")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let out = run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        client_cb.read(app_only, off, full, false, Some(1500)),
+                    );
+                    if let Ok(ref val) = out {
+                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                    }
+                    out
+                }
+                "find" => {
+                    let sel = parsed.get("selector").unwrap_or(&parsed);
+                    let out = run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        client_cb.find(sel, false, None),
+                    );
+                    if let Ok(ref val) = out {
+                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                    }
+                    out
+                }
+                "is_valid_ref" => {
+                    let r = parsed.as_str().unwrap_or("").trim();
+                    let valid = refs_cb.lock().unwrap().contains(r);
+                    Ok(Value::Bool(valid))
+                }
+                "act" => {
+                    let mut act: PhoneAction = match serde_json::from_value(parsed) {
+                        Ok(a) => a,
+                        Err(e) => return serde_json::json!({ "__err": e.to_string() }).to_string(),
+                    };
+                    if validate_refs {
+                        if let Some(ref el_ref) = act.element_ref {
+                            let trimmed = el_ref.trim();
+                            if !trimmed.is_empty() && !refs_cb.lock().unwrap().contains(trimmed) {
+                                return serde_json::json!({
+                                    "__err": format!(
+                                        "INVALID_ELEMENT_REF: ref {trimmed:?} was not minted by observe()/read()/find() in this script session."
+                                    )
+                                })
+                                .to_string();
+                            }
+                        }
+                    }
+                    if act.session_key.is_none() {
+                        act.session_key = sk_cb.clone();
+                    }
+                    let out = run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        client_cb.act(&act),
+                    );
+                    if abort_on_taint && client_cb.is_tainted() {
+                        *taint_reason_cb.lock().unwrap() =
+                            Some("action left session tainted (ActionEffect::Unknown)".to_string());
+                        taint_aborted_cb.store(true, Ordering::Release);
+                    }
+                    out
+                }
+                other => Err(CoreError::coded(
+                    "UNKNOWN_HOST_CALL",
+                    format!("unknown host call {other}"),
+                )),
+            };
+            // Reset JS CPU slice timer after returning from host async work
+            *slice_started_cb.lock().unwrap() = Instant::now();
+            match res {
+                Ok(val) => serde_json::json!({ "__ok": val }).to_string(),
+                Err(err) => serde_json::json!({ "__err": err.to_string() }).to_string(),
+            }
+        })
+        .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+        globals
+            .set("__host_call", host_call)
+            .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+        // Install ergonomic, platform-neutral `phone` Code Mode SDK shim with WeakSet handle registry
+        let shim = r#"
+        const __validHandles = new WeakSet();
+        function __mintHandles(obj) {
+            if (!obj || typeof obj !== "object") return obj;
+            if (Array.isArray(obj)) {
+                for (let i = 0; i < obj.length; i++) __mintHandles(obj[i]);
+                return obj;
+            }
+            if (typeof obj.ref === "string" || typeof obj.id === "string") {
+                __validHandles.add(obj);
+            }
+            if (Array.isArray(obj.elements)) __mintHandles(obj.elements);
+            if (Array.isArray(obj.matches)) __mintHandles(obj.matches);
+            return obj;
+        }
+        function __unwrap(raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.__taint_abort) {
+                // Spin briefly so the QuickJS interrupt handler fires an uncatchable termination
+                for (let i = 0; i < 100000; i++) {}
+                throw new Error(parsed.__err || "SCRIPT_TAINT_ABORT");
+            }
+            if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
+                throw new Error(parsed.__err);
+            }
+            return parsed.__ok;
+        }
+        globalThis.phone = {
+            status() { return __unwrap(__host_call("status", "{}")); },
+            observe(opts) { return __mintHandles(__unwrap(__host_call("observe", JSON.stringify(opts || {})))); },
+            read(opts) { return __mintHandles(__unwrap(__host_call("read", JSON.stringify(opts || {})))); },
+            find(selector) { return __mintHandles(__unwrap(__host_call("find", JSON.stringify({ selector })))); },
+            isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
+            isValidRef(refStr) { return __unwrap(__host_call("is_valid_ref", JSON.stringify(String(refStr || "")))); },
+            act(req) { return __unwrap(__host_call("act", JSON.stringify(req || {}))); },
+            tap(target) {
+                if (target && typeof target === "object" && __validHandles.has(target)) {
+                    const handleRef = target.ref || target.id;
+                    return this.act({ action: "tap", ref: handleRef });
+                }
+                const req = typeof target === "string" ? { action: "tap", selector: target } : Object.assign({ action: "tap" }, target || {});
+                return this.act(req);
+            },
+            type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
+            swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
+            key(key, count) { return this.act({ action: "press_key", key, count: count || 1 }); },
+            button(button) { return this.act({ action: "press_button", button }); },
+            home() { return this.act({ action: "home" }); },
+            launch(bundle_id) { return this.act({ action: "launch_app", bundle_id }); },
+            sleep(ms) { return __unwrap(__host_call("sleep", JSON.stringify(ms || 100))); },
+            log(...parts) { return __unwrap(__host_call("log", JSON.stringify(parts.map(String).join(" ")))); },
+        };
+        globalThis.console = { log: (...a) => phone.log(...a) };
+        "#;
+        let _: rquickjs::Value<'_> = ctx.eval(shim).map_err(|e| {
+            if taint_aborted.load(Ordering::Acquire) {
+                let reason = taint_abort_reason
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "session tainted or paused".to_string());
+                return CoreError::coded(
+                    "SCRIPT_TAINT_ABORT",
+                    format!("Uncatchable script termination: {reason}"),
+                );
+            }
+            CoreError::coded("SCRIPT_SHIM", format!("QuickJS shim error: {e}"))
+        })?;
+
+        // Evaluate user script and serialize return value via JSON.stringify
+        let val: rquickjs::Value<'_> = ctx.eval(code).map_err(|e| {
+            if taint_aborted.load(Ordering::Acquire) {
+                let reason = taint_abort_reason
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "session tainted or paused".to_string());
+                return CoreError::coded(
+                    "SCRIPT_TAINT_ABORT",
+                    format!("Uncatchable script termination: {reason}"),
+                );
+            }
+            if cpu_budget_exceeded.load(Ordering::Acquire) {
+                return CoreError::coded(
+                    "SCRIPT_CPU_LIMIT",
+                    "Script exceeded configured CPU time budget.",
+                );
+            }
+            let detail = ctx
+                .catch()
+                .as_exception()
+                .and_then(|ex| ex.message())
+                .unwrap_or_else(|| e.to_string());
+            CoreError::coded("SCRIPT_ERROR", detail)
+        })?;
+
+        let _ = Object::new(ctx.clone());
+        let json_str = ctx
+            .json_stringify(val)
+            .map_err(|e| CoreError::coded("SCRIPT_RESULT", e.to_string()))?
+            .and_then(|s| s.to_string().ok())
+            .unwrap_or_else(|| "null".to_string());
+        let out_val: Value = serde_json::from_str(&json_str).unwrap_or(Value::Null);
+        Ok(out_val)
+    });
+
+    let value = eval_result?;
+    let collected_logs = logs.lock().unwrap().clone();
+    Ok(ScriptRunResult {
+        ok: true,
+        value,
+        logs: collected_logs,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[cfg(not(feature = "scripting"))]
+pub async fn run_script(
+    _client: Arc<PhoneClient>,
+    _code: String,
+    _opts: ScriptRunOptions,
+) -> CoreResult<ScriptRunResult> {
+    Err(CoreError::coded(
+        "SCRIPTING_DISABLED",
+        "Built without the `scripting` (QuickJS) feature.",
+    ))
+}
+
+#[cfg(not(feature = "scripting"))]
+pub async fn run_script_with_config(
+    _client: Arc<PhoneClient>,
+    _code: String,
+    _opts: ScriptRunOptions,
+    _sandbox: ScriptSandboxConfig,
+) -> CoreResult<ScriptRunResult> {
+    Err(CoreError::coded(
+        "SCRIPTING_DISABLED",
+        "Built without the `scripting` (QuickJS) feature.",
+    ))
+}
+
+#[cfg(all(test, feature = "scripting"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn executes_quickjs_code_mode_script_against_mock_phone() {
+        let client = Arc::new(PhoneClient::mock(true, false));
+        let mut args = Map::new();
+        args.insert("target".into(), Value::String("General".into()));
+
+        let res = run_script(
+            client,
+            r#"
+            phone.log("checking status");
+            const st = phone.status();
+            const found = phone.find(args.target);
+            const tapRes = phone.tap({ selector: args.target });
+            ({
+                udid: st.udid,
+                found_count: found.count,
+                tap_ok: tapRes.ok,
+            });
+            "#
+            .to_string(),
+            ScriptRunOptions {
+                args,
+                timeout_s: Some(10.0),
+                memory_mb: Some(32),
+                session_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(res.ok);
+        assert_eq!(res.logs, vec!["checking status"]);
+        assert_eq!(res.value["found_count"], 1);
+        assert_eq!(res.value["tap_ok"], true);
+    }
+
+    #[tokio::test]
+    async fn script_handles_nan_timeout_and_cancels_promptly_on_drop() {
+        use crate::backend::MockPhoneBackend;
+        use crate::policy::ControlPolicy;
+
+        let mock = Arc::new(MockPhoneBackend::default());
+        let client = Arc::new(PhoneClient::new(
+            mock.clone(),
+            ControlPolicy::new(true, false),
+        ));
+
+        // NaN timeout_s must not panic in Duration::from_secs_f64
+        let nan_res = run_script(
+            Arc::clone(&client),
+            "1 + 2".to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(f64::NAN),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(nan_res.value, 3);
+
+        // Dropping run_script while sleeping must abort before calling phone.home()
+        let task = tokio::spawn(run_script(
+            Arc::clone(&client),
+            r#"
+            phone.sleep(20000);
+            phone.home();
+            "#
+            .to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(30.0),
+                ..Default::default()
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            mock.actions.lock().await.is_empty(),
+            "cancelled script must not execute subsequent phone.home() mutations"
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_validates_refs_and_enforces_uncatchable_taint_abort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()),
+        );
+
+        // 1. Forged @e999 ref (never observed) is rejected
+        let forged = run_script(
+            Arc::clone(&client),
+            r#"
+            const fake = { ref: "@e999" };
+            const validFake = phone.isValidHandle(fake);
+            if (validFake) throw new Error("forged handle should not be valid");
+            phone.tap({ ref: "@e999" });
+            "#
+            .to_string(),
+            ScriptRunOptions::default(),
+        )
+        .await;
+        assert!(forged.is_err());
+        assert!(forged.unwrap_err().to_string().contains("INVALID_ELEMENT_REF"));
+
+        // 2. Uncatchable taint_abort cannot be swallowed by try { ... } catch {}
+        client.taint_tracker().mark_tainted("simulated timeout", Some(1));
+        let aborted = run_script(
+            Arc::clone(&client),
+            r#"
+            let escaped = false;
+            try {
+                for (let i = 0; i < 1000000; i++) {}
+            } catch (e) {
+                escaped = true;
+            }
+            ({ escaped });
+            "#
+            .to_string(),
+            ScriptRunOptions::default(),
+        )
+        .await;
+        assert_eq!(aborted.unwrap_err().code(), "SCRIPT_TAINT_ABORT");
+
+        // 3. CPU slice + max_cpu_ms budget terminates runaway loops
+        client.taint_tracker().clear_taint(true).unwrap();
+        let cpu_err = run_script_with_config(
+            Arc::clone(&client),
+            "while (true) {}".to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(5.0),
+                ..Default::default()
+            },
+            ScriptSandboxConfig {
+                cpu_slice_ms: 20,
+                max_cpu_ms: Some(60),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(cpu_err.unwrap_err().code(), "SCRIPT_CPU_LIMIT");
+    }
+}

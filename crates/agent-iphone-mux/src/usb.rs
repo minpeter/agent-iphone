@@ -1,0 +1,559 @@
+//! Raw USB access to an attached Apple device: enumeration, configuration
+//! selection, interface claiming and bulk endpoints.
+//!
+//! Implements the Apple USB multiplex transport requirements so that any
+//! attached iOS device enumerates and communicates reliably over bulk USB.
+//! Three protocol details are load-bearing and easy to miss:
+//!
+//! 1. Apple multiplex-capable devices expose the interface with class `255`,
+//!    subclass `254`, protocol `2`, carrying exactly two bulk endpoints.
+//! 2. The interface only exists in the *right* USB configuration; on a phone
+//!    that is normally configuration 1, but a device left in a screen-capture
+//!    ("Valeria") or NCM mode advertises other configurations first. The
+//!    highest-value configuration that contains the mux interface wins.
+//! 3. Every write whose length is a multiple of `wMaxPacketSize` needs a
+//!    trailing zero-length packet, otherwise the device waits forever for the
+//!    end of the transfer.
+
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::time::Duration;
+
+use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
+use nusb::{Device, Endpoint};
+
+use crate::frame::{
+    INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_SUBCLASS, PID_APPLE_SILICON_RESTORE_HIGH,
+    PID_APPLE_SILICON_RESTORE_LOW, PID_APPLE_T2_COPROCESSOR, PID_RANGE_HIGH, PID_RANGE_LOW,
+    VID_APPLE,
+};
+
+/// Preferred Apple USB device mode ("initial" mode: four configurations, one
+/// of which carries the multiplexing interface).
+pub const MODE_INITIAL: u8 = 1;
+
+/// Errors from the USB transport.
+#[derive(Debug, thiserror::Error)]
+pub enum UsbError {
+    /// nusb-level failure (enumeration, open, configuration).
+    #[error("usb: {0}")]
+    Nusb(#[from] nusb::Error),
+    /// A bulk transfer failed or was cancelled.
+    #[error("usb transfer: {0}")]
+    Transfer(#[from] TransferError),
+    /// No Apple device is attached over USB.
+    #[error("no Apple device attached over USB")]
+    NotFound,
+    /// The requested UDID is not attached.
+    #[error("device {0} is not attached over USB")]
+    DeviceNotFound(String),
+    /// No configuration on this device exposes the multiplex interface.
+    #[error("device exposes no Apple multiplexing interface (class 255/254/2)")]
+    NoMuxInterface,
+    /// The multiplex interface exists but its endpoints are not bulk in/out.
+    #[error("multiplexing interface on this device has no usable bulk endpoints")]
+    NoMuxEndpoints,
+    /// The process cannot open the raw USB device node.
+    #[error(
+        "no permission to open {path} for {udid}: this user cannot write to the \
+         USB device node. Install contrib/90-agent-iphone.rules into \
+         /usr/lib/udev/rules.d/ and run `udevadm control --reload-rules && udevadm trigger \
+         --subsystem-match=usb`, or run once with sudo."
+    )]
+    PermissionDenied {
+        /// Device node that could not be opened.
+        path: PathBuf,
+        /// Device UDID.
+        udid: String,
+    },
+    /// Claiming failed, almost always because another process holds it.
+    #[error(
+        "cannot claim interface {interface} on {udid}: {source} \
+         (another usbmuxd or libimobiledevice tool is using this device)"
+    )]
+    ClaimFailed {
+        /// Interface number that could not be claimed.
+        interface: u8,
+        /// Device UDID.
+        udid: String,
+        /// Underlying error.
+        source: nusb::Error,
+    },
+}
+
+/// Identity of an attached Apple device exposed by the USB multiplex layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppleDeviceInfo {
+    /// Device UDID: the USB serial with a hyphen inserted after 8 characters
+    /// (`00008140-0000000000000001`), following Apple's modern UDID format.
+    pub udid: String,
+    /// Raw USB serial number as reported by the descriptor.
+    pub serial: String,
+    /// `idVendor`, always [`VID_APPLE`] for entries produced here.
+    pub vendor_id: u16,
+    /// `idProduct`.
+    pub product_id: u16,
+    /// USB bus number.
+    pub bus: u8,
+    /// USB device address on the bus.
+    pub address: u8,
+    /// `(bus << 16) | address`, matching the socket protocol's `LocationID`.
+    pub location_id: u32,
+}
+
+impl AppleDeviceInfo {
+    fn from_nusb(info: &nusb::DeviceInfo) -> Option<Self> {
+        let vendor_id = info.vendor_id();
+        if vendor_id != VID_APPLE || !is_mux_capable_product(info.product_id()) {
+            return None;
+        }
+        let serial = info.serial_number().unwrap_or_default().to_string();
+        let bus = bus_number(info);
+        let address = info.device_address();
+        Some(Self {
+            udid: format_udid(&serial),
+            serial,
+            vendor_id,
+            product_id: info.product_id(),
+            bus,
+            address,
+            location_id: (u32::from(bus) << 16) | u32::from(address),
+        })
+    }
+}
+
+/// USB bus number of `info`. Linux reports it directly; elsewhere it is parsed from
+/// `bus_id`, which macOS formats as two hex digits. An unparsable id maps to bus 0.
+fn bus_number(info: &nusb::DeviceInfo) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        info.busnum()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        u8::from_str_radix(info.bus_id(), 16).unwrap_or(0)
+    }
+}
+
+/// True when `product_id` is a device that speaks the multiplex protocol
+/// (iPhone/iPad range, the T2 coprocessor, or Apple silicon restore mode).
+#[must_use]
+pub fn is_mux_capable_product(product_id: u16) -> bool {
+    product_id == PID_APPLE_T2_COPROCESSOR
+        || (PID_APPLE_SILICON_RESTORE_LOW..=PID_APPLE_SILICON_RESTORE_HIGH).contains(&product_id)
+        || (PID_RANGE_LOW..=PID_RANGE_HIGH).contains(&product_id)
+}
+
+/// Whether this process may open a device's USB node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbAccess {
+    /// The node opened for read/write.
+    Ok,
+    /// The node exists but this user lacks write access.
+    Denied,
+    /// Linux exposes no device node for this entry (or this is not Linux).
+    NotApplicable,
+}
+
+/// Device node path for a bus/address pair, when the platform has one.
+#[must_use]
+pub fn device_node_path(bus: u8, address: u8) -> Option<PathBuf> {
+    if cfg!(target_os = "linux") {
+        Some(PathBuf::from(format!("/dev/bus/usb/{bus:03}/{address:03}")))
+    } else {
+        None
+    }
+}
+
+/// Checks whether this process can open the raw USB node of `info`.
+#[must_use]
+pub fn check_usb_access(info: &AppleDeviceInfo) -> UsbAccess {
+    let Some(path) = device_node_path(info.bus, info.address) else {
+        return UsbAccess::NotApplicable;
+    };
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(_) => UsbAccess::Ok,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => UsbAccess::Denied,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UsbAccess::NotApplicable,
+        Err(_) => UsbAccess::Denied,
+    }
+}
+
+/// Inserts the standard Apple hyphen into 24-character modern UDIDs.
+#[must_use]
+pub fn format_udid(serial: &str) -> String {
+    if serial.len() == 24 && serial.is_char_boundary(8) {
+        format!("{}-{}", &serial[..8], &serial[8..])
+    } else {
+        serial.to_string()
+    }
+}
+
+/// Lists attached Apple devices that speak the multiplex protocol.
+///
+/// # Errors
+///
+/// Returns [`UsbError::Nusb`] if USB enumeration fails.
+pub async fn list_apple_devices() -> Result<Vec<AppleDeviceInfo>, UsbError> {
+    let devices = nusb::list_devices().await?;
+    Ok(devices
+        .filter_map(|d| AppleDeviceInfo::from_nusb(&d))
+        .collect())
+}
+
+/// An opened device with the multiplex interface claimed and its bulk endpoints
+/// resolved.
+pub struct UsbMuxDevice {
+    /// Identity of the device.
+    pub info: AppleDeviceInfo,
+    /// nusb device handle, kept alive for control transfers and re-reads.
+    pub device: Device,
+    /// The claimed multiplex interface.
+    pub interface: nusb::Interface,
+    /// Inbound (device -> host) bulk endpoint. Boxed in an `Option` so the
+    /// engine can move it into a dedicated reader task via [`Self::take_in`].
+    pub ep_in: Option<Endpoint<Bulk, In>>,
+    /// Outbound (host -> device) bulk endpoint.
+    pub ep_out: Endpoint<Bulk, Out>,
+    /// `wMaxPacketSize` of the outbound endpoint; writes that are an exact
+    /// multiple of this need a trailing zero-length packet.
+    pub max_packet_size: usize,
+}
+
+impl std::fmt::Debug for UsbMuxDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsbMuxDevice")
+            .field("info", &self.info)
+            .field("max_packet_size", &self.max_packet_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UsbMuxDevice {
+    /// Opens the first attached Apple device, or the one matching `udid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsbError::NotFound`] / [`UsbError::DeviceNotFound`] when no
+    /// suitable device is attached, [`UsbError::NoMuxInterface`] when the
+    /// multiplex interface cannot be located, and [`UsbError::ClaimFailed`]
+    /// when another process already owns it.
+    pub async fn open(udid: Option<&str>) -> Result<Self, UsbError> {
+        let candidates = list_apple_devices().await?;
+        if candidates.is_empty() {
+            return Err(UsbError::NotFound);
+        }
+        let info = match udid {
+            None => candidates.into_iter().next().expect("checked non-empty"),
+            Some(wanted) => {
+                let normalized = format_udid(wanted);
+                candidates
+                    .into_iter()
+                    .find(|d| d.udid == normalized || d.serial == wanted)
+                    .ok_or_else(|| UsbError::DeviceNotFound(wanted.to_string()))?
+            }
+        };
+
+        // Fail early with an actionable message instead of surfacing a bare
+        // EACCES from deep inside the USB stack.
+        if check_usb_access(&info) == UsbAccess::Denied {
+            return Err(UsbError::PermissionDenied {
+                path: device_node_path(info.bus, info.address).unwrap_or_default(),
+                udid: info.udid.clone(),
+            });
+        }
+
+        let nusb_info = nusb::list_devices()
+            .await?
+            .find(|d| {
+                bus_number(d) == info.bus
+                    && d.device_address() == info.address
+                    && d.vendor_id() == info.vendor_id
+            })
+            .ok_or(UsbError::NotFound)?;
+        let device = match nusb_info.open().await {
+            Ok(device) => device,
+            Err(e) if e.kind() == nusb::ErrorKind::PermissionDenied => {
+                return Err(UsbError::PermissionDenied {
+                    path: device_node_path(info.bus, info.address).unwrap_or_default(),
+                    udid: info.udid.clone(),
+                });
+            }
+            Err(e) => return Err(UsbError::Nusb(e)),
+        };
+
+        Self::prepare_mode(&device, &info).await;
+
+        let (configuration_value, interface_number) = find_mux_interface(&device)?;
+
+        ensure_configuration(&device, configuration_value).await;
+
+        // Re-resolve the interface after a possible configuration switch: the
+        // descriptors may now describe a different set of interfaces.
+        let (_, interface_number) = if configuration_value == 0 {
+            (configuration_value, interface_number)
+        } else {
+            find_mux_interface(&device).unwrap_or((configuration_value, interface_number))
+        };
+
+        let interface = match device.claim_interface(interface_number).await {
+            Ok(i) => i,
+            Err(source) => {
+                return Err(UsbError::ClaimFailed {
+                    interface: interface_number,
+                    udid: info.udid.clone(),
+                    source,
+                });
+            }
+        };
+
+        let (in_addr, out_addr, max_packet_size) = find_bulk_endpoints(&interface)?;
+        let ep_in = interface
+            .endpoint::<Bulk, In>(in_addr)
+            .map_err(|_| UsbError::NoMuxEndpoints)?;
+        let ep_out = interface
+            .endpoint::<Bulk, Out>(out_addr)
+            .map_err(|_| UsbError::NoMuxEndpoints)?;
+
+        tracing::debug!(
+            udid = %info.udid,
+            config = configuration_value,
+            interface = interface_number,
+            ep_in = format_args!("0x{in_addr:02x}"),
+            ep_out = format_args!("0x{out_addr:02x}"),
+            max_packet_size,
+            "opened Apple mux interface"
+        );
+
+        Ok(Self {
+            info,
+            device,
+            interface,
+            ep_in: Some(ep_in),
+            ep_out,
+            max_packet_size,
+        })
+    }
+
+    /// Reads one bulk chunk from the device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transfer failures.
+    pub async fn read_chunk(&mut self, len: usize) -> Result<Vec<u8>, UsbError> {
+        let ep_in = self.ep_in.as_mut().ok_or(UsbError::NoMuxEndpoints)?;
+        ep_in.submit(Buffer::new(len));
+        let completion = ep_in.next_complete().await;
+        completion.status?;
+        let mut buffer = completion.buffer;
+        buffer.set_requested_len(completion.actual_len);
+        Ok(buffer.to_vec())
+    }
+
+    /// Writes `data` to the device, appending a zero-length packet when the
+    /// length is an exact multiple of the endpoint's packet size.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transfer failures.
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), UsbError> {
+        if !data.is_empty() {
+            self.ep_out.submit(Buffer::from(data.to_vec()));
+        }
+        if self.max_packet_size > 0
+            && data.len().is_multiple_of(self.max_packet_size)
+            && self.ep_out.pending() > 0
+        {
+            // Zero-length packet: tells the device this transfer is complete.
+            self.ep_out.submit(Buffer::new(0));
+        }
+        while self.ep_out.pending() > 0 {
+            let completion = self.ep_out.next_complete().await;
+            completion.status?;
+        }
+        Ok(())
+    }
+
+    /// Detaches the inbound endpoint so it can be moved into a reader task.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called twice; the engine calls it exactly once at startup.
+    pub fn take_in(&mut self) -> Endpoint<Bulk, In> {
+        self.ep_in
+            .take()
+            .expect("inbound endpoint may only be taken once")
+    }
+
+    /// Asks the device which "mode" it is currently in and asks it to switch to
+    /// the initial mode when it reports one of the special modes.
+    ///
+    /// Devices that predate the vendor request simply fail it; that is not an
+    /// error and the current mode is kept.
+    #[cfg(not(windows))]
+    async fn prepare_mode(device: &Device, info: &AppleDeviceInfo) {
+        use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient};
+
+        let current = device
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request: crate::frame::APPLE_VEND_SPECIFIC_GET_MODE,
+                    value: 0,
+                    index: 0,
+                    length: 4,
+                },
+                Duration::from_millis(1000),
+            )
+            .await;
+
+        let Ok(reply) = current else {
+            tracing::debug!(
+                udid = %info.udid,
+                "device does not answer the vendor mode request; keeping current mode"
+            );
+            return;
+        };
+        if reply.len() < 4 {
+            return;
+        }
+        tracing::debug!(
+            udid = %info.udid,
+            mode = ?reply,
+            "device reported its usb mode"
+        );
+
+        let guessed = guess_mode(device);
+        if guessed != 0 && guessed != MODE_INITIAL {
+            tracing::info!(
+                udid = %info.udid,
+                from = guessed,
+                to = MODE_INITIAL,
+                "switching device usb mode to initial"
+            );
+            let _ = device
+                .control_out(
+                    ControlOut {
+                        control_type: ControlType::Vendor,
+                        recipient: Recipient::Device,
+                        request: crate::frame::APPLE_VEND_SPECIFIC_SET_MODE,
+                        value: 0,
+                        index: u16::from(MODE_INITIAL),
+                        data: &[MODE_INITIAL],
+                    },
+                    Duration::from_millis(1000),
+                )
+                .await;
+        }
+    }
+
+    /// Windows exposes no vendor control request before an interface is
+    /// claimed, so the mode request is skipped there and the device is used in
+    /// whatever configuration it booted into.
+    #[cfg(windows)]
+    async fn prepare_mode(_device: &Device, _info: &AppleDeviceInfo) {}
+}
+
+/// Infers the Apple USB device mode from its USB configuration count.
+///
+/// Returns `0` when the mode cannot be determined, in which case no mode switch
+/// should be attempted.
+#[must_use]
+pub fn guess_mode(device: &Device) -> u8 {
+    let count = device.device_descriptor().num_configurations();
+    match count {
+        1 => 5,     // CDC-NCM direct
+        2..=4 => 1, // initial mode
+        6 => 4,     // USB Ethernet + CDC-NCM
+        5 => 0,     // ambiguous: Valeria, NCM, both, or neither
+        _ => 0,
+    }
+}
+
+/// Finds the multiplexing interface and the configuration that carries it.
+///
+/// Returns `(configuration_value, interface_number)`. Configurations are
+/// searched from the highest value down, so a device advertising both a
+/// generic and a mux-capable configuration picks the mux one.
+fn find_mux_interface(device: &Device) -> Result<(u8, u8), UsbError> {
+    let mut configurations: Vec<_> = device.configurations().collect();
+    configurations.sort_by_key(|c| std::cmp::Reverse(c.configuration_value()));
+
+    for config in &configurations {
+        for intf in config.interface_alt_settings() {
+            if intf.class() == INTERFACE_CLASS
+                && intf.subclass() == INTERFACE_SUBCLASS
+                && intf.protocol() == INTERFACE_PROTOCOL
+                && intf.num_endpoints() == 2
+            {
+                return Ok((config.configuration_value(), intf.interface_number()));
+            }
+        }
+    }
+    Err(UsbError::NoMuxInterface)
+}
+
+/// Makes `configuration_value` the active configuration, detaching kernel
+/// drivers first when the device is currently unconfigured.
+async fn ensure_configuration(device: &Device, configuration_value: u8) {
+    let active = device
+        .active_configuration()
+        .map(|c| c.configuration_value())
+        .ok();
+    if active == Some(configuration_value) {
+        return;
+    }
+
+    if let Some(config) = device
+        .configurations()
+        .find(|c| c.configuration_value() == configuration_value)
+    {
+        for intf in config.interface_alt_settings() {
+            // Ignore failures: most interfaces have no kernel driver attached.
+            let _ = device.detach_kernel_driver(intf.interface_number());
+        }
+    }
+
+    match device.set_configuration(configuration_value).await {
+        Ok(()) => tracing::debug!(configuration_value, "switched usb configuration"),
+        Err(e) => {
+            // Not fatal: the interface may already be reachable in the current
+            // configuration, and Windows does not support this call at all.
+            tracing::warn!(%e, configuration_value, "could not set usb configuration");
+        }
+    }
+}
+
+/// Locates the bulk in/out endpoints and the outbound max packet size.
+fn find_bulk_endpoints(interface: &nusb::Interface) -> Result<(u8, u8, usize), UsbError> {
+    use nusb::descriptors::TransferType;
+
+    let mut ep_in = None;
+    let mut ep_out = None;
+    let mut max_packet_size = 0;
+
+    for intf in interface.descriptors() {
+        for ep in intf.endpoints() {
+            if ep.transfer_type() != TransferType::Bulk {
+                continue;
+            }
+            // Bit 7 of an endpoint address selects the direction: set means IN.
+            if ep.address() & 0x80 != 0 {
+                ep_in = Some(ep.address());
+            } else {
+                ep_out = Some(ep.address());
+                max_packet_size = ep.max_packet_size();
+            }
+        }
+    }
+
+    match (ep_in, ep_out) {
+        (Some(i), Some(o)) => Ok((i, o, max_packet_size.max(64))),
+        _ => Err(UsbError::NoMuxEndpoints),
+    }
+}

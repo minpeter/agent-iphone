@@ -1,0 +1,46 @@
+# Templated user systemd service for running multiple agent-iphone daemons
+# concurrently (e.g., an iPhone and an iPad on the same Linux host).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/agent-iphone
+#   cp contrib/agent-iphone@.service ~/.config/systemd/user/agent-iphone@.service
+#
+# Create one env file per device, e.g. ~/.config/agent-iphone/iphone.env:
+#   AGENT_IPHONE_UDID=00008140-0000000000000001
+#   AGENT_IPHONE_WIFI_HOST=192.0.2.14
+#   AGENT_IPHONE_IDLE_STREAM_TIMEOUT=45
+#   AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT=0
+#
+# And ~/.config/agent-iphone/ipad.env:
+#   AGENT_IPHONE_UDID=00008101-0000000000000002
+#   AGENT_IPHONE_WIFI_HOST=192.0.2.9
+#   AGENT_IPHONE_IDLE_STREAM_TIMEOUT=45
+#   AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT=0
+#
+# Enable & start:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-iphone@iphone.service agent-iphone@ipad.service
+#
+# Target an instance from CLI:
+#   AGENT_IPHONE_SOCKET="$XDG_RUNTIME_DIR/agent-iphone-ipad/daemon.sock" agent-iphone daemon status
+#   AGENT_IPHONE_SOCKET="$XDG_RUNTIME_DIR/agent-iphone-ipad/daemon.sock" agent-iphone daemon sleep
+
+[Unit]
+Description=agent-iphone persistent keep-awake & CoreDevice control daemon (%i)
+After=network.target
+
+[Service]
+Type=simple
+Environment=AGENT_IPHONE_IDLE_STREAM_TIMEOUT=45
+Environment=AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT=0
+Environment=AGENT_IPHONE_RUNTIME_DIR=%t/agent-iphone-%i
+Environment=AGENT_IPHONE_SOCKET=%t/agent-iphone-%i/daemon.sock
+EnvironmentFile=-%h/.config/agent-iphone/%i.env
+ExecStart=%h/.local/bin/agent-iphone --allow-control daemon start
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

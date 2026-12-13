@@ -1,0 +1,71 @@
+# Maintainer: minpeter <minpeter@users.noreply.github.com>
+#
+# `agent-iphone-bin` ships the prebuilt release binaries.
+#
+# It deliberately does NOT depend on `usbmuxd` or `libusbmuxd`: the USB muxing
+# that usbmuxd normally provides is handled in-process by the embedded
+# `agent-iphone-mux` implementation. Installing this package gives you a working
+# `agent-iphone` with no daemon to enable and no system package to babysit.
+#
+# The release binary links only libc, libm and libgcc_s -- OCR, ONNX inference
+# and the RSD tunnels are all built in.
+
+pkgname=agent-iphone-bin
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Control a real iPhone over USB from the CLI and MCP (standalone: no usbmuxd daemon)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/minpeter/agent-iphone'
+license=('AGPL-3.0-only' 'MIT')
+depends=('glibc' 'gcc-libs')
+provides=('agent-iphone')
+conflicts=('agent-iphone')
+options=('!strip' '!debug')
+install="${pkgname}.install"
+
+_gh=${url#https://github.com/}   # owner/repo, e.g. minpeter/agent-iphone
+_raw="https://raw.githubusercontent.com/${_gh}/v${pkgver}"
+_ghurl="https://github.com/${_gh}/releases/download"
+
+# The udev rule and the optional systemd units live in the source tree, not in
+# the release tarball.
+_shared=(
+  "90-agent-iphone.rules::${_raw}/contrib/90-agent-iphone.rules"
+  "agent-iphone.service::${_raw}/contrib/agent-iphone.service"
+  "agent-iphone@.service::${_raw}/contrib/agent-iphone@.service"
+)
+
+source_x86_64=("${_ghurl}/v${pkgver}/agent-iphone-v${pkgver}-linux-x86_64.tar.gz" "${_shared[@]}")
+source_aarch64=("${_ghurl}/v${pkgver}/agent-iphone-v${pkgver}-linux-arm64.tar.gz" "${_shared[@]}")
+# Run `updpkgsums` once the release exists; the tarballs are not published yet.
+sha256sums_x86_64=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums_aarch64=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+_artifact() {
+  if [[ $CARCH == aarch64 ]]; then echo linux-arm64; else echo linux-x86_64; fi
+}
+
+package() {
+  local dir="agent-iphone-v${pkgver}-$(_artifact)"
+
+  install -Dm755 "${srcdir}/${dir}/agent-iphone" "${pkgdir}/usr/bin/agent-iphone"
+  install -Dm755 "${srcdir}/${dir}/agent-iphone-mcp" "${pkgdir}/usr/bin/agent-iphone-mcp"
+
+  # TAG+="uaccess" is what lets the logged-in user open the iPhone's USB node
+  # without root, replacing the udev rule that usbmuxd's package used to provide.
+  install -Dm644 "${srcdir}/90-agent-iphone.rules" \
+    "${pkgdir}/usr/lib/udev/rules.d/90-agent-iphone.rules"
+
+  install -Dm644 "${srcdir}/${dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/${dir}/LICENSE-MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 "${srcdir}/${dir}/THIRD_PARTY_NOTICES" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES"
+  install -Dm644 "${srcdir}/${dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  if [[ -f "${srcdir}/${dir}/SKILL.md" ]]; then
+    install -Dm644 "${srcdir}/${dir}/SKILL.md" "${pkgdir}/usr/share/doc/${pkgname}/SKILL.md"
+  fi
+
+  install -Dm644 "${srcdir}/agent-iphone.service" \
+    "${pkgdir}/usr/lib/systemd/system/agent-iphone.service"
+  install -Dm644 "${srcdir}/agent-iphone@.service" \
+    "${pkgdir}/usr/lib/systemd/system/agent-iphone@.service"
+}

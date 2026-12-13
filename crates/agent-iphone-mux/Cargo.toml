@@ -1,0 +1,31 @@
+[package]
+name = "agent-iphone-mux"
+description = "Pure-Rust, in-process Apple usbmux over USB: a standalone drop-in for the system usbmuxd daemon."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+plist.workspace = true
+thiserror.workspace = true
+dirs.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+nusb = { version = "0.2", features = ["tokio"] }
+idevice.workspace = true
+serde.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,732 @@
+//! Verified input observation (`InputObservation`), HID cold-start RTP warmup policy,
+//! and gesture `geometry_generation` fencing (`PUB-UX-08`, `PUB-UX-09`, `PUB-UX-10`).
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use crate::ax_tree::{AxElement, AxRect, AxScreen};
+use crate::error::{ProtocolError, ProtocolResult};
+
+/// Canonical UniversalHID virtual keyboard surface name (`mainKeyboard`).
+pub const MAIN_KEYBOARD_SURFACE_NAME: &str = "mainKeyboard";
+
+/// SF Symbol identifier used by the iOS 26/27 Edit Menu Paste action.
+pub const EDIT_MENU_PASTE_SF_SYMBOL: &str = "document.on.clipboard";
+
+/// Maximum wait for the first video RTP datagram after DisplayService HID auth activation.
+pub const DEFAULT_HID_FIRST_RTP_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Conservative `backboardd` settle duration after the first RTP datagram arrives.
+pub const DEFAULT_HID_POST_RTP_SETTLE: Duration = Duration::from_millis(350);
+
+/// Fallback settle duration when no video RTP arrives (e.g. audio-only or slower devices).
+pub const SLOW_DEVICE_FALLBACK_SETTLE: Duration = Duration::from_millis(500);
+
+/// Settle delay after attaching `mainKeyboard` before sending `Cmd+V`.
+pub const KEYBOARD_ATTACH_SETTLE_DELAY: Duration = Duration::from_millis(320);
+
+/// Recommended post-`Cmd+V` settle delay verified on live iOS 27.2.1+.
+pub const RECOMMENDED_PASTE_SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// Minimum inter-touch spacing so rapid consecutive taps are not coalesced.
+pub const TOUCH_GAP_DELAY: Duration = Duration::from_millis(150);
+
+/// Reliable default touch dwell duration for single taps on iOS 27 Liquid Glass UI.
+///
+/// Shorter dwells (e.g. `50ms` in upstream `idevice::UniversalHidServiceClient::tap`)
+/// can be silently dropped on iOS 27 Glass controls such as Clock's Stopwatch tab and Start button.
+pub const DEFAULT_TAP_HOLD: Duration = Duration::from_millis(100);
+
+/// Default single-tap hold duration in seconds (`0.1s` = `100ms`).
+pub const DEFAULT_TAP_HOLD_SECS: f64 = 0.1;
+
+/// Default per-tap dwell for double-tap gestures (`60ms`) so neither tap is dropped.
+pub const DEFAULT_DOUBLE_TAP_HOLD: Duration = Duration::from_millis(60);
+
+/// Minimum allowed explicit tap hold duration in seconds.
+pub const MIN_TAP_HOLD_SECS: f64 = 0.01;
+
+/// Maximum allowed explicit tap/long-press hold duration in seconds.
+pub const MAX_TAP_HOLD_SECS: f64 = 15.0;
+
+/// Resolve and clamp an optional tap hold duration (defaults to [`DEFAULT_TAP_HOLD_SECS`]).
+pub fn sanitize_tap_hold_secs(hold: Option<f64>) -> f64 {
+    match hold {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(MIN_TAP_HOLD_SECS, MAX_TAP_HOLD_SECS),
+        _ => DEFAULT_TAP_HOLD_SECS,
+    }
+}
+
+/// Minimum settle delay after releasing a touchscreen tap before closing/switching HID.
+pub const TOUCH_POST_RELEASE_SETTLE: Duration = Duration::from_millis(50);
+
+/// Settle delay after releasing touch contacts before switching surfaces.
+pub const TOUCH_RELEASE_SETTLE_DELAY: Duration = Duration::from_millis(300);
+
+/// Default bounded timeout for post-input AX readback verification (covers Wi-Fi 2-pass AX ~1.6-2.5s).
+pub const DEFAULT_INPUT_READBACK_TIMEOUT: Duration = Duration::from_millis(3_500);
+
+/// Cold-start HID warmup & settle policy gating the first synthetic input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HidWarmupPolicy {
+    pub first_rtp_timeout: Duration,
+    pub post_rtp_settle: Duration,
+    pub fallback_settle: Duration,
+    pub keyboard_attach_settle: Duration,
+    pub touch_gap: Duration,
+    pub release_settle: Duration,
+}
+
+impl Default for HidWarmupPolicy {
+    fn default() -> Self {
+        Self {
+            first_rtp_timeout: DEFAULT_HID_FIRST_RTP_TIMEOUT,
+            post_rtp_settle: DEFAULT_HID_POST_RTP_SETTLE,
+            fallback_settle: SLOW_DEVICE_FALLBACK_SETTLE,
+            keyboard_attach_settle: KEYBOARD_ATTACH_SETTLE_DELAY,
+            touch_gap: TOUCH_GAP_DELAY,
+            release_settle: TOUCH_RELEASE_SETTLE_DELAY,
+        }
+    }
+}
+
+impl HidWarmupPolicy {
+    pub const fn conservative_older_device() -> Self {
+        Self {
+            first_rtp_timeout: Duration::from_millis(500),
+            post_rtp_settle: Duration::from_millis(450),
+            fallback_settle: Duration::from_millis(550),
+            keyboard_attach_settle: Duration::from_millis(400),
+            touch_gap: Duration::from_millis(180),
+            release_settle: Duration::from_millis(350),
+        }
+    }
+
+    pub const fn instant_for_tests() -> Self {
+        Self {
+            first_rtp_timeout: Duration::ZERO,
+            post_rtp_settle: Duration::ZERO,
+            fallback_settle: Duration::ZERO,
+            keyboard_attach_settle: Duration::ZERO,
+            touch_gap: Duration::ZERO,
+            release_settle: Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HidWarmupSource {
+    FirstRtpPacket,
+    FallbackSettleTimer,
+    AlreadyWarm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HidWarmupReceipt {
+    pub first_rtp_received: bool,
+    pub waited_rtp_ms: u64,
+    pub settle_applied_ms: u64,
+    pub source: HidWarmupSource,
+}
+
+/// Awaits the first video RTP packet (bounded by `policy.first_rtp_timeout`) followed by
+/// `policy.post_rtp_settle`, or falls back to `policy.fallback_settle` when no RTP arrives.
+pub async fn wait_for_hid_warmup(
+    first_rtp_rx: Option<oneshot::Receiver<()>>,
+    policy: HidWarmupPolicy,
+) -> HidWarmupReceipt {
+    let rtp_start = tokio::time::Instant::now();
+    let first_rtp_received = match first_rtp_rx {
+        Some(rx) => {
+            let limit = if policy.first_rtp_timeout.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                policy.first_rtp_timeout
+            };
+            matches!(tokio::time::timeout(limit, rx).await, Ok(Ok(())))
+        }
+        None => false,
+    };
+    let waited_rtp_ms = rtp_start.elapsed().as_millis() as u64;
+    let (settle, source) = if first_rtp_received {
+        (policy.post_rtp_settle, HidWarmupSource::FirstRtpPacket)
+    } else {
+        (policy.fallback_settle, HidWarmupSource::FallbackSettleTimer)
+    };
+    if !settle.is_zero() {
+        tokio::time::sleep(settle).await;
+    }
+    HidWarmupReceipt {
+        first_rtp_received,
+        waited_rtp_ms,
+        settle_applied_ms: settle.as_millis() as u64,
+        source,
+    }
+}
+
+/// Tracks display `geometry_generation` and active touch `contact_id`s so orientation/display
+/// changes refuse stale moves and cancel every original contact ID cleanly.
+#[derive(Debug, Default, Clone)]
+pub struct GestureGeometryFence {
+    generation: u64,
+    active_contacts: BTreeSet<u8>,
+}
+
+impl GestureGeometryFence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn record_touch_down(&mut self, contact_id: u8) {
+        self.active_contacts.insert(contact_id);
+    }
+
+    pub fn record_touch_up(&mut self, contact_id: u8) {
+        self.active_contacts.remove(&contact_id);
+    }
+
+    pub fn check_generation(&self, expected_generation: u64) -> ProtocolResult<()> {
+        if self.generation != expected_generation {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "display_changed: geometry generation changed from {expected_generation} to {}",
+                self.generation
+            )));
+        }
+        Ok(())
+    }
+
+    /// Advances geometry generation and returns all active `contact_id`s that MUST be cancelled.
+    pub fn on_geometry_changed(&mut self) -> Vec<u8> {
+        self.generation = self.generation.saturating_add(1);
+        let to_cancel: Vec<u8> = self.active_contacts.iter().copied().collect();
+        self.active_contacts.clear();
+        to_cancel
+    }
+
+    /// Validate that `expected_generation` is still current and record `contact_id` down.
+    pub fn validate_and_track_gesture(
+        &mut self,
+        expected_generation: u64,
+        contact_id: u8,
+    ) -> ProtocolResult<()> {
+        self.check_generation(expected_generation)?;
+        self.record_touch_down(contact_id);
+        Ok(())
+    }
+
+    /// Returns active touch contact IDs currently tracked by this fence.
+    pub fn active_contacts(&self) -> Vec<u8> {
+        self.active_contacts.iter().copied().collect()
+    }
+}
+
+/// Verify that UniversalHID's virtual keyboard surface (`mainKeyboard`) is attached
+/// before dispatching `Cmd+V` or key events.
+pub fn verify_main_keyboard_attached(attached_surfaces: &[String]) -> ProtocolResult<()> {
+    if attached_surfaces
+        .iter()
+        .any(|s| s == MAIN_KEYBOARD_SURFACE_NAME)
+    {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidArgument(format!(
+            "UniversalHID surface `{MAIN_KEYBOARD_SURFACE_NAME}` is not attached (attached: {attached_surfaces:?}); attach before sending keyboard events",
+        )))
+    }
+}
+
+/// Detected iOS 26/27 "Allow Paste" permission alert dialog on screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PastePopupDetection {
+    /// Element handle ID of the "Allow Paste" button to tap.
+    pub allow_button_id: String,
+    /// Optional center `(x, y)` in screen points for tapping "Allow Paste".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_point: Option<(f64, f64)>,
+    /// Matched button label.
+    pub label: String,
+}
+
+/// Detected iOS 26/27 Edit Menu Paste action (including `document.on.clipboard` SF Symbol).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditMenuPasteTarget {
+    pub element_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_point: Option<(f64, f64)>,
+    pub matched_by: String,
+}
+
+fn rect_center(rect: Option<AxRect>) -> Option<(f64, f64)> {
+    rect.filter(|r| r.w > 0.0 && r.h > 0.0)
+        .map(|r| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+}
+
+fn is_allow_paste_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "allow paste"
+        || lower == "allow"
+        || trimmed == "붙여넣기 허용"
+        || trimmed == "ペーストを許可"
+        || trimmed == "允许粘贴"
+}
+
+fn is_paste_popup_context(el: &AxElement) -> bool {
+    for text in [el.label.as_deref(), el.identifier.as_deref(), el.value.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("would like to paste from")
+            || lower.contains("don't allow paste")
+            || lower.contains("allow paste")
+            || text.contains("붙여넣기 허용")
+            || text.contains("붙여넣기를 허용")
+            || text.contains("ペーストを許可")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect an iOS 26/27 "Allow Paste" system permission popup in an [`AxScreen`].
+pub fn detect_allow_paste_popup(screen: &AxScreen) -> Option<PastePopupDetection> {
+    let has_popup_context = screen.elements.iter().any(is_paste_popup_context);
+    if !has_popup_context {
+        return None;
+    }
+    for el in &screen.elements {
+        if !el.enabled {
+            continue;
+        }
+        let Some(label) = el.label.as_deref() else {
+            continue;
+        };
+        if is_allow_paste_label(label) {
+            return Some(PastePopupDetection {
+                allow_button_id: el.id.clone(),
+                tap_point: rect_center(el.frame),
+                label: label.to_owned(),
+            });
+        }
+    }
+    None
+}
+
+/// Locate the iOS 26/27 Edit Menu Paste button, including SF Symbol (`document.on.clipboard`)
+/// fallback when the callout bar renders an icon-only paste button.
+pub fn find_edit_menu_paste_target(screen: &AxScreen) -> Option<EditMenuPasteTarget> {
+    for el in &screen.elements {
+        if !el.enabled {
+            continue;
+        }
+        if let Some(id) = el.identifier.as_deref() {
+            let lower = id.to_ascii_lowercase();
+            if lower.contains(EDIT_MENU_PASTE_SF_SYMBOL) || lower.contains("doc.on.clipboard") {
+                return Some(EditMenuPasteTarget {
+                    element_id: el.id.clone(),
+                    tap_point: rect_center(el.frame),
+                    matched_by: format!("sf_symbol:{id}"),
+                });
+            }
+        }
+        if let Some(label) = el.label.as_deref() {
+            let trimmed = label.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "paste"
+                || trimmed == "붙여넣기"
+                || trimmed == "ペースト"
+                || trimmed == "粘贴"
+                || lower == EDIT_MENU_PASTE_SF_SYMBOL
+            {
+                return Some(EditMenuPasteTarget {
+                    element_id: el.id.clone(),
+                    tap_point: rect_center(el.frame),
+                    matched_by: format!("label:{trimmed}"),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputWarningCode {
+    ValueUnchanged,
+    SameValueReentry,
+    ReadbackUnavailable,
+    ClipboardRestoreFailed,
+    SubmitDeferredOnWarning,
+    GeometryChangedDuringGesture,
+    PasteNotVerified,
+    PastePopupDetected,
+    EditMenuFallbackUsed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputWarning {
+    pub code: InputWarningCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl InputWarning {
+    pub fn new(code: InputWarningCode, message: impl Into<String>, hint: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint,
+        }
+    }
+
+    pub const fn blocks_submit(&self) -> bool {
+        matches!(
+            self.code,
+            InputWarningCode::ValueUnchanged
+                | InputWarningCode::ReadbackUnavailable
+                | InputWarningCode::GeometryChangedDuringGesture
+                | InputWarningCode::PasteNotVerified
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOutcome {
+    Confirmed,
+    Unverified,
+    Unknown,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedFillOptions {
+    pub submit: bool,
+    pub defer_submit_on_warning: bool,
+    pub paste_settle_delay: Duration,
+    pub readback_timeout: Duration,
+    pub is_secret: bool,
+}
+
+impl Default for VerifiedFillOptions {
+    fn default() -> Self {
+        Self {
+            submit: false,
+            defer_submit_on_warning: true,
+            paste_settle_delay: RECOMMENDED_PASTE_SETTLE_DELAY,
+            readback_timeout: DEFAULT_INPUT_READBACK_TIMEOUT,
+            is_secret: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub value_changed: Option<bool>,
+    pub screen_changed: Option<bool>,
+    pub submit_requested: bool,
+    pub submit_sent: Option<bool>,
+    pub clipboard_restored: bool,
+    pub clipboard_scrubbed: bool,
+    pub inputs_sent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<InputWarning>,
+    pub outcome: InputOutcome,
+}
+
+impl InputObservation {
+    pub fn has_blocking_warning(&self) -> bool {
+        self.warnings.iter().any(InputWarning::blocks_submit)
+    }
+
+    pub fn has_warning(&self, code: InputWarningCode) -> bool {
+        self.warnings.iter().any(|w| w.code == code)
+    }
+}
+
+pub fn normalize_formatted_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_whitespace() && !matches!(ch, ',' | '₩' | '$' | '€' | '£' | '¥' | '-' | '_')
+        })
+        .collect()
+}
+
+pub fn evaluate_value_change(
+    before: Option<&str>,
+    after: Option<&str>,
+    target: &str,
+    is_secure: bool,
+) -> (Option<bool>, Option<InputWarning>) {
+    if is_secure {
+        return match (before, after) {
+            (Some(b), Some(a)) if b.chars().count() != a.chars().count() => (Some(true), None),
+            _ => (None, None),
+        };
+    }
+
+    let Some(after_val) = after else {
+        return (
+            None,
+            Some(InputWarning::new(
+                InputWarningCode::ReadbackUnavailable,
+                "post-input element value could not be read back from AX",
+                Some("verify the target screen before retrying or submitting".to_owned()),
+            )),
+        );
+    };
+
+    let target_norm = normalize_formatted_value(target);
+    let after_norm = normalize_formatted_value(after_val);
+    let matches_target = after_val == target
+        || (!target_norm.is_empty() && after_norm == target_norm)
+        || (!target.is_empty() && after_val.contains(target));
+
+    match before {
+        Some(before_val) if before_val == after_val => {
+            if matches_target {
+                (
+                    Some(false),
+                    Some(InputWarning::new(
+                        InputWarningCode::SameValueReentry,
+                        "target field already contained the requested value before input",
+                        None,
+                    )),
+                )
+            } else {
+                (
+                    Some(false),
+                    Some(InputWarning::new(
+                        InputWarningCode::ValueUnchanged,
+                        "target element value did not change after paste",
+                        Some(
+                            "verify field focus or app paste behavior (do not assume Paste from Other Apps=Deny without checking)"
+                                .to_owned(),
+                        ),
+                    )),
+                )
+            }
+        }
+        Some(_) => (Some(true), None),
+        None => {
+            if matches_target {
+                (Some(true), None)
+            } else {
+                (
+                    None,
+                    Some(InputWarning::new(
+                        InputWarningCode::PasteNotVerified,
+                        "pre-input value was unavailable and post-input value did not match requested text",
+                        Some("inspect the field value before submitting".to_owned()),
+                    )),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn warmup_handles_first_rtp_and_timeout_fallback() {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx.send(());
+        });
+        let r = wait_for_hid_warmup(
+            Some(rx),
+            HidWarmupPolicy {
+                first_rtp_timeout: Duration::from_millis(100),
+                post_rtp_settle: Duration::from_millis(5),
+                ..HidWarmupPolicy::instant_for_tests()
+            },
+        )
+        .await;
+        assert!(r.first_rtp_received);
+        assert_eq!(r.source, HidWarmupSource::FirstRtpPacket);
+
+        let (_hold, rx2) = oneshot::channel::<()>();
+        let r2 = wait_for_hid_warmup(
+            Some(rx2),
+            HidWarmupPolicy {
+                first_rtp_timeout: Duration::from_millis(15),
+                fallback_settle: Duration::from_millis(10),
+                ..HidWarmupPolicy::instant_for_tests()
+            },
+        )
+        .await;
+        assert!(!r2.first_rtp_received);
+        assert_eq!(r2.source, HidWarmupSource::FallbackSettleTimer);
+
+        // Audio-only gate passes None so it settles directly without burning first_rtp_timeout.
+        let r3 = wait_for_hid_warmup(
+            None,
+            HidWarmupPolicy {
+                first_rtp_timeout: Duration::from_secs(5),
+                fallback_settle: Duration::from_millis(10),
+                ..HidWarmupPolicy::instant_for_tests()
+            },
+        )
+        .await;
+        assert!(!r3.first_rtp_received);
+        assert_eq!(r3.source, HidWarmupSource::FallbackSettleTimer);
+        assert!(r3.waited_rtp_ms < 50);
+        assert_eq!(r3.settle_applied_ms, 10);
+    }
+
+    #[test]
+    fn value_change_and_geometry_fence_cover_all_edge_cases() {
+        assert_eq!(
+            evaluate_value_change(Some(""), Some("₩30,000"), "30000", false),
+            (Some(true), None)
+        );
+        let (c_same, w_same) =
+            evaluate_value_change(Some("안녕하세요"), Some("안녕하세요"), "안녕하세요", false);
+        assert_eq!(c_same, Some(false));
+        assert_eq!(w_same.unwrap().code, InputWarningCode::SameValueReentry);
+
+        let (c_denied, w_denied) = evaluate_value_change(Some(""), Some(""), "hello", false);
+        assert_eq!(c_denied, Some(false));
+        assert!(w_denied.unwrap().blocks_submit());
+
+        let mut fence = GestureGeometryFence::new();
+        let g0 = fence.generation();
+        fence.record_touch_down(3);
+        let cancelled = fence.on_geometry_changed();
+        assert_eq!(cancelled, vec![3]);
+        assert!(fence.check_generation(g0).is_err());
+    }
+
+    #[test]
+    fn tap_hold_defaults_and_clamps_cleanly() {
+        assert!((sanitize_tap_hold_secs(None) - DEFAULT_TAP_HOLD_SECS).abs() < 1e-9);
+        assert!((DEFAULT_TAP_HOLD_SECS - 0.1).abs() < 1e-9);
+        assert_eq!(DEFAULT_TAP_HOLD, Duration::from_millis(100));
+        assert!((sanitize_tap_hold_secs(Some(0.25)) - 0.25).abs() < 1e-9);
+        assert!((sanitize_tap_hold_secs(Some(0.001)) - MIN_TAP_HOLD_SECS).abs() < 1e-9);
+        assert!((sanitize_tap_hold_secs(Some(99.0)) - MAX_TAP_HOLD_SECS).abs() < 1e-9);
+        assert!((sanitize_tap_hold_secs(Some(-1.0)) - DEFAULT_TAP_HOLD_SECS).abs() < 1e-9);
+        assert!((sanitize_tap_hold_secs(Some(f64::NAN)) - DEFAULT_TAP_HOLD_SECS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detects_allow_paste_popup_edit_menu_sf_symbol_and_main_keyboard() {
+        assert!(verify_main_keyboard_attached(&["mainKeyboard".into()]).is_ok());
+        assert!(verify_main_keyboard_attached(&["touchscreen".into()]).is_err());
+
+        let popup_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![],
+            elements: vec![
+                AxElement {
+                    id: "e1".into(),
+                    role: "text".into(),
+                    label: Some("Notes would like to paste from Safari".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: None,
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 1,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "e2".into(),
+                    role: "button".into(),
+                    label: Some("Allow Paste".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 100.0,
+                        y: 400.0,
+                        w: 120.0,
+                        h: 44.0,
+                    }),
+                    traits: vec!["button".into()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 1,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ],
+            element_count: 2,
+        };
+        let popup = detect_allow_paste_popup(&popup_screen).unwrap();
+        assert_eq!(popup.allow_button_id, "e2");
+        assert_eq!(popup.tap_point, Some((160.0, 422.0)));
+
+        let edit_menu_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![],
+            elements: vec![AxElement {
+                id: "em1".into(),
+                role: "button".into(),
+                label: None,
+                value: None,
+                identifier: Some(EDIT_MENU_PASTE_SF_SYMBOL.into()),
+                hint: None,
+                frame: Some(AxRect {
+                    x: 80.0,
+                    y: 200.0,
+                    w: 60.0,
+                    h: 36.0,
+                }),
+                traits: vec!["button".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            }],
+            element_count: 1,
+        };
+        let target = find_edit_menu_paste_target(&edit_menu_screen).unwrap();
+        assert_eq!(target.element_id, "em1");
+        assert_eq!(target.tap_point, Some((110.0, 218.0)));
+        assert!(target.matched_by.starts_with("sf_symbol:"));
+    }
+}

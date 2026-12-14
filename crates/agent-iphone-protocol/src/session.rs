@@ -172,7 +172,9 @@ fn contains_isolated_number(haystack: &str, needle: &str) -> bool {
 /// Returns `true` when `err` represents CoreDevice's `10004` launch PID race / immediate-exit error.
 pub fn is_coredevice_launch_pid_error(err: &ProtocolError) -> bool {
     match err {
-        ProtocolError::AppLaunchFailed { code: Some(10004), .. } => true,
+        ProtocolError::AppLaunchFailed {
+            code: Some(10004), ..
+        } => true,
         other => is_coredevice_error_10004_message(&other.to_string()),
     }
 }
@@ -180,7 +182,12 @@ pub fn is_coredevice_launch_pid_error(err: &ProtocolError) -> bool {
 /// Best-effort extraction of an integer error code from a `CoreDeviceError::DeviceError` debug string
 /// (e.g. `"code": Integer(10004)` or `"code": 10004`).
 pub fn extract_coredevice_error_code(detail: &str) -> Option<i64> {
-    for marker in ["\"code\": Integer(", "\"code\": ", "code: Integer(", "code: "] {
+    for marker in [
+        "\"code\": Integer(",
+        "\"code\": ",
+        "code: Integer(",
+        "code: ",
+    ] {
         if let Some(pos) = detail.find(marker) {
             let rest = &detail[pos + marker.len()..];
             let trimmed = rest.trim_start();
@@ -1191,7 +1198,7 @@ impl ProtocolSession {
                     screen_capture_client: None,
                     screencapture_jpeg_unsupported: false,
                     pasteboard_pool: None,
-                last_clipboard_restore_warning: None,
+                    last_clipboard_restore_warning: None,
                     darwin_push: DarwinPushEngine::new(),
                     push_task: None,
                     push_epoch: Arc::new(AtomicU64::new(0)),
@@ -3033,7 +3040,9 @@ impl ProtocolSession {
         let mut backup_lossy = false;
         let mut early_paste_err: Option<ProtocolError> = None;
         if want_paste {
-            let mut pool = match tokio::time::timeout_at(op_deadline, self.ensure_pasteboard_pool()).await {
+            let mut pool = match tokio::time::timeout_at(op_deadline, self.ensure_pasteboard_pool())
+                .await
+            {
                 Ok(Ok(p)) => p,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
@@ -3195,11 +3204,9 @@ impl ProtocolSession {
                 }
                 .await;
 
-                if let Ok(Err(err)) = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    hid.remove_main_keyboard(&mut kb),
-                )
-                .await
+                if let Ok(Err(err)) =
+                    tokio::time::timeout(Duration::from_secs(3), hid.remove_main_keyboard(&mut kb))
+                        .await
                 {
                     debug!("remove_main_keyboard cleanup warning: {err}");
                 }
@@ -3663,11 +3670,9 @@ impl ProtocolSession {
                     "read_ax_screen stalled ({err}); self-healing ax_conn and retrying with fast InitialDump pass"
                 );
                 if let Some(old_conn) = self.ax_conn.take() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        old_conn.unsubscribe(),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(800), old_conn.unsubscribe())
+                            .await;
                 }
                 self.open_ax_connection(open_timeout).await?;
                 let retry_timeout = self.io_timeout.min(Duration::from_secs(10));
@@ -4185,17 +4190,18 @@ impl ProtocolSession {
     async fn open_webinspector_stream(
         &mut self,
     ) -> ProtocolResult<Box<dyn idevice::ReadWrite + 'static>> {
-        let (is_rsd_shim, port) =
-            if let Some(svc) = self.handshake.services.get(WEBINSPECTOR_RSD_SERVICE) {
-                (true, svc.port)
-            } else if let Some(svc) = self.handshake.services.get(WEBINSPECTOR_SERVICE) {
-                (false, svc.port)
-            } else {
-                return Err(ProtocolError::Service {
+        let (is_rsd_shim, port) = if let Some(svc) =
+            self.handshake.services.get(WEBINSPECTOR_RSD_SERVICE)
+        {
+            (true, svc.port)
+        } else if let Some(svc) = self.handshake.services.get(WEBINSPECTOR_SERVICE) {
+            (false, svc.port)
+        } else {
+            return Err(ProtocolError::Service {
                     service: WEBINSPECTOR_SERVICE.to_string(),
                     message: "WebInspector service not advertised in RSD handshake (enable Settings > Apps > Safari > Advanced > Web Inspector on the iPhone)".to_string(),
                 });
-            };
+        };
         let timeout = self.io_timeout.min(Duration::from_secs(10));
         let raw_stream = self.tunnel.connect_port_with_timeout(port, timeout).await?;
         if is_rsd_shim {
@@ -4260,8 +4266,15 @@ impl ProtocolSession {
         let collect_dur = Duration::from_millis(collect_ms.clamp(50, 30_000));
         let timeout = self.io_timeout.max(collect_dur + Duration::from_secs(5));
         let mut stream = self.open_webinspector_stream().await?;
-        run_webinspector_inspect_rich_over_stream(&mut stream, mode, bundle_id, arg, collect_ms, timeout)
-            .await
+        run_webinspector_inspect_rich_over_stream(
+            &mut stream,
+            mode,
+            bundle_id,
+            arg,
+            collect_ms,
+            timeout,
+        )
+        .await
     }
 
     async fn open_afc_client(&mut self, timeout: Duration) -> ProtocolResult<AfcClient> {
@@ -4372,12 +4385,15 @@ impl ProtocolSession {
             Ok(target) => Ok(Some(target.bundle_id)),
             Err(_) if bundle_id.map(str::trim).is_none_or(str::is_empty) => {
                 let lookup_timeout = self.io_timeout;
-                let scheme_map =
-                    with_io_timeout(lookup_timeout, "resolve_url_bundle(lookup_schemes)", async {
+                let scheme_map = with_io_timeout(
+                    lookup_timeout,
+                    "resolve_url_bundle(lookup_schemes)",
+                    async {
                         let mut proxy = self.open_installation_proxy(lookup_timeout).await?;
                         proxy.lookup_url_schemes().await
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 Ok(resolve_url_target_app(url, None, Some(&scheme_map))
                     .ok()
                     .map(|t| t.bundle_id))
@@ -4433,7 +4449,10 @@ impl ProtocolSession {
         user_dict.insert("active".into(), plist::Value::Boolean(true));
 
         let mut payload_url = plist::Dictionary::new();
-        payload_url.insert("relative".into(), plist::Value::String(resolved.url.clone()));
+        payload_url.insert(
+            "relative".into(),
+            plist::Value::String(resolved.url.clone()),
+        );
 
         let mut options = plist::Dictionary::new();
         options.insert("arguments".into(), plist::Value::Array(Vec::new()));
@@ -4462,12 +4481,12 @@ impl ProtocolSession {
         root_plist.insert("options".into(), plist::Value::Dictionary(options));
 
         let req_xpc: xpc::XPCObject = plist::Value::Dictionary(root_plist).into();
-        let mut req_dict = req_xpc.to_dictionary().ok_or_else(|| {
-            ProtocolError::Service {
+        let mut req_dict = req_xpc
+            .to_dictionary()
+            .ok_or_else(|| ProtocolError::Service {
                 service: "com.apple.coredevice.appservice".to_owned(),
                 message: "failed to encode launchapplication XPC dictionary".to_owned(),
-            }
-        })?;
+            })?;
         req_dict.insert(
             "standardIOIdentifiers".into(),
             xpc::Dictionary::new().into(),
@@ -4478,7 +4497,10 @@ impl ProtocolSession {
                 .open_core_device_service("com.apple.coredevice.appservice")
                 .await?;
             let reply = svc
-                .invoke("com.apple.coredevice.feature.launchapplication", Some(req_dict))
+                .invoke(
+                    "com.apple.coredevice.feature.launchapplication",
+                    Some(req_dict),
+                )
                 .await?;
             let pid = reply
                 .as_dictionary()
@@ -4698,7 +4720,10 @@ impl ProtocolSession {
                         longitude,
                         reply,
                     } => {
-                        let res = loc.set(latitude, longitude).await.map_err(ProtocolError::Idevice);
+                        let res = loc
+                            .set(latitude, longitude)
+                            .await
+                            .map_err(ProtocolError::Idevice);
                         let _ = reply.send(res);
                     }
                     LocationSimCommand::Clear { reply } => {
@@ -4975,7 +5000,10 @@ impl ProtocolSession {
         let timeout = self.io_timeout.max(Duration::from_secs(30));
 
         // 1. Try CrashReportCopyMobileClient (works over both USB lockdownd and Wi-Fi RSD shim)
-        if let Ok(mut client) = self.open_crash_report_client(timeout.min(Duration::from_secs(10))).await {
+        if let Ok(mut client) = self
+            .open_crash_report_client(timeout.min(Duration::from_secs(10)))
+            .await
+        {
             let mut entries = Vec::new();
             let mut dirs = vec!["/".to_owned()];
             if filter.include_retired {
@@ -5030,7 +5058,10 @@ impl ProtocolSession {
                             continue;
                         }
                         Ok(Err(err)) => {
-                            debug!("CrashReportCopyMobile pull failed for {}: {err}", entry.path);
+                            debug!(
+                                "CrashReportCopyMobile pull failed for {}: {err}",
+                                entry.path
+                            );
                         }
                         Err(_) => {
                             debug!("CrashReportCopyMobile pull timed out for {}", entry.path);
@@ -5102,9 +5133,7 @@ impl ProtocolSession {
 
                 let mut out = Vec::with_capacity(filtered.len());
                 for mut entry in filtered {
-                    if include_summaries
-                        && let Some(port) = data_port
-                    {
+                    if include_summaries && let Some(port) = data_port {
                         let rel = entry.path.trim_start_matches('/').to_owned();
                         let mut tunnel_clone = self.tunnel.clone();
                         if let Ok(bytes) = fs
@@ -5112,7 +5141,9 @@ impl ProtocolSession {
                                 tunnel_clone
                                     .connect_port_with_timeout(port, timeout)
                                     .await
-                                    .map_err(|e| idevice::IdeviceError::InternalError(e.to_string()))
+                                    .map_err(|e| {
+                                        idevice::IdeviceError::InternalError(e.to_string())
+                                    })
                             })
                             .await
                         {
@@ -5217,8 +5248,14 @@ impl ProtocolSession {
         let connect_timeout = self.io_timeout;
         match self.open_pcapd_client(connect_timeout).await {
             Ok(mut client) => {
-                capture_pcapd_traffic(&mut client, duration, max_packets, pcap_path, process_filter)
-                    .await
+                capture_pcapd_traffic(
+                    &mut client,
+                    duration,
+                    max_packets,
+                    pcap_path,
+                    process_filter,
+                )
+                .await
             }
             Err(pcap_err) if is_pcapd_service_prohibited(&pcap_err) => {
                 if pcap_path.is_some() {
@@ -5297,7 +5334,9 @@ impl ProtocolSession {
     /// identifiers, USB `lockdownd`, and modern `<ChipID>-<ECID>` UDIDs so PersonalizedDMG
     /// selection always pairs TSS tickets and DMG/TrustCache payloads from the exact same
     /// `BuildIdentity`.
-    async fn resolve_device_personalization_ids(&mut self) -> ProtocolResult<DevicePersonalizationIds> {
+    async fn resolve_device_personalization_ids(
+        &mut self,
+    ) -> ProtocolResult<DevicePersonalizationIds> {
         let mut ecid = None;
         let mut board_id = None;
         let mut chip_id = None;
@@ -5314,15 +5353,16 @@ impl ProtocolSession {
         if ecid.is_none() || board_id.is_none() || chip_id.is_none() {
             if let Ok(mut svc) = self.open_core_device_service(DEVICE_INFO_SERVICE).await {
                 let probe_timeout = self.io_timeout.min(Duration::from_secs(5));
-                if let Ok(p) = with_io_timeout(probe_timeout, "getdeviceinfo(personalization_ids)", async {
-                    svc.invoke_with_plist(
-                        "com.apple.coredevice.feature.getdeviceinfo",
-                        plist::Dictionary::new(),
-                    )
+                if let Ok(p) =
+                    with_io_timeout(probe_timeout, "getdeviceinfo(personalization_ids)", async {
+                        svc.invoke_with_plist(
+                            "com.apple.coredevice.feature.getdeviceinfo",
+                            plist::Dictionary::new(),
+                        )
+                        .await
+                        .map_err(ProtocolError::Idevice)
+                    })
                     .await
-                    .map_err(ProtocolError::Idevice)
-                })
-                .await
                 {
                     let (j_ecid, j_board, j_chip) =
                         parse_personalization_ids_from_json(&plist_to_json(&p));
@@ -5379,21 +5419,17 @@ impl ProtocolSession {
                     }
                 }
                 if board_id.is_none() {
-                    if let Ok(Ok(val)) = tokio::time::timeout(
-                        probe_timeout,
-                        lc.get_value(Some("BoardId"), None),
-                    )
-                    .await
+                    if let Ok(Ok(val)) =
+                        tokio::time::timeout(probe_timeout, lc.get_value(Some("BoardId"), None))
+                            .await
                     {
                         board_id = parse_ecid_from_plist_value(&val);
                     }
                 }
                 if chip_id.is_none() {
-                    if let Ok(Ok(val)) = tokio::time::timeout(
-                        probe_timeout,
-                        lc.get_value(Some("ChipID"), None),
-                    )
-                    .await
+                    if let Ok(Ok(val)) =
+                        tokio::time::timeout(probe_timeout, lc.get_value(Some("ChipID"), None))
+                            .await
                     {
                         chip_id = parse_ecid_from_plist_value(&val);
                     }
@@ -5697,10 +5733,12 @@ async fn read_bounded_ddi_file(
     max_bytes: u64,
     service: &str,
 ) -> ProtocolResult<Vec<u8>> {
-    let meta = tokio::fs::metadata(path).await.map_err(|e| ProtocolError::Service {
-        service: service.to_owned(),
-        message: format!("cannot stat {}: {e}", path.display()),
-    })?;
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ProtocolError::Service {
+            service: service.to_owned(),
+            message: format!("cannot stat {}: {e}", path.display()),
+        })?;
     if meta.len() > max_bytes {
         return Err(ProtocolError::Service {
             service: service.to_owned(),
@@ -5711,16 +5749,21 @@ async fn read_bounded_ddi_file(
             ),
         });
     }
-    let file = tokio::fs::File::open(path).await.map_err(|e| ProtocolError::Service {
-        service: service.to_owned(),
-        message: format!("cannot open {}: {e}", path.display()),
-    })?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ProtocolError::Service {
+            service: service.to_owned(),
+            message: format!("cannot open {}: {e}", path.display()),
+        })?;
     let mut limited = file.take(max_bytes.saturating_add(1));
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    limited.read_to_end(&mut buf).await.map_err(|e| ProtocolError::Service {
-        service: service.to_owned(),
-        message: format!("cannot read {}: {e}", path.display()),
-    })?;
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ProtocolError::Service {
+            service: service.to_owned(),
+            message: format!("cannot read {}: {e}", path.display()),
+        })?;
     if buf.len() as u64 > max_bytes {
         return Err(ProtocolError::Service {
             service: service.to_owned(),
@@ -5810,11 +5853,7 @@ fn evaluate_temp_pasteboard_write_decision(
     }
 }
 
-fn should_skip_clipboard_restore(
-    paste_ready: bool,
-    backup: &PasteboardBackup,
-    text: &str,
-) -> bool {
+fn should_skip_clipboard_restore(paste_ready: bool, backup: &PasteboardBackup, text: &str) -> bool {
     paste_ready && backup.is_identical_to_written_plain_text(text)
 }
 
@@ -6005,16 +6044,20 @@ fn resolve_personalized_ddi_files(
 ) -> ProtocolResult<(PathBuf, PathBuf, PathBuf)> {
     let assets =
         crate::ddi::discover_personalized_ddi_assets_for_device(restore_dir, board_id, chip_id)?;
-    let build_manifest_path = assets.build_manifest_path.ok_or_else(|| {
-        ProtocolError::Service {
+    let build_manifest_path = assets
+        .build_manifest_path
+        .ok_or_else(|| ProtocolError::Service {
             service: crate::ddi::SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
             message: format!(
                 "missing BuildManifest.plist in {}",
                 assets.restore_dir.display()
             ),
-        }
-    })?;
-    Ok((build_manifest_path, assets.image_path, assets.trustcache_path))
+        })?;
+    Ok((
+        build_manifest_path,
+        assets.image_path,
+        assets.trustcache_path,
+    ))
 }
 
 fn parse_ecid_str(raw: &str) -> Option<u64> {
@@ -6666,7 +6709,11 @@ mod tests {
   </array>
 </dict>
 </plist>"#;
-        std::fs::write(restore_dir.join("BuildManifest.plist"), multi_identity_manifest).unwrap();
+        std::fs::write(
+            restore_dir.join("BuildManifest.plist"),
+            multi_identity_manifest,
+        )
+        .unwrap();
         std::fs::write(restore_dir.join("011-11111-001.dmg"), b"a16-dmg").unwrap();
         std::fs::write(fw.join("011-11111-001.dmg.trustcache"), b"a16-tc").unwrap();
         std::fs::write(restore_dir.join("022-22070-072.dmg"), b"a18-dmg").unwrap();
@@ -6772,12 +6819,20 @@ mod tests {
             "hello",
         )
         .unwrap_err();
-        assert!(err_explicit.to_string().contains("PASTEBOARD_WRITE_VERIFY_FAILED"));
+        assert!(
+            err_explicit
+                .to_string()
+                .contains("PASTEBOARD_WRITE_VERIFY_FAILED")
+        );
 
         let err_unicode =
             evaluate_temp_pasteboard_write_decision(Ok(mismatched_receipt), "auto", "안녕하세요")
                 .unwrap_err();
-        assert!(err_unicode.to_string().contains("PASTEBOARD_WRITE_VERIFY_FAILED"));
+        assert!(
+            err_unicode
+                .to_string()
+                .contains("PASTEBOARD_WRITE_VERIFY_FAILED")
+        );
 
         // Skip-restore requires BOTH verified paste_ready AND exact multi-item plain-text identity.
         let exact_backup = PasteboardBackup {
@@ -6808,13 +6863,25 @@ mod tests {
         assert!(personalized_ddi_is_present(Some(&[0xAA, 0xBB]), &[]));
 
         let mut d = plist::Dictionary::new();
-        d.insert("MountPath".into(), plist::Value::String("/System/Developer".into()));
-        assert!(personalized_ddi_is_present(None, &[plist::Value::Dictionary(d)]));
+        d.insert(
+            "MountPath".into(),
+            plist::Value::String("/System/Developer".into()),
+        );
+        assert!(personalized_ddi_is_present(
+            None,
+            &[plist::Value::Dictionary(d)]
+        ));
 
         let mut dev = plist::Dictionary::new();
-        dev.insert("MountPath".into(), plist::Value::String("/Developer".into()));
+        dev.insert(
+            "MountPath".into(),
+            plist::Value::String("/Developer".into()),
+        );
         dev.insert("ImageType".into(), plist::Value::String("Developer".into()));
-        assert!(!personalized_ddi_is_present(None, &[plist::Value::Dictionary(dev)]));
+        assert!(!personalized_ddi_is_present(
+            None,
+            &[plist::Value::Dictionary(dev)]
+        ));
 
         // Coalescing probe preserves per-signal generations independently so a blanking event
         // never clobbers the lock generation (and vice versa).
@@ -6878,7 +6945,10 @@ mod tests {
     fn detects_coredevice_error_10004_and_extracts_code() {
         let real_ios_27_detail = r#"Dictionary({"NSLocalizedDescription": String("The process identifier of the launched application could not be determined. It may have already terminated."), "code": Integer(10004), "domain": String("com.apple.dt.CoreDeviceError")})"#;
         assert!(is_coredevice_error_10004_message(real_ios_27_detail));
-        assert_eq!(extract_coredevice_error_code(real_ios_27_detail), Some(10004));
+        assert_eq!(
+            extract_coredevice_error_code(real_ios_27_detail),
+            Some(10004)
+        );
 
         assert!(is_coredevice_error_10004_message(
             "CoreDeviceError domain code 10004"
@@ -6886,7 +6956,9 @@ mod tests {
         assert!(!is_coredevice_error_10004_message(
             "CoreDeviceError domain code 100042"
         ));
-        assert!(!is_coredevice_error_10004_message("connection reset by peer"));
+        assert!(!is_coredevice_error_10004_message(
+            "connection reset by peer"
+        ));
 
         let mapped = map_launch_idevice_error(
             "kr.co.ypbooks.mapp",
@@ -6934,10 +7006,12 @@ mod tests {
             }
         }
 
-        let err_10004 = || ProtocolError::AppLaunchFailed {
+        let err_10004 = || {
+            ProtocolError::AppLaunchFailed {
             bundle_id: "kr.co.ypbooks.mapp".into(),
             code: Some(10004),
             message: "The process identifier of the launched application could not be determined. It may have already terminated.".into(),
+        }
         };
 
         // 1. kill_existing=true hits 10004 -> retries once with kill_existing=false and succeeds!

@@ -449,7 +449,13 @@ pub fn dissect_device_packet(packet: &DevicePacket) -> Option<DissectedPacket> {
                 } else {
                     l4_bytes.len()
                 };
-                ("udp".to_owned(), Some(sp), Some(dp), &l4_bytes[8..end], false)
+                (
+                    "udp".to_owned(),
+                    Some(sp),
+                    Some(dp),
+                    &l4_bytes[8..end],
+                    false,
+                )
             }
         }
         1 => ("icmp".to_owned(), None, None, l4_bytes, false),
@@ -669,11 +675,7 @@ pub fn resolve_dvt_process_name(
 }
 
 /// Returns `true` if `proc_name` or `pid:<pid>` matches the optional lowercased `filter_lower`.
-pub fn dvt_process_matches_filter(
-    pid: u32,
-    proc_name: &str,
-    filter_lower: Option<&str>,
-) -> bool {
+pub fn dvt_process_matches_filter(pid: u32, proc_name: &str, filter_lower: Option<&str>) -> bool {
     let Some(needle) = filter_lower else {
         return true;
     };
@@ -735,7 +737,11 @@ pub async fn capture_dvt_network_traffic<R: idevice::ReadWrite>(
                     .cloned()
                     .unwrap_or_else(|| format!("if{}", conn.interface_index));
                 let (ip_ver, src_ip, src_port) = match conn.local_address {
-                    Some(sa) => (if sa.addr.contains(':') { 6 } else { 4 }, sa.addr, Some(sa.port)),
+                    Some(sa) => (
+                        if sa.addr.contains(':') { 6 } else { 4 },
+                        sa.addr,
+                        Some(sa.port),
+                    ),
                     None => (4, "0.0.0.0".to_owned(), None),
                 };
                 let (dst_ip, dst_port) = match conn.remote_address {
@@ -756,7 +762,11 @@ pub async fn capture_dvt_network_traffic<R: idevice::ReadWrite>(
                     ip_version: ip_ver,
                     src_ip,
                     dst_ip,
-                    protocol: if conn.kind == 2 { "udp".into() } else { "tcp".into() },
+                    protocol: if conn.kind == 2 {
+                        "udp".into()
+                    } else {
+                        "tcp".into()
+                    },
                     src_port,
                     dst_port,
                     payload_len: 0,
@@ -989,7 +999,13 @@ mod tests {
             "Cookie: sid=my-private-cookie\r\n",
             "\r\n"
         );
-        let pkt = build_eth_ipv4_tcp([10, 0, 0, 2], [93, 184, 216, 34], 51234, 80, http.as_bytes());
+        let pkt = build_eth_ipv4_tcp(
+            [10, 0, 0, 2],
+            [93, 184, 216, 34],
+            51234,
+            80,
+            http.as_bytes(),
+        );
         let d = dissect_device_packet(&pkt).unwrap();
         assert_eq!(d.ip_version, 4);
         assert_eq!(d.src_ip, "10.0.0.2");
@@ -1004,7 +1020,9 @@ mod tests {
         assert_eq!(sum.host.as_deref(), Some("api.example.com"));
         assert_eq!(
             sum.path_redacted.as_deref(),
-            Some("/api/v1/login?user=alice&token=[REDACTED]&otp=[REDACTED]&api_key=[REDACTED]&page=2")
+            Some(
+                "/api/v1/login?user=alice&token=[REDACTED]&otp=[REDACTED]&api_key=[REDACTED]&page=2"
+            )
         );
         let serialized = serde_json::to_string(&d).unwrap();
         assert!(!serialized.contains("supersecret123"));
@@ -1116,9 +1134,21 @@ mod tests {
         assert_eq!(resolve_dvt_process_name(4242, &pid_names), "MobileSafari");
         assert_eq!(resolve_dvt_process_name(9999, &pid_names), "pid:9999");
 
-        assert!(dvt_process_matches_filter(4242, "MobileSafari", Some("safari")));
-        assert!(dvt_process_matches_filter(4242, "MobileSafari", Some("pid:4242")));
-        assert!(!dvt_process_matches_filter(4242, "MobileSafari", Some("mail")));
+        assert!(dvt_process_matches_filter(
+            4242,
+            "MobileSafari",
+            Some("safari")
+        ));
+        assert!(dvt_process_matches_filter(
+            4242,
+            "MobileSafari",
+            Some("pid:4242")
+        ));
+        assert!(!dvt_process_matches_filter(
+            4242,
+            "MobileSafari",
+            Some("mail")
+        ));
         assert!(dvt_process_matches_filter(4242, "MobileSafari", None));
 
         // Only ServiceProhibited / pcapd RSD unavailability triggers DVT fallback.

@@ -62,7 +62,8 @@ fn summarize_lockstate_error(raw: &str) -> String {
         }
     }
     if raw.len() > 240 {
-        format!("{}...", &raw[..240])
+        let end = raw.floor_char_boundary(240);
+        format!("{}...", &raw[..end])
     } else {
         raw.to_string()
     }
@@ -140,7 +141,12 @@ pub fn classify_lock_from_ax(screen: &AxScreen) -> Option<bool> {
         }
         if let Some(label) = el.label.as_deref() {
             let lower = label.to_ascii_lowercase();
-            if lower == "face id" || lower.contains("swipe up to unlock") || label.contains("위로 쓸어올려 열기") {
+            if lower == "face id"
+                || lower.contains("swipe up to unlock")
+                || lower.contains("press home to unlock")
+                || label.contains("위로 쓸어올려 열기")
+                || label.contains("홈 버튼 눌러서")
+            {
                 return Some(true);
             }
             // A lock screen offers to show its notifications, and nothing else in
@@ -380,7 +386,12 @@ mod tests {
         );
         assert_eq!(res.locked, None);
         assert_eq!(res.source, "unavailable");
-        assert!(res.warning.as_deref().unwrap().contains("PasswordProtected"));
+        assert!(
+            res.warning
+                .as_deref()
+                .unwrap()
+                .contains("PasswordProtected")
+        );
     }
 
     #[test]
@@ -461,7 +472,14 @@ mod tests {
 
     #[test]
     fn an_unlocked_home_screen_is_not_a_lock_screen() {
-        let home = ax_screen(&["메시지", "텔레그램", "카카오톡", "Discord", "검색", "카메라"]);
+        let home = ax_screen(&[
+            "메시지",
+            "텔레그램",
+            "카카오톡",
+            "Discord",
+            "검색",
+            "카메라",
+        ]);
         assert_eq!(classify_lock_from_ax(&home), None);
 
         // Either lock-screen button alone is not enough: the home screen has a
@@ -522,5 +540,19 @@ mod tests {
         });
         assert_eq!(push_unlocked.locked, Some(false));
         assert_eq!(push_unlocked.source, "darwin_push");
+    }
+
+    #[test]
+    fn summarize_lockstate_error_truncates_multibyte_utf8_without_panicking() {
+        // Each Korean syllable is 3 UTF-8 bytes; choose a string where byte 240
+        // lands inside a multi-byte character.
+        let korean = format!("a{}", "잠금상태확인실패 ".repeat(20));
+        assert!(korean.len() > 240);
+        assert!(!korean.is_char_boundary(240));
+
+        let res = fallback_on_lockstate_error(&korean, None);
+        assert_eq!(res.locked, None);
+        let warning = res.warning.expect("warning must be present");
+        assert!(warning.contains("..."));
     }
 }

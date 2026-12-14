@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 use crate::error::{ProtocolError, ProtocolResult};
 
@@ -164,6 +166,10 @@ impl ScopedEndpoint {
         };
 
         let Some((ip_str, scope_str)) = host_part.split_once('%') else {
+            // Support bracketed IPv6 without `%scope` (e.g. `"[::1]"` or `"[fe80::1]"`).
+            if let Ok(ip) = host_part.parse::<Ipv6Addr>() {
+                return Ok(Self::v6(ip, port, 0));
+            }
             return Err(ProtocolError::InvalidArgument(format!(
                 "invalid endpoint address '{trimmed}'"
             )));
@@ -269,15 +275,13 @@ impl EndpointCache {
             )));
         }
         let record = PersistedEndpoint::from_scoped(expected_udid, endpoint, now_epoch_ms());
-        let snapshot = {
-            let mut guard = self.entries.lock().map_err(|_| {
-                ProtocolError::Connection("endpoint cache lock poisoned".to_owned())
-            })?;
-            guard.insert(expected_udid.to_owned(), record.clone());
-            guard.clone()
-        };
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| ProtocolError::Connection("endpoint cache lock poisoned".to_owned()))?;
+        guard.insert(expected_udid.to_owned(), record.clone());
         if let Some(ref path) = self.storage_path {
-            write_json_atomic(path, &snapshot)?;
+            write_json_atomic(path, &*guard)?;
         }
         Ok(record)
     }
@@ -290,15 +294,13 @@ impl EndpointCache {
     }
 
     pub fn remove(&self, device_id: &str) -> ProtocolResult<()> {
-        let snapshot = {
-            let mut guard = self.entries.lock().map_err(|_| {
-                ProtocolError::Connection("endpoint cache lock poisoned".to_owned())
-            })?;
-            guard.remove(device_id);
-            guard.clone()
-        };
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| ProtocolError::Connection("endpoint cache lock poisoned".to_owned()))?;
+        guard.remove(device_id);
         if let Some(ref path) = self.storage_path {
-            write_json_atomic(path, &snapshot)?;
+            write_json_atomic(path, &*guard)?;
         }
         Ok(())
     }
@@ -317,10 +319,31 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> ProtocolResult<()>
             .and_then(|n| n.to_str())
             .unwrap_or("endpoints"),
         std::process::id(),
-        now_epoch_ms()
+        Uuid::new_v4().simple()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, bytes)?;
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ProtocolError::Io(err));
+    }
     #[cfg(windows)]
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -699,6 +722,22 @@ impl ConnectionSupervisor {
                 };
 
             if !udids_match(device_id, &verified_udid) {
+                let matches_cached = candidate.source == RouteSource::Cached
+                    || candidate
+                        .scoped_endpoint()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cand_ep| {
+                            self.cache
+                                .get(device_id)
+                                .and_then(|cached| cached.to_scoped().ok())
+                                .is_some_and(|cached_ep| cached_ep == cand_ep)
+                        });
+                if matches_cached {
+                    // DHCP likely reassigned the cached IP to a different device;
+                    // evict the poisoned cache entry so subsequent connects don't re-dial it.
+                    let _ = self.cache.remove(device_id);
+                }
                 last_error = Some(ProtocolError::InvalidArgument(format!(
                     "udid_mismatch: expected '{device_id}', route reported '{verified_udid}'"
                 )));
@@ -928,5 +967,90 @@ mod tests {
             SupervisedMutationOutcome::Unknown { generation: 2, .. }
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_endpoint_parses_bracketed_ipv6_without_scope() {
+        let loopback = ScopedEndpoint::parse("[::1]", 62078).unwrap();
+        assert_eq!(
+            loopback.socket_addr(),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 62078, 0, 0))
+        );
+        let ll = ScopedEndpoint::parse("[fe80::1]", 49152).unwrap();
+        assert_eq!(
+            ll.socket_addr(),
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                49152,
+                0,
+                0
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_udid_mismatch_evicts_poisoned_endpoint_and_concurrent_saves_persist() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let cache_path = tmp_dir.path().join("endpoints.json");
+        let cache = Arc::new(EndpointCache::with_path(&cache_path));
+
+        // Seed a cached endpoint that now belongs to a different device (DHCP reassignment).
+        let stale_ep = ScopedEndpoint::v4(Ipv4Addr::new(192, 168, 1, 99), 62078);
+        cache.save_verified("UDID-A", "UDID-A", stale_ep).unwrap();
+        assert!(cache.get("UDID-A").is_some());
+
+        let conn = Arc::new(MockConnector {
+            usb_up: AtomicBool::new(false),
+            wifi_up: AtomicBool::new(true),
+            udid_override: Mutex::new(Some("UDID-OTHER".to_owned())),
+            ep: stale_ep,
+            secondary_addrs: Mutex::new(Vec::new()),
+            invalidated: Mutex::new(Vec::new()),
+        });
+        let sup = ConnectionSupervisor::new(
+            conn,
+            Arc::clone(&cache),
+            SupervisorConfig {
+                route_policy: RoutePolicy::WifiFirst,
+                rescan_throttle: Duration::ZERO,
+            },
+        );
+        let err = sup.connect_or_reuse("UDID-A").await.unwrap_err();
+        assert!(
+            err.to_string().contains("udid_mismatch"),
+            "expected udid_mismatch error, got: {err}"
+        );
+        assert!(
+            cache.get("UDID-A").is_none(),
+            "stale DHCP-reassigned cached endpoint must be evicted on udid_mismatch"
+        );
+
+        // Spawn 8 concurrent saves for distinct devices and verify all 8 survive reload.
+        let mut handles = Vec::new();
+        for idx in 0..8u8 {
+            let c = Arc::clone(&cache);
+            handles.push(tokio::spawn(async move {
+                let id = format!("UDID-CONC-{idx}");
+                let ep = ScopedEndpoint::v4(Ipv4Addr::new(10, 0, 0, idx + 1), 62078);
+                c.save_verified(&id, &id, ep).unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let reloaded = EndpointCache::with_path(&cache_path);
+        for idx in 0..8u8 {
+            let id = format!("UDID-CONC-{idx}");
+            assert!(
+                reloaded.get(&id).is_some(),
+                "concurrent save for {id} must survive reload"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

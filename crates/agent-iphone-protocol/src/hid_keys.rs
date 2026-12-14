@@ -148,7 +148,7 @@ pub struct KeyChord {
     pub usage: u16,
 }
 
-/// Parse a named key or modifier combo (e.g. `"enter"`, `"cmd+a"`, `"cmd+v"`, `"ctrl+space"`).
+/// Parse a named key or modifier combo (e.g. `"enter"`, `"cmd+a"`, `"cmd+v"`, `"cmd++"`, `"ctrl+space"`).
 pub fn parse_key_combo(spec: &str) -> ProtocolResult<KeyChord> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -157,32 +157,67 @@ pub fn parse_key_combo(spec: &str) -> ProtocolResult<KeyChord> {
         ));
     }
 
-    let parts: Vec<&str> = trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() {
-        return Err(ProtocolError::InvalidArgument(format!(
-            "invalid key specification: {spec:?}"
-        )));
-    }
+    let (mod_parts, key_part): (Vec<&str>, &str) = if trimmed == "+" {
+        (Vec::new(), "+")
+    } else if let Some(prefix) = trimmed.strip_suffix('+') {
+        let before_key = prefix.trim_end();
+        let Some(mods_raw) = before_key.strip_suffix('+') else {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "invalid trailing '+' in key specification: {spec:?}"
+            )));
+        };
+        if mods_raw.trim().is_empty() {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "invalid key specification: {spec:?}"
+            )));
+        }
+        let mods: Vec<&str> = mods_raw.split('+').map(str::trim).collect();
+        if mods.iter().any(|p| p.is_empty()) {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "empty token in key specification: {spec:?}"
+            )));
+        }
+        (mods, "+")
+    } else {
+        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "invalid key specification: {spec:?}"
+            )));
+        }
+        let (&last, rest) = parts.split_last().expect("checked non-empty");
+        (rest.to_vec(), last)
+    };
 
     let mut modifiers = Vec::new();
-    for &part in &parts[..parts.len() - 1] {
-        match part.to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "meta" | "gui" | "super" => modifiers.push(MOD_LEFT_GUI),
-            "ctrl" | "control" => modifiers.push(MOD_LEFT_CTRL),
-            "shift" => modifiers.push(MOD_LEFT_SHIFT),
-            "alt" | "opt" | "option" => modifiers.push(MOD_LEFT_ALT),
+    for part in mod_parts {
+        let code = match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "gui" | "super" => MOD_LEFT_GUI,
+            "ctrl" | "control" => MOD_LEFT_CTRL,
+            "shift" => MOD_LEFT_SHIFT,
+            "alt" | "opt" | "option" => MOD_LEFT_ALT,
             other => {
                 return Err(ProtocolError::InvalidArgument(format!(
                     "unknown key modifier {other:?} in {spec:?}"
                 )));
             }
+        };
+        if !modifiers.contains(&code) {
+            modifiers.push(code);
         }
     }
 
-    let key_part = parts[parts.len() - 1];
-    let usage = named_key_usage(key_part).ok_or_else(|| {
-        ProtocolError::InvalidArgument(format!("unsupported key {key_part:?} in {spec:?}"))
-    })?;
+    let key_lower = key_part.to_ascii_lowercase();
+    let usage = if key_lower == "plus" || key_lower == "+" {
+        if !modifiers.contains(&MOD_LEFT_SHIFT) {
+            modifiers.push(MOD_LEFT_SHIFT);
+        }
+        0x2E
+    } else {
+        named_key_usage(key_part).ok_or_else(|| {
+            ProtocolError::InvalidArgument(format!("unsupported key {key_part:?} in {spec:?}"))
+        })?
+    };
 
     Ok(KeyChord { modifiers, usage })
 }
@@ -197,7 +232,7 @@ pub fn named_key_usage(key: &str) -> Option<u16> {
         "tab" => Some(0x2B),
         "space" => Some(0x2C),
         "minus" | "-" => Some(0x2D),
-        "equal" | "equals" | "=" => Some(0x2E),
+        "equal" | "equals" | "=" | "plus" | "+" => Some(0x2E),
         "leftbracket" | "[" => Some(0x2F),
         "rightbracket" | "]" => Some(0x30),
         "backslash" | "\\" => Some(0x31),
@@ -408,5 +443,34 @@ mod tests {
         assert!(HardwareButton::parse("invalid").is_err());
         assert!(HardwareButton::parse("0xFF01:").is_err());
         assert!(HardwareButton::parse("raw:0x0C:0x40:0x01").is_err());
+    }
+
+    #[test]
+    fn parse_key_combo_handles_plus_and_rejects_malformed_separators() {
+        let plus_only = super::parse_key_combo("+").unwrap();
+        assert_eq!(plus_only.modifiers, vec![super::MOD_LEFT_SHIFT]);
+        assert_eq!(plus_only.usage, 0x2E);
+
+        let cmd_plus = super::parse_key_combo("cmd++").unwrap();
+        assert_eq!(
+            cmd_plus.modifiers,
+            vec![super::MOD_LEFT_GUI, super::MOD_LEFT_SHIFT]
+        );
+        assert_eq!(cmd_plus.usage, 0x2E);
+
+        let cmd_named_plus = super::parse_key_combo("cmd+plus").unwrap();
+        assert_eq!(cmd_named_plus, cmd_plus);
+
+        // Deduplicate explicit shift with implicit plus shift.
+        let cmd_shift_plus = super::parse_key_combo("cmd+shift++").unwrap();
+        assert_eq!(cmd_shift_plus, cmd_plus);
+
+        // Malformed empty tokens / trailing separators must fail closed.
+        for bad in ["cmd++v", "cmd+v+", "cmd+", "+v", "++", ""] {
+            assert!(
+                super::parse_key_combo(bad).is_err(),
+                "malformed combo {bad:?} must be rejected"
+            );
+        }
     }
 }

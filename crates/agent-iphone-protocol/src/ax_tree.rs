@@ -128,7 +128,12 @@ pub fn trait_names(bits: u64) -> Vec<String> {
 }
 
 /// Canonical role name for an accessibility element.
-pub fn role_name(role: Option<i64>, bits: u64, is_application: bool, has_text: bool) -> &'static str {
+pub fn role_name(
+    role: Option<i64>,
+    bits: u64,
+    is_application: bool,
+    has_text: bool,
+) -> &'static str {
     if is_application || role == Some(1) {
         return "application";
     }
@@ -279,9 +284,7 @@ impl Dump {
         };
         let mut dump = Dump::new(kind, dump_type);
         for entry in entries {
-            let request = entry
-                .get("associatedRequestType")
-                .and_then(KaValue::as_i64);
+            let request = entry.get("associatedRequestType").and_then(KaValue::as_i64);
             let attribute = entry
                 .get("attribute")
                 .and_then(KaValue::as_i64)
@@ -526,7 +529,12 @@ pub struct AxScreen {
     pub element_count: usize,
 }
 
-pub type ElementSignature = (String, Option<String>, Option<String>, Option<(i64, i64, i64, i64)>);
+pub type ElementSignature = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<(i64, i64, i64, i64)>,
+);
 
 impl AxScreen {
     pub fn by_id(&self, id: &str) -> Option<&AxElement> {
@@ -578,11 +586,7 @@ impl AxScreen {
             .filter_map(|e| e.label.as_deref())
             .take(max_labels)
             .collect();
-        let apps: Vec<&str> = self
-            .apps
-            .iter()
-            .filter_map(|a| a.name.as_deref())
-            .collect();
+        let apps: Vec<&str> = self.apps.iter().filter_map(|a| a.name.as_deref()).collect();
         serde_json::json!({
             "apps": apps,
             "element_count": self.elements.len(),
@@ -613,7 +617,11 @@ fn value_text(v: Option<&KaValue>) -> Option<String> {
 fn trimmed_text(v: Option<&KaValue>) -> Option<String> {
     let s = value_text(v)?;
     let t = s.trim();
-    if t.is_empty() { None } else { Some(t.to_string()) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 fn frame_of(raw: &RawElement) -> Option<AxRect> {
@@ -734,10 +742,8 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
             stack.push((child, Some(handle.clone()), depth + 1));
         }
 
-        let label = nfc(
-            trimmed_text(element.attrs.get(&ATTR_LABEL))
-                .or_else(|| trimmed_text(element.attrs.get(&ATTR_LABEL_PLAIN))),
-        );
+        let label = nfc(trimmed_text(element.attrs.get(&ATTR_LABEL))
+            .or_else(|| trimmed_text(element.attrs.get(&ATTR_LABEL_PLAIN))));
         if element.is_application {
             apps.push(AxAppInfo {
                 name: label.clone(),
@@ -823,7 +829,10 @@ fn encode_keyed_archive(objects: Vec<plist::Value>) -> ProtocolResult<Vec<u8>> {
 
     let mut archive = plist::Dictionary::new();
     archive.insert("$version".into(), plist::Value::Integer(100_000.into()));
-    archive.insert("$archiver".into(), plist::Value::String("NSKeyedArchiver".into()));
+    archive.insert(
+        "$archiver".into(),
+        plist::Value::String("NSKeyedArchiver".into()),
+    );
     archive.insert("$top".into(), plist::Value::Dictionary(top));
     archive.insert("$objects".into(), plist::Value::Array(objects));
 
@@ -837,7 +846,10 @@ fn encode_keyed_archive(objects: Vec<plist::Value>) -> ProtocolResult<Vec<u8>> {
 pub fn attribute_request(key: ObjKey, attribute: i64) -> ProtocolResult<Vec<u8>> {
     let mut request = plist::Dictionary::new();
     request.insert("requestType".into(), plist::Value::Integer(2.into()));
-    request.insert("attributeType".into(), plist::Value::Integer(attribute.into()));
+    request.insert(
+        "attributeType".into(),
+        plist::Value::Integer(attribute.into()),
+    );
     request.insert("actionType".into(), plist::Value::Integer(0.into()));
     request.insert("clientType".into(), plist::Value::Integer(0.into()));
     request.insert("translation".into(), plist::Value::Uid(plist::Uid::new(2)));
@@ -849,8 +861,14 @@ pub fn attribute_request(key: ObjKey, attribute: i64) -> ProtocolResult<Vec<u8>>
     translation.insert("objectID".into(), plist::Value::Uid(plist::Uid::new(3)));
     translation.insert("isApplicationElement".into(), plist::Value::Boolean(false));
     translation.insert("didPopuldateAppInfo".into(), plist::Value::Boolean(true));
-    translation.insert("rawElementData".into(), plist::Value::Uid(plist::Uid::new(0)));
-    translation.insert("bridgeDelegateToken".into(), plist::Value::Uid(plist::Uid::new(0)));
+    translation.insert(
+        "rawElementData".into(),
+        plist::Value::Uid(plist::Uid::new(0)),
+    );
+    translation.insert(
+        "bridgeDelegateToken".into(),
+        plist::Value::Uid(plist::Uid::new(0)),
+    );
     translation.insert("$class".into(), plist::Value::Uid(plist::Uid::new(4)));
 
     let inner = encode_keyed_archive(vec![
@@ -858,8 +876,14 @@ pub fn attribute_request(key: ObjKey, attribute: i64) -> ProtocolResult<Vec<u8>>
         plist::Value::Dictionary(request),
         plist::Value::Dictionary(translation),
         plist::Value::Integer(key.object_id.into()),
-        class_entry("AXPTranslationObject", &["AXPTranslationObject", "NSObject"]),
-        class_entry("AXPTranslatorRequest", &["AXPTranslatorRequest", "NSObject"]),
+        class_entry(
+            "AXPTranslationObject",
+            &["AXPTranslationObject", "NSObject"],
+        ),
+        class_entry(
+            "AXPTranslatorRequest",
+            &["AXPTranslatorRequest", "NSObject"],
+        ),
     ])?;
 
     let mut wrapper = plist::Dictionary::new();
@@ -880,7 +904,13 @@ pub fn action_request(
     action: AxAction,
     parameters: Option<plist::Value>,
 ) -> ProtocolResult<Vec<u8>> {
-    build_translator_request(key, REQUEST_ACTION, 0, action.action_type_code(), parameters)
+    build_translator_request(
+        key,
+        REQUEST_ACTION,
+        0,
+        action.action_type_code(),
+        parameters,
+    )
 }
 
 /// Build an `AXPTranslatorRequest` binary payload with `requestType = 8` (`SetAttribute`)
@@ -909,23 +939,25 @@ fn build_translator_request(
     parameters: Option<plist::Value>,
 ) -> ProtocolResult<Vec<u8>> {
     let mut objects = vec![plist::Value::String("$null".into())];
-    // Placeholder indices:
-    // 1 = request, 2 = translation, 3 = object_id, 4 = AXPTranslationObject class, 5 = AXPTranslatorRequest class, optional 6 = parameters
-    let params_uid = if parameters.is_some() { 6 } else { 0 };
-
+    // Indices:
+    // 1 = request, 2 = translation, 3 = object_id, 4 = AXPTranslationObject class,
+    // 5 = AXPTranslatorRequest class, 6.. = NSKeyedArchiver-encoded parameters (if any).
     let mut request = plist::Dictionary::new();
-    request.insert("requestType".into(), plist::Value::Integer(request_type.into()));
+    request.insert(
+        "requestType".into(),
+        plist::Value::Integer(request_type.into()),
+    );
     request.insert(
         "attributeType".into(),
         plist::Value::Integer(attribute_type.into()),
     );
-    request.insert("actionType".into(), plist::Value::Integer(action_type.into()));
+    request.insert(
+        "actionType".into(),
+        plist::Value::Integer(action_type.into()),
+    );
     request.insert("clientType".into(), plist::Value::Integer(0.into()));
     request.insert("translation".into(), plist::Value::Uid(plist::Uid::new(2)));
-    request.insert(
-        "parameters".into(),
-        plist::Value::Uid(plist::Uid::new(params_uid)),
-    );
+    request.insert("parameters".into(), plist::Value::Uid(plist::Uid::new(0)));
     request.insert("$class".into(), plist::Value::Uid(plist::Uid::new(5)));
 
     let mut translation = plist::Dictionary::new();
@@ -933,7 +965,10 @@ fn build_translator_request(
     translation.insert("objectID".into(), plist::Value::Uid(plist::Uid::new(3)));
     translation.insert("isApplicationElement".into(), plist::Value::Boolean(false));
     translation.insert("didPopuldateAppInfo".into(), plist::Value::Boolean(true));
-    translation.insert("rawElementData".into(), plist::Value::Uid(plist::Uid::new(0)));
+    translation.insert(
+        "rawElementData".into(),
+        plist::Value::Uid(plist::Uid::new(0)),
+    );
     translation.insert(
         "bridgeDelegateToken".into(),
         plist::Value::Uid(plist::Uid::new(0)),
@@ -952,7 +987,13 @@ fn build_translator_request(
         &["AXPTranslatorRequest", "NSObject"],
     ));
     if let Some(p) = parameters {
-        objects.push(p);
+        let params_uid = archive_plist_value(&mut objects, p);
+        if let Some(plist::Value::Dictionary(req)) = objects.get_mut(1) {
+            req.insert(
+                "parameters".into(),
+                plist::Value::Uid(plist::Uid::new(params_uid)),
+            );
+        }
     }
 
     let inner = encode_keyed_archive(objects)?;
@@ -966,6 +1007,70 @@ fn build_translator_request(
         plist::Value::Dictionary(wrapper),
         class_entry("NSMutableData", &["NSMutableData", "NSData", "NSObject"]),
     ])
+}
+
+/// Recursively encodes a `plist::Value` into an `NSKeyedArchiver` `$objects`
+/// table, wrapping dictionaries as `NSDictionary` (`$class`, `NS.keys`,
+/// `NS.objects`) and arrays as `NSArray` (`$class`, `NS.objects`) so iOS
+/// `NSKeyedUnarchiver` accepts them.
+fn archive_plist_value(objects: &mut Vec<plist::Value>, val: plist::Value) -> u64 {
+    match val {
+        plist::Value::Dictionary(dict) => {
+            let mut key_uids = Vec::with_capacity(dict.len());
+            let mut val_uids = Vec::with_capacity(dict.len());
+            for (k, v) in dict {
+                let k_uid = objects.len() as u64;
+                objects.push(plist::Value::String(k));
+                key_uids.push(plist::Value::Uid(plist::Uid::new(k_uid)));
+
+                let v_uid = archive_plist_value(objects, v);
+                val_uids.push(plist::Value::Uid(plist::Uid::new(v_uid)));
+            }
+            let cls_uid =
+                intern_class_entry(objects, "NSDictionary", &["NSDictionary", "NSObject"]);
+            let mut archived = plist::Dictionary::new();
+            archived.insert("$class".into(), plist::Value::Uid(plist::Uid::new(cls_uid)));
+            archived.insert("NS.keys".into(), plist::Value::Array(key_uids));
+            archived.insert("NS.objects".into(), plist::Value::Array(val_uids));
+            let uid = objects.len() as u64;
+            objects.push(plist::Value::Dictionary(archived));
+            uid
+        }
+        plist::Value::Array(items) => {
+            let mut item_uids = Vec::with_capacity(items.len());
+            for item in items {
+                let item_uid = archive_plist_value(objects, item);
+                item_uids.push(plist::Value::Uid(plist::Uid::new(item_uid)));
+            }
+            let cls_uid = intern_class_entry(objects, "NSArray", &["NSArray", "NSObject"]);
+            let mut archived = plist::Dictionary::new();
+            archived.insert("$class".into(), plist::Value::Uid(plist::Uid::new(cls_uid)));
+            archived.insert("NS.objects".into(), plist::Value::Array(item_uids));
+            let uid = objects.len() as u64;
+            objects.push(plist::Value::Dictionary(archived));
+            uid
+        }
+        scalar => {
+            let uid = objects.len() as u64;
+            objects.push(scalar);
+            uid
+        }
+    }
+}
+
+fn intern_class_entry(objects: &mut Vec<plist::Value>, name: &str, chain: &[&str]) -> u64 {
+    if let Some(existing) = objects.iter().position(|entry| {
+        entry
+            .as_dictionary()
+            .and_then(|d| d.get("$classname"))
+            .and_then(plist::Value::as_string)
+            == Some(name)
+    }) {
+        return existing as u64;
+    }
+    let uid = objects.len() as u64;
+    objects.push(class_entry(name, chain));
+    uid
 }
 
 type InFlightFragments = (u16, Vec<Option<Vec<u8>>>);
@@ -1183,7 +1288,12 @@ mod tests {
         let screen_initial = build_screen(&init, false, false);
         assert!(screen_initial.width > 0.0 && screen_initial.height > 0.0);
         assert!(screen_initial.element_count > 15);
-        assert!(screen_initial.elements.iter().any(|e| e.role == "key" || e.role == "button"));
+        assert!(
+            screen_initial
+                .elements
+                .iter()
+                .any(|e| e.role == "key" || e.role == "button")
+        );
 
         init.absorb(&add);
         let screen_full = build_screen(&init, false, false);
@@ -1192,7 +1302,10 @@ mod tests {
             .iter()
             .filter(|e| e.identifier.is_some())
             .count();
-        assert!(ids_count > 0, "additional pass should populate accessibilityIdentifiers");
+        assert!(
+            ids_count > 0,
+            "additional pass should populate accessibilityIdentifiers"
+        );
         assert!(same_screen(&screen_initial, &screen_full));
     }
 
@@ -1252,7 +1365,8 @@ mod tests {
         let set_bytes =
             set_attribute_request(key, ATTR_VALUE, plist::Value::String("hello".into())).unwrap();
         let outer2 = ax_archive::decode(&set_bytes).unwrap();
-        let inner2 = ax_archive::decode(outer2.as_data().unwrap()).unwrap();
+        let inner_raw_bytes = outer2.as_data().unwrap();
+        let inner2 = ax_archive::decode(inner_raw_bytes).unwrap();
         assert_eq!(
             inner2.get("requestType").and_then(KaValue::as_i64),
             Some(REQUEST_SET_ATTRIBUTE)
@@ -1260,6 +1374,55 @@ mod tests {
         assert_eq!(
             inner2.get("attributeType").and_then(KaValue::as_i64),
             Some(ATTR_VALUE)
+        );
+        assert_eq!(
+            inner2
+                .get("parameters")
+                .and_then(|p| p.get("value"))
+                .and_then(KaValue::as_str),
+            Some("hello")
+        );
+
+        // Verify raw NSKeyedArchiver wire layout for `parameters`: must be a proper
+        // archived NSDictionary with `$class`, `NS.keys`, and `NS.objects`.
+        let raw_plist: plist::Value = plist::from_bytes(inner_raw_bytes).unwrap();
+        let objects = raw_plist
+            .as_dictionary()
+            .and_then(|d| d.get("$objects"))
+            .and_then(plist::Value::as_array)
+            .unwrap();
+        let req_dict = objects[1].as_dictionary().unwrap();
+        let params_uid = req_dict
+            .get("parameters")
+            .and_then(plist::Value::as_uid)
+            .unwrap()
+            .get() as usize;
+        let params_obj = objects[params_uid].as_dictionary().unwrap();
+        let cls_uid = params_obj
+            .get("$class")
+            .and_then(plist::Value::as_uid)
+            .expect("parameters must carry $class UID")
+            .get() as usize;
+        assert_eq!(
+            objects[cls_uid]
+                .as_dictionary()
+                .and_then(|c| c.get("$classname"))
+                .and_then(plist::Value::as_string),
+            Some("NSDictionary")
+        );
+        assert_eq!(
+            params_obj
+                .get("NS.keys")
+                .and_then(plist::Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            params_obj
+                .get("NS.objects")
+                .and_then(plist::Value::as_array)
+                .map(Vec::len),
+            Some(1)
         );
 
         let mut asm = MultiChunkAxAssembler::new();
@@ -1314,11 +1477,43 @@ mod tests {
             apps: Vec::new(),
             elements: vec![
                 mk_el("row-a", "other", None, None, Some("list"), 1, 100.0),
-                mk_el("lbl-a", "text", Some("Wi-Fi"), None, Some("row-a"), 2, 100.0),
-                mk_el("sw-a", "switch", Some("Toggle"), None, Some("row-a"), 2, 100.0),
+                mk_el(
+                    "lbl-a",
+                    "text",
+                    Some("Wi-Fi"),
+                    None,
+                    Some("row-a"),
+                    2,
+                    100.0,
+                ),
+                mk_el(
+                    "sw-a",
+                    "switch",
+                    Some("Toggle"),
+                    None,
+                    Some("row-a"),
+                    2,
+                    100.0,
+                ),
                 mk_el("row-b", "other", None, None, Some("list"), 1, 160.0),
-                mk_el("lbl-b", "text", Some("Bluetooth"), None, Some("row-b"), 2, 160.0),
-                mk_el("sw-b", "switch", Some("Toggle"), None, Some("row-b"), 2, 160.0),
+                mk_el(
+                    "lbl-b",
+                    "text",
+                    Some("Bluetooth"),
+                    None,
+                    Some("row-b"),
+                    2,
+                    160.0,
+                ),
+                mk_el(
+                    "sw-b",
+                    "switch",
+                    Some("Toggle"),
+                    None,
+                    Some("row-b"),
+                    2,
+                    160.0,
+                ),
             ],
             element_count: 6,
         };
@@ -1333,19 +1528,68 @@ mod tests {
             apps: Vec::new(),
             elements: vec![
                 mk_el("new-row-0", "other", None, None, Some("new-list"), 1, 40.0),
-                mk_el("new-lbl-0", "text", Some("Airplane Mode"), None, Some("new-row-0"), 2, 40.0),
-                mk_el("new-sw-0", "switch", Some("Toggle"), None, Some("new-row-0"), 2, 40.0),
+                mk_el(
+                    "new-lbl-0",
+                    "text",
+                    Some("Airplane Mode"),
+                    None,
+                    Some("new-row-0"),
+                    2,
+                    40.0,
+                ),
+                mk_el(
+                    "new-sw-0",
+                    "switch",
+                    Some("Toggle"),
+                    None,
+                    Some("new-row-0"),
+                    2,
+                    40.0,
+                ),
                 mk_el("new-row-1", "other", None, None, Some("new-list"), 1, 100.0),
-                mk_el("new-lbl-1", "text", Some("Wi-Fi"), None, Some("new-row-1"), 2, 100.0),
-                mk_el("new-sw-1", "switch", Some("Toggle"), None, Some("new-row-1"), 2, 100.0),
+                mk_el(
+                    "new-lbl-1",
+                    "text",
+                    Some("Wi-Fi"),
+                    None,
+                    Some("new-row-1"),
+                    2,
+                    100.0,
+                ),
+                mk_el(
+                    "new-sw-1",
+                    "switch",
+                    Some("Toggle"),
+                    None,
+                    Some("new-row-1"),
+                    2,
+                    100.0,
+                ),
                 mk_el("new-row-2", "other", None, None, Some("new-list"), 1, 160.0),
-                mk_el("new-lbl-2", "text", Some("Bluetooth"), None, Some("new-row-2"), 2, 160.0),
-                mk_el("new-sw-2", "switch", Some("Toggle"), None, Some("new-row-2"), 2, 160.0),
+                mk_el(
+                    "new-lbl-2",
+                    "text",
+                    Some("Bluetooth"),
+                    None,
+                    Some("new-row-2"),
+                    2,
+                    160.0,
+                ),
+                mk_el(
+                    "new-sw-2",
+                    "switch",
+                    Some("Toggle"),
+                    None,
+                    Some("new-row-2"),
+                    2,
+                    160.0,
+                ),
             ],
             element_count: 9,
         };
 
-        let resolved = resolve_row_anchor(&after_scroll, &anchor).expect("should resolve Bluetooth toggle");
+        let resolved =
+            resolve_row_anchor(&after_scroll, &anchor).expect("should resolve Bluetooth toggle");
         assert_eq!(resolved.id, "new-sw-2");
     }
 }

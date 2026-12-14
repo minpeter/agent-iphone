@@ -49,9 +49,9 @@ flowchart LR
   - `read` / `phone_read` subscribes to `com.apple.accessibility.axAuditDaemon.remoteAXService` over DTX and returns the full on-screen tree with logical-point frames (`{x, y, w, h}`), roles, labels, values, traits, and second-pass identifiers (`--full`) in ~1.2s, with automatic `axauditd` stall recovery and multi-display (`iPhone Duo`) support.
   - `find` / `phone_find` and selector-based actions (`tap`, `act ax_press`) support `label~=`, `/regex/`, `role=`, `id=`, `hint=`, `within=`, `index=`, and boolean state predicates (`enabled=`, `focused=`, `selected=`).
 - **Configuration, direct Wi-Fi connect, diagnostics & `--human` output**:
-  - `config.toml` (`agent-iphone config show|path|init`) persists default `udid`, `[wifi]`, `[dnd]`, `[daemon]`, and `[script]` settings.
-  - `connect <IP>` (`phone_connect`) verifies paired UDID over IPv4 or IPv6 (including link-local `%scope`) and saves the address (`0600`) for automatic wireless reuse.
-  - `diagnose` (`phone_diagnose`) collects a secret-redacted diagnostic report bundle (`0600`, exclusive write) with optional `--wifi` unplug discovery timeline and `-- <cmd>` repro capture.
+  - `config.toml` (`agent-iphone config show|path|get|set|unset`) persists default `udid`, `platform`, `lang`, and `model_dir` settings (`0600`).
+  - `connect connect <IP>` / `connect pair` (`phone_connect`) verifies paired UDID over IPv4/IPv6 (or caches USB RemotePairing) and saves the address (`0600`) for automatic wireless reuse.
+  - `diagnose` (`phone_diagnose`) collects a secret-redacted diagnostic report bundle (`0600`) with optional `--html` interactive replay and `--otel-out` OpenTelemetry trace export.
   - `--human` & `--lang ko|en` render clean UTF-8 terminal summaries and localized KO/EN guidance across all CLI commands.
 - **Outcome contract, verified typing, captures & QuickJS scripts**:
   - Every device command reports `outcome: "done" | "not_sent" | "unknown"` (CLI exit codes `0` / `1` / `2`, plus `3` policy / `4` wait timeout), halting batches and scripts immediately on `unknown`.
@@ -166,7 +166,7 @@ Plug your iPhone in via USB (or reuse an existing RemotePairing record over Wi-F
 
 ```bash
 agent-iphone doctor --device
-agent-iphone connect 192.0.2.14          # verify paired UDID & persist 0600 address
+agent-iphone connect connect 192.0.2.14   # verify paired UDID & persist 0600 address
 agent-iphone devices
 ```
 
@@ -181,8 +181,8 @@ agent-iphone --allow-control daemon start --detach   # fork, return once the soc
 agent-iphone observe --som
 agent-iphone read --app-only
 agent-iphone --allow-control tap @e3 --observe-after
-agent-iphone --allow-control tap 200 420 --coord-space point --observe-after
-agent-iphone --allow-control type "hello 안녕" --observe-after
+agent-iphone --allow-control tap --x 200 --y 420 --coord-space point --observe-after
+agent-iphone --allow-control type "hello 안녕"
 agent-iphone --allow-control launch com.apple.Preferences
 agent-iphone --allow-control home
 agent-iphone wait-auth --until-unlocked --timeout 120
@@ -244,7 +244,7 @@ agent-iphone --allow-control lock acquire --owner stopwatch-test --reason "Check
 agent-iphone --allow-control lock wait --auto-acquire --owner stopwatch-test --reason "Checking the Start button" --timeout 300
 # Or wait without screenshots until lock free + unlocked + unpaused (+ optional --gone-bundle-id / --gone-app):
 agent-iphone --allow-control wait-ready --auto-acquire --owner stopwatch-test --reason "Checking the Start button" --timeout 600
-agent-iphone snapshot
+agent-iphone observe --som
 # Run the device actions for this job.
 agent-iphone lock release
 ```
@@ -284,35 +284,40 @@ The lock coordinates updated clients sharing the same user's runtime directory o
 
 | CLI Command | MCP Tool | Description |
 | --- | --- | --- |
-| `agent-iphone setup [--device] [--fix-wifi]` | — | Check host & optional iPhone readiness and print MCP/CLI onboarding commands |
-| `agent-iphone doctor [--device] [--fix-wifi] [--reset-stream]` | `phone_doctor` | Diagnose host/USB/Wi-Fi/OCR & device readiness or clear error 9022 |
-| `agent-iphone connect <IP> [--list] [--remove <UDID>]` | `phone_connect` | Verify paired Wi-Fi IP/UDID (IPv4/IPv6%scope) and save persistently (`0600`) |
-| `agent-iphone diagnose [--wifi] [-- <cmd>]` | `phone_diagnose` | Collect a redacted diagnostic bundle for GitHub issues |
-| `agent-iphone config [show\|path\|init]` | — | Inspect or create `~/.config/agent-iphone/config.toml` |
-| `agent-iphone devices` | `phone_devices` | List USB, tunneld, and configured Wi-Fi devices |
+| `agent-iphone setup [--device] [--add-mcp <client>]` | — | Guided onboarding: host/OCR/Aether check, model download, device probe & optional MCP setup |
+| `agent-iphone doctor [--device] [--reset-stream] [--install-ddi]` | `phone_doctor` | Diagnose host/USB/Wi-Fi/OCR/AetherUI & device readiness or clear error 9022 |
+| `agent-iphone connect [list\|connect <IP>\|remove\|pair\|tailnet_plan]` | `phone_connect` | Verify paired Wi-Fi IP/UDID (IPv4/IPv6%scope), cache USB RemotePairing, or manage saved endpoints (`0600`) |
+| `agent-iphone diagnose [--output <file>] [--html <path>] [--otel-out <path>]` | `phone_diagnose` | Collect a redacted diagnostic bundle (`0600`) plus optional HTML replay & OTel trace |
+| `agent-iphone config [show\|path\|get\|set\|unset]` | — | Inspect or edit persistent defaults in `~/.config/agent-iphone/config.toml` (`0600`) |
+| `agent-iphone add-mcp [--client all\|claude\|cursor\|codex\|antigravity] [--compact]` | — | Register `agent-iphone-mcp` in IDE/agent MCP config JSON atomically |
+| `agent-iphone devices [--mdns]` | `phone_devices` | List USB, tunneld, and configured Wi-Fi devices |
 | `agent-iphone status [--human]` | `phone_status` | Device info, iOS version, geometry, displays, lock & stream state |
-| `agent-iphone apps [-q query]` | `phone_apps` | List installed apps (`bundle_id`, `name`, `version`) |
+| `agent-iphone apps [--query <q>]` | `phone_apps` | List installed apps (`bundle_id`, `name`, `version`) |
 | `agent-iphone read [--full] [--all] [--app] [--raw]` | `phone_read` | Read full AX tree over `remoteAXService` with logical-point frames |
 | `agent-iphone find <selector> [--limit N]` | `phone_find` | Match AX-tree elements by selector (`label~=`, `/regex/`, `role=`, `id=`, `hint=`, `enabled=`, `focused=`, `selected=`, `within=`) |
-| `agent-iphone ax [--max-elements N] [--include-frames]` | `phone_ax` | Walk accessibility focus over `remoteserver` (optional `--include-frames` highlight diff for capture-blocked keypads) |
+| `agent-iphone ax [--max-elements N]` | `phone_ax` | Walk foreground accessibility elements |
 | `agent-iphone icons` | `phone_icons` | Home-screen page/slot layout (apps, widgets, folders) via SpringBoard — USB lockdown or Wi-Fi RSD, read-only |
 | `agent-iphone push <local> <remote> [--domain D] [--identifier ID] [--transport coredevice\|afc]` | `phone_push` | Upload a file into a CoreDevice file-service domain (default `temporary`) or `/var/mobile/Media` over USB/Wi-Fi RSD AFC (needs `--allow-control`) |
 | `agent-iphone pull <remote> <local> [--overwrite] [--transport coredevice\|afc]` | `phone_pull` | Download a file from a file-service domain or `/var/mobile/Media` over USB/Wi-Fi RSD AFC (read-only; local file written `0600`) |
-| `agent-iphone observe` / `snapshot` / `screenshot` | `phone_observe` | Screenshot + OCR/SoM `@eN` refs + diff + optional `--grid` / `point_coords` / `--wait-stable` |
-| `agent-iphone act` / `tap` / `swipe` / `scroll` / `pinch` / `launch` / `type` / `key` / `button` / `open` / `home` | `phone_act` | Selector/ref/coord/keypad tap (`--long`/`--double`/`--no-wait`), decelerating drag (`swipe --drag`), two-finger pinch/rotate (`--selector`), 4-dir `scroll --until`, `ax_press`, verified `type`, keys, buttons, launch with args/env |
-| `agent-iphone batch [--args-json JSON] [--continue-on-error] [--list-elements-at-end]` | `phone_batch` | Multi-step action/sleep/observe or declarative flow steps (`read_list`, `assert`, `when`) in one session — see [Batch flows](#batch-flows) |
-| `agent-iphone script` / `run` / `scripts [--show NAME]` | `phone_script` | Run inline or saved QuickJS automation scripts (`env > project > user > builtin`) with sandboxed host calls |
-| `agent-iphone record start\|stop\|status` | `phone_record` | Native HEVC MP4 screen recording without `ffmpeg` |
-| `agent-iphone syslog start\|read\|stop\|status [--buffer-entries N] [--buffer-mb M]` | `phone_syslog` | Resident phone log ring buffer with `seq` cursor and app/process/level/regex filters |
-| `agent-iphone dnd on\|off\|status` | `phone_dnd` | Switch or restore Do Not Disturb / Focus via Control Center |
+| `agent-iphone observe [--som] [--grid] [--elements-mode auto\|ax\|hybrid\|vision\|ocr\|none]` / `screenshot` | `phone_observe` | Screenshot + AetherUI/OCR/SoM `@eN` refs + switch `[ON/OFF]` badges + diff + `--wait-stable` |
+| `agent-iphone canvas [observe\|act\|status]` / `observe --canvas --devices ...` | `phone_canvas` | Multi-device auto-tiling composite observation & failure-isolated batch actions |
+| `agent-iphone act` / `tap` / `swipe` / `launch` / `type` / `key` / `button` / `home` / `open-url` / `app` | `phone_act` | Selector/ref/coord tap (`--hold`), directional/coord swipe, `act scroll` / `act pinch` / `act ax_press` / `act slider`, verified `type`, keys, buttons, app lifecycle |
+| `agent-iphone batch <file-or-json> [--args-json JSON] [--continue-on-error] [--list-elements-at-end]` | `phone_batch` | Multi-step action/sleep/observe or declarative flow steps (`read_list`, `assert`, `when`) in one session — see [Batch flows](#batch-flows) |
+| `agent-iphone script [--code JS\|--name NAME\|--show NAME]` / `scripts` | `phone_script` | Run inline or saved QuickJS automation scripts with sandboxed host calls |
+| `agent-iphone record start\|stop\|status\|clip [--output FILE] [--max-seconds S]` | `phone_record` | Native HEVC MP4 screen recording without `ffmpeg` |
+| `agent-iphone syslog start\|read\|stop\|status [--grep REGEX] [--max N]` | `phone_syslog` | Resident phone log ring buffer with `seq` cursor and filters |
+| `agent-iphone dnd [status]` | `phone_dnd` | Inspect Do Not Disturb / Focus status |
+| `agent-iphone ddi [status\|mount]` | — | Inspect or personalize & auto-mount Cryptex Developer Disk Images |
 | `agent-iphone lock status\|acquire\|wait\|release` | `phone_control_lock` | Inspect, acquire, event-driven wait (`--auto-acquire`, FIFO), or release exclusive control lock |
-| `agent-iphone wait` | `phone_wait` | Wait for text, element, gone text, or screen change |
+| `agent-iphone wait` | `phone_wait` | Wait for text, gone text, or screen change (multi-predicate AND) |
 | `agent-iphone wait-auth` | `phone_wait_auth` | Wait for Face ID / PIN / manual auth completion and screen settle |
+| `agent-iphone fill-secret --handle <URI>` | `phone_fill_secret` | Zero-touch secret injection via opaque handle (`env://`, `vault://`, `keychain://`) over HID only |
 | `agent-iphone unlock --passcode <handle>` | — *(CLI-only)* | Unlock a Home button (Touch ID) iPhone with an operator-held numeric passcode from an opaque secret handle (`env://VAR`, `keychain://...`); a rejected passcode is never retried |
 | `agent-iphone wait-ready` *(alias: `watch-ready`)* | `phone_wait_ready` | Wait without screenshots for lock free + unlocked + unpaused + foreground departure from specified apps (optional `--auto-acquire`) |
 | `agent-iphone pause` / `resume` | `phone_pause` *(resume is CLI-only)* | Pause/resume AI control for human takeover |
-| `agent-iphone models [status\|download\|download-aether\|install-aether]` | — | Inspect, SHA-256-verify download, or locally install ONNX OCR + `minpeter/aether` UI detector models |
-| `agent-iphone daemon start\|status\|sleep\|stop\|restart\|ensure` / `stop` | — | Persistent tunnel, keep-awake, build-stamp auto-replace, idle auto-exit, and optional localhost HTTP `/mcp` server |
+| `agent-iphone serve-mirror [--bind 127.0.0.1:8765] [--allow-remote-approval]` | — | Loopback Web Live Mirror with One-Click Take Over, Privacy Curtain & optional Passkey approvals |
+| `agent-iphone models [status\|download\|download-aether\|install-aether\|verify\|clear]` | — | Inspect, SHA-256-verify, download (`--variant dual\|nano\|s\|pro\|omega-s\|omega-pro`), install, or clear ONNX OCR + `minpeter/aether` UI detector models |
+| `agent-iphone daemon start\|status\|sleep\|stop [--detach]` | — | Persistent tunnel, keep-awake, and cross-platform IPC daemon |
 
 ---
 
@@ -370,9 +375,9 @@ Apple's CoreDevice remote `DisplayService` (screen capture/stream auth gate) and
 | CoreDevice error `9022` (media in use) | Close Camera / Voice Memos on the iPhone, or run `agent-iphone doctor --reset-stream` |
 | iPhone Camera / Voice Memos blocked during HID session | Active HID input holds `DisplayService` (lazily opened only on `act`, auto-released after 45s idle; `snapshot`/`observe` never locks Camera). Run `agent-iphone pause` or `agent-iphone daemon stop` to release immediately |
 | `DEVICE_NOT_FOUND` on Linux with the iPhone plugged in | Run `agent-iphone doctor` and read `checks.mux`. With `backend: embedded` the muxer is running and the device node is likely unreadable by your user — install `contrib/90-agent-iphone.rules` and re-plug. To fall back to a running system daemon instead, set `AGENT_IPHONE_MUX=system` |
-| Pairing prompt never appears | Pair once over USB while the phone is unlocked; records land in `~/.config/agent-iphone/pair-records/`. `agent-iphone pair-wifi` still handles the no-root Wi-Fi RemotePairing record |
-| No cached RemotePairing record for Wi-Fi | Plug in over USB once and run `agent-iphone pair-wifi` |
-| Developer Disk Image not mounted | Run `agent-iphone doctor --device` to inspect the 4-stage DDI preflight code (`DDI_NOT_MOUNTED` / `DDI_TOO_OLD`) and mount the matching Developer Disk Image while unlocked over USB |
+| Pairing prompt never appears | Pair once over USB while the phone is unlocked; records land in `~/.config/agent-iphone/pair-records/`. `agent-iphone connect pair` caches the no-root Wi-Fi RemotePairing record |
+| No cached RemotePairing record for Wi-Fi | Plug in over USB once and run `agent-iphone connect pair` |
+| Developer Disk Image not mounted | Run `agent-iphone doctor --device` to inspect the 4-stage DDI preflight code (`DDI_NOT_MOUNTED` / `DDI_TOO_OLD`) and run `agent-iphone ddi mount` while unlocked over USB |
 | `@eN` elements empty | Install `tesseract` + language data (e.g. `tesseract-ocr-eng`), or pass `--grid` / `point_coords=true` |
 
 **Real-device field notes (learned the hard way)**

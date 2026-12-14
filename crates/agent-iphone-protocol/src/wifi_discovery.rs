@@ -150,7 +150,10 @@ pub struct DiscoveredWifiService {
 }
 
 /// Build an RFC 6762 mDNS PTR query packet for one or more DNS-SD service names.
-pub fn build_mdns_ptr_query(service_names: &[&str], request_unicast: bool) -> ProtocolResult<Vec<u8>> {
+pub fn build_mdns_ptr_query(
+    service_names: &[&str],
+    request_unicast: bool,
+) -> ProtocolResult<Vec<u8>> {
     if service_names.is_empty() {
         return Err(ProtocolError::InvalidArgument(
             "at least one mDNS service name is required".to_string(),
@@ -215,7 +218,7 @@ pub fn parse_mdns_packet(packet: &[u8]) -> ProtocolResult<MdnsPacket> {
     let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
 
     let mut offset = 12usize;
-    let mut questions = Vec::with_capacity(qdcount);
+    let mut questions = Vec::with_capacity(qdcount.min(packet.len() / 5));
     for _ in 0..qdcount {
         let name = decode_dns_name(packet, &mut offset)?;
         if offset + 4 > packet.len() {
@@ -301,6 +304,11 @@ pub fn extract_ios_wifi_services(packet: &MdnsPacket) -> Vec<DiscoveredWifiServi
     let mut v6_by_host: BTreeMap<String, Vec<Ipv6Addr>> = BTreeMap::new();
 
     for rec in packet.all_records() {
+        // RFC 6762 §10.1: TTL=0 records are goodbye packets indicating the
+        // service or host address is departing, not alive.
+        if rec.ttl == 0 {
+            continue;
+        }
         let rec_name_norm = normalize_dns_name(&rec.name);
         match &rec.rdata {
             MdnsRdata::Ptr { target } => {
@@ -465,6 +473,8 @@ pub async fn probe_ios_wifi_mdns_at(
     let deadline = tokio::time::Instant::now() + budget;
     let mut buf = vec![0u8; 9000];
     let mut merged: BTreeMap<(WifiServiceKind, String), DiscoveredWifiService> = BTreeMap::new();
+    let mut v4_by_host: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
+    let mut v6_by_host: BTreeMap<String, Vec<Ipv6Addr>> = BTreeMap::new();
 
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -474,9 +484,7 @@ pub async fn probe_ios_wifi_mdns_at(
         match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, _peer))) => {
                 if let Ok(pkt) = parse_mdns_packet(&buf[..n]) {
-                    for svc in extract_ios_wifi_services(&pkt) {
-                        merge_discovered_wifi_service(&mut merged, svc);
-                    }
+                    ingest_mdns_packet(&pkt, &mut merged, &mut v4_by_host, &mut v6_by_host);
                 }
             }
             Ok(Err(_)) | Err(_) => break,
@@ -484,6 +492,97 @@ pub async fn probe_ios_wifi_mdns_at(
     }
 
     merged.into_values().collect()
+}
+
+/// Ingest one decoded mDNS packet into cross-packet service & address tables,
+/// backfilling `A`/`AAAA` records that arrive in separate UDP datagrams (before
+/// or after `PTR`/`SRV`/`TXT`) and evicting `TTL=0` goodbye records.
+fn ingest_mdns_packet(
+    pkt: &MdnsPacket,
+    merged: &mut BTreeMap<(WifiServiceKind, String), DiscoveredWifiService>,
+    v4_by_host: &mut BTreeMap<String, Vec<Ipv4Addr>>,
+    v6_by_host: &mut BTreeMap<String, Vec<Ipv6Addr>>,
+) {
+    for rec in pkt.all_records() {
+        let rec_name_norm = normalize_dns_name(&rec.name);
+        if rec.ttl == 0 {
+            match &rec.rdata {
+                MdnsRdata::Ptr { target } => {
+                    if let Some(kind) = WifiServiceKind::from_service_name(&rec_name_norm) {
+                        merged.remove(&(kind, normalize_dns_name(target)));
+                    }
+                }
+                MdnsRdata::Srv { .. } => {
+                    if let Some(kind) = infer_service_kind_from_instance(&rec_name_norm) {
+                        merged.remove(&(kind, rec_name_norm));
+                    }
+                }
+                MdnsRdata::A { addr } => {
+                    if let Some(list) = v4_by_host.get_mut(&rec_name_norm) {
+                        list.retain(|a| a != addr);
+                    }
+                    for svc in merged.values_mut() {
+                        if svc.host_target.as_deref() == Some(rec_name_norm.as_str()) {
+                            svc.ipv4_addrs.retain(|a| a != addr);
+                        }
+                    }
+                }
+                MdnsRdata::Aaaa { addr } => {
+                    if let Some(list) = v6_by_host.get_mut(&rec_name_norm) {
+                        list.retain(|a| a != addr);
+                    }
+                    for svc in merged.values_mut() {
+                        if svc.host_target.as_deref() == Some(rec_name_norm.as_str()) {
+                            svc.ipv6_addrs.retain(|a| a != addr);
+                        }
+                    }
+                }
+                MdnsRdata::Txt { .. } | MdnsRdata::Unknown { .. } => {}
+            }
+            continue;
+        }
+
+        match &rec.rdata {
+            MdnsRdata::A { addr } => {
+                let list = v4_by_host.entry(rec_name_norm).or_default();
+                if !list.contains(addr) {
+                    list.push(*addr);
+                }
+            }
+            MdnsRdata::Aaaa { addr } => {
+                let list = v6_by_host.entry(rec_name_norm).or_default();
+                if !list.contains(addr) {
+                    list.push(*addr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for svc in extract_ios_wifi_services(pkt) {
+        merge_discovered_wifi_service(merged, svc);
+    }
+
+    // Backfill cross-packet A/AAAA addresses for every known service target.
+    for svc in merged.values_mut() {
+        let Some(host) = svc.host_target.as_deref() else {
+            continue;
+        };
+        if let Some(v4s) = v4_by_host.get(host) {
+            for addr in v4s {
+                if !svc.ipv4_addrs.contains(addr) {
+                    svc.ipv4_addrs.push(*addr);
+                }
+            }
+        }
+        if let Some(v6s) = v6_by_host.get(host) {
+            for addr in v6s {
+                if !svc.ipv6_addrs.contains(addr) {
+                    svc.ipv6_addrs.push(*addr);
+                }
+            }
+        }
+    }
 }
 
 /// Actively probe for Apple Wi-Fi iOS devices on the LAN via IPv4 multicast mDNS
@@ -556,7 +655,11 @@ impl LockdownHeartbeatTracker {
     }
 
     /// Record an inbound `Marco` ping from the device and mark heartbeat `Running`.
-    pub fn record_marco(&mut self, device_key: &str, now_ms: u64) -> Option<&LockdownHeartbeatEntry> {
+    pub fn record_marco(
+        &mut self,
+        device_key: &str,
+        now_ms: u64,
+    ) -> Option<&LockdownHeartbeatEntry> {
         let entry = self.entries.get_mut(device_key)?;
         entry.state = HeartbeatState::Running;
         entry.last_marco_ms = Some(now_ms);
@@ -565,7 +668,11 @@ impl LockdownHeartbeatTracker {
     }
 
     /// Record our outbound `Polo` reply acknowledged at `now_ms`.
-    pub fn record_polo(&mut self, device_key: &str, now_ms: u64) -> Option<&LockdownHeartbeatEntry> {
+    pub fn record_polo(
+        &mut self,
+        device_key: &str,
+        now_ms: u64,
+    ) -> Option<&LockdownHeartbeatEntry> {
         let entry = self.entries.get_mut(device_key)?;
         entry.state = HeartbeatState::Running;
         entry.last_polo_ms = Some(now_ms);
@@ -654,9 +761,7 @@ impl LockdownHeartbeatTracker {
 fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> ProtocolResult<()> {
     let trimmed = name.trim().trim_end_matches('.');
     if trimmed.is_empty() {
-        return Err(ProtocolError::InvalidArgument(
-            "empty DNS name".to_string(),
-        ));
+        return Err(ProtocolError::InvalidArgument("empty DNS name".to_string()));
     }
     for label in trimmed.split('.') {
         if label.is_empty() || label.len() > 63 {
@@ -747,7 +852,7 @@ fn parse_record_section(
     offset: &mut usize,
     count: usize,
 ) -> ProtocolResult<Vec<MdnsRecord>> {
-    let mut records = Vec::with_capacity(count);
+    let mut records = Vec::with_capacity(count.min(packet.len() / 12));
     for _ in 0..count {
         let name = decode_dns_name(packet, offset)?;
         if *offset + 10 > packet.len() {
@@ -777,6 +882,11 @@ fn parse_record_section(
             DNS_TYPE_PTR => {
                 let mut r_off = rdata_start;
                 let target = decode_dns_name(packet, &mut r_off)?;
+                if r_off > rdata_end {
+                    return Err(ProtocolError::InvalidArgument(
+                        "PTR target name overruns RDATA length".to_string(),
+                    ));
+                }
                 MdnsRdata::Ptr { target }
             }
             DNS_TYPE_SRV => {
@@ -790,6 +900,11 @@ fn parse_record_section(
                 let port = u16::from_be_bytes([packet[rdata_start + 4], packet[rdata_start + 5]]);
                 let mut r_off = rdata_start + 6;
                 let target = decode_dns_name(packet, &mut r_off)?;
+                if r_off > rdata_end {
+                    return Err(ProtocolError::InvalidArgument(
+                        "SRV target name overruns RDATA length".to_string(),
+                    ));
+                }
                 MdnsRdata::Srv {
                     priority,
                     weight,
@@ -864,7 +979,11 @@ fn extract_mac_from_instance(instance_norm: &str) -> Option<String> {
     let first_label = instance_norm.split('.').next()?;
     let candidate = first_label.split('@').next()?;
     let parts: Vec<&str> = candidate.split(':').collect();
-    if parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit())) {
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    {
         Some(candidate.to_ascii_lowercase())
     } else {
         None
@@ -875,14 +994,7 @@ fn extract_mac_from_instance(instance_norm: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn push_rr(
-        buf: &mut Vec<u8>,
-        name: &str,
-        rtype: u16,
-        rclass: u16,
-        ttl: u32,
-        rdata: &[u8],
-    ) {
+    fn push_rr(buf: &mut Vec<u8>, name: &str, rtype: u16, rclass: u16, ttl: u32, rdata: &[u8]) {
         encode_dns_name(name, buf).unwrap();
         buf.extend_from_slice(&rtype.to_be_bytes());
         buf.extend_from_slice(&rclass.to_be_bytes());
@@ -922,11 +1034,25 @@ mod tests {
 
         let mut ptr1 = Vec::new();
         encode_dns_name(mob_inst, &mut ptr1).unwrap();
-        push_rr(&mut pkt, SERVICE_APPLE_MOBDEV2, DNS_TYPE_PTR, DNS_CLASS_IN, 120, &ptr1);
+        push_rr(
+            &mut pkt,
+            SERVICE_APPLE_MOBDEV2,
+            DNS_TYPE_PTR,
+            DNS_CLASS_IN,
+            120,
+            &ptr1,
+        );
 
         let mut ptr2 = Vec::new();
         encode_dns_name(rp_inst, &mut ptr2).unwrap();
-        push_rr(&mut pkt, SERVICE_REMOTE_PAIRING, DNS_TYPE_PTR, DNS_CLASS_IN, 120, &ptr2);
+        push_rr(
+            &mut pkt,
+            SERVICE_REMOTE_PAIRING,
+            DNS_TYPE_PTR,
+            DNS_CLASS_IN,
+            120,
+            &ptr2,
+        );
 
         // SRV for remotepairing
         let mut srv = Vec::new();
@@ -938,7 +1064,10 @@ mod tests {
 
         // TXT with authTag
         let mut txt = Vec::new();
-        for kv in [b"authTag=deadbeef01".as_slice(), b"id=00008140-00112233".as_slice()] {
+        for kv in [
+            b"authTag=deadbeef01".as_slice(),
+            b"id=00008140-00112233".as_slice(),
+        ] {
             txt.push(kv.len() as u8);
             txt.extend_from_slice(kv);
         }
@@ -950,7 +1079,14 @@ mod tests {
         srv_mob.extend_from_slice(&0u16.to_be_bytes());
         srv_mob.extend_from_slice(&62078u16.to_be_bytes());
         encode_dns_name("iphone16.local.", &mut srv_mob).unwrap();
-        push_rr(&mut pkt, mob_inst, DNS_TYPE_SRV, DNS_CLASS_IN, 120, &srv_mob);
+        push_rr(
+            &mut pkt,
+            mob_inst,
+            DNS_TYPE_SRV,
+            DNS_CLASS_IN,
+            120,
+            &srv_mob,
+        );
 
         // A + AAAA for host
         push_rr(
@@ -1110,5 +1246,160 @@ mod tests {
             Some("00008140-MDNSTEST".to_string())
         );
         assert_eq!(found[0].ipv4_addrs, vec![Ipv4Addr::new(192, 168, 0, 77)]);
+    }
+
+    #[tokio::test]
+    async fn probe_ios_wifi_mdns_correlates_cross_packet_a_aaaa_in_both_orders() {
+        let inst = "00008140-SPLIT._remotepairing._tcp.local";
+        let host = "Split-iPhone.local";
+        let v4 = Ipv4Addr::new(192, 168, 1, 55);
+        let v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x4444);
+
+        let build_service_pkt = || {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&2u16.to_be_bytes());
+
+            let mut ptr_rdata = Vec::new();
+            encode_dns_name(inst, &mut ptr_rdata).unwrap();
+            push_rr(
+                &mut pkt,
+                "_remotepairing._tcp.local",
+                DNS_TYPE_PTR,
+                DNS_CLASS_IN,
+                120,
+                &ptr_rdata,
+            );
+
+            let mut srv_rdata = Vec::new();
+            srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&49155u16.to_be_bytes());
+            encode_dns_name(host, &mut srv_rdata).unwrap();
+            push_rr(&mut pkt, inst, DNS_TYPE_SRV, DNS_CLASS_IN, 120, &srv_rdata);
+
+            let mut txt_rdata = Vec::new();
+            let kv = b"id=00008140-SPLIT";
+            txt_rdata.push(kv.len() as u8);
+            txt_rdata.extend_from_slice(kv);
+            push_rr(&mut pkt, inst, DNS_TYPE_TXT, DNS_CLASS_IN, 120, &txt_rdata);
+            pkt
+        };
+
+        let build_addr_pkt = || {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&2u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+
+            push_rr(&mut pkt, host, DNS_TYPE_A, DNS_CLASS_IN, 120, &v4.octets());
+            push_rr(
+                &mut pkt,
+                host,
+                DNS_TYPE_AAAA,
+                DNS_CLASS_IN,
+                120,
+                &v6.octets(),
+            );
+            pkt
+        };
+
+        for reverse_order in [false, true] {
+            let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let responder_addr = responder.local_addr().unwrap();
+            let svc_pkt = build_service_pkt();
+            let addr_pkt = build_addr_pkt();
+
+            let bg = tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                if let Ok((_, peer)) = responder.recv_from(&mut buf).await {
+                    if reverse_order {
+                        let _ = responder.send_to(&addr_pkt, peer).await;
+                        let _ = responder.send_to(&svc_pkt, peer).await;
+                    } else {
+                        let _ = responder.send_to(&svc_pkt, peer).await;
+                        let _ = responder.send_to(&addr_pkt, peer).await;
+                    }
+                }
+            });
+
+            let found = probe_ios_wifi_mdns_at(responder_addr, Duration::from_millis(200)).await;
+            let _ = bg.await;
+            assert_eq!(found.len(), 1, "reverse_order={reverse_order}");
+            assert_eq!(
+                found[0].ipv4_addrs,
+                vec![v4],
+                "reverse_order={reverse_order}"
+            );
+            assert_eq!(
+                found[0].ipv6_addrs,
+                vec![v6],
+                "reverse_order={reverse_order}"
+            );
+        }
+    }
+
+    #[test]
+    fn mdns_caps_untrusted_section_counts_and_ignores_ttl_zero_goodbye() {
+        // 12-byte packet claiming 65535 questions/answers/authorities/additionals must fail
+        // quickly with InvalidArgument without attempting huge pre-allocations.
+        let mut oom_probe = [0u8; 12];
+        oom_probe[4..12].copy_from_slice(&[0xff; 8]);
+        assert!(parse_mdns_packet(&oom_probe).is_err());
+
+        // TTL=0 goodbye packet must be ignored by extract_ios_wifi_services and evict
+        // an existing entry in ingest_mdns_packet.
+        let inst = "00008140-BYE._remotepairing._tcp.local";
+        let host = "Bye-iPhone.local";
+        let make_pkt = |ttl: u32| {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&2u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+
+            let mut ptr_rdata = Vec::new();
+            encode_dns_name(inst, &mut ptr_rdata).unwrap();
+            push_rr(
+                &mut pkt,
+                "_remotepairing._tcp.local",
+                DNS_TYPE_PTR,
+                DNS_CLASS_IN,
+                ttl,
+                &ptr_rdata,
+            );
+            let mut srv_rdata = Vec::new();
+            srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&49152u16.to_be_bytes());
+            encode_dns_name(host, &mut srv_rdata).unwrap();
+            push_rr(&mut pkt, inst, DNS_TYPE_SRV, DNS_CLASS_IN, ttl, &srv_rdata);
+            parse_mdns_packet(&pkt).unwrap()
+        };
+
+        let alive = make_pkt(120);
+        let goodbye = make_pkt(0);
+        assert_eq!(extract_ios_wifi_services(&alive).len(), 1);
+        assert!(extract_ios_wifi_services(&goodbye).is_empty());
+
+        let mut merged = BTreeMap::new();
+        let mut v4 = BTreeMap::new();
+        let mut v6 = BTreeMap::new();
+        ingest_mdns_packet(&alive, &mut merged, &mut v4, &mut v6);
+        assert_eq!(merged.len(), 1);
+        ingest_mdns_packet(&goodbye, &mut merged, &mut v4, &mut v6);
+        assert!(
+            merged.is_empty(),
+            "TTL=0 goodbye must evict the departed service"
+        );
     }
 }

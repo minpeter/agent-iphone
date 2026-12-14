@@ -102,8 +102,8 @@ pub fn decode(data: &[u8]) -> ProtocolResult<KaValue> {
 
 /// Decode with an explicit container expansion budget, returning `(value, expansions_used)`.
 pub fn decode_with_budget(data: &[u8], budget: usize) -> ProtocolResult<(KaValue, usize)> {
-    let top: plist::Value = plist::from_bytes(data)
-        .map_err(|e| ProtocolError::AxParse(format!("not a plist: {e}")))?;
+    let top: plist::Value =
+        plist::from_bytes(data).map_err(|e| ProtocolError::AxParse(format!("not a plist: {e}")))?;
     let dict = top
         .as_dictionary()
         .ok_or_else(|| ProtocolError::AxParse("archive is not a dictionary".to_string()))?;
@@ -239,7 +239,11 @@ impl<'a> Resolver<'a> {
 
     fn class_name(&self, entry: &plist::Dictionary) -> String {
         if let Some(plist::Value::Uid(uid)) = entry.get("$class") {
-            if let Some(cls) = self.objects.get(uid.get() as usize).and_then(plist::Value::as_dictionary) {
+            if let Some(cls) = self
+                .objects
+                .get(uid.get() as usize)
+                .and_then(plist::Value::as_dictionary)
+            {
                 if let Some(name) = cls.get("$classname").and_then(plist::Value::as_string) {
                     return name.to_string();
                 }
@@ -298,9 +302,7 @@ impl<'a> Resolver<'a> {
                 if let Some(v) = entry.get(key) {
                     if matches!(
                         v,
-                        plist::Value::Boolean(_)
-                            | plist::Value::Integer(_)
-                            | plist::Value::Real(_)
+                        plist::Value::Boolean(_) | plist::Value::Integer(_) | plist::Value::Real(_)
                     ) {
                         return self.value(v);
                     }
@@ -452,7 +454,10 @@ pub fn to_json(value: &KaValue) -> JsonValue {
         }
         KaValue::Object(obj) => {
             let mut map = Map::new();
-            map.insert("$class".to_string(), JsonValue::String(obj.class_name.clone()));
+            map.insert(
+                "$class".to_string(),
+                JsonValue::String(obj.class_name.clone()),
+            );
             for (k, v) in &obj.fields {
                 map.insert(k.clone(), to_json(v));
             }

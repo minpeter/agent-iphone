@@ -140,10 +140,7 @@ pub fn extract_live_activities(
     let mut children_map: HashMap<&str, Vec<&AxElement>> = HashMap::new();
     for el in &screen.elements {
         if let Some(ref parent_id) = el.parent {
-            children_map
-                .entry(parent_id.as_str())
-                .or_default()
-                .push(el);
+            children_map.entry(parent_id.as_str()).or_default().push(el);
         }
     }
 
@@ -163,7 +160,8 @@ pub fn extract_live_activities(
             continue;
         }
 
-        if let Some(pres) = classify_element_root(el, frame, screen, &children_map, &pid_bundle_map) {
+        if let Some(pres) = classify_element_root(el, frame, screen, &children_map, &pid_bundle_map)
+        {
             candidate_roots.push((el, pres));
         }
     }
@@ -218,12 +216,7 @@ pub fn extract_live_activities(
                         .or_else(|| el.value.clone())
                         .or_else(|| el.identifier.clone())
                         .unwrap_or_else(|| el.role.clone());
-                    let key = format!(
-                        "{}:{:.0}:{:.0}",
-                        action_label,
-                        af.center().0,
-                        af.center().1
-                    );
+                    let key = format!("{}:{:.0}:{:.0}", action_label, af.center().0, af.center().1);
                     if seen_action_keys.insert(key) {
                         let (cx, cy) = af.center();
                         actions.push(LiveActivityAction {
@@ -240,10 +233,16 @@ pub fn extract_live_activities(
 
             let is_trailing_id = el.identifier.as_deref().is_some_and(|id| {
                 let l = id.to_ascii_lowercase();
-                l.contains("trailing") || l.contains("timer") || l.contains("countdown") || l.contains("eta")
+                l.contains("trailing")
+                    || l.contains("timer")
+                    || l.contains("countdown")
+                    || l.contains("eta")
             });
 
-            for candidate in [el.label.as_deref(), el.value.as_deref()].into_iter().flatten() {
+            for candidate in [el.label.as_deref(), el.value.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 let trimmed = candidate.trim();
                 if trimmed.is_empty() || is_generic_container_label(trimmed) {
                     continue;
@@ -370,7 +369,9 @@ fn classify_element_root(
 
         let has_content = el.label.as_deref().is_some_and(|s| !s.trim().is_empty())
             || el.value.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || children_map.get(el.id.as_str()).is_some_and(|c| !c.is_empty());
+            || children_map
+                .get(el.id.as_str())
+                .is_some_and(|c| !c.is_empty());
 
         if centered_in_middle_75 && has_content && frame.w >= 24.0 && frame.h >= 20.0 {
             return Some(classify_island_geometry(&id_lower, frame));
@@ -405,14 +406,21 @@ fn has_live_activity_signal(
         if cur.traits.iter().any(|t| t == "updates_frequently") {
             return true;
         }
-        for txt in [cur.label.as_deref(), cur.value.as_deref()].into_iter().flatten() {
+        for txt in [cur.label.as_deref(), cur.value.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             if looks_like_timer_or_eta(txt) {
                 return true;
             }
         }
         if let Some(id) = cur.identifier.as_deref() {
             let l = id.to_ascii_lowercase();
-            if l.contains("timer") || l.contains("progress") || l.contains("activity") || l.contains("chrono") {
+            if l.contains("timer")
+                || l.contains("progress")
+                || l.contains("activity")
+                || l.contains("chrono")
+            {
                 return true;
             }
         }
@@ -430,7 +438,10 @@ fn has_live_activity_signal(
                 if el.traits.iter().any(|t| t == "updates_frequently") {
                     return true;
                 }
-                for txt in [el.label.as_deref(), el.value.as_deref()].into_iter().flatten() {
+                for txt in [el.label.as_deref(), el.value.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
                     if looks_like_timer_or_eta(txt) {
                         return true;
                     }
@@ -472,7 +483,10 @@ fn is_static_status_bar_element(
     // Check top-bar static status labels (clock, battery %, Wi-Fi, 5G, LTE, cellular bars).
     if let Some(f) = el.frame {
         if f.y <= 54.0 && f.h <= 36.0 {
-            for txt in [el.label.as_deref(), el.value.as_deref()].into_iter().flatten() {
+            for txt in [el.label.as_deref(), el.value.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 let t = txt.trim().to_ascii_lowercase();
                 if STATUS_BAR_LABEL_EXACT_OR_PREFIX
                     .iter()
@@ -488,7 +502,8 @@ fn is_static_status_bar_element(
                     if far_left && looks_like_wall_clock(&t) {
                         return true;
                     }
-                    if far_right && (t.ends_with('%') || t.contains("bars") || t.contains("signal")) {
+                    if far_right && (t.ends_with('%') || t.contains("bars") || t.contains("signal"))
+                    {
                         return true;
                     }
                 }
@@ -723,9 +738,9 @@ fn extract_bundle_id_from_text(text: &str) -> Option<String> {
     }
 
     // Fallback scan for reverse-DNS tokens (at least 3 dot-separated segments, starting with known TLD).
-    for raw_tok in text.split(|c: char| {
-        !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    }) {
+    for raw_tok in
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
         let tok = raw_tok.trim_matches('.');
         if is_plausible_bundle_id(tok) && !is_host_shell_bundle(tok) {
             return Some(tok.to_owned());
@@ -742,12 +757,27 @@ fn is_plausible_bundle_id(token: &str) -> bool {
     let first = parts[0].to_ascii_lowercase();
     let valid_tld = matches!(
         first.as_str(),
-        "com" | "org" | "net" | "io" | "app" | "co" | "kr" | "jp" | "de" | "uk" | "me" | "ai" | "dev" | "im"
+        "com"
+            | "org"
+            | "net"
+            | "io"
+            | "app"
+            | "co"
+            | "kr"
+            | "jp"
+            | "de"
+            | "uk"
+            | "me"
+            | "ai"
+            | "dev"
+            | "im"
     );
     valid_tld
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 #[cfg(test)]
@@ -815,7 +845,12 @@ mod tests {
                 Some("9:41"),
                 None,
                 Some("UIStatusBarTimeItemView"),
-                AxRect { x: 24.0, y: 14.0, w: 48.0, h: 20.0 },
+                AxRect {
+                    x: 24.0,
+                    y: 14.0,
+                    w: 48.0,
+                    h: 20.0,
+                },
                 None,
                 55,
             ),
@@ -825,7 +860,12 @@ mod tests {
                 Some("Wi-Fi"),
                 Some("3 of 3 bars"),
                 None,
-                AxRect { x: 310.0, y: 14.0, w: 20.0, h: 20.0 },
+                AxRect {
+                    x: 310.0,
+                    y: 14.0,
+                    w: 20.0,
+                    h: 20.0,
+                },
                 None,
                 55,
             ),
@@ -835,7 +875,12 @@ mod tests {
                 Some("84%"),
                 None,
                 Some("UIStatusBarBatteryItemView"),
-                AxRect { x: 340.0, y: 14.0, w: 30.0, h: 20.0 },
+                AxRect {
+                    x: 340.0,
+                    y: 14.0,
+                    w: 30.0,
+                    h: 20.0,
+                },
                 None,
                 55,
             ),
@@ -846,7 +891,12 @@ mod tests {
                 Some("Dynamic Island"),
                 None,
                 Some("SBSystemApertureContainerView"),
-                AxRect { x: 106.0, y: 11.0, w: 181.0, h: 37.0 },
+                AxRect {
+                    x: 106.0,
+                    y: 11.0,
+                    w: 181.0,
+                    h: 37.0,
+                },
                 None,
                 55,
             ),
@@ -856,7 +906,12 @@ mod tests {
                 Some("Timer"),
                 None,
                 Some("leadingLabel"),
-                AxRect { x: 116.0, y: 16.0, w: 60.0, h: 24.0 },
+                AxRect {
+                    x: 116.0,
+                    y: 16.0,
+                    w: 60.0,
+                    h: 24.0,
+                },
                 Some("island_root"),
                 55,
             ),
@@ -866,7 +921,12 @@ mod tests {
                 Some("04:32"),
                 None,
                 Some("trailingTimer"),
-                AxRect { x: 220.0, y: 16.0, w: 55.0, h: 24.0 },
+                AxRect {
+                    x: 220.0,
+                    y: 16.0,
+                    w: 55.0,
+                    h: 24.0,
+                },
                 Some("island_root"),
                 55,
             ),
@@ -876,10 +936,16 @@ mod tests {
         let activities = extract_live_activities(&screen, &[]);
         assert_eq!(activities.len(), 1);
         let act = &activities[0];
-        assert_eq!(act.presentation, LiveActivityPresentation::DynamicIslandCompact);
+        assert_eq!(
+            act.presentation,
+            LiveActivityPresentation::DynamicIslandCompact
+        );
         assert_eq!(act.title, "Timer");
         assert_eq!(act.trailing_or_timer.as_deref(), Some("04:32"));
-        assert_eq!(act.owner_bundle_id.as_deref(), Some("com.apple.springboard"));
+        assert_eq!(
+            act.owner_bundle_id.as_deref(),
+            Some("com.apple.springboard")
+        );
     }
 
     #[test]
@@ -891,7 +957,12 @@ mod tests {
                 None,
                 None,
                 Some("JindoExpandedContainer"),
-                AxRect { x: 16.0, y: 12.0, w: 361.0, h: 168.0 },
+                AxRect {
+                    x: 16.0,
+                    y: 12.0,
+                    w: 361.0,
+                    h: 168.0,
+                },
                 None,
                 55,
             ),
@@ -901,7 +972,12 @@ mod tests {
                 Some("Midnight City"),
                 None,
                 None,
-                AxRect { x: 84.0, y: 32.0, w: 200.0, h: 24.0 },
+                AxRect {
+                    x: 84.0,
+                    y: 32.0,
+                    w: 200.0,
+                    h: 24.0,
+                },
                 Some("expanded_card"),
                 55,
             ),
@@ -911,7 +987,12 @@ mod tests {
                 Some("M83"),
                 None,
                 None,
-                AxRect { x: 84.0, y: 58.0, w: 120.0, h: 20.0 },
+                AxRect {
+                    x: 84.0,
+                    y: 58.0,
+                    w: 120.0,
+                    h: 20.0,
+                },
                 Some("expanded_card"),
                 55,
             ),
@@ -921,7 +1002,12 @@ mod tests {
                 Some("02:14"),
                 None,
                 None,
-                AxRect { x: 310.0, y: 58.0, w: 50.0, h: 20.0 },
+                AxRect {
+                    x: 310.0,
+                    y: 58.0,
+                    w: 50.0,
+                    h: 20.0,
+                },
                 Some("expanded_card"),
                 55,
             ),
@@ -931,7 +1017,12 @@ mod tests {
                 Some("Pause"),
                 None,
                 Some("pauseButton"),
-                AxRect { x: 170.0, y: 120.0, w: 44.0, h: 44.0 },
+                AxRect {
+                    x: 170.0,
+                    y: 120.0,
+                    w: 44.0,
+                    h: 44.0,
+                },
                 Some("expanded_card"),
                 55,
             ),
@@ -941,7 +1032,12 @@ mod tests {
                 Some("Next Track"),
                 None,
                 Some("nextButton"),
-                AxRect { x: 240.0, y: 120.0, w: 44.0, h: 44.0 },
+                AxRect {
+                    x: 240.0,
+                    y: 120.0,
+                    w: 44.0,
+                    h: 44.0,
+                },
                 Some("expanded_card"),
                 55,
             ),
@@ -955,14 +1051,18 @@ mod tests {
             level: "Default".into(),
             subsystem: Some("com.apple.chrono".into()),
             category: Some("ActivityKit".into()),
-            message: "SBSystemAperture presented activity for bundleIdentifier=com.spotify.client".into(),
+            message: "SBSystemAperture presented activity for bundleIdentifier=com.spotify.client"
+                .into(),
         }];
 
         let screen = springboard_screen(elements);
         let activities = extract_live_activities(&screen, &syslog);
         assert_eq!(activities.len(), 1);
         let act = &activities[0];
-        assert_eq!(act.presentation, LiveActivityPresentation::DynamicIslandExpanded);
+        assert_eq!(
+            act.presentation,
+            LiveActivityPresentation::DynamicIslandExpanded
+        );
         assert_eq!(act.owner_bundle_id.as_deref(), Some("com.spotify.client"));
         assert_eq!(act.title, "Midnight City");
         assert_eq!(act.subtitle.as_deref(), Some("M83"));
@@ -983,7 +1083,12 @@ mod tests {
                 None,
                 None,
                 Some("PLPlatterView"),
-                AxRect { x: 16.0, y: 520.0, w: 361.0, h: 112.0 },
+                AxRect {
+                    x: 16.0,
+                    y: 520.0,
+                    w: 361.0,
+                    h: 112.0,
+                },
                 None,
                 55,
             ),
@@ -993,7 +1098,12 @@ mod tests {
                 Some("Driver arriving"),
                 None,
                 None,
-                AxRect { x: 32.0, y: 536.0, w: 210.0, h: 24.0 },
+                AxRect {
+                    x: 32.0,
+                    y: 536.0,
+                    w: 210.0,
+                    h: 24.0,
+                },
                 Some("ls_platter"),
                 55,
             ),
@@ -1003,7 +1113,12 @@ mod tests {
                 Some("3 min away"),
                 None,
                 None,
-                AxRect { x: 260.0, y: 536.0, w: 96.0, h: 24.0 },
+                AxRect {
+                    x: 260.0,
+                    y: 536.0,
+                    w: 96.0,
+                    h: 24.0,
+                },
                 Some("ls_platter"),
                 55,
             ),
@@ -1013,7 +1128,12 @@ mod tests {
                 Some("White Hyundai Ioniq 5"),
                 None,
                 None,
-                AxRect { x: 32.0, y: 568.0, w: 260.0, h: 20.0 },
+                AxRect {
+                    x: 32.0,
+                    y: 568.0,
+                    w: 260.0,
+                    h: 20.0,
+                },
                 Some("ls_platter"),
                 55,
             ),
@@ -1035,7 +1155,10 @@ mod tests {
         assert_eq!(activities.len(), 1);
         let act = &activities[0];
         assert_eq!(act.presentation, LiveActivityPresentation::LockScreenBanner);
-        assert_eq!(act.owner_bundle_id.as_deref(), Some("com.ubercab.UberClient"));
+        assert_eq!(
+            act.owner_bundle_id.as_deref(),
+            Some("com.ubercab.UberClient")
+        );
         assert_eq!(act.title, "Driver arriving");
         assert_eq!(act.subtitle.as_deref(), Some("White Hyundai Ioniq 5"));
         assert_eq!(act.trailing_or_timer.as_deref(), Some("3 min away"));

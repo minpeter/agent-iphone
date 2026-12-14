@@ -236,8 +236,8 @@ fn collect_dir_entries(
     prefix: &str,
     out: &mut Vec<(String, Option<PathBuf>, u32)>,
 ) -> ProtocolResult<()> {
-    let mut children: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut children: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     children.sort_by_key(|e| e.file_name());
 
     for entry in children {
@@ -417,7 +417,10 @@ pub fn extract_info_plist_from_ipa_bytes(ipa_bytes: &[u8]) -> ProtocolResult<Vec
 /// Extract URL schemes declared under `CFBundleURLTypes` in an `Info.plist` dictionary.
 pub fn extract_url_schemes_from_plist(dict: &plist::Dictionary) -> Vec<String> {
     let mut schemes = BTreeSet::new();
-    if let Some(url_types) = dict.get("CFBundleURLTypes").and_then(plist::Value::as_array) {
+    if let Some(url_types) = dict
+        .get("CFBundleURLTypes")
+        .and_then(plist::Value::as_array)
+    {
         for entry in url_types {
             let Some(entry_dict) = entry.as_dictionary() else {
                 continue;
@@ -677,7 +680,10 @@ impl InstallationProxyRsdOrUsb {
 
         let mut req = plist::Dictionary::new();
         req.insert("Command".into(), plist::Value::String("Lookup".into()));
-        req.insert("ClientOptions".into(), plist::Value::Dictionary(client_opts));
+        req.insert(
+            "ClientOptions".into(),
+            plist::Value::Dictionary(client_opts),
+        );
         send_idevice_plist(&mut self.idevice, &plist::Value::Dictionary(req)).await?;
 
         let mut res = read_idevice_plist(&mut self.idevice).await?;
@@ -757,9 +763,7 @@ impl InstallationProxyRsdOrUsb {
 
 /// Extract a deterministic lowercased URL scheme -> `bundle_id` lookup map from an
 /// `installation_proxy` `LookupResult` dictionary.
-pub fn build_url_scheme_map(
-    apps: &HashMap<String, plist::Dictionary>,
-) -> HashMap<String, String> {
+pub fn build_url_scheme_map(apps: &HashMap<String, plist::Dictionary>) -> HashMap<String, String> {
     let mut keys: Vec<&String> = apps.keys().collect();
     keys.sort();
     let mut scheme_map = HashMap::new();
@@ -771,7 +775,9 @@ pub fn build_url_scheme_map(
             .unwrap_or(key.as_str())
             .to_owned();
         for scheme in extract_url_schemes_from_plist(dict) {
-            scheme_map.entry(scheme).or_insert_with(|| bundle_id.clone());
+            scheme_map
+                .entry(scheme)
+                .or_insert_with(|| bundle_id.clone());
         }
     }
     scheme_map
@@ -895,10 +901,7 @@ pub fn resolve_url_target_app(
         "tel" | "telprompt" | "facetime" | "facetime-audio"
     );
 
-    if let Some(bundle_id) = explicit_bundle_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(bundle_id) = explicit_bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(ResolvedUrlTarget {
             url: validated_url,
             scheme,
@@ -974,10 +977,7 @@ mod tests {
             "CFBundleShortVersionString".into(),
             plist::Value::String("1.2.3".into()),
         );
-        info.insert(
-            "CFBundleVersion".into(),
-            plist::Value::String("42".into()),
-        );
+        info.insert("CFBundleVersion".into(), plist::Value::String("42".into()));
         info.insert(
             "CFBundleURLTypes".into(),
             plist::Value::Array(vec![plist::Value::Dictionary(url_type)]),
@@ -1000,7 +1000,10 @@ mod tests {
         let mut ext_bytes = Vec::new();
         plist::to_writer_xml(&mut ext_bytes, &plist::Value::Dictionary(ext_info)).unwrap();
         std::fs::write(
-            app_dir.join("PlugIns").join("Widget.appex").join("Info.plist"),
+            app_dir
+                .join("PlugIns")
+                .join("Widget.appex")
+                .join("Info.plist"),
             &ext_bytes,
         )
         .unwrap();

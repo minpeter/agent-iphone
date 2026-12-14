@@ -32,6 +32,7 @@ pub async fn run_host_step() -> agent_iphone_core::CoreResult<()> {
             wifi_port: None,
             tunneld_addr: None,
             timeout_secs: None,
+            ..Default::default()
         },
         /* allow_control */ true,
         /* dry_run */ false,
@@ -93,6 +94,6 @@ Above that boundary, `agent-iphone-core` operates strictly on platform-neutral a
 | Text Entry | `type_text(text, method, clear, submit)` | `PasteboardService` + `Cmd+V` (IME-safe Korean) / ASCII HID | ADB Keyboard IME / clipboard paste |
 | Auth Handoff | `wait_auth` (releases virtual HID, waits non-status-bar settle) | Stops DisplayService/HID gate + visual diff settle | Releases virtual input + visual diff / keyguard unlock |
 | Code Mode | Embedded QuickJS (`rquickjs`) `phone.*` global + `args` | Identical JS API (`phone.status/observe/read/find/tap/type/swipe/batch`) | Identical JS API — benchmarks in `PhoneUseBench v1` run unchanged! |
-| Safety & Locks | `ControlPolicy`, `ControlLock`, `ActionOutcome` JSON envelope | Read-only default, banking blocklist, risky keyword gate, `fs2` lease | Shared 100% verbatim |
+| Safety & Locks | `ControlPolicy`, `ControlLock`, `ActionOutcome` JSON envelope | Read-only default, user-configurable allowlist/denylist rules, risky keyword gate, `fs2` lease | Shared 100% verbatim |
 
 See the runnable contract test in [`crates/agent-iphone-core/tests/sot_android_embed.rs`](../crates/agent-iphone-core/tests/sot_android_embed.rs) verifying a synthetic `android` backend executing `observe`, `batch` (`{{arg}}` templates), `Selector`, `ControlPolicy`, and QuickJS Code Mode identically to iOS.

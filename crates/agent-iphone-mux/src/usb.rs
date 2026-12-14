@@ -107,11 +107,12 @@ impl AppleDeviceInfo {
         if vendor_id != VID_APPLE || !is_mux_capable_product(info.product_id()) {
             return None;
         }
-        let serial = info.serial_number().unwrap_or_default().to_string();
+        let serial = info.serial_number().unwrap_or_default().trim().to_string();
         let bus = bus_number(info);
         let address = info.device_address();
+        let udid = format_udid_or_fallback(&serial, bus, address);
         Some(Self {
-            udid: format_udid(&serial),
+            udid,
             serial,
             vendor_id,
             product_id: info.product_id(),
@@ -122,8 +123,8 @@ impl AppleDeviceInfo {
     }
 }
 
-/// USB bus number of `info`. Linux reports it directly; elsewhere it is parsed from
-/// `bus_id`, which macOS formats as two hex digits. An unparsable id maps to bus 0.
+/// USB bus number of `info`. Linux reports it directly; elsewhere it is parsed
+/// from `bus_id` (two hex digits on macOS, or an instance path on Windows).
 fn bus_number(info: &nusb::DeviceInfo) -> u8 {
     #[cfg(target_os = "linux")]
     {
@@ -131,7 +132,42 @@ fn bus_number(info: &nusb::DeviceInfo) -> u8 {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        u8::from_str_radix(info.bus_id(), 16).unwrap_or(0)
+        parse_bus_number_from_id(info.bus_id())
+    }
+}
+
+/// Parses a platform `bus_id` string into a `u8` bus identifier.
+///
+/// Pure hex strings (such as macOS `"14"`) parse directly. Non-hex strings
+/// (such as Windows `PCIROOT(0)#PCI(1400)#USBROOT(0)`) are deterministically
+/// hashed into `1..=255` so distinct root hubs do not all collapse to bus `0`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn parse_bus_number_from_id(bus_id: &str) -> u8 {
+    let trimmed = bus_id.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(parsed) = u8::from_str_radix(trimmed, 16) {
+        return parsed;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in trimmed.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((hash >> 24) ^ (hash >> 16) ^ (hash >> 8) ^ hash) as u8;
+    if folded == 0 { 1 } else { folded }
+}
+
+/// Formats a USB serial into an Apple UDID, or falls back to a deterministic
+/// non-empty bus/address key when the descriptor serial is unavailable so
+/// devices never collide on an empty `""` map key.
+fn format_udid_or_fallback(serial: &str, bus: u8, address: u8) -> String {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        format!("usb-{bus:02x}-{address:02x}")
+    } else {
+        format_udid(trimmed)
     }
 }
 
@@ -243,17 +279,22 @@ impl UsbMuxDevice {
     /// multiplex interface cannot be located, and [`UsbError::ClaimFailed`]
     /// when another process already owns it.
     pub async fn open(udid: Option<&str>) -> Result<Self, UsbError> {
-        let candidates = list_apple_devices().await?;
+        let candidates: Vec<(AppleDeviceInfo, nusb::DeviceInfo)> = nusb::list_devices()
+            .await?
+            .filter_map(|raw| AppleDeviceInfo::from_nusb(&raw).map(|info| (info, raw)))
+            .collect();
         if candidates.is_empty() {
             return Err(UsbError::NotFound);
         }
-        let info = match udid {
+        let (info, nusb_info) = match udid {
             None => candidates.into_iter().next().expect("checked non-empty"),
             Some(wanted) => {
                 let normalized = format_udid(wanted);
                 candidates
                     .into_iter()
-                    .find(|d| d.udid == normalized || d.serial == wanted)
+                    .find(|(d, _)| {
+                        d.udid == normalized || (!d.serial.is_empty() && d.serial == wanted)
+                    })
                     .ok_or_else(|| UsbError::DeviceNotFound(wanted.to_string()))?
             }
         };
@@ -267,14 +308,6 @@ impl UsbMuxDevice {
             });
         }
 
-        let nusb_info = nusb::list_devices()
-            .await?
-            .find(|d| {
-                bus_number(d) == info.bus
-                    && d.device_address() == info.address
-                    && d.vendor_id() == info.vendor_id
-            })
-            .ok_or(UsbError::NotFound)?;
         let device = match nusb_info.open().await {
             Ok(device) => device,
             Err(e) if e.kind() == nusb::ErrorKind::PermissionDenied => {
@@ -371,11 +404,9 @@ impl UsbMuxDevice {
             // Zero-length packet: tells the device this transfer is complete.
             self.ep_out.submit(Buffer::new(0));
         }
-        while self.ep_out.pending() > 0 {
-            let completion = self.ep_out.next_complete().await;
-            completion.status?;
-        }
-        Ok(())
+        drain_out_transfers(&mut self.ep_out)
+            .await
+            .map_err(UsbError::Transfer)
     }
 
     /// Detaches the inbound endpoint so it can be moved into a reader task.
@@ -498,24 +529,80 @@ fn find_mux_interface(device: &Device) -> Result<(u8, u8), UsbError> {
     Err(UsbError::NoMuxInterface)
 }
 
+trait OutTransferQueue {
+    type Error;
+    fn pending_count(&self) -> usize;
+    fn cancel_remaining(&mut self);
+    async fn next_status(&mut self) -> Result<(), Self::Error>;
+}
+
+impl OutTransferQueue for Endpoint<Bulk, Out> {
+    type Error = TransferError;
+
+    fn pending_count(&self) -> usize {
+        self.pending()
+    }
+
+    fn cancel_remaining(&mut self) {
+        self.cancel_all();
+    }
+
+    async fn next_status(&mut self) -> Result<(), Self::Error> {
+        self.next_complete().await.status
+    }
+}
+
+/// Drains all pending outbound transfers, cancelling and draining any trailing
+/// queued ZLP if an earlier completion returns an error so the next write never
+/// observes a stale completion.
+async fn drain_out_transfers<Q: OutTransferQueue>(queue: &mut Q) -> Result<(), Q::Error> {
+    let mut first_err: Option<Q::Error> = None;
+    while queue.pending_count() > 0 {
+        if let Err(err) = queue.next_status().await {
+            if first_err.is_none() {
+                first_err = Some(err);
+                queue.cancel_remaining();
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Makes `configuration_value` the active configuration, detaching kernel
-/// drivers first when the device is currently unconfigured.
+/// drivers from both the currently active configuration (required on Linux
+/// before `USBDEVFS_SETCONFIGURATION` when `ipheth`/`cdc_ncm` is bound) and
+/// the target configuration.
 async fn ensure_configuration(device: &Device, configuration_value: u8) {
-    let active = device
-        .active_configuration()
-        .map(|c| c.configuration_value())
-        .ok();
-    if active == Some(configuration_value) {
+    let active_cfg = device.active_configuration().ok();
+    if active_cfg
+        .as_ref()
+        .map(nusb::descriptors::ConfigurationDescriptor::configuration_value)
+        == Some(configuration_value)
+    {
         return;
     }
 
+    let mut detached = std::collections::BTreeSet::new();
+    if let Some(active) = active_cfg {
+        for intf in active.interface_alt_settings() {
+            let num = intf.interface_number();
+            if detached.insert(num) {
+                let _ = device.detach_kernel_driver(num);
+            }
+        }
+    }
     if let Some(config) = device
         .configurations()
         .find(|c| c.configuration_value() == configuration_value)
     {
         for intf in config.interface_alt_settings() {
-            // Ignore failures: most interfaces have no kernel driver attached.
-            let _ = device.detach_kernel_driver(intf.interface_number());
+            let num = intf.interface_number();
+            if detached.insert(num) {
+                let _ = device.detach_kernel_driver(num);
+            }
         }
     }
 
@@ -555,5 +642,91 @@ fn find_bulk_endpoints(interface: &nusb::Interface) -> Result<(u8, u8, usize), U
     match (ep_in, ep_out) {
         (Some(i), Some(o)) => Ok((i, o, max_packet_size.max(64))),
         _ => Err(UsbError::NoMuxEndpoints),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct MockOutQueue {
+        items: VecDeque<Result<(), &'static str>>,
+        cancelled: bool,
+    }
+
+    impl OutTransferQueue for MockOutQueue {
+        type Error = &'static str;
+
+        fn pending_count(&self) -> usize {
+            self.items.len()
+        }
+
+        fn cancel_remaining(&mut self) {
+            self.cancelled = true;
+            for item in &mut self.items {
+                *item = Err("cancelled");
+            }
+        }
+
+        async fn next_status(&mut self) -> Result<(), Self::Error> {
+            self.items.pop_front().expect("queue checked non-empty")
+        }
+    }
+
+    #[test]
+    fn bus_number_disambiguates_windows_root_hub_ids_and_parses_hex() {
+        assert_eq!(parse_bus_number_from_id("14"), 0x14);
+        assert_eq!(parse_bus_number_from_id("0a"), 0x0a);
+        assert_eq!(parse_bus_number_from_id(""), 0);
+
+        let hub0 = parse_bus_number_from_id("PCIROOT(0)#PCI(1400)#USBROOT(0)");
+        let hub1 = parse_bus_number_from_id("PCIROOT(0)#PCI(1400)#USBROOT(1)");
+        assert_ne!(hub0, 0);
+        assert_ne!(hub1, 0);
+        assert_ne!(hub0, hub1);
+        // Deterministic across repeated calls.
+        assert_eq!(
+            hub0,
+            parse_bus_number_from_id("PCIROOT(0)#PCI(1400)#USBROOT(0)")
+        );
+    }
+
+    #[test]
+    fn empty_serial_produces_unique_non_empty_fallback_udid() {
+        assert_eq!(
+            format_udid_or_fallback("000081400000000000000001", 1, 2),
+            "00008140-0000000000000001"
+        );
+        let dev_a = format_udid_or_fallback("", 1, 2);
+        let dev_b = format_udid_or_fallback("   ", 1, 3);
+        assert!(!dev_a.is_empty());
+        assert_ne!(dev_a, dev_b);
+        assert_eq!(dev_a, "usb-01-02");
+        assert_eq!(dev_b, "usb-01-03");
+    }
+
+    #[tokio::test]
+    async fn write_error_cancels_and_drains_queued_zlp() {
+        let mut queue = MockOutQueue {
+            items: VecDeque::from([
+                Err("data-transfer-stalled"),
+                Ok(()), // queued ZLP
+            ]),
+            cancelled: false,
+        };
+
+        let result = drain_out_transfers(&mut queue).await;
+
+        assert_eq!(result, Err("data-transfer-stalled"));
+        assert!(
+            queue.cancelled,
+            "ZLP must be cancelled on first transfer error"
+        );
+        assert_eq!(
+            queue.items.len(),
+            0,
+            "all pending completions must be drained before returning"
+        );
     }
 }

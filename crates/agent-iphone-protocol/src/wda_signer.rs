@@ -154,10 +154,7 @@ fn write_file_0600_atomic(path: &Path, bytes: &[u8]) -> ProtocolResult<()> {
         ProtocolError::InvalidArgument(format!("path has no parent directory: {}", path.display()))
     })?;
     std::fs::create_dir_all(parent)?;
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state");
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let tmp_path = parent.join(format!(
         ".{stem}.tmp.{}.{}",
         std::process::id(),
@@ -265,16 +262,19 @@ pub fn generate_development_csr_der(
         ProtocolError::InvalidArgument(format!("invalid CSR subject CN='{cn}': {e}"))
     })?;
     let pub_key = RsaPublicKey::from(key);
-    let spki_doc = pub_key.to_public_key_der().map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding RSA public key SPKI: {e}"),
-    })?;
-    let public_key = spki::SubjectPublicKeyInfoOwned::from_der(spki_doc.as_bytes()).map_err(|e| {
-        ProtocolError::Service {
+    let spki_doc = pub_key
+        .to_public_key_der()
+        .map_err(|e| ProtocolError::Service {
             service: "wda_signer".to_owned(),
-            message: format!("failed parsing SPKI DER: {e}"),
-        }
-    })?;
+            message: format!("failed encoding RSA public key SPKI: {e}"),
+        })?;
+    let public_key =
+        spki::SubjectPublicKeyInfoOwned::from_der(spki_doc.as_bytes()).map_err(|e| {
+            ProtocolError::Service {
+                service: "wda_signer".to_owned(),
+                message: format!("failed parsing SPKI DER: {e}"),
+            }
+        })?;
 
     let info = CertReqInfo {
         version: CsrVersion::V1,
@@ -312,11 +312,12 @@ pub fn generate_development_csr_der(
 
 /// Encode a DER PKCS#10 CSR to PEM (`-----BEGIN CERTIFICATE REQUEST-----`).
 pub fn csr_der_to_pem(csr_der: &[u8]) -> ProtocolResult<String> {
-    pem_rfc7468::encode_string("CERTIFICATE REQUEST", pem_rfc7468::LineEnding::LF, csr_der)
-        .map_err(|e| ProtocolError::Service {
+    pem_rfc7468::encode_string("CERTIFICATE REQUEST", pem_rfc7468::LineEnding::LF, csr_der).map_err(
+        |e| ProtocolError::Service {
             service: "wda_signer".to_owned(),
             message: format!("failed encoding CSR PEM: {e}"),
-        })
+        },
+    )
 }
 
 /// Generate a self-signed X.509 v3 RSA-2048 development certificate DER (useful for local
@@ -339,16 +340,16 @@ pub fn generate_self_signed_dev_cert_der(
         ProtocolError::InvalidArgument(format!("invalid certificate DN '{dn_str}': {e}"))
     })?;
     let pub_key = RsaPublicKey::from(key);
-    let spki_doc = pub_key.to_public_key_der().map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding RSA SPKI: {e}"),
-    })?;
-    let subject_public_key_info =
-        spki::SubjectPublicKeyInfoOwned::from_der(spki_doc.as_bytes()).map_err(|e| {
-            ProtocolError::Service {
-                service: "wda_signer".to_owned(),
-                message: format!("failed decoding RSA SPKI: {e}"),
-            }
+    let spki_doc = pub_key
+        .to_public_key_der()
+        .map_err(|e| ProtocolError::Service {
+            service: "wda_signer".to_owned(),
+            message: format!("failed encoding RSA SPKI: {e}"),
+        })?;
+    let subject_public_key_info = spki::SubjectPublicKeyInfoOwned::from_der(spki_doc.as_bytes())
+        .map_err(|e| ProtocolError::Service {
+            service: "wda_signer".to_owned(),
+            message: format!("failed decoding RSA SPKI: {e}"),
         })?;
 
     let mut serial_bytes = random_bytes::<16>()?;
@@ -363,20 +364,17 @@ pub fn generate_self_signed_dev_cert_der(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let not_before = Time::try_from(
-        UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(300)),
-    )
-    .map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding cert not_before: {e}"),
-    })?;
-    let not_after = Time::try_from(
-        UNIX_EPOCH + Duration::from_secs(now_secs.saturating_add(365 * 24 * 3600)),
-    )
-    .map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding cert not_after: {e}"),
-    })?;
+    let not_before = Time::try_from(UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(300)))
+        .map_err(|e| ProtocolError::Service {
+            service: "wda_signer".to_owned(),
+            message: format!("failed encoding cert not_before: {e}"),
+        })?;
+    let not_after =
+        Time::try_from(UNIX_EPOCH + Duration::from_secs(now_secs.saturating_add(365 * 24 * 3600)))
+            .map_err(|e| ProtocolError::Service {
+                service: "wda_signer".to_owned(),
+                message: format!("failed encoding cert not_after: {e}"),
+            })?;
 
     let sig_alg = AlgorithmIdentifierOwned {
         oid: SHA_256_WITH_RSA_ENCRYPTION,
@@ -399,10 +397,12 @@ pub fn generate_self_signed_dev_cert_der(
         extensions: None,
     };
 
-    let tbs_der = tbs_certificate.to_der().map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding TBSCertificate DER: {e}"),
-    })?;
+    let tbs_der = tbs_certificate
+        .to_der()
+        .map_err(|e| ProtocolError::Service {
+            service: "wda_signer".to_owned(),
+            message: format!("failed encoding TBSCertificate DER: {e}"),
+        })?;
 
     let signing_key = SigningKey::<Sha256>::new(key.clone());
     let sig_bytes = signing_key.sign(&tbs_der).to_bytes();
@@ -544,12 +544,12 @@ fn der_encode_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
 }
 
 fn der_read_tlv(data: &[u8], offset: usize) -> ProtocolResult<(u8, usize, usize, usize)> {
-    let &tag = data.get(offset).ok_or_else(|| {
-        ProtocolError::InvalidArgument("truncated ASN.1 DER tag".to_owned())
-    })?;
-    let &first_len = data.get(offset + 1).ok_or_else(|| {
-        ProtocolError::InvalidArgument("truncated ASN.1 DER length".to_owned())
-    })?;
+    let &tag = data
+        .get(offset)
+        .ok_or_else(|| ProtocolError::InvalidArgument("truncated ASN.1 DER tag".to_owned()))?;
+    let &first_len = data
+        .get(offset + 1)
+        .ok_or_else(|| ProtocolError::InvalidArgument("truncated ASN.1 DER length".to_owned()))?;
     let (val_start, len) = if first_len < 0x80 {
         (offset + 2, first_len as usize)
     } else {
@@ -559,18 +559,20 @@ fn der_read_tlv(data: &[u8], offset: usize) -> ProtocolResult<(u8, usize, usize,
                 "unsupported ASN.1 DER indefinite or oversized length".to_owned(),
             ));
         }
-        let len_slice = data.get(offset + 2..offset + 2 + num_bytes).ok_or_else(|| {
-            ProtocolError::InvalidArgument("truncated ASN.1 DER multi-byte length".to_owned())
-        })?;
+        let len_slice = data
+            .get(offset + 2..offset + 2 + num_bytes)
+            .ok_or_else(|| {
+                ProtocolError::InvalidArgument("truncated ASN.1 DER multi-byte length".to_owned())
+            })?;
         let mut l = 0usize;
         for &b in len_slice {
             l = (l << 8) | (b as usize);
         }
         (offset + 2 + num_bytes, l)
     };
-    let val_end = val_start.checked_add(len).ok_or_else(|| {
-        ProtocolError::InvalidArgument("ASN.1 DER length overflow".to_owned())
-    })?;
+    let val_end = val_start
+        .checked_add(len)
+        .ok_or_else(|| ProtocolError::InvalidArgument("ASN.1 DER length overflow".to_owned()))?;
     if val_end > data.len() {
         return Err(ProtocolError::InvalidArgument(
             "ASN.1 DER value extends past end of buffer".to_owned(),
@@ -668,8 +670,7 @@ const OID_CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840
 const OID_MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
 const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-const OID_APPLE_CDHASHES: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113635.100.9.1");
+const OID_APPLE_CDHASHES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113635.100.9.1");
 const OID_APPLE_CDHASHES2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113635.100.9.2");
 
@@ -764,21 +765,20 @@ fn verify_signature_with_spki(
             .as_ref()
             .and_then(|p| p.to_der().ok())
             .and_then(|der_bytes| ObjectIdentifier::from_der(&der_bytes).ok());
-        let effective_alg: &dyn aws_lc_rs::signature::VerificationAlgorithm =
-            if curve_oid == Some(OID_SECP256R1)
-                && (sig_alg_oid == OID_ECDSA_WITH_SHA256
-                    || (sig_alg_oid == OID_EC_PUBLIC_KEY && digest_alg_oid == Some(OID_SHA256)))
-            {
-                &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1
-            } else if curve_oid == Some(OID_SECP384R1)
-                && (sig_alg_oid == OID_ECDSA_WITH_SHA384
-                    || (sig_alg_oid == OID_EC_PUBLIC_KEY
-                        && digest_alg_oid == Some(OID_SHA384_DIGEST)))
-            {
-                &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1
-            } else {
-                return false;
-            };
+        let effective_alg: &dyn aws_lc_rs::signature::VerificationAlgorithm = if curve_oid
+            == Some(OID_SECP256R1)
+            && (sig_alg_oid == OID_ECDSA_WITH_SHA256
+                || (sig_alg_oid == OID_EC_PUBLIC_KEY && digest_alg_oid == Some(OID_SHA256)))
+        {
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1
+        } else if curve_oid == Some(OID_SECP384R1)
+            && (sig_alg_oid == OID_ECDSA_WITH_SHA384
+                || (sig_alg_oid == OID_EC_PUBLIC_KEY && digest_alg_oid == Some(OID_SHA384_DIGEST)))
+        {
+            &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1
+        } else {
+            return false;
+        };
         aws_lc_rs::signature::UnparsedPublicKey::new(effective_alg, key_bytes)
             .verify(message, signature)
             .is_ok()
@@ -827,8 +827,10 @@ pub fn verify_x509_cert_signed_by(child_der: &[u8], issuer_der: &[u8]) -> bool {
 }
 
 fn cert_is_valid_at(cert: &Certificate, now: chrono::DateTime<Utc>) -> bool {
-    let nb = chrono::DateTime::<Utc>::from(cert.tbs_certificate.validity.not_before.to_system_time());
-    let na = chrono::DateTime::<Utc>::from(cert.tbs_certificate.validity.not_after.to_system_time());
+    let nb =
+        chrono::DateTime::<Utc>::from(cert.tbs_certificate.validity.not_before.to_system_time());
+    let na =
+        chrono::DateTime::<Utc>::from(cert.tbs_certificate.validity.not_after.to_system_time());
     nb <= now && now <= na
 }
 
@@ -934,12 +936,12 @@ fn ber_read_tlv(
             "ASN.1 BER nesting depth exceeded".to_owned(),
         ));
     }
-    let &tag = data.get(offset).ok_or_else(|| {
-        ProtocolError::InvalidArgument("truncated ASN.1 BER tag".to_owned())
-    })?;
-    let &first_len = data.get(offset + 1).ok_or_else(|| {
-        ProtocolError::InvalidArgument("truncated ASN.1 BER length".to_owned())
-    })?;
+    let &tag = data
+        .get(offset)
+        .ok_or_else(|| ProtocolError::InvalidArgument("truncated ASN.1 BER tag".to_owned()))?;
+    let &first_len = data
+        .get(offset + 1)
+        .ok_or_else(|| ProtocolError::InvalidArgument("truncated ASN.1 BER length".to_owned()))?;
     if first_len == 0x80 {
         if (tag & 0x20) == 0 {
             return Err(ProtocolError::InvalidArgument(
@@ -1134,7 +1136,9 @@ fn verify_mobileprovision_cms_with_roots(
         ));
     }
     let (si_set_s, si_set_e) = signer_infos_range.ok_or_else(|| {
-        ProtocolError::InvalidArgument("mobileprovision CMS SignedData missing signerInfos".to_owned())
+        ProtocolError::InvalidArgument(
+            "mobileprovision CMS SignedData missing signerInfos".to_owned(),
+        )
     })?;
     if si_set_s >= si_set_e {
         return Err(ProtocolError::InvalidArgument(
@@ -1399,9 +1403,7 @@ fn verify_signing_materials_with_trust(
 
     // (c) Profile must not be expired.
     let exp_str = profile.expiration_date.as_deref().ok_or_else(|| {
-        ProtocolError::InvalidArgument(
-            "provisioning profile is missing ExpirationDate".to_owned(),
-        )
+        ProtocolError::InvalidArgument("provisioning profile is missing ExpirationDate".to_owned())
     })?;
     let exp_dt = chrono::DateTime::parse_from_rfc3339(exp_str)
         .map(|dt| dt.with_timezone(&Utc))
@@ -1534,9 +1536,9 @@ pub fn build_cms_signed_data_with_chain(
     intermediate_certs_der: &[&[u8]],
     code_directory_bytes: &[u8],
 ) -> ProtocolResult<Vec<u8>> {
-    let cert = Certificate::from_der(cert_der).map_err(|e| ProtocolError::InvalidArgument(
-        format!("invalid X.509 development certificate DER: {e}"),
-    ))?;
+    let cert = Certificate::from_der(cert_der).map_err(|e| {
+        ProtocolError::InvalidArgument(format!("invalid X.509 development certificate DER: {e}"))
+    })?;
     let mut cert_set_entries: Vec<&[u8]> = vec![cert_der];
     for &inter_der in intermediate_certs_der {
         if inter_der.is_empty() || cert_set_entries.contains(&inter_der) {
@@ -1551,9 +1553,7 @@ pub fn build_cms_signed_data_with_chain(
     }
     // Canonical DER SET OF ordering (X.690 §11.6): sort lexicographically by encoded DER bytes.
     cert_set_entries.sort_unstable();
-    let mut cert_set_concat = Vec::with_capacity(
-        cert_set_entries.iter().map(|c| c.len()).sum(),
-    );
+    let mut cert_set_concat = Vec::with_capacity(cert_set_entries.iter().map(|c| c.len()).sum());
     for c in &cert_set_entries {
         cert_set_concat.extend_from_slice(c);
     }
@@ -1613,14 +1613,14 @@ pub fn build_cms_signed_data_with_chain(
             service: "wda_signer".to_owned(),
             message: format!("failed encoding cert issuer: {e}"),
         })?;
-    let serial_der = cert
-        .tbs_certificate
-        .serial_number
-        .to_der()
-        .map_err(|e| ProtocolError::Service {
-            service: "wda_signer".to_owned(),
-            message: format!("failed encoding cert serial: {e}"),
-        })?;
+    let serial_der =
+        cert.tbs_certificate
+            .serial_number
+            .to_der()
+            .map_err(|e| ProtocolError::Service {
+                service: "wda_signer".to_owned(),
+                message: format!("failed encoding cert serial: {e}"),
+            })?;
     let mut ias = Vec::with_capacity(issuer_der.len() + serial_der.len());
     ias.extend_from_slice(&issuer_der);
     ias.extend_from_slice(&serial_der);
@@ -1646,10 +1646,12 @@ pub fn build_cms_signed_data_with_chain(
     let signed_data_der = der_encode_tlv(0x30, &signed_data_body);
 
     // ContentInfo
-    let id_signed_data_der = ID_SIGNED_DATA.to_der().map_err(|e| ProtocolError::Service {
-        service: "wda_signer".to_owned(),
-        message: format!("failed encoding id-signedData OID: {e}"),
-    })?;
+    let id_signed_data_der = ID_SIGNED_DATA
+        .to_der()
+        .map_err(|e| ProtocolError::Service {
+            service: "wda_signer".to_owned(),
+            message: format!("failed encoding id-signedData OID: {e}"),
+        })?;
     let mut content_info_body = Vec::new();
     content_info_body.extend_from_slice(&id_signed_data_der);
     content_info_body.extend_from_slice(&der_encode_tlv(0xa0, &signed_data_der));
@@ -1670,9 +1672,8 @@ pub fn extract_cms_certificates(cms_der: &[u8]) -> ProtocolResult<Vec<Vec<u8>>> 
             "CMS ContentInfo missing contentType OID".to_owned(),
         ));
     }
-    let content_type = ObjectIdentifier::from_bytes(&cms_der[oid_s..oid_e]).map_err(|e| {
-        ProtocolError::InvalidArgument(format!("invalid CMS contentType OID: {e}"))
-    })?;
+    let content_type = ObjectIdentifier::from_bytes(&cms_der[oid_s..oid_e])
+        .map_err(|e| ProtocolError::InvalidArgument(format!("invalid CMS contentType OID: {e}")))?;
     if content_type != ID_SIGNED_DATA {
         return Err(ProtocolError::InvalidArgument(format!(
             "CMS ContentInfo OID is {content_type}, expected id-signedData"
@@ -1748,9 +1749,8 @@ pub fn verify_cms_signed_data(
             "CMS ContentInfo missing contentType OID".to_owned(),
         ));
     }
-    let content_type = ObjectIdentifier::from_bytes(&cms_der[oid_s..oid_e]).map_err(|e| {
-        ProtocolError::InvalidArgument(format!("invalid CMS contentType OID: {e}"))
-    })?;
+    let content_type = ObjectIdentifier::from_bytes(&cms_der[oid_s..oid_e])
+        .map_err(|e| ProtocolError::InvalidArgument(format!("invalid CMS contentType OID: {e}")))?;
     if content_type != ID_SIGNED_DATA {
         return Err(ProtocolError::InvalidArgument(format!(
             "CMS ContentInfo OID is {content_type}, expected id-signedData"
@@ -1993,7 +1993,10 @@ impl fmt::Debug for SigningIdentity {
         f.debug_struct("SigningIdentity")
             .field("team_id", &self.team_id)
             .field("certificate_der_len", &self.certificate_der.len())
-            .field("intermediate_certs_count", &self.intermediate_certs_der.len())
+            .field(
+                "intermediate_certs_count",
+                &self.intermediate_certs_der.len(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -2042,7 +2045,9 @@ impl SigningIdentity {
             .to_der()
             .map_err(|e| ProtocolError::InvalidArgument(format!("invalid cert SPKI: {e}")))?;
         let cert_pub = RsaPublicKey::from_public_key_der(&cert_spki).map_err(|e| {
-            ProtocolError::InvalidArgument(format!("signing certificate is not an RSA public key: {e}"))
+            ProtocolError::InvalidArgument(format!(
+                "signing certificate is not an RSA public key: {e}"
+            ))
         })?;
         if RsaPublicKey::from(&private_key) != cert_pub {
             return Err(ProtocolError::InvalidArgument(
@@ -2061,15 +2066,13 @@ impl SigningIdentity {
     /// so subsequent `wda sign` / `wda install` runs can reuse the Apple Developer certificate without
     /// burning Apple's per-account certificate quota (`C1.3`).
     pub fn save_to_files(&self, cert_path: &Path, key_path: &Path) -> ProtocolResult<()> {
-        let key_pem = self
-            .private_key
-            .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|e| {
-                ProtocolError::Service {
+        let key_pem =
+            self.private_key
+                .to_pkcs8_pem(LineEnding::LF)
+                .map_err(|e| ProtocolError::Service {
                     service: "wda_signer".to_owned(),
                     message: format!("failed to encode RSA private key to PKCS#8 PEM: {e}"),
-                }
-            })?;
+                })?;
         write_file_0600_atomic(cert_path, &self.certificate_der)?;
         write_file_0600_atomic(key_path, key_pem.as_bytes())?;
         Ok(())
@@ -2106,7 +2109,9 @@ fn decode_pem_or_der_block(raw: &[u8], expected_label: &str) -> ProtocolResult<V
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect();
                 return BASE64_STD.decode(&b64).map_err(|e| {
-                    ProtocolError::InvalidArgument(format!("invalid {expected_label} PEM base64: {e}"))
+                    ProtocolError::InvalidArgument(format!(
+                        "invalid {expected_label} PEM base64: {e}"
+                    ))
                 });
             }
         }
@@ -2196,8 +2201,8 @@ impl MachOSigner {
                 "truncated Universal FAT Mach-O header".to_owned(),
             ));
         }
-        let nfat_arch = u32::from_be_bytes([fat_bytes[4], fat_bytes[5], fat_bytes[6], fat_bytes[7]])
-            as usize;
+        let nfat_arch =
+            u32::from_be_bytes([fat_bytes[4], fat_bytes[5], fat_bytes[6], fat_bytes[7]]) as usize;
         if nfat_arch == 0 || 8 + nfat_arch * 20 > fat_bytes.len() {
             return Err(ProtocolError::InvalidArgument(
                 "invalid Universal FAT Mach-O arch table".to_owned(),
@@ -2262,11 +2267,7 @@ impl MachOSigner {
         Ok(out)
     }
 
-    fn sign_macho64_slice(
-        &self,
-        raw: &[u8],
-        opts: &MachOSignOptions,
-    ) -> ProtocolResult<Vec<u8>> {
+    fn sign_macho64_slice(&self, raw: &[u8], opts: &MachOSignOptions) -> ProtocolResult<Vec<u8>> {
         if raw.len() < 32 {
             return Err(ProtocolError::InvalidArgument(
                 "truncated 64-bit Mach-O header".to_owned(),
@@ -2643,9 +2644,7 @@ fn build_code_directory(
             CSSLOT_REQUIREMENTS => sha256_bytes(requirements_blob),
             CSSLOT_RESOURCEDIR => code_resources_bytes.map(sha256_bytes).unwrap_or([0u8; 32]),
             CSSLOT_ENTITLEMENTS => xml_entitlements_blob.map(sha256_bytes).unwrap_or([0u8; 32]),
-            CSSLOT_DER_ENTITLEMENTS => {
-                der_entitlements_blob.map(sha256_bytes).unwrap_or([0u8; 32])
-            }
+            CSSLOT_DER_ENTITLEMENTS => der_entitlements_blob.map(sha256_bytes).unwrap_or([0u8; 32]),
             _ => [0u8; 32],
         };
         out.extend_from_slice(&digest);
@@ -2818,9 +2817,13 @@ fn verify_macho64_slice(
     // Verify special slots present against sibling blobs in CS_SuperBlob.
     let mut special_slots_present = Vec::new();
     for slot_num in 1..=n_special_slots {
-        let off = hash_offset.checked_sub(slot_num * hash_size).ok_or_else(|| {
-            ProtocolError::InvalidArgument("CodeDirectory special slot offset underflow".to_owned())
-        })?;
+        let off = hash_offset
+            .checked_sub(slot_num * hash_size)
+            .ok_or_else(|| {
+                ProtocolError::InvalidArgument(
+                    "CodeDirectory special slot offset underflow".to_owned(),
+                )
+            })?;
         let slot_hash = cd.get(off..off + hash_size).ok_or_else(|| {
             ProtocolError::InvalidArgument("CodeDirectory special slot out of bounds".to_owned())
         })?;
@@ -2946,11 +2949,7 @@ pub fn generate_code_resources_plist(
     Ok(xml)
 }
 
-fn collect_relative_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<String>,
-) -> ProtocolResult<()> {
+fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> ProtocolResult<()> {
     let mut entries: Vec<std::fs::DirEntry> =
         std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -3139,10 +3138,8 @@ pub fn unpack_ipa_bytes_to_dir(ipa_bytes: &[u8], dest_dir: &Path) -> ProtocolRes
             let unix_mode = (external_attrs >> 16) & 0o777;
             if unix_mode != 0 {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &out_path,
-                    std::fs::Permissions::from_mode(unix_mode),
-                );
+                let _ =
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(unix_mode));
             }
         }
         #[cfg(not(unix))]
@@ -3292,7 +3289,10 @@ fn resign_ipa_in_dir(
     )?;
 
     // Step 3: Write embedded.mobileprovision into main .app bundle.
-    std::fs::write(app_dir.join("embedded.mobileprovision"), mobileprovision_bytes)?;
+    std::fs::write(
+        app_dir.join("embedded.mobileprovision"),
+        mobileprovision_bytes,
+    )?;
 
     // Prepare merged entitlements with updated application-identifier.
     let mut merged_entitlements = profile.entitlements.clone();
@@ -3323,9 +3323,11 @@ fn resign_ipa_in_dir(
     // Step 4: Sign inner-to-outer:
     // 4a. Standalone .dylib files anywhere inside the app bundle.
     let mut dylibs = Vec::new();
-    collect_matching_paths(&app_dir, &|p| {
-        p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("dylib")
-    }, &mut dylibs)?;
+    collect_matching_paths(
+        &app_dir,
+        &|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("dylib"),
+        &mut dylibs,
+    )?;
     dylibs.sort();
     for dylib in dylibs {
         let raw = std::fs::read(&dylib)?;
@@ -3353,13 +3355,17 @@ fn resign_ipa_in_dir(
 
     // 4b. Nested .framework, .xctest, .appex bundles sorted deepest-first.
     let mut nested_bundles = Vec::new();
-    collect_matching_paths(&app_dir, &|p| {
-        p.is_dir()
-            && matches!(
-                p.extension().and_then(|s| s.to_str()),
-                Some("framework" | "xctest" | "appex")
-            )
-    }, &mut nested_bundles)?;
+    collect_matching_paths(
+        &app_dir,
+        &|p| {
+            p.is_dir()
+                && matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("framework" | "xctest" | "appex")
+                )
+        },
+        &mut nested_bundles,
+    )?;
     // Deepest path first so frameworks inside PlugIns/*.xctest are signed before the .xctest itself.
     nested_bundles.sort_by(|a, b| {
         b.components()
@@ -3415,7 +3421,10 @@ fn resign_ipa_in_dir(
         };
 
         if ext == "appex" {
-            std::fs::write(bundle.join("embedded.mobileprovision"), mobileprovision_bytes)?;
+            std::fs::write(
+                bundle.join("embedded.mobileprovision"),
+                mobileprovision_bytes,
+            )?;
         }
 
         let exec_path = resolve_confined_bundle_executable(&bundle, &exec_name)?;
@@ -3427,7 +3436,10 @@ fn resign_ipa_in_dir(
                 std::fs::create_dir_all(&cs_dir)?;
                 std::fs::write(cs_dir.join("CodeResources"), &code_res)?;
 
-                let info_bytes = info_path.is_file().then(|| std::fs::read(&info_path)).transpose()?;
+                let info_bytes = info_path
+                    .is_file()
+                    .then(|| std::fs::read(&info_path))
+                    .transpose()?;
                 let nested_ent = if ext == "appex" {
                     let mut ent = merged_entitlements.clone();
                     ent.insert(
@@ -3658,9 +3670,9 @@ fn segname_str(raw: &[u8]) -> &str {
 }
 
 fn read_cstr(data: &[u8], offset: usize) -> ProtocolResult<String> {
-    let tail = data.get(offset..).ok_or_else(|| {
-        ProtocolError::InvalidArgument("cstr offset out of bounds".to_owned())
-    })?;
+    let tail = data
+        .get(offset..)
+        .ok_or_else(|| ProtocolError::InvalidArgument("cstr offset out of bounds".to_owned()))?;
     let end = tail.iter().position(|&b| b == 0).ok_or_else(|| {
         ProtocolError::InvalidArgument("unterminated cstr in CodeDirectory".to_owned())
     })?;
@@ -3760,7 +3772,11 @@ pub fn build_synthetic_arm64_macho64(filetype: u32, code_payload: &[u8]) -> Vec<
     let s_off = t_off + 72;
     out[s_off..s_off + 6].copy_from_slice(b"__text");
     out[s_off + 16..s_off + 22].copy_from_slice(b"__TEXT");
-    write_u64_le(&mut out, s_off + 32, 0x1_0000_0000 + text_section_off as u64);
+    write_u64_le(
+        &mut out,
+        s_off + 32,
+        0x1_0000_0000 + text_section_off as u64,
+    );
     write_u64_le(&mut out, s_off + 40, code_payload.len() as u64);
     write_u32_le(&mut out, s_off + 48, text_section_off as u32);
     write_u32_le(&mut out, s_off + 52, 2); // align 2^2
@@ -3813,7 +3829,10 @@ mod tests {
             plist::Value::String(team_id.to_owned()),
         );
         ent.insert("get-task-allow".into(), plist::Value::Boolean(true));
-        ent.insert("aps-environment".into(), plist::Value::String("development".into()));
+        ent.insert(
+            "aps-environment".into(),
+            plist::Value::String("development".into()),
+        );
         ent.insert(
             "keychain-access-groups".into(),
             plist::Value::Array(vec![plist::Value::String(format!("{team_id}.*"))]),
@@ -3864,7 +3883,10 @@ mod tests {
 
         let mut ent = plist::Dictionary::new();
         ent.insert("get-task-allow".into(), plist::Value::Boolean(true));
-        ent.insert("com.apple.security.count".into(), plist::Value::Integer(42.into()));
+        ent.insert(
+            "com.apple.security.count".into(),
+            plist::Value::Integer(42.into()),
+        );
         ent.insert(
             "application-identifier".into(),
             plist::Value::String("TEAM99999X.com.example.wda".into()),
@@ -3963,7 +3985,10 @@ mod tests {
         assert_eq!(parsed_mp.provisioned_devices, vec!["00008140-TESTUDID"]);
         assert_eq!(parsed_mp.developer_certificates.len(), 1);
         assert_eq!(
-            parsed_mp.entitlements.get("get-task-allow").and_then(plist::Value::as_boolean),
+            parsed_mp
+                .entitlements
+                .get("get-task-allow")
+                .and_then(plist::Value::as_boolean),
             Some(true)
         );
 
@@ -4043,13 +4068,9 @@ mod tests {
         );
 
         let unsigned_ipa = pack_app_dir_to_ipa_bytes(&app_dir).unwrap();
-        let signed_report = resign_ipa_with_identity(
-            &unsigned_ipa,
-            id,
-            &mp_bytes,
-            &SignIpaOptions::default(),
-        )
-        .unwrap();
+        let signed_report =
+            resign_ipa_with_identity(&unsigned_ipa, id, &mp_bytes, &SignIpaOptions::default())
+                .unwrap();
 
         assert_eq!(
             signed_report.original_bundle_id,
@@ -4134,17 +4155,14 @@ mod tests {
         // PEM/DER real identity loader verifies key matches certificate.
         let key1 = generate_rsa2048_keypair().unwrap();
         let key2 = generate_rsa2048_keypair().unwrap();
-        let cert1 = generate_self_signed_dev_cert_der(&key1, "Apple Development: Test", "T1").unwrap();
+        let cert1 =
+            generate_self_signed_dev_cert_der(&key1, "Apple Development: Test", "T1").unwrap();
         use rsa::pkcs8::EncodePrivateKey as _;
         let key1_pem = key1.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         let key2_pem = key2.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
 
-        let loaded = SigningIdentity::from_cert_and_key_bytes(
-            &cert1,
-            key1_pem.as_bytes(),
-            "T1",
-        )
-        .unwrap();
+        let loaded =
+            SigningIdentity::from_cert_and_key_bytes(&cert1, key1_pem.as_bytes(), "T1").unwrap();
         assert_eq!(loaded.team_id, "T1");
         assert!(
             SigningIdentity::from_cert_and_key_bytes(&cert1, key2_pem.as_bytes(), "T1").is_err(),
@@ -4277,7 +4295,10 @@ mod tests {
 
         let build_profile_xml = |cert_bytes: &[u8], app_id: &str, exp_iso: &str, all_devs: bool| {
             let mut ent = plist::Dictionary::new();
-            ent.insert("application-identifier".into(), plist::Value::String(app_id.into()));
+            ent.insert(
+                "application-identifier".into(),
+                plist::Value::String(app_id.into()),
+            );
             let mut dict = plist::Dictionary::new();
             dict.insert("UUID".into(), plist::Value::String("1111-2222".into()));
             dict.insert("Name".into(), plist::Value::String("WDA Dev".into()));
@@ -4292,7 +4313,10 @@ mod tests {
             if all_devs {
                 dict.insert("ProvisionsAllDevices".into(), plist::Value::Boolean(true));
             }
-            dict.insert("ExpirationDate".into(), plist::Value::String(exp_iso.into()));
+            dict.insert(
+                "ExpirationDate".into(),
+                plist::Value::String(exp_iso.into()),
+            );
             dict.insert(
                 "DeveloperCertificates".into(),
                 plist::Value::Array(vec![plist::Value::Data(cert_bytes.to_vec())]),
@@ -4368,45 +4392,55 @@ mod tests {
         assert_eq!(extracted.len(), 2);
         assert!(extracted.contains(&leaf_cert));
         assert!(extracted.contains(&wwdr_cert));
-        assert!(verify_cms_signed_data(&cms_with_chain, b"synthetic-code-directory-bytes").unwrap().signature_valid);
+        assert!(
+            verify_cms_signed_data(&cms_with_chain, b"synthetic-code-directory-bytes")
+                .unwrap()
+                .signature_valid
+        );
 
         // Unsigned raw XML plist MUST be rejected!
-        assert!(verify_signing_materials_with_trust(
-            &leaf_cert,
-            &valid_xml,
-            Some("com.example.wda"),
-            Some("00008140-TESTUDID"),
-            &trust_bundle,
-            now,
-        )
-        .is_err());
+        assert!(
+            verify_signing_materials_with_trust(
+                &leaf_cert,
+                &valid_xml,
+                Some("com.example.wda"),
+                Some("00008140-TESTUDID"),
+                &trust_bundle,
+                now,
+            )
+            .is_err()
+        );
 
         // Tampered CMS signature MUST be rejected!
         let mut tampered_cms = valid_cms.clone();
         *tampered_cms.last_mut().unwrap() ^= 0x01;
-        assert!(verify_signing_materials_with_trust(
-            &leaf_cert,
-            &tampered_cms,
-            Some("com.example.wda"),
-            Some("00008140-TESTUDID"),
-            &trust_bundle,
-            now,
-        )
-        .is_err());
+        assert!(
+            verify_signing_materials_with_trust(
+                &leaf_cert,
+                &tampered_cms,
+                Some("com.example.wda"),
+                Some("00008140-TESTUDID"),
+                &trust_bundle,
+                now,
+            )
+            .is_err()
+        );
 
         // Profile signed by rogue CA MUST be rejected!
         let rogue_key = generate_rsa2048_keypair().unwrap();
         let rogue_cert = generate_self_signed_dev_cert_der(&rogue_key, "Rogue CA", "EVIL").unwrap();
         let rogue_cms = build_test_mobileprovision_cms(&rogue_key, &rogue_cert, &[], &valid_xml);
-        assert!(verify_signing_materials_with_trust(
-            &leaf_cert,
-            &rogue_cms,
-            Some("com.example.wda"),
-            Some("00008140-TESTUDID"),
-            &trust_bundle,
-            now,
-        )
-        .is_err());
+        assert!(
+            verify_signing_materials_with_trust(
+                &leaf_cert,
+                &rogue_cms,
+                Some("com.example.wda"),
+                Some("00008140-TESTUDID"),
+                &trust_bundle,
+                now,
+            )
+            .is_err()
+        );
 
         // Expired profile MUST be rejected!
         let expired_xml =
@@ -4417,15 +4451,17 @@ mod tests {
             &[],
             &expired_xml,
         );
-        assert!(verify_signing_materials_with_trust(
-            &leaf_cert,
-            &expired_cms,
-            Some("com.example.wda"),
-            Some("00008140-TESTUDID"),
-            &trust_bundle,
-            now,
-        )
-        .is_err());
+        assert!(
+            verify_signing_materials_with_trust(
+                &leaf_cert,
+                &expired_cms,
+                Some("com.example.wda"),
+                Some("00008140-TESTUDID"),
+                &trust_bundle,
+                now,
+            )
+            .is_err()
+        );
 
         // Unauthorized bundle ID (including boundary attack `com.exampleevil.app`) MUST be rejected!
         for bad_bid in ["com.other.app", "com.exampleevil.app"] {
@@ -4444,18 +4480,19 @@ mod tests {
         }
 
         // Unprovisioned UDID MUST be rejected unless `ProvisionsAllDevices: true`!
-        assert!(verify_signing_materials_with_trust(
-            &leaf_cert,
-            &valid_cms,
-            Some("com.example.wda"),
-            Some("00008140-OTHER"),
-            &trust_bundle,
-            now,
-        )
-        .is_err());
+        assert!(
+            verify_signing_materials_with_trust(
+                &leaf_cert,
+                &valid_cms,
+                Some("com.example.wda"),
+                Some("00008140-OTHER"),
+                &trust_bundle,
+                now,
+            )
+            .is_err()
+        );
 
-        let enterprise_xml =
-            build_profile_xml(&leaf_cert, "TEAM99999X.*", &future_exp, true);
+        let enterprise_xml = build_profile_xml(&leaf_cert, "TEAM99999X.*", &future_exp, true);
         let enterprise_cms = build_test_mobileprovision_cms(
             &profile_signer_key,
             &profile_signer_cert,
@@ -4472,5 +4509,4 @@ mod tests {
         )
         .unwrap();
     }
-
 }

@@ -284,9 +284,13 @@ fn is_allow_paste_label(label: &str) -> bool {
 }
 
 fn is_paste_popup_context(el: &AxElement) -> bool {
-    for text in [el.label.as_deref(), el.identifier.as_deref(), el.value.as_deref()]
-        .into_iter()
-        .flatten()
+    for text in [
+        el.label.as_deref(),
+        el.identifier.as_deref(),
+        el.value.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         let lower = text.to_ascii_lowercase();
         if lower.contains("would like to paste from")
@@ -529,7 +533,20 @@ pub fn evaluate_value_change(
                 )
             }
         }
-        Some(_) => (Some(true), None),
+        Some(_) => {
+            if matches_target || target.is_empty() {
+                (Some(true), None)
+            } else {
+                (
+                    Some(true),
+                    Some(InputWarning::new(
+                        InputWarningCode::PasteNotVerified,
+                        "target element value changed after input, but does not match requested text",
+                        Some("inspect the field value before submitting".to_owned()),
+                    )),
+                )
+            }
+        }
         None => {
             if matches_target {
                 (Some(true), None)
@@ -728,5 +745,30 @@ mod tests {
         assert_eq!(target.element_id, "em1");
         assert_eq!(target.tap_point, Some((110.0, 218.0)));
         assert!(target.matched_by.starts_with("sf_symbol:"));
+    }
+
+    #[test]
+    fn evaluate_value_change_flags_failed_or_stale_paste_after_clear() {
+        // Field cleared from "old" to "" but paste failed: must warn and block submit.
+        let (changed_empty, warn_empty) =
+            evaluate_value_change(Some("old"), Some(""), "new", false);
+        assert_eq!(changed_empty, Some(true));
+        let warn_empty = warn_empty.expect("empty readback after clear must emit warning");
+        assert_eq!(warn_empty.code, InputWarningCode::PasteNotVerified);
+        assert!(warn_empty.blocks_submit());
+
+        // Stale clipboard value pasted instead of requested target: must warn and block submit.
+        let (changed_stale, warn_stale) =
+            evaluate_value_change(Some("old"), Some("stale"), "new", false);
+        assert_eq!(changed_stale, Some(true));
+        let warn_stale = warn_stale.expect("mismatched paste must emit warning");
+        assert_eq!(warn_stale.code, InputWarningCode::PasteNotVerified);
+        assert!(warn_stale.blocks_submit());
+
+        // Clearing a field intentionally with empty target still confirms cleanly.
+        assert_eq!(
+            evaluate_value_change(Some("old"), Some(""), "", false),
+            (Some(true), None)
+        );
     }
 }

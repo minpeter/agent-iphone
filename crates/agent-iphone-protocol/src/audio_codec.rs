@@ -51,9 +51,7 @@ pub struct AudioDecodeReport {
 }
 
 /// IMA-ADPCM index adjustment table (RFC 3551 / IMA recommended).
-const IMA_INDEX_TABLE: [i32; 16] = [
-    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
-];
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
 /// IMA-ADPCM quantizer step-size table (89 entries, indices 0..=88).
 const IMA_STEP_TABLE: [i32; 89] = [
@@ -153,8 +151,7 @@ pub fn resample_pcm16_mono(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec
     if samples.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return samples.to_vec();
     }
-    let out_len = ((samples.len() as u64).saturating_mul(u64::from(dst_rate))
-        / u64::from(src_rate))
+    let out_len = ((samples.len() as u64).saturating_mul(u64::from(dst_rate)) / u64::from(src_rate))
         .max(1) as usize;
     let ratio = f64::from(src_rate) / f64::from(dst_rate);
     let mut out = Vec::with_capacity(out_len);
@@ -997,11 +994,9 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
         .map_or(0, |p| p.payload_type);
 
     match detected {
-        DynamicRtpAudioKind::AacEld { frame_samples } => {
-            Err(ProtocolError::Unsupported(format!(
-                "detected AAC-ELD dynamic RTP audio (PT={pt}, {frame_samples} samples/frame): MPEG-4 ADTS headers only support AAC-LC (AOT 2) and cannot frame AAC-ELD (AOT 39) without out-of-band AudioSpecificConfig/SDP parameters"
-            )))
-        }
+        DynamicRtpAudioKind::AacEld { frame_samples } => Err(ProtocolError::Unsupported(format!(
+            "detected AAC-ELD dynamic RTP audio (PT={pt}, {frame_samples} samples/frame): MPEG-4 ADTS headers only support AAC-LC (AOT 2) and cannot frame AAC-ELD (AOT 39) without out-of-band AudioSpecificConfig/SDP parameters"
+        ))),
         DynamicRtpAudioKind::AacAdts {
             profile: _,
             sample_rate,
@@ -1055,7 +1050,15 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             let ogg_path = work_dir.join(format!("rtp_audio_{unique_id}.ogg"));
             write_owner_only_file(&ogg_path, &ogg_bytes)?;
             let status = Command::new("ffmpeg")
-                .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "ogg", "-i"])
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "ogg",
+                    "-i",
+                ])
                 .arg(&ogg_path)
                 .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
                 .arg(wav_out)
@@ -1090,7 +1093,15 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                 let ogg_path = work_dir.join(format!("rtp_audio_{unique_id}.ogg"));
                 write_owner_only_file(&ogg_path, &ogg_bytes)?;
                 let status = Command::new("ffmpeg")
-                    .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "ogg", "-i"])
+                    .args([
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "ogg",
+                        "-i",
+                    ])
                     .arg(&ogg_path)
                     .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
                     .arg(wav_out)
@@ -1137,7 +1148,15 @@ async fn transcode_adts_file_to_wav(
 
     // 2. `ffmpeg` fed the packetized `.adts.aac` container.
     let status = Command::new("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "aac", "-i"])
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "aac",
+            "-i",
+        ])
         .arg(adts_path)
         .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
         .arg(wav_out)
@@ -1298,7 +1317,10 @@ mod tests {
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1); // mono
-        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            16_000
+        );
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 4);
         assert_eq!(wav.len(), 48);
@@ -1416,7 +1438,10 @@ mod tests {
         assert_eq!(&ogg[28..36], b"OpusHead");
         assert_eq!(ogg[36], 1); // version
         assert_eq!(ogg[37], 2); // stereo detected from pkt2/pkt3
-        assert_eq!(u32::from_le_bytes([ogg[40], ogg[41], ogg[42], ogg[43]]), 48_000);
+        assert_eq!(
+            u32::from_le_bytes([ogg[40], ogg[41], ogg[42], ogg[43]]),
+            48_000
+        );
 
         // Page 1: OpusTags comment header.
         let p0_end = 27 + usize::from(ogg[26]) + 19;
@@ -1443,7 +1468,11 @@ mod tests {
             page_count += 1;
         }
         assert_eq!(page_count, 5); // OpusHead + OpusTags + 3 Opus packets
-        assert_eq!(last_flags & 0x04, 0x04, "final Ogg page must carry EOS flag");
+        assert_eq!(
+            last_flags & 0x04,
+            0x04,
+            "final Ogg page must carry EOS flag"
+        );
         assert_eq!(last_granule, 2_880);
 
         // Flipping 1 byte MUST fail CRC verification!
@@ -1518,7 +1547,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(unknown_err, ProtocolError::Unsupported(_)));
-        assert!(unknown_err.to_string().contains("refusing to blindly assume AAC-LC"));
+        assert!(
+            unknown_err
+                .to_string()
+                .contains("refusing to blindly assume AAC-LC")
+        );
 
         // 5. Random non-Opus bytes whose leading byte happens to pass `opus_packet_toc_info`
         //    (e.g. 0x48 on PT 98 without PT 111 or 960/1920/2880 cadence) MUST NOT be wrapped

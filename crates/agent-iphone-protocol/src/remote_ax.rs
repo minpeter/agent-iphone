@@ -267,25 +267,20 @@ impl RemoteAxConnection {
         self.send_invoke(SELECTOR_ASK, vec![AuxValue::primitive_buffer(req_bytes)])
             .await?;
         let deadline = asked + timeout;
-        loop {
-            {
-                let mut st = self.state.lock().await;
-                if let Some(pos) = st.answers.iter().position(|(at, ans)| {
-                    *at >= asked && ans.attribute == attribute && ans.key == Some(key)
-                }) {
-                    let (_, ans) = st.answers.remove(pos).unwrap();
-                    return Ok(Some(ans.value));
-                }
+        let val = wait_on_state(&self.state, &self.notify, deadline, |st| {
+            if let Some(pos) = st.answers.iter().position(|(at, ans)| {
+                *at >= asked && ans.attribute == attribute && ans.key == Some(key)
+            }) {
+                let (_, ans) = st.answers.remove(pos).unwrap();
+                return std::ops::ControlFlow::Break(Some(ans.value));
             }
             if self.is_closed() {
-                return Ok(None);
+                return std::ops::ControlFlow::Break(None);
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let _ = tokio::time::timeout(deadline - now, self.notify.notified()).await;
-        }
+            std::ops::ControlFlow::Continue(deadline)
+        })
+        .await;
+        Ok(val.flatten())
     }
 
     /// Read a screen dump, optionally reusing a cached reading younger than `max_age`
@@ -325,48 +320,39 @@ impl RemoteAxConnection {
             while Instant::now() < deadline {
                 let earliest = asked_at + ANSWER_AT_LEAST;
                 let step_deadline = (asked_at + ASK_AGAIN).min(deadline);
-                while Instant::now() < step_deadline {
+                got = wait_on_state(&self.state, &self.notify, step_deadline, |st| {
+                    let now = Instant::now();
                     let mut have_early_post_ask = false;
-                    {
-                        let st = self.state.lock().await;
-                        let now = Instant::now();
-                        if let (Some(dump), Some(at)) = (&st.initial, st.initial_at) {
-                            match classify_fresh_dump(
-                                st.seq,
-                                seq_before_ask,
-                                at,
-                                asked_at,
-                                earliest,
-                                now,
-                            ) {
-                                FreshDumpDecision::Accept => {
-                                    got = Some((st.seq, dump.clone()));
-                                    break;
-                                }
-                                FreshDumpDecision::WaitSettle => {
-                                    have_early_post_ask = true;
-                                }
-                                FreshDumpDecision::WaitNext => {}
+                    if let (Some(dump), Some(at)) = (&st.initial, st.initial_at) {
+                        match classify_fresh_dump(
+                            st.seq,
+                            seq_before_ask,
+                            at,
+                            asked_at,
+                            earliest,
+                            now,
+                        ) {
+                            FreshDumpDecision::Accept => {
+                                return std::ops::ControlFlow::Break(Some((st.seq, dump.clone())));
                             }
+                            FreshDumpDecision::WaitSettle => {
+                                have_early_post_ask = true;
+                            }
+                            FreshDumpDecision::WaitNext => {}
                         }
                     }
                     if self.is_closed() {
-                        break;
-                    }
-                    let now = Instant::now();
-                    if now >= step_deadline {
-                        break;
+                        return std::ops::ControlFlow::Break(None);
                     }
                     let wait_until = if have_early_post_ask {
                         step_deadline.min(earliest)
                     } else {
                         step_deadline
                     };
-                    if now >= wait_until {
-                        continue;
-                    }
-                    let _ = tokio::time::timeout(wait_until - now, self.notify.notified()).await;
-                }
+                    std::ops::ControlFlow::Continue(wait_until)
+                })
+                .await
+                .flatten();
                 if got.is_some() || self.is_closed() || Instant::now() >= deadline {
                     break;
                 }
@@ -393,24 +379,20 @@ impl RemoteAxConnection {
         }
 
         let full_deadline = (Instant::now() + SECOND_PASS_WAIT).min(deadline);
-        loop {
-            {
-                let st = self.state.lock().await;
-                if st.full_seq == seq {
-                    if let Some(merged) = &st.full {
-                        return Ok((seq, merged.clone()));
-                    }
-                }
-                if st.seq > seq || self.is_closed() {
-                    return Ok((seq, dump));
+        let merged = wait_on_state(&self.state, &self.notify, full_deadline, |st| {
+            if st.full_seq == seq {
+                if let Some(merged) = &st.full {
+                    return std::ops::ControlFlow::Break(Some(merged.clone()));
                 }
             }
-            let now = Instant::now();
-            if now >= full_deadline {
-                return Ok((seq, dump));
+            if st.seq > seq || self.is_closed() {
+                return std::ops::ControlFlow::Break(None);
             }
-            let _ = tokio::time::timeout(full_deadline - now, self.notify.notified()).await;
-        }
+            std::ops::ControlFlow::Continue(full_deadline)
+        })
+        .await
+        .flatten();
+        Ok((seq, merged.unwrap_or(dump)))
     }
 
     /// Perform a native AX action (`requestType = 7`) on `key` via `processDataFromHost:`.
@@ -452,31 +434,29 @@ impl RemoteAxConnection {
         timeout: Duration,
     ) -> ProtocolResult<Option<crate::ax_archive::KaValue>> {
         let deadline = asked + timeout;
-        loop {
+        let val = wait_on_state(&self.state, &self.notify, deadline, |st| {
+            if let Some(pos) = st
+                .answers
+                .iter()
+                .position(|(at, ans)| *at >= asked && ans.key == Some(key))
             {
-                let mut st = self.state.lock().await;
-                if let Some(pos) = st
-                    .answers
-                    .iter()
-                    .position(|(at, ans)| *at >= asked && ans.key == Some(key))
-                {
-                    let (_, ans) = st.answers.remove(pos).unwrap();
-                    return Ok(Some(ans.value));
-                }
+                let (_, ans) = st.answers.remove(pos).unwrap();
+                return std::ops::ControlFlow::Break(Some(ans.value));
             }
             if self.is_closed() {
-                return Ok(None);
+                return std::ops::ControlFlow::Break(None);
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let _ = tokio::time::timeout(deadline - now, self.notify.notified()).await;
-        }
+            std::ops::ControlFlow::Continue(deadline)
+        })
+        .await;
+        Ok(val.flatten())
     }
 
     /// Read a screen dump with explicit [`AxReadOptions`], including fast `initial_dump_only` mode.
-    pub async fn read_dump_with_options(&self, options: AxReadOptions) -> ProtocolResult<(u64, Dump)> {
+    pub async fn read_dump_with_options(
+        &self,
+        options: AxReadOptions,
+    ) -> ProtocolResult<(u64, Dump)> {
         let want_full = options.full && !options.initial_dump_only;
         self.read_dump(options.max_age, want_full, options.timeout)
             .await
@@ -622,6 +602,44 @@ enum FreshDumpDecision {
     WaitNext,
 }
 
+/// Waits until `check` returns `ControlFlow::Break(value)` or `deadline` expires.
+///
+/// Registers and enables the `Notify::notified()` future *before* locking `state`
+/// on every iteration so a concurrent `notify_waiters()` called immediately after
+/// unlocking `state` (before polling `notified`) is never lost.
+async fn wait_on_state<S, T, F>(
+    state: &Mutex<S>,
+    notify: &Notify,
+    deadline: Instant,
+    mut check: F,
+) -> Option<T>
+where
+    F: FnMut(&mut S) -> std::ops::ControlFlow<T, Instant>,
+{
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let wait_until = {
+            let mut guard = state.lock().await;
+            match check(&mut guard) {
+                std::ops::ControlFlow::Break(val) => return Some(val),
+                std::ops::ControlFlow::Continue(until) => until.min(deadline),
+            }
+        };
+
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        if now >= wait_until {
+            continue;
+        }
+        let _ = tokio::time::timeout(wait_until - now, notified).await;
+    }
+}
+
 fn classify_fresh_dump(
     seq: u64,
     seq_before_ask: u64,
@@ -699,5 +717,50 @@ mod tests {
             t2 + Duration::from_millis(100),
             limit
         ));
+    }
+
+    #[tokio::test]
+    async fn wait_on_state_does_not_lose_concurrent_notify_waiters() {
+        let state = Arc::new(Mutex::new(false));
+        let notify = Arc::new(Notify::new());
+        let unlocked = Arc::new(Notify::new());
+
+        let state_bg = Arc::clone(&state);
+        let notify_bg = Arc::clone(&notify);
+        let unlocked_bg = Arc::clone(&unlocked);
+
+        // Producer updates state and calls `notify_waiters()` immediately once
+        // the waiter drops the lock after its first check.
+        let producer = tokio::spawn(async move {
+            unlocked_bg.notified().await;
+            {
+                let mut guard = state_bg.lock().await;
+                *guard = true;
+            }
+            notify_bg.notify_waiters();
+        });
+
+        let started = Instant::now();
+        let mut first_check = true;
+        let result = wait_on_state(&state, &notify, started + Duration::from_secs(5), |ready| {
+            if *ready {
+                std::ops::ControlFlow::Break(true)
+            } else {
+                if first_check {
+                    first_check = false;
+                    unlocked.notify_one();
+                }
+                std::ops::ControlFlow::Continue(started + Duration::from_secs(5))
+            }
+        })
+        .await;
+
+        producer.await.unwrap();
+        assert_eq!(result, Some(true));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "wakeup should not stall on lost notify_waiters() (took {:?})",
+            started.elapsed()
+        );
     }
 }

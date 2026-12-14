@@ -48,7 +48,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(not(unix))]
             {
                 let _ = path;
-                return Err("UNIX sockets are not supported on this platform; pass --tcp HOST:PORT".into());
+                return Err(
+                    "UNIX sockets are not supported on this platform; pass --tcp HOST:PORT".into(),
+                );
             }
         }
         (None, None) => {

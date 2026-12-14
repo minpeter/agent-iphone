@@ -261,7 +261,12 @@ pub fn parse_sps(sps: &[u8]) -> ProtocolResult<SpsInfo> {
 }
 
 /// Build an `HEVCDecoderConfigurationRecord` (`hvcC` payload, ISO/IEC 14496-15 §8.3.3.1).
-pub fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8], info: Option<&SpsInfo>) -> ProtocolResult<Vec<u8>> {
+pub fn build_hvcc(
+    vps: &[u8],
+    sps: &[u8],
+    pps: &[u8],
+    info: Option<&SpsInfo>,
+) -> ProtocolResult<Vec<u8>> {
     let owned_info;
     let info = match info {
         Some(i) => i,
@@ -273,9 +278,7 @@ pub fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8], info: Option<&SpsInfo>) ->
     let mut rec = Vec::with_capacity(48 + vps.len() + sps.len() + pps.len());
     rec.push(1); // configurationVersion
     rec.push(
-        ((info.profile_space & 3) << 6)
-            | ((info.tier_flag & 1) << 5)
-            | (info.profile_idc & 0x1F),
+        ((info.profile_space & 3) << 6) | ((info.tier_flag & 1) << 5) | (info.profile_idc & 0x1F),
     );
     rec.extend_from_slice(&info.profile_compatibility_flags.to_be_bytes());
     let c_bytes = info.constraint_indicator_flags.to_be_bytes();
@@ -339,7 +342,12 @@ impl ParameterSets {
         }
         let (vps, sps, pps) = (vps?, sps?, pps?);
         let info = parse_sps(&sps).ok()?;
-        Some(Self { vps, sps, pps, info })
+        Some(Self {
+            vps,
+            sps,
+            pps,
+            info,
+        })
     }
 
     pub fn hvcc(&self) -> ProtocolResult<Vec<u8>> {
@@ -421,7 +429,10 @@ fn matrix_bytes(m: &[i32; 9]) -> [u8; 36] {
 }
 
 fn ftyp_box() -> Vec<u8> {
-    make_box(b"ftyp", &[b"isom", &0x200u32.to_be_bytes(), b"isom", b"iso2", b"mp41"])
+    make_box(
+        b"ftyp",
+        &[b"isom", &0x200u32.to_be_bytes(), b"isom", b"iso2", b"mp41"],
+    )
 }
 
 fn run_lengths(values: &[u32]) -> Vec<(u32, u32)> {
@@ -505,11 +516,16 @@ pub fn build_moov(
     creation_unix_secs: Option<u64>,
 ) -> ProtocolResult<Vec<u8>> {
     if sample_sizes.len() != durations.len() {
-        return Err(ProtocolError::Mp4("one duration per sample required".into()));
+        return Err(ProtocolError::Mp4(
+            "one duration per sample required".into(),
+        ));
     }
     let total_chunk_samples: usize = chunk_sample_counts.iter().map(|&c| c as usize).sum();
-    if chunk_offsets.len() != chunk_sample_counts.len() || total_chunk_samples != sample_sizes.len() {
-        return Err(ProtocolError::Mp4("the chunks must hold every sample".into()));
+    if chunk_offsets.len() != chunk_sample_counts.len() || total_chunk_samples != sample_sizes.len()
+    {
+        return Err(ProtocolError::Mp4(
+            "the chunks must hold every sample".into(),
+        ));
     }
     if timescale == 0 {
         return Err(ProtocolError::Mp4("timescale must be > 0".into()));
@@ -524,8 +540,8 @@ pub fn build_moov(
     let now = unix_secs + EPOCH_1904;
     let media_duration: u64 = durations.iter().map(|&d| u64::from(d)).sum();
     let movie_timescale = 1000u32;
-    let movie_duration =
-        (media_duration * u64::from(movie_timescale) + u64::from(timescale) / 2) / u64::from(timescale);
+    let movie_duration = (media_duration * u64::from(movie_timescale) + u64::from(timescale) / 2)
+        / u64::from(timescale);
     let times_v = u8::from(now > u64::from(u32::MAX));
     let mvhd_v = u8::from(times_v == 1 || movie_duration > u64::from(u32::MAX));
     let mdhd_v = u8::from(times_v == 1 || media_duration > u64::from(u32::MAX));
@@ -607,7 +623,12 @@ pub fn build_moov(
         stts_body.extend_from_slice(&n.to_be_bytes());
         stts_body.extend_from_slice(&d.to_be_bytes());
     }
-    let stts = make_full_box(b"stts", 0, 0, &[&(runs.len() as u32).to_be_bytes(), &stts_body]);
+    let stts = make_full_box(
+        b"stts",
+        0,
+        0,
+        &[&(runs.len() as u32).to_be_bytes(), &stts_body],
+    );
 
     let mut stss_body = Vec::with_capacity(sync_samples.len() * 4);
     for &s in sync_samples {
@@ -697,7 +718,9 @@ impl Mp4Writer {
         creation_unix_secs: Option<u64>,
     ) -> ProtocolResult<Self> {
         if chunk_samples == 0 {
-            return Err(ProtocolError::Mp4("chunk_samples must be at least 1".into()));
+            return Err(ProtocolError::Mp4(
+                "chunk_samples must be at least 1".into(),
+            ));
         }
         let path = path.as_ref().to_path_buf();
         let part_path = part_path_for(&path);
@@ -778,7 +801,8 @@ impl Mp4Writer {
     pub fn set_last_duration(&mut self, ticks: u32) {
         if let Some(last) = self.durations.last_mut() {
             let clamped = ticks.max(1);
-            self.total_ticks = self.total_ticks.saturating_sub(u64::from(*last)) + u64::from(clamped);
+            self.total_ticks =
+                self.total_ticks.saturating_sub(u64::from(*last)) + u64::from(clamped);
             *last = clamped;
         }
     }
@@ -885,7 +909,11 @@ mod tests {
         }
         impl BitWriter {
             fn new() -> Self {
-                Self { bytes: Vec::new(), cur: 0, bits_in_cur: 0 }
+                Self {
+                    bytes: Vec::new(),
+                    cur: 0,
+                    bits_in_cur: 0,
+                }
             }
             fn push_bit(&mut self, b: u8) {
                 self.cur = (self.cur << 1) | (b & 1);
@@ -946,12 +974,18 @@ mod tests {
         let pps = vec![NAL_PPS << 1, 0x01, 0xC0, 0xF3];
         let idr = vec![19u8 << 1, 0x01, 0xAA, 0xBB, 0xCC, 0xDD];
 
-        let params = ParameterSets::from_nals([vps.as_slice(), sps.as_slice(), pps.as_slice()]).unwrap();
+        let params =
+            ParameterSets::from_nals([vps.as_slice(), sps.as_slice(), pps.as_slice()]).unwrap();
         assert_eq!((params.width(), params.height()), (1179, 2556));
         assert_eq!(params.info.profile_idc, 1);
         assert_eq!(params.info.level_idc, 120);
 
-        let sample = sample_from_nals([vps.as_slice(), sps.as_slice(), pps.as_slice(), idr.as_slice()]);
+        let sample = sample_from_nals([
+            vps.as_slice(),
+            sps.as_slice(),
+            pps.as_slice(),
+            idr.as_slice(),
+        ]);
         assert_eq!(sample.len(), 4 + idr.len());
 
         let tmp = tempfile::tempdir().unwrap();

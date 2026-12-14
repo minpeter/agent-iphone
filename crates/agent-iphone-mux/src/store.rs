@@ -13,7 +13,7 @@
 //! └── <UDID>.plist                  lockdownd PairRecord, verbatim
 //! ```
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -63,43 +63,50 @@ impl PairRecordStore {
 
     fn ensure_dir(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        restrict_permissions(&self.dir, 0o700);
+        let meta = std::fs::symlink_metadata(&self.dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pair record store directory must be a real directory, not a symlink",
+            ));
+        }
+        restrict_permissions(&self.dir, 0o700)?;
         Ok(())
     }
 
-    fn record_path(&self, udid: &str) -> PathBuf {
-        // UDIDs are hex plus an optional hyphen; reject anything that could
-        // escape the store directory.
-        let safe: String = udid
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        self.dir.join(format!("{safe}.plist"))
+    fn record_path(&self, udid: &str) -> io::Result<PathBuf> {
+        validate_udid(udid)?;
+        Ok(self.dir.join(format!("{udid}.plist")))
     }
 
     /// Reads the raw pairing record for `udid`, if one is stored.
     #[must_use]
     pub fn read(&self, udid: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.record_path(udid)).ok()
+        let path = self.record_path(udid).ok()?;
+        std::fs::read(path).ok()
     }
 
     /// Stores a pairing record.
     ///
     /// # Errors
     ///
-    /// Returns I/O errors from creating the directory or writing the file.
+    /// Returns [`io::ErrorKind::InvalidInput`] for empty or invalid UDIDs, or
+    /// I/O errors from creating the directory or writing the file.
     pub fn save(&self, udid: &str, data: &[u8]) -> io::Result<()> {
+        let path = self.record_path(udid)?;
         self.ensure_dir()?;
-        write_private(&self.record_path(udid), data)
+        write_private(&path, data)
     }
 
     /// Removes a pairing record. Missing files are not an error.
     ///
     /// # Errors
     ///
-    /// Returns I/O errors other than "not found".
+    /// Returns [`io::ErrorKind::InvalidInput`] for invalid UDIDs, or I/O errors
+    /// other than "not found".
     pub fn delete(&self, udid: &str) -> io::Result<()> {
-        match std::fs::remove_file(self.record_path(udid)) {
+        let path = self.record_path(udid)?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -157,23 +164,82 @@ struct SystemConfiguration {
     host_id: String,
 }
 
-/// Writes `data` to `path` atomically with `0600` permissions.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    restrict_permissions(&tmp, 0o600);
-    std::fs::rename(&tmp, path)?;
+/// Rejects empty, oversized, or non-UDID identifiers so callers cannot escape
+/// the store directory or collapse distinct invalid inputs onto `.plist`.
+fn validate_udid(udid: &str) -> io::Result<()> {
+    if udid.is_empty()
+        || udid.len() > 128
+        || !udid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid device UDID for pair record store",
+        ));
+    }
     Ok(())
 }
 
+/// Writes `data` to `path` atomically with `0600` permissions using a unique
+/// temporary file so concurrent writers never collide and secret material is
+/// never created world-readable.
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record");
+    let tmp = path.with_file_name(format!(".{stem}.{}.tmp", Uuid::new_v4()));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        restrict_permissions(&tmp, 0o600)?;
+        replace_file_atomic(&tmp, path)
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+fn replace_file_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        match std::fs::rename(tmp, target) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                if target.exists() {
+                    let _ = std::fs::remove_file(target);
+                }
+                std::fs::rename(tmp, target)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, target)
+    }
+}
+
 #[cfg(unix)]
-fn restrict_permissions(path: &Path, mode: u32) {
+fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path, _mode: u32) {}
+fn restrict_permissions(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -210,14 +276,65 @@ mod tests {
     fn udids_cannot_escape_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = PairRecordStore::new(dir.path());
-        store.save("../../etc/passwd", b"nope").unwrap();
-        // Everything outside the store must be untouched; the sanitised name
-        // collapses into the store directory itself.
-        let written: Vec<_> = std::fs::read_dir(dir.path())
+        for bad in [
+            "../../etc/passwd",
+            "",
+            "../..",
+            "abc/def",
+            "bad udid",
+            "a.plist",
+        ] {
+            let err = store.save(bad, b"nope").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "bad udid: {bad:?}");
+            assert!(store.read(bad).is_none());
+            let del_err = store.delete(bad).unwrap_err();
+            assert_eq!(del_err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_enforces_private_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("pair-records");
+        let store = PairRecordStore::new(&nested);
+        store.save("00008140-0000000000000002", b"secret").unwrap();
+
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(nested.join("00008140-0000000000000002.plist"))
             .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(written.iter().all(|name| !name.contains('/')));
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_clobber_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PairRecordStore::new(dir.path());
+        std::thread::scope(|s| {
+            for idx in 0..8 {
+                let store = store.clone();
+                s.spawn(move || {
+                    let udid = format!("00008140-00000000000000{idx:02}");
+                    let payload = format!("record-{idx}");
+                    for _ in 0..4 {
+                        store.save(&udid, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        for idx in 0..8 {
+            let udid = format!("00008140-00000000000000{idx:02}");
+            assert_eq!(
+                store.read(&udid).as_deref(),
+                Some(format!("record-{idx}").as_bytes())
+            );
+        }
     }
 }

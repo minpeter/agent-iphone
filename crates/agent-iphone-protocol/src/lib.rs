@@ -118,8 +118,8 @@ pub use mitm_proxy::{
     DEFAULT_LEAF_CACHE_CAPACITY, DEFAULT_MAX_MITM_EXCHANGES, DEFAULT_PINNED_PASSTHROUGH_TTL,
     MAX_MITM_BODY_PREVIEW_BYTES, MITM_SETUP_HOST, MitmCertificateAuthority, MitmHttpExchange,
     MitmProxyConfig, MitmProxyHandle, MitmTrafficProxy, is_forbidden_upstream_ip,
-    is_forbidden_upstream_ip_with_policy,
-    is_sensitive_bypass_host, redact_http_headers, scrub_body_preview,
+    is_forbidden_upstream_ip_with_policy, is_sensitive_bypass_host, redact_http_headers,
+    scrub_body_preview,
 };
 pub use motion_meter::{
     DEFAULT_MOTION_FLOOR_PERCENTILE, DEFAULT_MOTION_MIN_BASELINE_SAMPLES,
@@ -185,8 +185,8 @@ pub use tailnet::{
     DEFAULT_LOOPBACK_VPN_MTU, DEFAULT_TAILNET_RTT_MS, LoopbackPacketReflector,
     LoopbackVpnDescriptor, MAX_LOOPBACK_VPN_MTU, MIN_LOOPBACK_VPN_MTU, TailnetTarget,
     TailnetTimeoutProfile, fold_rfc1071_sum, ipv4_header_checksum, ipv4_transport_checksum,
-    ipv6_transport_checksum, is_tailnet_ip, is_tailscale_ipv4, is_tailscale_ipv6,
-    rfc1071_checksum, validate_tailnet_ip,
+    ipv6_transport_checksum, is_tailnet_ip, is_tailscale_ipv4, is_tailscale_ipv6, rfc1071_checksum,
+    validate_tailnet_ip,
 };
 pub use traffic::{
     DissectedPacket, HttpPacketSummary, MAX_TRAFFIC_CAPTURE_PACKETS, PCAPD_RSD_SERVICE,

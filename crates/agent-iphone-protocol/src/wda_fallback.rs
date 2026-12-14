@@ -362,7 +362,10 @@ mod tests {
         assert_eq!(tap.body.as_ref().unwrap()["y"], 340.0);
 
         let shot = build_wda_screenshot_request(&cfg, Some("sess-123")).unwrap();
-        assert_eq!(shot.url, "http://127.0.0.1:8100/session/sess-123/screenshot");
+        assert_eq!(
+            shot.url,
+            "http://127.0.0.1:8100/session/sess-123/screenshot"
+        );
 
         let src = build_wda_source_request(&cfg, None, WdaSourceFormat::Json).unwrap();
         assert_eq!(src.url, "http://127.0.0.1:8100/source?format=json");

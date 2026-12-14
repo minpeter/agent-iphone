@@ -239,7 +239,10 @@ pub fn discover_cached_remote_pairings() -> Vec<(String, PathBuf)> {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Some(rest) = fname.strip_prefix("remote_").and_then(|s| s.strip_suffix(".plist")) {
+            if let Some(rest) = fname
+                .strip_prefix("remote_")
+                .and_then(|s| s.strip_suffix(".plist"))
+            {
                 if !rest.is_empty() {
                     found.entry(rest.to_string()).or_insert(path);
                 }
@@ -374,17 +377,25 @@ pub fn list_saved_wifi_endpoints() -> Vec<SavedWifiEndpoint> {
         }
         if let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&text) {
             for (udid, v) in map {
-                if let Some(ip) = v.get("ip").or_else(|| v.get("host")).and_then(|s| s.as_str()) {
+                if let Some(ip) = v
+                    .get("ip")
+                    .or_else(|| v.get("host"))
+                    .and_then(|s| s.as_str())
+                {
                     let port = v
                         .get("port")
                         .and_then(|p| p.as_u64())
-                        .unwrap_or(u64::from(DEFAULT_WIFI_PAIRING_PORT)) as u16;
+                        .unwrap_or(u64::from(DEFAULT_WIFI_PAIRING_PORT))
+                        as u16;
                     if seen.insert(udid.clone()) {
                         out.push(SavedWifiEndpoint {
                             udid,
                             ip: ip.to_string(),
                             port,
-                            name: v.get("name").and_then(|s| s.as_str()).map(ToString::to_string),
+                            name: v
+                                .get("name")
+                                .and_then(|s| s.as_str())
+                                .map(ToString::to_string),
                             updated_at: v
                                 .get("updated_at")
                                 .and_then(|s| s.as_str())

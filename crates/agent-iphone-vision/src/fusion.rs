@@ -27,17 +27,28 @@ pub enum ElementProvenance {
     Fused,
 }
 
+/// Default maximum `ax_area / ocr_area` ratio allowed for directional containment matching.
+pub const DEFAULT_MAX_CONTAINMENT_AREA_RATIO: f64 = 12.0;
+
+fn default_max_containment_area_ratio() -> f64 {
+    DEFAULT_MAX_CONTAINMENT_AREA_RATIO
+}
+
 /// Configuration for [`fuse_ax_and_ocr`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FusionOptions {
     /// Minimum Intersection-over-Union to treat an OCR box as matching an AX element.
     /// Defaults to [`DEFAULT_FUSION_IOU_THRESHOLD`] (`0.35`).
     pub iou_threshold: f64,
-    /// Optional containment threshold (`inter_area / min(ax_area, ocr_area)`).
-    /// When `Some(t)`, an OCR box heavily contained inside an AX element (e.g. a small
-    /// text label inside a wide button) is also matched if its containment ratio `>= t`.
+    /// Optional directional containment threshold (`inter_area / ocr_area`).
+    /// When `Some(t)`, an OCR box heavily contained inside a non-container AX element
+    /// (e.g. a small text label inside a wide button) is also matched if its directional
+    /// containment `>= t` and `ax_area / ocr_area <= max_containment_area_ratio`.
     pub containment_threshold: Option<f64>,
-    /// Backfill empty or whitespace-only AX labels from the matched OCR label (default `true`).
+    /// Maximum `ax_area / ocr_area` ratio permitted for containment matching (default `12.0`).
+    #[serde(default = "default_max_containment_area_ratio")]
+    pub max_containment_area_ratio: f64,
+    /// Backfill empty or whitespace-only AX labels from matched OCR labels (default `true`).
     pub backfill_empty_ax_label: bool,
     /// Vertical row-band tolerance in pixels for reading-order sorting (default `16`).
     pub row_band_px: i32,
@@ -48,6 +59,7 @@ impl Default for FusionOptions {
         Self {
             iou_threshold: DEFAULT_FUSION_IOU_THRESHOLD,
             containment_threshold: None,
+            max_containment_area_ratio: DEFAULT_MAX_CONTAINMENT_AREA_RATIO,
             backfill_empty_ax_label: true,
             row_band_px: DEFAULT_FUSION_ROW_BAND_PX,
         }
@@ -88,69 +100,118 @@ impl FusionResult {
     }
 }
 
-fn containment_ratio(a: &Bounds, b: &Bounds) -> f64 {
-    let ax2 = a.x + a.width;
-    let ay2 = a.y + a.height;
-    let bx2 = b.x + b.width;
-    let by2 = b.y + b.height;
-    let ix1 = a.x.max(b.x);
-    let iy1 = a.y.max(b.y);
-    let ix2 = ax2.min(bx2);
-    let iy2 = ay2.min(by2);
+fn is_structural_container_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    let stripped = r.strip_prefix("xcuielementtype").unwrap_or(&r);
+    matches!(
+        stripped,
+        "group"
+            | "window"
+            | "application"
+            | "scrollview"
+            | "scroll_area"
+            | "scrollarea"
+            | "webarea"
+            | "web_area"
+            | "webview"
+            | "collectionview"
+            | "table"
+            | "layoutarea"
+            | "splitgroup"
+    )
+}
+
+fn is_generic_ax_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    let stripped = r.strip_prefix("xcuielementtype").unwrap_or(&r);
+    stripped.is_empty() || matches!(stripped, "other" | "unknown" | "element" | "any")
+}
+
+/// Directional containment of `ocr` inside `ax` (`inter_area / ocr_area`), returning `0.0`
+/// if `ax` is a structural container, degenerate, smaller than `ocr` beyond IoU, or exceeds
+/// `max_area_ratio`.
+fn directional_ocr_in_ax_containment(ax: &UiElement, ocr: &Bounds, max_area_ratio: f64) -> f64 {
+    if ax.bounds.width <= 0
+        || ax.bounds.height <= 0
+        || ocr.width <= 0
+        || ocr.height <= 0
+        || is_structural_container_role(&ax.role)
+    {
+        return 0.0;
+    }
+    let ax2 = ax.bounds.x.saturating_add(ax.bounds.width);
+    let ay2 = ax.bounds.y.saturating_add(ax.bounds.height);
+    let ox2 = ocr.x.saturating_add(ocr.width);
+    let oy2 = ocr.y.saturating_add(ocr.height);
+    let ix1 = ax.bounds.x.max(ocr.x);
+    let iy1 = ax.bounds.y.max(ocr.y);
+    let ix2 = ax2.min(ox2);
+    let iy2 = ay2.min(oy2);
     let iw = (ix2 - ix1).max(0) as f64;
     let ih = (iy2 - iy1).max(0) as f64;
     let inter = iw * ih;
     if inter <= 0.0 {
         return 0.0;
     }
-    let area_a = (a.width.max(0) as f64) * (a.height.max(0) as f64);
-    let area_b = (b.width.max(0) as f64) * (b.height.max(0) as f64);
-    let min_area = area_a.min(area_b);
-    if min_area > 0.0 {
-        inter / min_area
-    } else {
-        0.0
+    let ax_area = f64::from(ax.bounds.width) * f64::from(ax.bounds.height);
+    let ocr_area = f64::from(ocr.width) * f64::from(ocr.height);
+    // Do not let a tiny AX badge swallow a much wider/larger OCR label.
+    if ax_area < ocr_area * 0.75 {
+        return 0.0;
     }
+    if max_area_ratio.is_finite() && max_area_ratio > 0.0 && (ax_area / ocr_area) > max_area_ratio {
+        return 0.0;
+    }
+    inter / ocr_area
+}
+
+struct MatchedOcrSpan<'a> {
+    iou: f64,
+    ocr: &'a UiElement,
 }
 
 /// Fuse Accessibility (`ax_elements`) and OCR (`ocr_elements`) detections into a single
 /// deduplicated, reading-order-sorted `@e1..@eN` list with provenance metadata.
-///
-/// Matching rules:
-/// - Each OCR element is compared against all AX elements by IoU (and optional containment).
-/// - If the best AX match meets `options.iou_threshold` (or `containment_threshold`), the OCR
-///   box is deduplicated into that AX element:
-///   - AX `role`, `identifier`, `value`, `bounds`, and `center` are preserved.
-///   - AX `label` is preserved when non-empty; if empty and `backfill_empty_ax_label` is true,
-///     the OCR label is adopted.
-///   - Provenance becomes [`ElementProvenance::Fused`] and `source` becomes `"ax+ocr"`.
-/// - Unmatched AX elements keep [`ElementProvenance::AxOnly`].
-/// - Unmatched OCR elements are appended with [`ElementProvenance::OcrOnly`].
-/// - All elements are sorted in reading order and renumbered `@e1..@eN`.
 pub fn fuse_ax_and_ocr(
     ax_elements: &[UiElement],
     ocr_elements: &[UiElement],
     options: &FusionOptions,
 ) -> FusionResult {
     let iou_thresh = options.iou_threshold.clamp(0.0, 1.0);
+    let max_ratio = if options.max_containment_area_ratio.is_finite()
+        && options.max_containment_area_ratio > 0.0
+    {
+        options.max_containment_area_ratio
+    } else {
+        DEFAULT_MAX_CONTAINMENT_AREA_RATIO
+    };
 
-    // Track per-AX best matched OCR info: (best_iou, ocr_label, ocr_confidence).
-    let mut ax_matches: Vec<Option<(f64, String, Option<f64>)>> = vec![None; ax_elements.len()];
+    // Collect all matched OCR items per AX element so multi-line cards backfill completely
+    // and switch values/roles propagate cleanly.
+    let mut ax_matches: Vec<Vec<MatchedOcrSpan<'_>>> =
+        (0..ax_elements.len()).map(|_| Vec::new()).collect();
     let mut unmatched_ocr: Vec<FusedElement> = Vec::new();
 
     for ocr in ocr_elements {
         let mut best_ax: Option<(usize, f64, f64)> = None;
         for (ax_idx, ax) in ax_elements.iter().enumerate() {
+            if ax.bounds.width <= 0 || ax.bounds.height <= 0 {
+                continue;
+            }
             let iou = ax.bounds.iou(&ocr.bounds);
+            let contain = if options.containment_threshold.is_some() || iou >= iou_thresh {
+                directional_ocr_in_ax_containment(ax, &ocr.bounds, max_ratio)
+            } else {
+                0.0
+            };
             let matched_by_iou = iou >= iou_thresh;
             let matched_by_contain = options
                 .containment_threshold
-                .is_some_and(|ct| containment_ratio(&ax.bounds, &ocr.bounds) >= ct);
+                .is_some_and(|ct| contain >= ct);
 
             if !matched_by_iou && !matched_by_contain {
                 continue;
             }
-            let contain = containment_ratio(&ax.bounds, &ocr.bounds);
             let is_better = best_ax.is_none_or(|(_, best_iou, best_contain)| {
                 iou > best_iou || ((iou - best_iou).abs() < 1e-9 && contain > best_contain)
             });
@@ -160,14 +221,7 @@ pub fn fuse_ax_and_ocr(
         }
 
         if let Some((ax_idx, iou, _)) = best_ax {
-            let replace = ax_matches[ax_idx]
-                .as_ref()
-                .is_none_or(|(prev_iou, prev_lbl, _)| {
-                    iou > *prev_iou || (prev_lbl.trim().is_empty() && !ocr.label.trim().is_empty())
-                });
-            if replace {
-                ax_matches[ax_idx] = Some((iou, ocr.label.clone(), ocr.confidence));
-            }
+            ax_matches[ax_idx].push(MatchedOcrSpan { iou, ocr });
         } else {
             let mut el = ocr.clone();
             if el.source.trim().is_empty() {
@@ -183,26 +237,109 @@ pub fn fuse_ax_and_ocr(
         }
     }
 
-    let mut combined: Vec<FusedElement> = Vec::with_capacity(ax_elements.len() + unmatched_ocr.len());
+    let mut combined: Vec<FusedElement> =
+        Vec::with_capacity(ax_elements.len() + unmatched_ocr.len());
 
-    for (ax, matched) in ax_elements.iter().zip(ax_matches) {
+    for (ax, mut spans) in ax_elements.iter().zip(ax_matches) {
         let mut el = ax.clone();
-        if let Some((iou, ocr_lbl, ocr_conf)) = matched {
+        if !spans.is_empty() {
+            // Find best-IoU span for confidence, value, and specific role backfill.
+            let best_idx = spans
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.iou.total_cmp(&b.iou).then_with(|| {
+                        a.ocr
+                            .confidence
+                            .unwrap_or(0.0)
+                            .total_cmp(&b.ocr.confidence.unwrap_or(0.0))
+                    })
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let best_iou = spans[best_idx].iou;
+            let best_conf = spans[best_idx].ocr.confidence;
+            let best_value = spans[best_idx].ocr.value.clone().or_else(|| {
+                spans
+                    .iter()
+                    .find_map(|s| s.ocr.value.clone().filter(|v| !v.trim().is_empty()))
+            });
+            let best_role = spans[best_idx].ocr.role.clone();
+
+            // Build reading-order multi-line OCR text across all matched spans.
+            let row_band = options.row_band_px.max(1);
+            spans.sort_by_key(|s| {
+                (
+                    s.ocr.bounds.y.div_euclid(row_band),
+                    s.ocr.bounds.x,
+                    s.ocr.bounds.y,
+                )
+            });
+            let mut joined_parts: Vec<(i32, String)> = Vec::new();
+            for s in &spans {
+                let lbl = s.ocr.label.trim();
+                if lbl.is_empty() {
+                    continue;
+                }
+                if !joined_parts
+                    .iter()
+                    .any(|(_, prev)| prev.eq_ignore_ascii_case(lbl))
+                {
+                    joined_parts.push((s.ocr.bounds.y.div_euclid(row_band), lbl.to_string()));
+                }
+            }
+            let combined_ocr_lbl = if joined_parts.len() <= 1 {
+                joined_parts
+                    .into_iter()
+                    .next()
+                    .map(|(_, s)| s)
+                    .unwrap_or_default()
+            } else {
+                let mut acc = String::new();
+                let mut prev_band: Option<i32> = None;
+                for (band, part) in joined_parts {
+                    if let Some(pb) = prev_band {
+                        if band != pb {
+                            acc.push_str(" — ");
+                        } else {
+                            acc.push(' ');
+                        }
+                    }
+                    acc.push_str(&part);
+                    prev_band = Some(band);
+                }
+                acc
+            };
+
             if options.backfill_empty_ax_label
                 && el.label.trim().is_empty()
-                && !ocr_lbl.trim().is_empty()
+                && !combined_ocr_lbl.trim().is_empty()
             {
-                el.label = ocr_lbl.clone();
+                el.label = combined_ocr_lbl.clone();
+            }
+            if el.value.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && let Some(val) = best_value
+            {
+                el.value = Some(val);
+            }
+            if is_generic_ax_role(&el.role) {
+                let cand_role = best_role.trim();
+                if !cand_role.is_empty()
+                    && !cand_role.eq_ignore_ascii_case("text")
+                    && !is_generic_ax_role(cand_role)
+                {
+                    el.role = cand_role.to_string();
+                }
             }
             if el.confidence.is_none() {
-                el.confidence = ocr_conf;
+                el.confidence = best_conf;
             }
             el.source = "ax+ocr".to_string();
             combined.push(FusedElement {
                 element: el,
                 provenance: ElementProvenance::Fused,
-                matched_iou: Some((iou * 10_000.0).round() / 10_000.0),
-                ocr_label: Some(ocr_lbl),
+                matched_iou: Some((best_iou * 10_000.0).round() / 10_000.0),
+                ocr_label: Some(combined_ocr_lbl),
             });
         } else {
             if el.source.trim().is_empty() {
@@ -272,20 +409,48 @@ mod tests {
                 "Wi-Fi",
                 Some("wifi.cell"),
                 "button",
-                Bounds { x: 20, y: 100, width: 200, height: 44 },
+                Bounds {
+                    x: 20,
+                    y: 100,
+                    width: 200,
+                    height: 44,
+                },
             ),
             make_ax(
                 "Bluetooth",
                 Some("bt.cell"),
                 "button",
-                Bounds { x: 20, y: 160, width: 200, height: 44 },
+                Bounds {
+                    x: 20,
+                    y: 160,
+                    width: 200,
+                    height: 44,
+                },
             ),
         ];
         let ocr = vec![
             // Overlaps Wi-Fi with high IoU (> 0.35)
-            make_ocr("Wi-Fi", Bounds { x: 24, y: 104, width: 180, height: 36 }, 94.0),
+            make_ocr(
+                "Wi-Fi",
+                Bounds {
+                    x: 24,
+                    y: 104,
+                    width: 180,
+                    height: 36,
+                },
+                94.0,
+            ),
             // Non-overlapping WebView/game button (OCR-only)
-            make_ocr("Play Now", Bounds { x: 80, y: 420, width: 140, height: 48 }, 91.5),
+            make_ocr(
+                "Play Now",
+                Bounds {
+                    x: 80,
+                    y: 420,
+                    width: 140,
+                    height: 48,
+                },
+                91.5,
+            ),
         ];
 
         let res = fuse_ax_and_ocr(&ax, &ocr, &FusionOptions::default());
@@ -298,14 +463,20 @@ mod tests {
         assert_eq!(res.elements[0].element.ref_id, "@e1");
         assert_eq!(res.elements[0].provenance, ElementProvenance::Fused);
         assert_eq!(res.elements[0].element.role, "button");
-        assert_eq!(res.elements[0].element.identifier.as_deref(), Some("wifi.cell"));
+        assert_eq!(
+            res.elements[0].element.identifier.as_deref(),
+            Some("wifi.cell")
+        );
         assert_eq!(res.elements[0].element.source, "ax+ocr");
         assert!(res.elements[0].matched_iou.unwrap() >= DEFAULT_FUSION_IOU_THRESHOLD);
 
         // @e2: AxOnly Bluetooth
         assert_eq!(res.elements[1].element.ref_id, "@e2");
         assert_eq!(res.elements[1].provenance, ElementProvenance::AxOnly);
-        assert_eq!(res.elements[1].element.identifier.as_deref(), Some("bt.cell"));
+        assert_eq!(
+            res.elements[1].element.identifier.as_deref(),
+            Some("bt.cell")
+        );
 
         // @e3: OcrOnly Play Now
         assert_eq!(res.elements[2].element.ref_id, "@e3");
@@ -320,11 +491,21 @@ mod tests {
             "   ",
             Some("custom.unlabeled.btn"),
             "button",
-            Bounds { x: 40, y: 200, width: 120, height: 40 },
+            Bounds {
+                x: 40,
+                y: 200,
+                width: 120,
+                height: 40,
+            },
         )];
         let ocr = vec![make_ocr(
             "Submit",
-            Bounds { x: 45, y: 204, width: 110, height: 32 },
+            Bounds {
+                x: 45,
+                y: 204,
+                width: 110,
+                height: 32,
+            },
             97.0,
         )];
 
@@ -344,12 +525,22 @@ mod tests {
             "Card",
             None,
             "button",
-            Bounds { x: 0, y: 0, width: 100, height: 100 },
+            Bounds {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
         )];
         // Overlap is 50x100 = 5000; union is 10000 + 10000 - 5000 = 15000 -> IoU = 0.3333
         let ocr = vec![make_ocr(
             "Half",
-            Bounds { x: 50, y: 0, width: 100, height: 100 },
+            Bounds {
+                x: 50,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
             90.0,
         )];
 
@@ -378,12 +569,22 @@ mod tests {
             "Continue",
             Some("cta.btn"),
             "button",
-            Bounds { x: 20, y: 500, width: 350, height: 56 },
+            Bounds {
+                x: 20,
+                y: 500,
+                width: 350,
+                height: 56,
+            },
         )];
         // Small centered text box inside wide button (IoU ~ 0.12, containment = 1.0)
         let ocr = vec![make_ocr(
             "Continue",
-            Bounds { x: 150, y: 516, width: 90, height: 24 },
+            Bounds {
+                x: 150,
+                y: 516,
+                width: 90,
+                height: 24,
+            },
             95.0,
         )];
 
@@ -400,6 +601,175 @@ mod tests {
         );
         assert_eq!(with_contain.elements.len(), 1);
         assert_eq!(with_contain.fused_count, 1);
-        assert_eq!(with_contain.elements[0].element.identifier.as_deref(), Some("cta.btn"));
+        assert_eq!(
+            with_contain.elements[0].element.identifier.as_deref(),
+            Some("cta.btn")
+        );
+    }
+
+    #[test]
+    fn directional_containment_protects_inner_ocr_from_containers_and_tiny_ax_badges() {
+        // 1. Large AX group container must NOT swallow distinct inner OCR buttons.
+        let group = make_ax(
+            "Container",
+            None,
+            "XCUIElementTypeGroup",
+            Bounds {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            },
+        );
+        let ocrs = vec![
+            make_ocr(
+                "Save",
+                Bounds {
+                    x: 40,
+                    y: 100,
+                    width: 120,
+                    height: 40,
+                },
+                95.0,
+            ),
+            make_ocr(
+                "Cancel",
+                Bounds {
+                    x: 200,
+                    y: 100,
+                    width: 120,
+                    height: 40,
+                },
+                95.0,
+            ),
+            make_ocr(
+                "Delete",
+                Bounds {
+                    x: 360,
+                    y: 100,
+                    width: 120,
+                    height: 40,
+                },
+                95.0,
+            ),
+        ];
+        let res = fuse_ax_and_ocr(
+            &[group],
+            &ocrs,
+            &FusionOptions {
+                containment_threshold: Some(0.75),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.ocr_only_count, 3);
+        assert_eq!(res.fused_count, 0);
+
+        // 2. Tiny 24x24 AX icon inside 400x40 OCR line must NOT swallow the OCR label.
+        let tiny_ax = make_ax(
+            "",
+            None,
+            "button",
+            Bounds {
+                x: 20,
+                y: 108,
+                width: 24,
+                height: 24,
+            },
+        );
+        let wide_ocr = make_ocr(
+            "Appearance & Search",
+            Bounds {
+                x: 10,
+                y: 100,
+                width: 400,
+                height: 40,
+            },
+            96.0,
+        );
+        let res2 = fuse_ax_and_ocr(
+            &[tiny_ax],
+            &[wide_ocr],
+            &FusionOptions {
+                containment_threshold: Some(0.75),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res2.ocr_only_count, 1);
+        assert_eq!(res2.elements.len(), 2);
+    }
+
+    #[test]
+    fn backfills_multiline_ocr_switch_value_and_specific_role() {
+        let card = make_ax(
+            "",
+            Some("wifi.row"),
+            "other",
+            Bounds {
+                x: 20,
+                y: 100,
+                width: 320,
+                height: 90,
+            },
+        );
+        let line1 = make_ocr(
+            "Wi-Fi",
+            Bounds {
+                x: 30,
+                y: 106,
+                width: 120,
+                height: 32,
+            },
+            96.0,
+        );
+        let line2 = make_ocr(
+            "Office-5G",
+            Bounds {
+                x: 30,
+                y: 146,
+                width: 160,
+                height: 32,
+            },
+            94.0,
+        );
+        let res = fuse_ax_and_ocr(
+            &[card],
+            &[line1, line2],
+            &FusionOptions {
+                containment_threshold: Some(0.75),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.fused_count, 1);
+        assert!(res.elements[0].element.label.contains("Wi-Fi"));
+        assert!(res.elements[0].element.label.contains("Office-5G"));
+
+        let sw_ax = make_ax(
+            "VPN",
+            Some("vpn.sw"),
+            "other",
+            Bounds {
+                x: 300,
+                y: 200,
+                width: 60,
+                height: 34,
+            },
+        );
+        let mut sw_ocr = UiElement::new(
+            "@o",
+            "VPN (ON)",
+            Bounds {
+                x: 300,
+                y: 200,
+                width: 60,
+                height: 34,
+            },
+            "switch",
+            Some(93.0),
+            "aether-ui",
+        );
+        sw_ocr.value = Some("on".to_string());
+        let res2 = fuse_ax_and_ocr(&[sw_ax], &[sw_ocr], &FusionOptions::default());
+        assert_eq!(res2.elements[0].element.value.as_deref(), Some("on"));
+        assert_eq!(res2.elements[0].element.role, "switch");
     }
 }

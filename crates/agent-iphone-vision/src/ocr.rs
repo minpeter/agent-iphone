@@ -247,13 +247,14 @@ fn center_dist_f64(a: &Point2i, b: &Point2i) -> f64 {
 
 /// Preserve stable `@eN` refs across consecutive observations on the same screen.
 ///
-/// Matches each element in `curr` against `prev` by:
-/// 1. Same `(identifier, role)` + nearest center (<= 140px)
-/// 2. Same `(role, label)` + spatial proximity (IoU >= 0.25 or center distance <= 90px)
-/// 3. Same `role` + strong geometric overlap (IoU >= 0.60, catching in-place value/label edits)
+/// Matches each element in `curr` against `prev` using order-independent best-score
+/// bipartite matching with DPI-adaptive spatial tolerances:
+/// 1. Same `(identifier, role)` + nearest center (`<= tol_id`)
+/// 2. Same `(role, label)` + spatial proximity (`IoU >= 0.25` or center distance `<= tol_lbl`)
+/// 3. Same `role` + strong geometric overlap (`IoU >= 0.60`, catching in-place value/label edits)
 ///
-/// When a wholesale screen transition occurs (`< 20%` of elements match), resets
-/// `*next_ref_seq = 1` so ref numbers stay compact (`@e1..@eN`) on the new screen.
+/// Computes `max_seen` over ALL `prev` elements so newly added elements never collide
+/// with refs that just disappeared.
 pub fn stabilize_element_refs(
     prev: Option<&[UiElement]>,
     curr: &mut [UiElement],
@@ -271,36 +272,52 @@ pub fn stabilize_element_refs(
         return;
     };
 
+    // Scale spatial tolerances to the coordinate space (logical points vs @3x Retina pixels).
+    let max_extent = prev
+        .iter()
+        .chain(curr.iter())
+        .map(|el| (el.bounds.x + el.bounds.width).max(el.bounds.y + el.bounds.height))
+        .max()
+        .unwrap_or(1000) as f64;
+    let tol_id = (max_extent * 0.09).clamp(60.0, 220.0);
+    let tol_lbl = (max_extent * 0.065).clamp(45.0, 160.0);
+
     let mut used_prev = vec![false; prev.len()];
     let mut matched: Vec<Option<usize>> = vec![None; curr.len()];
 
-    // Pass 1: exact (identifier, role)
+    // Pass 1: exact (identifier, role) — sorted globally by smallest distance (order-independent).
+    let mut pass1: Vec<(f64, usize, usize)> = Vec::new();
     for (ci, cel) in curr.iter().enumerate() {
         let Some(cid) = cel.identifier.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let mut best: Option<(usize, f64)> = None;
         for (pi, pel) in prev.iter().enumerate() {
-            if used_prev[pi] || pel.role != cel.role || pel.identifier.as_deref() != Some(cid) {
+            if pel.role != cel.role || pel.identifier.as_deref() != Some(cid) {
                 continue;
             }
             let dist = center_dist_f64(&cel.center, &pel.center);
-            if dist <= 140.0 && best.is_none_or(|(_, bd)| dist < bd) {
-                best = Some((pi, dist));
+            if dist <= tol_id {
+                pass1.push((dist, ci, pi));
             }
         }
-        if let Some((pi, _)) = best {
-            used_prev[pi] = true;
+    }
+    pass1.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    for (_, ci, pi) in pass1 {
+        if matched[ci].is_none() && !used_prev[pi] {
             matched[ci] = Some(pi);
+            used_prev[pi] = true;
         }
     }
 
-    // Pass 2: exact (role, label) + spatial proximity
+    // Pass 2: exact (role, label) + spatial proximity — sorted globally by smallest distance.
+    let mut pass2: Vec<(f64, usize, usize)> = Vec::new();
     for (ci, cel) in curr.iter().enumerate() {
         if matched[ci].is_some() || cel.label.trim().is_empty() {
             continue;
         }
-        let mut best: Option<(usize, f64)> = None;
         for (pi, pel) in prev.iter().enumerate() {
             if used_prev[pi]
                 || pel.role != cel.role
@@ -310,34 +327,46 @@ pub fn stabilize_element_refs(
             }
             let iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
             let dist = center_dist_f64(&cel.center, &pel.center);
-            if (iou >= 0.25 || dist <= 90.0) && best.is_none_or(|(_, bd)| dist < bd) {
-                best = Some((pi, dist));
+            if iou >= 0.25 || dist <= tol_lbl {
+                pass2.push((dist, ci, pi));
             }
         }
-        if let Some((pi, _)) = best {
-            used_prev[pi] = true;
+    }
+    pass2.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    for (_, ci, pi) in pass2 {
+        if matched[ci].is_none() && !used_prev[pi] {
             matched[ci] = Some(pi);
+            used_prev[pi] = true;
         }
     }
 
-    // Pass 3: same role + IoU >= 0.60 (in-place value/label mutation)
+    // Pass 3: same role + IoU >= 0.60 (in-place value/label mutation) — sorted by highest IoU.
+    let mut pass3: Vec<(f64, usize, usize)> = Vec::new();
     for (ci, cel) in curr.iter().enumerate() {
         if matched[ci].is_some() {
             continue;
         }
-        let mut best: Option<(usize, f64)> = None;
         for (pi, pel) in prev.iter().enumerate() {
             if used_prev[pi] || pel.role != cel.role {
                 continue;
             }
             let iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
-            if iou >= 0.60 && best.is_none_or(|(_, bi)| iou > bi) {
-                best = Some((pi, iou));
+            if iou >= 0.60 {
+                pass3.push((iou, ci, pi));
             }
         }
-        if let Some((pi, _)) = best {
-            used_prev[pi] = true;
+    }
+    pass3.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    for (_, ci, pi) in pass3 {
+        if matched[ci].is_none() && !used_prev[pi] {
             matched[ci] = Some(pi);
+            used_prev[pi] = true;
         }
     }
 
@@ -353,9 +382,11 @@ pub fn stabilize_element_refs(
         return;
     }
 
+    // Scan ALL `prev` elements (not only matched ones) so newly appearing elements never
+    // reuse a ref ID that just disappeared from `prev`.
     let mut max_seen = (*next_ref_seq).saturating_sub(1);
-    for pi in matched.iter().flatten() {
-        if let Ok(num) = prev[*pi]
+    for pel in prev {
+        if let Ok(num) = pel
             .ref_id
             .trim_start_matches('@')
             .trim_start_matches('e')
@@ -379,10 +410,10 @@ pub fn stabilize_element_refs(
 }
 
 /// Recover 1–2 missing bottom tab-bar icon slots when 3–4 peers snap cleanly to an evenly
-/// spaced 4- or 5-column portrait tab bar (`mirroir-mcp` / `advnt-screen-parser` trick).
+/// spaced 4- or 5-column portrait tab bar.
 ///
 /// Strictly gated to portrait full-screen captures (`image_h > image_w`) in the bottom 12%
-/// band (`0.86*H..0.975*H`) so it never fabricates boxes on content feeds or landscape grids.
+/// band (`0.86*H..0.975*H`), excluding Safari URL pills, keyboards, and unaligned peers.
 pub fn recover_bottom_tab_bar_slots(
     elements: &mut Vec<UiElement>,
     image_w: i32,
@@ -396,10 +427,24 @@ pub fn recover_bottom_tab_bar_slots(
     let band_top = h * 0.86;
     let band_bottom = h * 0.975;
 
-    // Collect compact bottom-chrome interactive/icon-like items
+    // Abort if a wide horizontal bar/pill (e.g. Safari bottom URL bar) occupies the same band.
+    let has_wide_bottom_bar = elements.iter().any(|el| {
+        let cy = f64::from(el.center.y);
+        cy >= band_top && cy <= band_bottom && f64::from(el.bounds.width) >= w * 0.35
+    });
+    if has_wide_bottom_bar {
+        return 0;
+    }
+
+    // Collect compact bottom-chrome interactive/icon-like items (excluding keyboard/switch/search).
     let peers: Vec<&UiElement> = elements
         .iter()
         .filter(|el| {
+            let role_l = el.role.to_ascii_lowercase();
+            if role_l.contains("keyboard") || role_l.contains("switch") || role_l.contains("search")
+            {
+                return false;
+            }
             let cy = f64::from(el.center.y);
             let bw = f64::from(el.bounds.width);
             let bh = f64::from(el.bounds.height);
@@ -433,44 +478,65 @@ pub fn recover_bottom_tab_bar_slots(
         return 0;
     }
 
-    // Try 5-slot first, then 4-slot evenly spaced tab bar grids
-    let mut best_grid: Option<(usize, Vec<bool>)> = None;
+    // Try 5-slot first, then 4-slot evenly spaced tab bar grids; keep strictly slot-aligned peers.
+    let mut best_grid: Option<(usize, Vec<bool>, Vec<&UiElement>)> = None;
     for slots in [5usize, 4usize] {
         let mut occupied = vec![false; slots];
-        let mut aligned = 0usize;
+        let mut aligned_peers: Vec<&UiElement> = Vec::new();
         let tol = w * 0.055;
-        for p in &best_cluster {
+        for &p in &best_cluster {
             let cx = f64::from(p.center.x);
-            let mut matched_slot = None;
             for (k, occ) in occupied.iter_mut().enumerate() {
                 let slot_cx = (k as f64 + 0.5) * w / (slots as f64);
                 if (cx - slot_cx).abs() <= tol {
                     *occ = true;
-                    matched_slot = Some(k);
+                    aligned_peers.push(p);
                     break;
                 }
-            }
-            if matched_slot.is_some() {
-                aligned += 1;
             }
         }
         let occ_count = occupied.iter().filter(|&&b| b).count();
         let missing = slots - occ_count;
         let max_missing = if slots == 5 { 2 } else { 1 };
-        if aligned >= 3 && occ_count >= 3 && missing >= 1 && missing <= max_missing {
-            best_grid = Some((slots, occupied));
+        let min_slot = occupied.iter().position(|&b| b).unwrap_or(slots);
+        let max_slot = occupied.iter().rposition(|&b| b).unwrap_or(0);
+        let spans_both_halves = min_slot < slots / 2 && max_slot >= slots / 2;
+        let heights_consistent = if aligned_peers.is_empty() {
+            false
+        } else {
+            let min_h = aligned_peers
+                .iter()
+                .map(|p| p.bounds.height)
+                .min()
+                .unwrap_or(1)
+                .max(1);
+            let max_h = aligned_peers
+                .iter()
+                .map(|p| p.bounds.height)
+                .max()
+                .unwrap_or(1);
+            max_h <= min_h * 2
+        };
+        if aligned_peers.len() >= 3
+            && occ_count >= 3
+            && missing >= 1
+            && missing <= max_missing
+            && spans_both_halves
+            && heights_consistent
+        {
+            best_grid = Some((slots, occupied, aligned_peers));
             break;
         }
     }
 
-    let Some((slots, occupied)) = best_grid else {
+    let Some((slots, occupied, aligned_peers)) = best_grid else {
         return 0;
     };
 
-    // Median (y, width, height) of aligned peers
-    let mut ys: Vec<i32> = best_cluster.iter().map(|p| p.bounds.y).collect();
-    let mut ws: Vec<i32> = best_cluster.iter().map(|p| p.bounds.width).collect();
-    let mut hs: Vec<i32> = best_cluster.iter().map(|p| p.bounds.height).collect();
+    // Median (y, width, height) strictly over slot-aligned peers.
+    let mut ys: Vec<i32> = aligned_peers.iter().map(|p| p.bounds.y).collect();
+    let mut ws: Vec<i32> = aligned_peers.iter().map(|p| p.bounds.width).collect();
+    let mut hs: Vec<i32> = aligned_peers.iter().map(|p| p.bounds.height).collect();
     ys.sort_unstable();
     ws.sort_unstable();
     hs.sort_unstable();
@@ -512,7 +578,8 @@ pub fn recover_bottom_tab_bar_slots(
     }
 
     if added > 0 {
-        elements.sort_by_key(|el| (el.bounds.y / 28, el.bounds.x));
+        let row_band = (image_h / 80).max(16);
+        elements.sort_by_key(|el| (el.bounds.y.div_euclid(row_band), el.bounds.x, el.bounds.y));
         for (i, el) in elements.iter_mut().enumerate() {
             el.ref_id = format!("@e{}", i + 1);
         }
@@ -534,15 +601,25 @@ pub fn diff_observations(
                 label: e.label.clone(),
             })
             .collect();
-        let lines = added
+        let mut lines: Vec<String> = added
             .iter()
             .take(40)
             .map(|e| format!("+ {} [{}] {:?}", e.ref_id, e.role, e.label))
             .collect();
+        if added.len() > 40 {
+            lines.push(format!("... (+{} more changes)", added.len() - 40));
+        }
+        let mut seen = HashSet::new();
+        let added_labels = curr
+            .elements
+            .iter()
+            .filter(|e| seen.insert(e.label.as_str()))
+            .map(|e| e.label.clone())
+            .collect();
         return ObservationDiff {
             changed: true,
             previous_observation_id: None,
-            added_labels: curr.elements.iter().map(|e| e.label.clone()).collect(),
+            added_labels,
             removed_labels: Vec::new(),
             added,
             removed: Vec::new(),
@@ -552,16 +629,20 @@ pub fn diff_observations(
     };
     let prev_labels: HashSet<&str> = prev.elements.iter().map(|e| e.label.as_str()).collect();
     let curr_labels: HashSet<&str> = curr.elements.iter().map(|e| e.label.as_str()).collect();
+    let mut seen_added = HashSet::new();
     let added_labels = curr
         .elements
         .iter()
-        .filter(|e| !prev_labels.contains(e.label.as_str()))
+        .filter(|e| !prev_labels.contains(e.label.as_str()) && seen_added.insert(e.label.as_str()))
         .map(|e| e.label.clone())
         .collect();
+    let mut seen_removed = HashSet::new();
     let removed_labels = prev
         .elements
         .iter()
-        .filter(|e| !curr_labels.contains(e.label.as_str()))
+        .filter(|e| {
+            !curr_labels.contains(e.label.as_str()) && seen_removed.insert(e.label.as_str())
+        })
         .map(|e| e.label.clone())
         .collect();
 
@@ -605,7 +686,8 @@ pub fn diff_observations(
                 if old.role != el.role {
                     changes.push(format!("role {} -> {}", old.role, el.role));
                 }
-                if center_dist_f64(&old.center, &el.center) > 24.0 {
+                let move_thresh = (f64::from(old.bounds.height.max(1)) * 0.4).clamp(16.0, 48.0);
+                if center_dist_f64(&old.center, &el.center) > move_thresh {
                     changes.push(format!(
                         "moved ({},{}) -> ({},{})",
                         old.center.x, old.center.y, el.center.x, el.center.y
@@ -645,7 +727,12 @@ pub fn diff_observations(
         }
     }
 
-    let struct_changed = !added.is_empty() || !removed.is_empty() || !modified.is_empty();
+    let total_changes = added.len() + removed.len() + modified.len();
+    if total_changes > 40 {
+        lines.push(format!("... (+{} more changes)", total_changes - 40));
+    }
+
+    let struct_changed = total_changes > 0;
     ObservationDiff {
         changed: prev.image_sha256 != curr.image_sha256 || struct_changed,
         previous_observation_id: Some(prev.observation_id.clone()),
@@ -658,7 +745,21 @@ pub fn diff_observations(
     }
 }
 
-/// Resolve an element from an observation by `@eN` ref, identifier, or label (+ optional role).
+fn normalize_target_label(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn strip_switch_state_suffix(s: &str) -> &str {
+    s.strip_suffix(" (on)")
+        .or_else(|| s.strip_suffix(" (off)"))
+        .map(str::trim)
+        .unwrap_or(s)
+}
+
+/// Resolve an element from an observation by `@eN` (or `@eN#gM`) ref, identifier, or label (+ optional role).
 pub fn resolve_element_target<'a>(
     elements: &'a [UiElement],
     ref_id: Option<&str>,
@@ -666,7 +767,9 @@ pub fn resolve_element_target<'a>(
     identifier: Option<&str>,
     role: Option<&str>,
 ) -> Option<&'a UiElement> {
-    if let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(r_raw) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // Strip optional `#gN` generation suffix (e.g. `@e5#g3` -> `@e5`).
+        let r = r_raw.split('#').next().unwrap_or(r_raw).trim();
         let normalized = if r.starts_with('@') {
             r.to_string()
         } else if r.chars().all(|c| c.is_ascii_digit()) {
@@ -686,36 +789,63 @@ pub fn resolve_element_target<'a>(
     let role_filter = role
         .map(|r| r.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let role_matches = |e: &UiElement| -> bool {
+        role_filter
+            .as_deref()
+            .is_none_or(|rf| e.role.eq_ignore_ascii_case(rf))
+    };
 
     if let Some(id_q) = identifier.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(el) = elements.iter().find(|e| {
-            e.identifier.as_deref() == Some(id_q)
-                && role_filter
-                    .as_deref()
-                    .is_none_or(|rf| e.role.eq_ignore_ascii_case(rf))
-        }) {
+        if let Some(el) = elements
+            .iter()
+            .find(|e| e.identifier.as_deref() == Some(id_q) && role_matches(e))
+        {
             return Some(el);
         }
     }
 
     if let Some(lbl_q) = label.map(str::trim).filter(|s| !s.is_empty()) {
-        let lowered = lbl_q.to_lowercase();
-        // Exact match first
+        let q_norm = normalize_target_label(lbl_q);
+        // 1. Exact normalized match (handles double spaces)
+        if let Some(el) = elements
+            .iter()
+            .find(|e| role_matches(e) && normalize_target_label(&e.label) == q_norm)
+        {
+            return Some(el);
+        }
+        // 2. Exact match after stripping trailing ` (ON)` / ` (OFF)` switch state tags
         if let Some(el) = elements.iter().find(|e| {
-            e.label.trim().to_lowercase() == lowered
-                && role_filter
-                    .as_deref()
-                    .is_none_or(|rf| e.role.eq_ignore_ascii_case(rf))
+            if !role_matches(e) {
+                return false;
+            }
+            let norm = normalize_target_label(&e.label);
+            strip_switch_state_suffix(&norm) == q_norm
         }) {
             return Some(el);
         }
-        // Substring fallback
-        if let Some(el) = elements.iter().find(|e| {
-            e.label.to_lowercase().contains(&lowered)
-                && role_filter
-                    .as_deref()
-                    .is_none_or(|rf| e.role.eq_ignore_ascii_case(rf))
-        }) {
+        // 3. Ranked fallback: prefix/word-boundary match first, then shortest substring match
+        let mut best_sub: Option<(u8, usize, &UiElement)> = None;
+        for el in elements {
+            if !role_matches(el) {
+                continue;
+            }
+            let norm = normalize_target_label(&el.label);
+            if !norm.contains(&q_norm) {
+                continue;
+            }
+            let tier = if norm.starts_with(&q_norm) {
+                0u8
+            } else if norm.split_whitespace().any(|tok| tok == q_norm) {
+                1u8
+            } else {
+                2u8
+            };
+            let len = norm.len();
+            if best_sub.is_none_or(|(bt, bl, _)| (tier, len) < (bt, bl)) {
+                best_sub = Some((tier, len, el));
+            }
+        }
+        if let Some((_, _, el)) = best_sub {
             return Some(el);
         }
     }
@@ -939,35 +1069,57 @@ pub fn find_tesseract_binary(explicit: Option<&str>) -> Option<PathBuf> {
 }
 
 pub fn detect_tesseract_info(explicit: Option<&str>) -> TesseractInfo {
-    let Some(bin) = find_tesseract_binary(explicit) else {
-        return TesseractInfo {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type CacheKey = (Option<String>, Option<String>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, TesseractInfo>>> = OnceLock::new();
+    let key = (explicit.map(str::to_string), std::env::var("PATH").ok());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let info = match find_tesseract_binary(explicit) {
+        None => TesseractInfo {
             available: false,
             binary: None,
             languages: Vec::new(),
-        };
-    };
-    let mut langs = Vec::new();
-    if let Ok(out) = Command::new(&bin).arg("--list-langs").output() {
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        for line in combined.lines() {
-            let s = line.trim();
-            if s.is_empty() || s.to_ascii_lowercase().starts_with("list of available") {
-                continue;
+        },
+        Some(bin) => {
+            let mut langs = Vec::new();
+            if let Ok(out) = Command::new(&bin).arg("--list-langs").output() {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                for line in combined.lines() {
+                    let s = line.trim();
+                    if s.is_empty() || s.to_ascii_lowercase().starts_with("list of available") {
+                        continue;
+                    }
+                    langs.push(s.to_string());
+                }
             }
-            langs.push(s.to_string());
+            langs.sort();
+            langs.dedup();
+            TesseractInfo {
+                available: true,
+                binary: Some(bin.display().to_string()),
+                languages: langs,
+            }
         }
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 16 {
+            guard.clear();
+        }
+        guard.insert(key, info.clone());
     }
-    langs.sort();
-    langs.dedup();
-    TesseractInfo {
-        available: true,
-        binary: Some(bin.display().to_string()),
-        languages: langs,
-    }
+    info
 }
 
 pub fn choose_ocr_lang(info: &TesseractInfo, requested: Option<&str>) -> Option<String> {
@@ -1097,7 +1249,7 @@ pub fn parse_tesseract_tsv(tsv_text: &str, min_confidence: f64) -> Vec<UiElement
         ));
     }
 
-    raw_items.sort_by_key(|item| (item.0, item.1));
+    raw_items.sort_by_key(|item| (item.0.div_euclid(16), item.1, item.0));
     raw_items
         .into_iter()
         .enumerate()
@@ -1114,7 +1266,25 @@ pub fn parse_tesseract_tsv(tsv_text: &str, min_confidence: f64) -> Vec<UiElement
         .collect()
 }
 
-/// Merge two OCR passes, dropping duplicates (`IoU >= iou_threshold`) and renumbering `@e1..@eN`.
+fn candidate_contained_in_primary(primary: &Bounds, candidate: &Bounds) -> f64 {
+    let ix1 = primary.x.max(candidate.x);
+    let iy1 = primary.y.max(candidate.y);
+    let ix2 = (primary.x + primary.width).min(candidate.x + candidate.width);
+    let iy2 = (primary.y + primary.height).min(candidate.y + candidate.height);
+    let iw = (ix2 - ix1).max(0) as f64;
+    let ih = (iy2 - iy1).max(0) as f64;
+    let inter = iw * ih;
+    let cand_area = (candidate.width.max(0) as f64) * (candidate.height.max(0) as f64);
+    if cand_area > 0.0 {
+        inter / cand_area
+    } else {
+        0.0
+    }
+}
+
+/// Merge two OCR passes, dropping duplicates (`IoU >= iou_threshold` picking best-IoU match,
+/// plus containment dedup when a secondary single word is already contained in a primary line)
+/// and renumbering `@e1..@eN` in row-band reading order.
 pub fn merge_ocr_elements(
     primary: Vec<UiElement>,
     secondary: Vec<UiElement>,
@@ -1122,21 +1292,32 @@ pub fn merge_ocr_elements(
 ) -> Vec<UiElement> {
     let mut merged = primary;
     for candidate in secondary {
-        let mut replaced = false;
-        for current in &mut merged {
-            if current.bounds.iou(&candidate.bounds) >= iou_threshold {
-                if candidate.confidence.unwrap_or(0.0) > current.confidence.unwrap_or(0.0) {
-                    *current = candidate.clone();
-                }
-                replaced = true;
-                break;
+        let mut best_match: Option<(usize, f64)> = None;
+        let cand_norm = normalize_target_label(&candidate.label);
+        let mut contained_dup = false;
+
+        for (idx, current) in merged.iter().enumerate() {
+            let iou = current.bounds.iou(&candidate.bounds);
+            if iou >= iou_threshold && best_match.is_none_or(|(_, bi)| iou > bi) {
+                best_match = Some((idx, iou));
+            }
+            if !cand_norm.is_empty()
+                && candidate_contained_in_primary(&current.bounds, &candidate.bounds) >= 0.85
+                && normalize_target_label(&current.label).contains(&cand_norm)
+            {
+                contained_dup = true;
             }
         }
-        if !replaced {
+
+        if let Some((idx, _)) = best_match {
+            if candidate.confidence.unwrap_or(0.0) > merged[idx].confidence.unwrap_or(0.0) {
+                merged[idx] = candidate;
+            }
+        } else if !contained_dup {
             merged.push(candidate);
         }
     }
-    merged.sort_by_key(|el| (el.bounds.y, el.bounds.x));
+    merged.sort_by_key(|el| (el.bounds.y.div_euclid(16), el.bounds.x, el.bounds.y));
     merged
         .into_iter()
         .enumerate()
@@ -1145,6 +1326,19 @@ pub fn merge_ocr_elements(
             el
         })
         .collect()
+}
+
+pub(crate) fn scale_down_2x_bounds(b: Bounds) -> Bounds {
+    Bounds {
+        x: (b.x + 1) / 2,
+        y: (b.y + 1) / 2,
+        width: ((b.width + 1) / 2).max(1),
+        height: ((b.height + 1) / 2).max(1),
+    }
+}
+
+pub(crate) fn effective_2x_min_conf(options: &OcrOptions) -> f64 {
+    options.min_confidence.unwrap_or(45.0).max(0.0)
 }
 
 pub struct TesseractEngine {
@@ -1239,32 +1433,40 @@ impl OcrEngine for TesseractEngine {
 
         if options.multi_scale && elements.len() < 12 {
             let (w, h) = prepared.dimensions();
-            let gray = prepared.to_luma8();
-            let upscaled = image::imageops::resize(
-                &gray,
-                (w * 2).max(1),
-                (h * 2).max(1),
-                FilterType::Lanczos3,
-            );
-            let tmp2 = tempfile::Builder::new()
-                .prefix("agent-iphone-ocr-2x-")
-                .suffix(".png")
-                .tempfile()?;
-            DynamicImage::ImageLuma8(upscaled).save_with_format(tmp2.path(), ImageFormat::Png)?;
-            let scaled: Vec<UiElement> = Self::run_tsv(binary, tmp2.path(), &lang, min_conf)
-                .into_iter()
-                .filter(|el| el.confidence.unwrap_or(0.0) >= 45.0)
-                .map(|el| {
-                    let b = Bounds {
-                        x: el.bounds.x / 2,
-                        y: el.bounds.y / 2,
-                        width: (el.bounds.width / 2).max(1),
-                        height: (el.bounds.height / 2).max(1),
-                    };
-                    UiElement::new(el.ref_id, el.label, b, el.role, el.confidence, el.source)
-                })
-                .collect();
-            elements = merge_ocr_elements(elements, scaled, 0.5);
+            // Skip costly 2x upscale when the image is already high-DPI Retina (>= 1800px).
+            if w.max(h) < 1800 {
+                let gray = prepared.to_luma8();
+                let upscaled = image::imageops::resize(
+                    &gray,
+                    (w * 2).max(1),
+                    (h * 2).max(1),
+                    FilterType::Lanczos3,
+                );
+                let tmp2 = tempfile::Builder::new()
+                    .prefix("agent-iphone-ocr-2x-")
+                    .suffix(".png")
+                    .tempfile()?;
+                DynamicImage::ImageLuma8(upscaled)
+                    .save_with_format(tmp2.path(), ImageFormat::Png)?;
+                let pass2_min_conf = effective_2x_min_conf(options);
+                let scaled: Vec<UiElement> =
+                    Self::run_tsv(binary, tmp2.path(), &lang, pass2_min_conf)
+                        .into_iter()
+                        .filter(|el| el.confidence.unwrap_or(0.0) >= pass2_min_conf)
+                        .map(|el| {
+                            let b = scale_down_2x_bounds(el.bounds);
+                            UiElement::new(
+                                el.ref_id,
+                                el.label,
+                                b,
+                                el.role,
+                                el.confidence,
+                                el.source,
+                            )
+                        })
+                        .collect();
+                elements = merge_ocr_elements(elements, scaled, 0.5);
+            }
         }
 
         if options.offset_x != 0 || options.offset_y != 0 {
@@ -1688,5 +1890,302 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(ElementsMode::parse("none").unwrap(), ElementsMode::None);
         assert_eq!(ElementsMode::parse("off").unwrap(), ElementsMode::None);
         assert!(ElementsMode::parse("unknown_mode").is_err());
+    }
+
+    #[test]
+    fn ocr_ref_resolution_stabilization_merge_diff_and_safari_tab_guard() {
+        // 1. resolve_element_target supports #gN refs, switch tags, and ranked substring fallback
+        let els = vec![
+            UiElement::new(
+                "@e1",
+                "Add to Home Screen",
+                Bounds {
+                    x: 20,
+                    y: 100,
+                    width: 240,
+                    height: 30,
+                },
+                "text",
+                Some(95.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@e2",
+                "Auto-Correction (OFF)",
+                Bounds {
+                    x: 20,
+                    y: 160,
+                    width: 220,
+                    height: 30,
+                },
+                "switch",
+                Some(95.0),
+                "aether",
+            ),
+            UiElement::new(
+                "@e3",
+                "Home",
+                Bounds {
+                    x: 20,
+                    y: 220,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(95.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@e4",
+                "Notification  Badges",
+                Bounds {
+                    x: 20,
+                    y: 280,
+                    width: 200,
+                    height: 30,
+                },
+                "text",
+                Some(95.0),
+                "ocr",
+            ),
+        ];
+        assert_eq!(
+            resolve_element_target(&els, Some("@e2#g7"), None, None, None)
+                .unwrap()
+                .ref_id,
+            "@e2"
+        );
+        assert_eq!(
+            resolve_element_target(&els, None, Some("Auto-Correction"), None, None)
+                .unwrap()
+                .ref_id,
+            "@e2"
+        );
+        assert_eq!(
+            resolve_element_target(&els, None, Some("Home"), None, None)
+                .unwrap()
+                .ref_id,
+            "@e3"
+        );
+        assert_eq!(
+            resolve_element_target(&els, None, Some("Notification Badges"), None, None)
+                .unwrap()
+                .ref_id,
+            "@e4"
+        );
+
+        // 2. stabilize_element_refs order-independent & no collision with removed ref
+        let prev = vec![
+            UiElement::new(
+                "@e1",
+                "Item",
+                Bounds {
+                    x: 20,
+                    y: 100,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(90.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@e2",
+                "Gone",
+                Bounds {
+                    x: 20,
+                    y: 160,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(90.0),
+                "ocr",
+            ),
+        ];
+        let mut curr = vec![
+            UiElement::new(
+                "@tmp1",
+                "Item",
+                Bounds {
+                    x: 20,
+                    y: 175,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(90.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@tmp2",
+                "Item",
+                Bounds {
+                    x: 20,
+                    y: 101,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(90.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@tmp3",
+                "BrandNew",
+                Bounds {
+                    x: 20,
+                    y: 240,
+                    width: 80,
+                    height: 30,
+                },
+                "text",
+                Some(90.0),
+                "ocr",
+            ),
+        ];
+        let mut seq = 1u64;
+        stabilize_element_refs(Some(&prev), &mut curr, &mut seq);
+        assert_eq!(
+            curr[1].ref_id, "@e1",
+            "closer element must win @e1 over earlier farther element"
+        );
+        assert_ne!(
+            curr[2].ref_id, "@e2",
+            "new element must never reuse disappeared @e2"
+        );
+
+        // 3. merge_ocr_elements suppresses contained duplicate words & rounds 2x bounds
+        let p1 = vec![UiElement::new(
+            "@e1",
+            "Wi-Fi Settings",
+            Bounds {
+                x: 20,
+                y: 100,
+                width: 200,
+                height: 24,
+            },
+            "text",
+            Some(92.0),
+            "ocr",
+        )];
+        let p2 = vec![UiElement::new(
+            "@e1",
+            "Settings",
+            Bounds {
+                x: 100,
+                y: 102,
+                width: 90,
+                height: 20,
+            },
+            "text",
+            Some(95.0),
+            "ocr",
+        )];
+        assert_eq!(merge_ocr_elements(p1, p2, 0.5).len(), 1);
+        assert_eq!(
+            scale_down_2x_bounds(Bounds {
+                x: 21,
+                y: 41,
+                width: 101,
+                height: 31
+            }),
+            Bounds {
+                x: 11,
+                y: 21,
+                width: 51,
+                height: 16
+            }
+        );
+        assert_eq!(
+            effective_2x_min_conf(&OcrOptions {
+                min_confidence: Some(80.0),
+                ..Default::default()
+            }),
+            80.0
+        );
+
+        // 4. Safari bottom bar with wide URL pill does NOT fabricate phantom tab slots
+        let mut safari = vec![
+            UiElement::new(
+                "@e1",
+                "<",
+                Bounds {
+                    x: 60,
+                    y: 2340,
+                    width: 80,
+                    height: 70,
+                },
+                "button",
+                Some(90.0),
+                "aether",
+            ),
+            UiElement::new(
+                "@e2",
+                "excalidraw.com",
+                Bounds {
+                    x: 220,
+                    y: 2340,
+                    width: 650,
+                    height: 70,
+                },
+                "search_field",
+                Some(90.0),
+                "aether",
+            ),
+            UiElement::new(
+                "@e3",
+                "Tabs",
+                Bounds {
+                    x: 960,
+                    y: 2340,
+                    width: 80,
+                    height: 70,
+                },
+                "button",
+                Some(90.0),
+                "aether",
+            ),
+        ];
+        assert_eq!(recover_bottom_tab_bar_slots(&mut safari, 1179, 2556), 0);
+
+        // 5. diff_observations appends truncation summary when > 40 changes
+        let many: Vec<UiElement> = (0..50)
+            .map(|i| {
+                UiElement::new(
+                    format!("@e{}", i + 1),
+                    format!("L{i}"),
+                    Bounds {
+                        x: 10,
+                        y: i * 40,
+                        width: 80,
+                        height: 30,
+                    },
+                    "text",
+                    Some(90.0),
+                    "ocr",
+                )
+            })
+            .collect();
+        let rec = ObservationRecord {
+            observation_id: "o".into(),
+            image_sha256: "h".into(),
+            screenshot_path: "/tmp/x.png".into(),
+            geometry: ObservationGeometry {
+                width: 393,
+                height: 852,
+                source_width: 393,
+                source_height: 852,
+                orientation: "portrait".into(),
+            },
+            capture_method: "t".into(),
+            captured_at: "n".into(),
+            elements: many,
+        };
+        let d = diff_observations(None, &rec);
+        assert_eq!(
+            d.lines.last().map(String::as_str),
+            Some("... (+10 more changes)")
+        );
     }
 }

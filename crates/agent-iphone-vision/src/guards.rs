@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use image::{DynamicImage, RgbImage, imageops::FilterType};
+use image::{RgbImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::diff::compute_visual_diff;
@@ -54,7 +54,81 @@ fn px_f64(raw: &[u8], stride: usize, r: usize, c: usize) -> (f64, f64, f64) {
     )
 }
 
-/// Detect whether an iOS floating push notification banner occupies `y = 5%..22%`.
+fn rgb_luma(rgb: (f64, f64, f64)) -> f64 {
+    0.299 * rgb.0 + 0.587 * rgb.1 + 0.114 * rgb.2
+}
+
+/// Compute top-band floating card contrast (center median vs outer 2% margins) on an RGB image.
+fn top_band_card_contrast(img: &RgbImage, is_wide: bool) -> f64 {
+    let (width, height) = img.dimensions();
+    if width < 40 || height < 80 {
+        return 0.0;
+    }
+    let crop_h = ((f64::from(height) * 0.28).round() as u32)
+        .max(28)
+        .min(height);
+    let cropped = image::imageops::crop_imm(img, 0, 0, width, crop_h).to_image();
+    let (grid_w, grid_h) = (200usize, 140usize);
+    let strip =
+        image::imageops::resize(&cropped, grid_w as u32, grid_h as u32, FilterType::Triangle);
+    let raw = strip.as_raw();
+    let stride = grid_w * 3;
+    let (left_m, right_m, inner_l, inner_r) = if is_wide {
+        (0..12, 188..200, 56..144, 56usize)
+    } else {
+        (0..4, 196..200, 16..185, 16usize)
+    };
+    let _ = inner_r;
+    let mut best_md = 0.0f64;
+    for r in (10..120).step_by(2) {
+        let mut l_sum = (0.0, 0.0, 0.0);
+        let l_cnt = (left_m.end - left_m.start).max(1) as f64;
+        for c in left_m.clone() {
+            let p = px_f64(raw, stride, r, c);
+            l_sum.0 += p.0;
+            l_sum.1 += p.1;
+            l_sum.2 += p.2;
+        }
+        let mut r_sum = (0.0, 0.0, 0.0);
+        let r_cnt = (right_m.end - right_m.start).max(1) as f64;
+        for c in right_m.clone() {
+            let p = px_f64(raw, stride, r, c);
+            r_sum.0 += p.0;
+            r_sum.1 += p.1;
+            r_sum.2 += p.2;
+        }
+        let m_avg = (
+            (l_sum.0 / l_cnt + r_sum.0 / r_cnt) * 0.5,
+            (l_sum.1 / l_cnt + r_sum.1 / r_cnt) * 0.5,
+            (l_sum.2 / l_cnt + r_sum.2 / r_cnt) * 0.5,
+        );
+        let mut rs = Vec::new();
+        let mut gs = Vec::new();
+        let mut bs = Vec::new();
+        for c in inner_l.clone().step_by(4) {
+            let idx = r * stride + c * 3;
+            rs.push(raw[idx]);
+            gs.push(raw[idx + 1]);
+            bs.push(raw[idx + 2]);
+        }
+        if rs.is_empty() {
+            continue;
+        }
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let mid = rs.len() / 2;
+        let med = (f64::from(rs[mid]), f64::from(gs[mid]), f64::from(bs[mid]));
+        let md = rgb_l1(med, m_avg);
+        if md > best_md {
+            best_md = md;
+        }
+    }
+    best_md
+}
+
+/// Detect whether an iOS floating push notification banner occupies the top band
+/// (supporting portrait iPhones, Dynamic Island banners, Dark Mode banners, iPad, and landscape).
 pub fn detect_top_push_banner(
     img: &RgbImage,
     baseline: Option<&RgbImage>,
@@ -72,37 +146,94 @@ pub fn detect_top_push_banner(
         };
     }
 
-    let top_ratio = 0.28f64;
-    let crop_h = ((f64::from(height) * top_ratio).round() as u32).max(28).min(height);
+    let is_wide = width >= height || width >= 1400;
+    let top_ratio = if is_wide { 0.30f64 } else { 0.28f64 };
+    let crop_h = ((f64::from(height) * top_ratio).round() as u32)
+        .max(28)
+        .min(height);
     let (grid_w, grid_h) = (200usize, 140usize);
-    let dyn_img = DynamicImage::ImageRgb8(img.clone());
-    let cropped = dyn_img.crop_imm(0, 0, width, crop_h).to_rgb8();
-    let strip = image::imageops::resize(&cropped, grid_w as u32, grid_h as u32, FilterType::Triangle);
+    let cropped = image::imageops::crop_imm(img, 0, 0, width, crop_h).to_image();
+    let strip =
+        image::imageops::resize(&cropped, grid_w as u32, grid_h as u32, FilterType::Triangle);
     let raw = strip.as_raw();
     let stride = grid_w * 3;
+
+    // On iPad / landscape, iOS caps notification banners to a centered ~40%..76% width card.
+    // Find the strongest symmetric floating-card edge pair `(c_left, grid_w - 1 - c_left)` first.
+    let (card_left_c, card_right_c) = if is_wide {
+        let mut best_c = 50usize;
+        let mut best_score = 0.0f64;
+        for c_l in 24..76usize {
+            let c_r = grid_w - 1 - c_l;
+            let mut sum_edge = 0.0f64;
+            let mut rows_hit = 0usize;
+            for r in (10..115).step_by(2) {
+                let le = rgb_l1(
+                    px_f64(raw, stride, r, c_l + 2),
+                    px_f64(raw, stride, r, c_l - 2),
+                );
+                let re = rgb_l1(
+                    px_f64(raw, stride, r, c_r - 2),
+                    px_f64(raw, stride, r, c_r + 2),
+                );
+                let se = le.min(re);
+                if se >= 8.0 {
+                    sum_edge += se;
+                    rows_hit += 1;
+                }
+            }
+            if rows_hit >= 6 && sum_edge > best_score {
+                best_score = sum_edge;
+                best_c = c_l;
+            }
+        }
+        if best_score > 0.0 {
+            (best_c, grid_w - 1 - best_c)
+        } else {
+            (10usize, grid_w - 11)
+        }
+    } else {
+        (10usize, grid_w - 11)
+    };
+
+    let inner_start = (card_left_c + 6).min(grid_w / 2 - 4);
+    let inner_end = card_right_c.saturating_sub(5).max(grid_w / 2 + 4);
+    let l_margin_start = card_left_c.saturating_sub(10);
+    let l_margin_end = card_left_c.saturating_sub(3).max(l_margin_start + 1);
+    let r_margin_start = (card_right_c + 4).min(grid_w - 1);
+    let r_margin_end = (card_right_c + 11).min(grid_w).max(r_margin_start + 1);
 
     let mut margin_diff = vec![0.0f64; grid_h];
     let mut margin_rgb = vec![(0.0f64, 0.0f64, 0.0f64); grid_h];
     let mut side_edge = vec![0.0f64; grid_h];
     let mut card_row = vec![false; grid_h];
+    let mut dark_mode_rows = 0usize;
+    let mut total_card_rows = 0usize;
 
-    for r in 16..134 {
+    let edge_l_lo = card_left_c.saturating_sub(6).max(2);
+    let edge_l_hi = (card_left_c + 7).min(grid_w / 2 - 4);
+    let edge_r_lo = card_right_c.saturating_sub(6).max(grid_w / 2 + 4);
+    let edge_r_hi = (card_right_c + 7).min(grid_w - 2);
+
+    for r in 6..134 {
         let mut l_sum = (0.0, 0.0, 0.0);
-        for c in 0..4 {
+        let l_cnt = (l_margin_end - l_margin_start).max(1) as f64;
+        for c in l_margin_start..l_margin_end {
             let p = px_f64(raw, stride, r, c);
             l_sum.0 += p.0;
             l_sum.1 += p.1;
             l_sum.2 += p.2;
         }
         let mut r_sum = (0.0, 0.0, 0.0);
-        for c in 196..200 {
+        let r_cnt = (r_margin_end - r_margin_start).max(1) as f64;
+        for c in r_margin_start..r_margin_end {
             let p = px_f64(raw, stride, r, c);
             r_sum.0 += p.0;
             r_sum.1 += p.1;
             r_sum.2 += p.2;
         }
-        let l_avg = (l_sum.0 / 4.0, l_sum.1 / 4.0, l_sum.2 / 4.0);
-        let r_avg = (r_sum.0 / 4.0, r_sum.1 / 4.0, r_sum.2 / 4.0);
+        let l_avg = (l_sum.0 / l_cnt, l_sum.1 / l_cnt, l_sum.2 / l_cnt);
+        let r_avg = (r_sum.0 / r_cnt, r_sum.1 / r_cnt, r_sum.2 / r_cnt);
         let lr_diff = rgb_l1(l_avg, r_avg);
         let m_avg = (
             (l_avg.0 + r_avg.0) * 0.5,
@@ -114,11 +245,14 @@ pub fn detect_top_push_banner(
         let mut rs = Vec::with_capacity(43);
         let mut gs = Vec::with_capacity(43);
         let mut bs = Vec::with_capacity(43);
-        for c in (16..185).step_by(4) {
+        for c in (inner_start..inner_end).step_by(4) {
             let idx = r * stride + c * 3;
             rs.push(raw[idx]);
             gs.push(raw[idx + 1]);
             bs.push(raw[idx + 2]);
+        }
+        if rs.is_empty() {
+            continue;
         }
         rs.sort_unstable();
         gs.sort_unstable();
@@ -129,14 +263,14 @@ pub fn detect_top_push_banner(
         margin_diff[r] = md;
 
         let mut max_l_edge = 0.0f64;
-        for c in 4..17 {
+        for c in edge_l_lo..edge_l_hi {
             let d = rgb_l1(px_f64(raw, stride, r, c + 2), px_f64(raw, stride, r, c - 1));
             if d > max_l_edge {
                 max_l_edge = d;
             }
         }
         let mut max_r_edge = 0.0f64;
-        for c in 183..196 {
+        for c in edge_r_lo..edge_r_hi {
             let d = rgb_l1(px_f64(raw, stride, r, c - 2), px_f64(raw, stride, r, c + 1));
             if d > max_r_edge {
                 max_r_edge = d;
@@ -144,13 +278,26 @@ pub fn detect_top_push_banner(
         }
         let se = max_l_edge.min(max_r_edge);
         side_edge[r] = se;
-        if lr_diff <= 50.0 && ((md >= 22.0 && se >= 12.0) || (md >= 12.0 && se >= 24.0)) {
+
+        let margin_luma = rgb_luma(m_avg);
+        let card_luma = rgb_luma(med);
+        let is_dark_bg = margin_luma < 45.0;
+        let weber_contrast = (card_luma - margin_luma).abs() / margin_luma.max(12.0);
+        let standard_hit = (md >= 22.0 && se >= 12.0) || (md >= 12.0 && se >= 24.0);
+        let dark_mode_hit = is_dark_bg && md >= 8.0 && se >= 7.0 && weber_contrast >= 0.25;
+        if lr_diff <= 50.0 && (standard_hit || dark_mode_hit) {
             card_row[r] = true;
+            total_card_rows += 1;
+            if dark_mode_hit && !standard_hit {
+                dark_mode_rows += 1;
+            }
         }
     }
 
+    let is_dark_mode_card = total_card_rows > 0 && dark_mode_rows * 2 >= total_card_rows;
+
     let mut best_run: Option<(usize, usize)> = None;
-    let mut r = 20usize;
+    let mut r = 6usize;
     while r <= 132 {
         if !card_row[r] {
             r += 1;
@@ -177,9 +324,14 @@ pub fn detect_top_push_banner(
         let y_top_ratio = (r_top as f64 / grid_h as f64) * top_ratio;
         let y_bot_ratio = ((r_bot + 1) as f64 / grid_h as f64) * top_ratio;
         let span_ratio = y_bot_ratio - y_top_ratio;
-        if (0.04..=0.115).contains(&y_top_ratio)
-            && y_bot_ratio <= 0.244
-            && (0.05..=0.175).contains(&span_ratio)
+        let (max_top, max_bot, min_span, max_span) = if is_wide {
+            (0.12, 0.27, 0.04, 0.24)
+        } else {
+            (0.115, 0.244, 0.045, 0.185)
+        };
+        if (0.015..=max_top).contains(&y_top_ratio)
+            && y_bot_ratio <= max_bot
+            && (min_span..=max_span).contains(&span_ratio)
         {
             let inner_top = (r_top + 2).min(r_bot);
             let inner_bot = r_bot.saturating_sub(2).max(inner_top);
@@ -187,6 +339,8 @@ pub fn detect_top_push_banner(
             let avg_md: f64 = (inner_top..=inner_bot).map(|i| margin_diff[i]).sum::<f64>() / count;
             let avg_se: f64 = (inner_top..=inner_bot).map(|i| side_edge[i]).sum::<f64>() / count;
 
+            let horiz_c_start = (inner_start + 4).min(grid_w / 2 - 2);
+            let horiz_c_end = inner_end.saturating_sub(4).max(grid_w / 2 + 2);
             let horiz_edge_at = |row_idx: usize| -> f64 {
                 let mut best_e = 0.0f64;
                 for off in -2isize..=2 {
@@ -197,8 +351,11 @@ pub fn detect_top_push_banner(
                     let rr = rr as usize;
                     let mut acc = 0.0;
                     let mut cnt = 0usize;
-                    for c in (24..177).step_by(4) {
-                        acc += rgb_l1(px_f64(raw, stride, rr - 2, c), px_f64(raw, stride, rr + 2, c));
+                    for c in (horiz_c_start..horiz_c_end).step_by(4) {
+                        acc += rgb_l1(
+                            px_f64(raw, stride, rr - 2, c),
+                            px_f64(raw, stride, rr + 2, c),
+                        );
                         cnt += 1;
                     }
                     let val = acc / cnt.max(1) as f64;
@@ -213,8 +370,16 @@ pub fn detect_top_push_banner(
             let below_end = (r_bot + 7).min(134);
             let below_clear = if r_bot + 3 < below_end {
                 let below_cnt = (below_end - (r_bot + 3)) as f64;
-                let below_md: f64 = ((r_bot + 3)..below_end).map(|i| margin_diff[i]).sum::<f64>() / below_cnt;
-                below_md < (avg_md * 0.65).max(20.0)
+                let below_md: f64 = ((r_bot + 3)..below_end)
+                    .map(|i| margin_diff[i])
+                    .sum::<f64>()
+                    / below_cnt;
+                let below_cap = if is_dark_mode_card {
+                    (avg_md * 0.65).max(8.0)
+                } else {
+                    (avg_md * 0.65).max(20.0)
+                };
+                below_md < below_cap
             } else {
                 true
             };
@@ -224,7 +389,7 @@ pub fn detect_top_push_banner(
             let mut all_b = Vec::new();
             let mut samples = Vec::new();
             for rr in (inner_top..=inner_bot).step_by(2) {
-                for c in (16..185).step_by(4) {
+                for c in (inner_start..inner_end).step_by(4) {
                     let idx = rr * stride + c * 3;
                     let p = (raw[idx], raw[idx + 1], raw[idx + 2]);
                     samples.push(p);
@@ -244,7 +409,9 @@ pub fn detect_top_push_banner(
             );
             let matching = samples
                 .iter()
-                .filter(|p| rgb_l1((f64::from(p.0), f64::from(p.1), f64::from(p.2)), card_bg) <= 26.0)
+                .filter(|p| {
+                    rgb_l1((f64::from(p.0), f64::from(p.1), f64::from(p.2)), card_bg) <= 26.0
+                })
                 .count();
             let uniform_ratio = matching as f64 / samples.len().max(1) as f64;
 
@@ -297,7 +464,12 @@ pub fn detect_top_push_banner(
                 };
             }
 
-            if below_clear && min_h_edge >= 10.0 && uniform_ratio >= 0.45 {
+            let (min_h_req, min_uniform_req) = if is_dark_mode_card {
+                (6.5, 0.55)
+            } else {
+                (10.0, 0.45)
+            };
+            if below_clear && min_h_edge >= min_h_req && uniform_ratio >= min_uniform_req {
                 let conf = (0.45
                     + ((avg_md / 120.0) * 0.30).min(0.30)
                     + ((avg_se / 80.0) * 0.15).min(0.15)
@@ -317,36 +489,53 @@ pub fn detect_top_push_banner(
     }
 
     if let Some(base) = baseline {
-        let base_resized = if base.dimensions() != img.dimensions() {
-            image::imageops::resize(base, width, height, FilterType::Triangle)
+        let base_owned;
+        let base_ref: &RgbImage = if base.dimensions() != img.dimensions() {
+            base_owned = image::imageops::resize(base, width, height, FilterType::Triangle);
+            &base_owned
         } else {
-            base.clone()
+            base
         };
-        let d_base = DynamicImage::ImageRgb8(base_resized);
-        let d_cur = DynamicImage::ImageRgb8(img.clone());
 
         let bx0 = (f64::from(width) * 0.04).round() as u32;
         let by0 = (f64::from(height) * 0.05).round() as u32;
-        let bw = ((f64::from(width) * 0.92).round() as u32).max(1);
-        let bh = ((f64::from(height) * 0.17).round() as u32).max(1);
+        let bw = ((f64::from(width) * 0.92).round() as u32)
+            .max(1)
+            .min(width.saturating_sub(bx0));
+        let bh = ((f64::from(height) * 0.17).round() as u32)
+            .max(1)
+            .min(height.saturating_sub(by0));
 
         let body_y0 = (f64::from(height) * 0.26).round() as u32;
-        let body_h = ((f64::from(height) * 0.69).round() as u32).max(1);
+        let body_h = ((f64::from(height) * 0.69).round() as u32)
+            .max(1)
+            .min(height.saturating_sub(body_y0));
 
-        if let (Ok(band_diff), Ok(body_diff)) = (
-            compute_visual_diff(
-                &d_base.crop_imm(bx0, by0, bw, bh).to_rgb8(),
-                &d_cur.crop_imm(bx0, by0, bw, bh).to_rgb8(),
-                0.0,
-                16,
-            ),
-            compute_visual_diff(
-                &d_base.crop_imm(0, body_y0, width, body_h).to_rgb8(),
-                &d_cur.crop_imm(0, body_y0, width, body_h).to_rgb8(),
-                0.0,
-                16,
-            ),
-        ) && band_diff.changed_pixel_ratio >= 0.30
+        let base_band = image::imageops::crop_imm(base_ref, bx0, by0, bw, bh).to_image();
+        let cur_band = image::imageops::crop_imm(img, bx0, by0, bw, bh).to_image();
+        let base_body = image::imageops::crop_imm(base_ref, 0, body_y0, width, body_h).to_image();
+        let cur_body = image::imageops::crop_imm(img, 0, body_y0, width, body_h).to_image();
+
+        // Enforce directional asymmetry: only trigger when a floating card *appeared* in `current`
+        // (stronger top-band margin contrast than `baseline`, and outer side margins stayed stable).
+        let cur_contrast = top_band_card_contrast(img, is_wide);
+        let base_contrast = top_band_card_contrast(base_ref, is_wide);
+        let margin_w = ((f64::from(width) * 0.02).round() as u32).max(1).min(width);
+        let margin_stable = compute_visual_diff(
+            &image::imageops::crop_imm(base_ref, 0, by0, margin_w, bh).to_image(),
+            &image::imageops::crop_imm(img, 0, by0, margin_w, bh).to_image(),
+            0.0,
+            16,
+        )
+        .is_ok_and(|d| d.changed_pixel_ratio < 0.15);
+
+        if cur_contrast > base_contrast + 5.0
+            && margin_stable
+            && let (Ok(band_diff), Ok(body_diff)) = (
+                compute_visual_diff(&base_band, &cur_band, 0.0, 16),
+                compute_visual_diff(&base_body, &cur_body, 0.0, 16),
+            )
+            && band_diff.changed_pixel_ratio >= 0.30
             && body_diff.changed_pixel_ratio < 0.03
         {
             return BannerDetectionResult {
@@ -354,7 +543,7 @@ pub fn detect_top_push_banner(
                 confidence: (0.55 + band_diff.changed_pixel_ratio * 0.4).min(0.95),
                 y_top_ratio: Some(0.05),
                 y_bot_ratio: Some(0.22),
-                margin_contrast: band_diff.mean_abs_diff * 255.0,
+                margin_contrast: cur_contrast,
                 border_strength: 0.0,
                 reason: "baseline_localized_top_banner_diff".to_string(),
             };
@@ -492,6 +681,27 @@ fn find_blobs(
     blobs
 }
 
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let val = max;
+    let sat = if max > 1e-6 { delta / max } else { 0.0 };
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() < 1e-9 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() < 1e-9 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    (hue, sat, val)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_call_region(
     img: &RgbImage,
@@ -512,10 +722,13 @@ fn scan_call_region(
     let (width, height) = img.dimensions();
     let x0 = (f64::from(width) * x0_ratio).round() as u32;
     let y0 = (f64::from(height) * y0_ratio).round() as u32;
-    let x1 = ((f64::from(width) * x1_ratio).round() as u32).max(x0 + 1).min(width);
-    let y1 = ((f64::from(height) * y1_ratio).round() as u32).max(y0 + 1).min(height);
-    let dyn_img = DynamicImage::ImageRgb8(img.clone());
-    let roi = dyn_img.crop_imm(x0, y0, x1 - x0, y1 - y0).to_rgb8();
+    let x1 = ((f64::from(width) * x1_ratio).round() as u32)
+        .max(x0 + 1)
+        .min(width);
+    let y1 = ((f64::from(height) * y1_ratio).round() as u32)
+        .max(y0 + 1)
+        .min(height);
+    let roi = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
     let resized = image::imageops::resize(&roi, grid_w as u32, grid_h as u32, FilterType::Triangle);
     let raw = resized.as_raw();
     let stride = grid_w * 3;
@@ -529,12 +742,16 @@ fn scan_call_region(
         for c in 0..grid_w {
             let idx = r * stride + c * 3;
             let (pr, pg, pb) = (raw[idx], raw[idx + 1], raw[idx + 2]);
-            if pr >= 185 && pg <= 105 && pb <= 105 && pr.saturating_sub(pg.max(pb)) >= 85 {
-                red_mask[r][c] = 1;
-                red_count += 1;
-            } else if pg >= 155 && pr <= 125 && pb <= 135 && pg.saturating_sub(pr.max(pb)) >= 50 {
-                green_mask[r][c] = 1;
-                green_count += 1;
+            // HSV classification handles Night Shift / True Tone warm color shifts cleanly.
+            let (hue, sat, val) = rgb_to_hsv(pr, pg, pb);
+            if sat >= 0.42 && val >= 0.55 {
+                if hue <= 18.0 || hue >= 342.0 {
+                    red_mask[r][c] = 1;
+                    red_count += 1;
+                } else if (82.0..=160.0).contains(&hue) {
+                    green_mask[r][c] = 1;
+                    green_count += 1;
+                }
             }
         }
     }
@@ -641,39 +858,53 @@ pub fn detect_incoming_call(img: &RgbImage) -> CallDetectionResult {
         };
     }
 
+    let is_wide = w >= h || w >= 1400;
+    let (top_x0, top_x1, top_y1, top_min_w, top_max_w, top_min_dx, top_max_dx, top_min_px) =
+        if is_wide {
+            (0.25, 0.85, 0.18, 0.025, 0.16, 0.03, 0.28, 12)
+        } else {
+            (0.55, 0.96, 0.16, 0.07, 0.20, 0.08, 0.28, 18)
+        };
+
     if let Some(hit) = scan_call_region(
         img,
         "top_banner",
-        0.55,
-        0.96,
-        0.03,
-        0.16,
-        120,
-        60,
-        18,
-        0.07,
-        0.20,
-        0.08,
-        0.28,
+        top_x0,
+        top_x1,
+        0.012,
+        top_y1,
+        140,
+        70,
+        top_min_px,
+        top_min_w,
+        top_max_w,
+        top_min_dx,
+        top_max_dx,
         0.03,
     ) {
         return hit;
     }
+
+    let (full_min_w, full_max_w, full_min_dx, full_max_dx, full_min_px) = if is_wide {
+        (0.045, 0.24, 0.18, 0.78, 22)
+    } else {
+        (0.11, 0.28, 0.35, 0.75, 35)
+    };
 
     if let Some(hit) = scan_call_region(
         img,
         "fullscreen",
         0.06,
         0.94,
-        0.72,
-        0.92,
+        0.70,
+        0.93,
         160,
         80,
-        35,
-        0.11,
-        0.28,
-        0.35,
-        0.75,
+        full_min_px,
+        full_min_w,
+        full_max_w,
+        full_min_dx,
+        full_max_dx,
         0.04,
     ) {
         return hit;
@@ -817,6 +1048,73 @@ mod tests {
         assert!(
             !asym_res.detected,
             "expected asymmetric circles to be rejected: {asym_res:?}"
+        );
+    }
+
+    #[test]
+    fn detects_dark_mode_ipad_landscape_banners_and_ignores_disappearing_banner() {
+        // 1. Dark-mode banner over #1C1C1E background
+        let mut dark_screen = RgbImage::from_pixel(390, 844, Rgb([28, 28, 30]));
+        for y in 46..118 {
+            for x in 20..370 {
+                dark_screen.put_pixel(x, y, Rgb([42, 42, 46]));
+            }
+        }
+        let dark_res = detect_top_push_banner(&dark_screen, None);
+        assert!(
+            dark_res.detected,
+            "expected dark-mode banner detected: {dark_res:?}"
+        );
+
+        // 2. Disappearing banner (baseline had banner, current is clean) must NOT trigger!
+        let clean = RgbImage::from_pixel(390, 844, Rgb([245, 245, 247]));
+        let mut with_banner = clean.clone();
+        for y in 50..135 {
+            for x in 20..370 {
+                with_banner.put_pixel(x, y, Rgb([42, 42, 46]));
+            }
+        }
+        let vanish = detect_top_push_banner(&clean, Some(&with_banner));
+        assert!(
+            !vanish.detected,
+            "disappearing banner must not false-trigger: {vanish:?}"
+        );
+
+        // 3. iPad portrait centered banner (x=25%..75%, y=2.5%..9%)
+        let mut ipad = RgbImage::from_pixel(1640, 2360, Rgb([242, 242, 246]));
+        for y in 60..212 {
+            for x in 410..1230 {
+                ipad.put_pixel(x, y, Rgb([40, 40, 46]));
+            }
+        }
+        let ipad_res = detect_top_push_banner(&ipad, None);
+        assert!(
+            ipad_res.detected,
+            "expected iPad centered banner detected: {ipad_res:?}"
+        );
+
+        // 4. Night-Shift warm green incoming call button + Dynamic Island top band
+        let mut warm_call = RgbImage::from_pixel(390, 844, Rgb([24, 24, 28]));
+        let cy = (844.0 * 0.055) as i32;
+        let rx = (390.0 * 0.70) as i32;
+        let gx = (390.0 * 0.86) as i32;
+        let rad = 18i32;
+        for y in (cy - rad)..=(cy + rad) {
+            for x in (rx - rad)..=(rx + rad) {
+                if (x - rx).pow(2) + (y - cy).pow(2) <= rad * rad {
+                    warm_call.put_pixel(x as u32, y as u32, Rgb([240, 68, 48]));
+                }
+            }
+            for x in (gx - rad)..=(gx + rad) {
+                if (x - gx).pow(2) + (y - cy).pow(2) <= rad * rad {
+                    warm_call.put_pixel(x as u32, y as u32, Rgb([135, 195, 72]));
+                }
+            }
+        }
+        let warm_res = detect_incoming_call(&warm_call);
+        assert!(
+            warm_res.detected,
+            "expected Dynamic Island Night-Shift call detected: {warm_res:?}"
         );
     }
 }

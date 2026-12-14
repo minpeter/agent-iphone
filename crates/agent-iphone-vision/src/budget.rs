@@ -5,9 +5,7 @@ use std::io::Cursor;
 
 use base64::Engine;
 use image::{
-    DynamicImage, GenericImageView, ImageFormat,
-    codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
+    DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,12 +147,11 @@ fn encode_png_bytes(img: &DynamicImage) -> VisionResult<Vec<u8>> {
     Ok(buf)
 }
 
-fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> VisionResult<Vec<u8>> {
-    let rgb = img.to_rgb8();
+fn encode_jpeg_rgb_bytes(rgb: &image::RgbImage, quality: u8) -> VisionResult<Vec<u8>> {
     let q = quality.clamp(1, 100);
     let mut buf = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut buf, q);
-    enc.encode_image(&rgb)?;
+    enc.encode_image(rgb)?;
     Ok(buf)
 }
 
@@ -163,10 +160,11 @@ fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> VisionResult<Vec<u8>> {
 /// 1. Pre-downscales to `config.max_dim` (preserving aspect ratio, default `1280px`).
 /// 2. If `preferred_format == Png`, encodes as PNG and returns immediately if `<= max_bytes`.
 ///    Otherwise falls back to adaptive JPEG.
-/// 3. Encodes as JPEG walking down the quality ladder (`initial_jpeg_quality` -> `18`) until
-///    `bytes.len() <= max_bytes`.
+/// 3. Encodes as JPEG using a single RGB conversion per scale step and binary search over the
+///    quality ladder (`initial_jpeg_quality` -> `18`) to find the highest quality fitting `max_bytes`.
 /// 4. If even low-quality JPEG exceeds `max_bytes` (e.g. tight custom budget or pure noise),
-///    iteratively shrinks dimensions by `0.8x` (down to `160px`) until it fits `max_bytes`.
+///    iteratively shrinks dimensions directly from the source image by `0.8x` (down to `160px`,
+///    zero generational blur/aspect drift) until it fits `max_bytes`.
 pub fn enforce_image_budget(
     img: &DynamicImage,
     config: &ScreenshotBudgetConfig,
@@ -178,6 +176,11 @@ pub fn enforce_image_budget(
     }
 
     let (orig_w, orig_h) = img.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return Err(VisionError::InvalidParams(format!(
+            "Invalid image dimensions: {orig_w}x{orig_h}"
+        )));
+    }
     let (mut working, mut downscaled) = downscale_to_box(img, config.max_dim, config.fast_filter);
     let mut fell_back_to_jpeg = false;
 
@@ -220,20 +223,66 @@ pub fn enforce_image_budget(
 
     let mut best_attempt: Option<(Vec<u8>, u32, u32, u8)> = None;
 
-    for _scale_step in 0..8 {
+    for _scale_step in 0..24 {
         let (w, h) = working.dimensions();
-        for &q in &qualities {
-            let jpg_bytes = encode_jpeg_bytes(&working, q)?;
-            let raw_len = jpg_bytes.len();
-            if raw_len <= config.max_bytes {
+        let rgb = working.to_rgb8();
+
+        // Fast path: check initial (highest) quality first.
+        let top_bytes = encode_jpeg_rgb_bytes(&rgb, qualities[0])?;
+        if top_bytes.len() <= config.max_bytes {
+            let raw_len = top_bytes.len();
+            return Ok(EncodedScreenshot {
+                bytes: top_bytes,
+                mime_type: "image/jpeg".to_string(),
+                width: w,
+                height: h,
+                original_width: orig_w,
+                original_height: orig_h,
+                quality: Some(qualities[0]),
+                downscaled,
+                fell_back_to_jpeg,
+                raw_bytes_len: raw_len,
+                base64_len: base64_encoded_len(raw_len),
+            });
+        }
+        if best_attempt
+            .as_ref()
+            .is_none_or(|(prev, _, _, _)| top_bytes.len() < prev.len())
+        {
+            best_attempt = Some((top_bytes, w, h, qualities[0]));
+        }
+
+        if qualities.len() > 1 {
+            // Probe lowest quality before binary-searching; if even lowest overflows, jump straight to downscale.
+            let last_idx = qualities.len() - 1;
+            let low_bytes = encode_jpeg_rgb_bytes(&rgb, qualities[last_idx])?;
+            if low_bytes.len() <= config.max_bytes {
+                let mut best_fit = (low_bytes, qualities[last_idx]);
+                let mut lo = 1usize;
+                let mut hi = last_idx.saturating_sub(1);
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let q = qualities[mid];
+                    let cand = encode_jpeg_rgb_bytes(&rgb, q)?;
+                    if cand.len() <= config.max_bytes {
+                        best_fit = (cand, q);
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                let raw_len = best_fit.0.len();
                 return Ok(EncodedScreenshot {
-                    bytes: jpg_bytes,
+                    bytes: best_fit.0,
                     mime_type: "image/jpeg".to_string(),
                     width: w,
                     height: h,
                     original_width: orig_w,
                     original_height: orig_h,
-                    quality: Some(q),
+                    quality: Some(best_fit.1),
                     downscaled,
                     fell_back_to_jpeg,
                     raw_bytes_len: raw_len,
@@ -242,9 +291,9 @@ pub fn enforce_image_budget(
             }
             if best_attempt
                 .as_ref()
-                .is_none_or(|(prev, _, _, _)| raw_len < prev.len())
+                .is_none_or(|(prev, _, _, _)| low_bytes.len() < prev.len())
             {
-                best_attempt = Some((jpg_bytes, w, h, q));
+                best_attempt = Some((low_bytes, w, h, qualities[last_idx]));
             }
         }
 
@@ -255,43 +304,26 @@ pub fn enforce_image_budget(
         let next_max_dim = ((f64::from(longest) * 0.80).round() as u32)
             .max(MIN_ADAPTIVE_DIM)
             .min(longest.saturating_sub(1));
-        let (nw, nh) = fit_dimensions_in_box(w, h, next_max_dim);
+        let (nw, nh) = fit_dimensions_in_box(orig_w, orig_h, next_max_dim);
         if (nw, nh) == (w, h) {
             break;
         }
-        working = working.resize_exact(nw, nh, filter);
+        // Always resize from original image to avoid generational blur and aspect-ratio drift.
+        working = img.resize_exact(nw, nh, filter);
         downscaled = true;
     }
 
-    // Final ultra-compact fallback if budget was extremely tiny.
     let (bytes, w, h, q) = best_attempt.ok_or_else(|| {
-        VisionError::Execution("failed to encode screenshot within budget".to_string())
+        VisionError::BudgetExceeded("failed to encode screenshot within budget".to_string())
     })?;
-    if bytes.len() <= config.max_bytes {
-        let raw_len = bytes.len();
-        Ok(EncodedScreenshot {
-            bytes,
-            mime_type: "image/jpeg".to_string(),
-            width: w,
-            height: h,
-            original_width: orig_w,
-            original_height: orig_h,
-            quality: Some(q),
-            downscaled,
-            fell_back_to_jpeg,
-            raw_bytes_len: raw_len,
-            base64_len: base64_encoded_len(raw_len),
-        })
-    } else {
-        Err(VisionError::Execution(format!(
-            "unable to fit screenshot into {} byte budget (smallest attempt was {} bytes at {}x{} q={})",
-            config.max_bytes,
-            bytes.len(),
-            w,
-            h,
-            q
-        )))
-    }
+    Err(VisionError::BudgetExceeded(format!(
+        "unable to fit screenshot into {} byte budget (smallest attempt was {} bytes at {}x{} q={})",
+        config.max_bytes,
+        bytes.len(),
+        w,
+        h,
+        q
+    )))
 }
 
 /// Decode raw image bytes (PNG/JPEG/etc.) and enforce the screenshot size budget.
@@ -343,7 +375,9 @@ mod tests {
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         for y in 0..h {
             for x in 0..w {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let r = ((state >> 24) & 0xff) as u8;
                 let g = ((state >> 32) & 0xff) as u8;
                 let b = ((state >> 40) & 0xff) as u8;
@@ -441,5 +475,26 @@ mod tests {
             ..Default::default()
         };
         assert!(enforce_screenshot_budget(&flat, &cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_dim_and_reports_budget_exceeded_variant() {
+        let zero = DynamicImage::new_rgb8(0, 0);
+        assert!(matches!(
+            enforce_image_budget(&zero, &ScreenshotBudgetConfig::default()),
+            Err(VisionError::InvalidParams(_))
+        ));
+
+        let noisy = make_noisy_png(300, 300);
+        let impossible = ScreenshotBudgetConfig {
+            max_bytes: 120,
+            max_dim: 300,
+            preferred_format: ScreenshotFormat::Jpeg,
+            initial_jpeg_quality: 75,
+            fast_filter: true,
+        };
+        let err = enforce_screenshot_budget(&noisy, &impossible).unwrap_err();
+        assert!(matches!(err, VisionError::BudgetExceeded(_)));
+        assert!(!err.to_string().contains("ocr execution failed"));
     }
 }

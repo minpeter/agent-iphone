@@ -213,7 +213,12 @@ pub fn filter_crash_entries(
     if !filter.include_retired {
         entries.retain(|e| !e.path.contains("/Retired/"));
     }
-    if let Some(proc_filter) = filter.process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(proc_filter) = filter
+        .process
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let needle = proc_filter.to_ascii_lowercase();
         entries.retain(|e| {
             e.name.to_ascii_lowercase().contains(&needle)
@@ -283,7 +288,10 @@ pub async fn read_crash_report_afc(
     let summary = parse_crash_summary(&name, &raw_text);
     let entry = CrashReportEntry {
         is_ips: name.to_ascii_lowercase().contains(".ips"),
-        process_name: summary.app_name.clone().or_else(|| infer_process_name(&name)),
+        process_name: summary
+            .app_name
+            .clone()
+            .or_else(|| infer_process_name(&name)),
         name,
         path: path.to_owned(),
         size_bytes: Some(bytes.len() as u64),

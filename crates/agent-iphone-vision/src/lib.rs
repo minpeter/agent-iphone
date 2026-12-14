@@ -22,7 +22,8 @@ pub use budget::{
     fit_dimensions_in_box,
 };
 pub use coordinates::{
-    CoordinateSpace, HID_MAX, Orientation, ScreenGeometry, parse_display_geometry, to_hid_point,
+    CoordinateSpace, HID_MAX, Orientation, ScreenGeometry, from_hid_point,
+    inverse_transform_hid_point, parse_display_geometry, to_hid_point, to_oriented_hid_point,
     transform_hid_point,
 };
 pub use diff::{
@@ -30,11 +31,12 @@ pub use diff::{
     DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO, DEFAULT_WAIT_STABLE_POLL_INTERVAL,
     DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD, DEFAULT_WAIT_STABLE_TIMEOUT,
     VisualDiff, compute_visual_diff, crop_region, decode_rgb, is_black_frame, is_blank_frame,
+    recommended_ignore_top_ratio,
 };
 pub use error::{VisionError, VisionResult};
 pub use fusion::{
-    DEFAULT_FUSION_IOU_THRESHOLD, DEFAULT_FUSION_ROW_BAND_PX, ElementProvenance, FusedElement,
-    FusionOptions, FusionResult, fuse_ax_and_ocr,
+    DEFAULT_FUSION_IOU_THRESHOLD, DEFAULT_FUSION_ROW_BAND_PX, DEFAULT_MAX_CONTAINMENT_AREA_RATIO,
+    ElementProvenance, FusedElement, FusionOptions, FusionResult, fuse_ax_and_ocr,
 };
 pub use guards::{
     BANNER_DISMISS_FROM_NORM, BANNER_DISMISS_TO_NORM, BANNER_GUARD_MAX_Y_RATIO,
@@ -51,25 +53,41 @@ pub use ocr::{
     sha256_hex, stabilize_element_refs,
 };
 pub use onnx_vision::{
+    AETHER_UI_CONF_ENV, AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant,
+    AetherSlotStatus, DBNET_MAX_SIDE_ENV, DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED,
+    DEFAULT_AETHER_UI_CONF, DEFAULT_AETHER_UI_OMEGA_CONF, DEFAULT_DFINE_CONF,
     DEFAULT_ICON_CLS_MIN_SIMILARITY, LocalOcrModelsStatus, MAX_MODEL_DOWNLOAD_BYTES,
     ModelCacheInspection, ModelDownloadOutcome, ModelDownloadSpec, ModelFetchReport,
-    NO_MODEL_AUTO_FETCH_ENV, OFFLINE_ENV, VisionRuntimeInfo, are_onnx_ocr_models_verified_local,
-    candidate_vision_cache_dirs, classify_remaining_icons, default_vision_model_specs,
-    detect_vision_info, discover_vision_cache_dir_from, download_vision_models,
+    NO_MODEL_AUTO_FETCH_ENV, OFFLINE_ENV, ONNX_THREADS_ENV, PINNED_AETHER_COMMIT,
+    PINNED_AETHER_NANO_SHA256, PINNED_AETHER_NANO_URL, PINNED_AETHER_OMEGA_PRO_SHA256,
+    PINNED_AETHER_OMEGA_PRO_URL, PINNED_AETHER_OMEGA_S_SHA256, PINNED_AETHER_OMEGA_S_URL,
+    PINNED_AETHER_PRO_SHA256, PINNED_AETHER_PRO_URL, PINNED_AETHER_S_SHA256, PINNED_AETHER_S_URL,
+    UI_SEMANTIC_ROLES_10, VisionRuntimeInfo, active_icon_detector_file, aether_auto_routing_ready,
+    aether_model_spec_for_variant, aether_model_specs, annotate_switch_states,
+    are_onnx_ocr_models_verified_local, candidate_vision_cache_dirs, classify_remaining_icons,
+    classify_switch_state_rgb, decode_dfine_outputs, decode_dfine_outputs_with_roles,
+    decode_dfine_outputs_with_roles_xy, dedup_ui_boxes_with_roles, default_vision_model_specs,
+    detect_vision_info, discover_vision_cache_dir_from, download_aether_models_with_options,
+    download_aether_variants_with_options, download_vision_models,
     download_vision_models_with_options, ensure_ocr_models, ensure_ocr_models_local_only,
-    ensure_ocr_models_with_options, fuse_text_and_icons, inspect_model_cache,
-    model_auto_fetch_disabled, nms_boxes_xyxy, recognize_with_onnx_local_only,
-    resolve_vision_cache_dir, verify_ocr_models_local_only, vision_model_specs_with_options,
+    ensure_ocr_models_with_options, fuse_text_and_icons, fuse_text_and_icons_with_roles,
+    inspect_aether_slots, inspect_model_cache, install_aether_ui_model, is_symbol_soup_ocr_label,
+    model_auto_fetch_disabled, nms_boxes_xyxy, normalize_ocr_whitespace,
+    recognize_with_onnx_local_only, resolve_aether_ui_min_conf, resolve_onnx_input_hw,
+    resolve_onnx_input_size, resolve_vision_cache_dir, select_aether_detector_slot,
+    semantic_role_for_class, verify_ocr_models_local_only, vision_model_specs_with_options,
 };
 pub use otp_redact::{
     DEFAULT_OTP_CONTEXT_RADIUS_PX, DEFAULT_OTP_REDACT_PADDING_PX, OTP_REDACTED_PLACEHOLDER,
     OtpDetection, OtpMatchReason, OtpRedactionConfig, OtpRedactionReport, RedactedBox,
-    contains_otp_keyword, detect_otp_elements, find_otp_code_spans, redact_otp_boxes_in_image,
-    redact_otp_boxes_in_rgb, redact_otp_boxes_in_rgba, redact_otp_in_png, scrub_otp_text,
+    contains_otp_keyword, detect_otp_elements, detect_otp_elements_with_image_height,
+    find_otp_code_spans, redact_otp_boxes_in_image, redact_otp_boxes_in_rgb,
+    redact_otp_boxes_in_rgba, redact_otp_in_png, scrub_otp_text,
 };
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, SOM_COBALT, draw_coordinate_grid, draw_som_markup, encode_inline_image,
+    InlineImageBlock, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON, draw_coordinate_grid,
+    draw_som_markup, encode_inline_image,
 };
 pub use wireframe::{
     DEFAULT_WIREFRAME_IGNORE_TOP_RATIO, DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS, DrmBlankStatus,
@@ -82,7 +100,7 @@ pub use wireframe::{
 pub fn active_ocr_engine_name(tess: &TesseractInfo, vision: &VisionRuntimeInfo) -> &'static str {
     if AppleVisionEngine::new().is_available() {
         AppleVisionEngine::new().name()
-    } else if vision.onnx_feature_enabled && vision.models_cached {
+    } else if vision.onnx_feature_enabled && vision.ocr_available {
         "onnx"
     } else if tess.available {
         "tesseract"
@@ -148,26 +166,31 @@ pub fn extract_elements(
     mode: ElementsMode,
     options: &OcrOptions,
 ) -> VisionResult<(Vec<UiElement>, &'static str)> {
+    let (els, eng, _errors) = extract_elements_with_errors(image_bytes, mode, options)?;
+    Ok((els, eng))
+}
+
+type ExtractedElementsWithErrors = (Vec<UiElement>, &'static str, Vec<(OcrBackendKind, String)>);
+
+fn extract_elements_with_errors(
+    image_bytes: &[u8],
+    mode: ElementsMode,
+    options: &OcrOptions,
+) -> VisionResult<ExtractedElementsWithErrors> {
+    let mut fallback_errors: Vec<(OcrBackendKind, String)> = Vec::new();
     match mode {
-        ElementsMode::None => Ok((Vec::new(), "none")),
-        ElementsMode::Ax => Ok((Vec::new(), "ax")),
-        ElementsMode::Ocr => {
-            let tess = TesseractEngine::default();
-            if tess.is_available() {
-                Ok((tess.extract(image_bytes, options)?, tess.name()))
-            } else {
-                Ok((Vec::new(), "none"))
-            }
-        }
-        ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
+        ElementsMode::None => Ok((Vec::new(), "none", fallback_errors)),
+        ElementsMode::Ax => Ok((Vec::new(), "ax", fallback_errors)),
+        ElementsMode::Ocr | ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
             let apple = AppleVisionEngine::new();
             if apple.is_available() {
                 match apple.extract(image_bytes, options) {
-                    Ok(els) => return Ok((els, apple.name())),
+                    Ok(els) => return Ok((els, apple.name(), fallback_errors)),
                     Err(err) => {
                         tracing::warn!(
                             "Apple Vision OCR failed ({err}); falling back to ONNX/Tesseract"
                         );
+                        fallback_errors.push((OcrBackendKind::AppleVision, err.to_string()));
                     }
                 }
             }
@@ -176,20 +199,25 @@ pub fn extract_elements(
                 let onnx = onnx_vision::onnx_runtime::OnnxVisionEngine::new(None);
                 if onnx.is_available() {
                     match onnx.extract(image_bytes, options) {
-                        Ok(els) => return Ok((els, onnx.name())),
+                        Ok(els) => return Ok((els, onnx.name(), fallback_errors)),
                         Err(err) => {
                             tracing::warn!(
                                 "ONNX vision OCR failed ({err}); falling back to Tesseract"
                             );
+                            fallback_errors.push((OcrBackendKind::Onnx, err.to_string()));
                         }
                     }
                 }
             }
             let tess = TesseractEngine::default();
             if tess.is_available() {
-                Ok((tess.extract(image_bytes, options)?, tess.name()))
+                Ok((
+                    tess.extract(image_bytes, options)?,
+                    tess.name(),
+                    fallback_errors,
+                ))
             } else {
-                Ok((Vec::new(), "none"))
+                Ok((Vec::new(), "none", fallback_errors))
             }
         }
     }
@@ -209,8 +237,24 @@ pub fn extract_elements_with_diagnostics(
     mode: ElementsMode,
     options: &OcrOptions,
 ) -> VisionResult<(Vec<UiElement>, OcrFallbackDiagnostics)> {
+    if matches!(mode, ElementsMode::None | ElementsMode::Ax) {
+        return Ok((
+            Vec::new(),
+            OcrFallbackDiagnostics {
+                selected: OcrBackendKind::None,
+                fallback_order: vec![
+                    OcrBackendKind::AppleVision,
+                    OcrBackendKind::Onnx,
+                    OcrBackendKind::Tesseract,
+                ],
+                probes: Vec::new(),
+                hint: None,
+            },
+        ));
+    }
     let mut diag = probe_ocr_fallback_diagnostics();
-    let (elements, engine_name) = extract_elements(image_bytes, mode, options)?;
+    let (elements, engine_name, fallback_errors) =
+        extract_elements_with_errors(image_bytes, mode, options)?;
     diag.selected = match engine_name {
         "apple-vision" => OcrBackendKind::AppleVision,
         "onnx" | "onnx-vision" => OcrBackendKind::Onnx,
@@ -219,6 +263,9 @@ pub fn extract_elements_with_diagnostics(
     };
     for probe in &mut diag.probes {
         probe.selected = probe.backend == diag.selected;
+        if let Some((_, err)) = fallback_errors.iter().find(|(b, _)| *b == probe.backend) {
+            probe.detail = format!("{} (runtime fallback error: {err})", probe.detail);
+        }
     }
     Ok((elements, diag))
 }
@@ -364,10 +411,50 @@ mod tests {
     #[test]
     fn extract_elements_ax_mode_skips_ocr_engines() {
         // Invalid image bytes would fail decoding if Tesseract/ONNX/AppleVision ran.
-        let (els, engine) =
-            extract_elements(b"not-a-valid-image", ElementsMode::Ax, &OcrOptions::default())
-                .expect("ElementsMode::Ax must return immediately without invoking OCR");
+        let (els, engine) = extract_elements(
+            b"not-a-valid-image",
+            ElementsMode::Ax,
+            &OcrOptions::default(),
+        )
+        .expect("ElementsMode::Ax must return immediately without invoking OCR");
         assert!(els.is_empty());
         assert_eq!(engine, "ax");
+
+        let (els2, diag) = extract_elements_with_diagnostics(
+            b"not-a-valid-image",
+            ElementsMode::Ax,
+            &OcrOptions::default(),
+        )
+        .expect("Ax diagnostics must skip OCR probing");
+        assert!(els2.is_empty());
+        assert_eq!(diag.selected, OcrBackendKind::None);
+        assert!(diag.probes.is_empty());
+    }
+
+    #[test]
+    fn active_ocr_engine_requires_ocr_available_not_just_models_cached() {
+        let missing_tess = TesseractInfo {
+            available: false,
+            binary: None,
+            languages: vec![],
+        };
+        let cached_unavailable = VisionRuntimeInfo {
+            available: false,
+            ocr_available: false,
+            icon_detector_available: false,
+            onnx_feature_enabled: true,
+            models_cached: true,
+            omniparser_cached: false,
+            korean_rec_cached: true,
+            cache_dir: "/tmp/models".into(),
+            ocr_engine: None,
+            icon_detector: None,
+        };
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                active_ocr_engine_name(&missing_tess, &cached_unavailable),
+                "none"
+            );
+        }
     }
 }

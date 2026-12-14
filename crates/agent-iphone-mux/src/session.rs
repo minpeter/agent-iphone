@@ -32,6 +32,9 @@ const RX_LOOPS: usize = 3;
 /// How long a single inbound read may idle before the session gives up.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum consecutive recoverable frame decode errors before aborting a read.
+const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
+
 /// Result of a successful version handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handshake {
@@ -167,8 +170,13 @@ impl MuxSession {
     /// Returns [`MuxError::ConnectionRefused`] when the device resets the SYN,
     /// or [`MuxError::Timeout`] when it never answers.
     pub async fn connect(&mut self, dest_port: u16) -> Result<u16, MuxError> {
-        let source_port = self.next_source_port;
-        self.next_source_port = self.next_source_port.wrapping_add(1).max(1);
+        let source_port = (0..u16::MAX)
+            .find_map(|_| {
+                let candidate = self.next_source_port.max(1);
+                self.next_source_port = candidate.wrapping_add(1).max(1);
+                (!self.connections.contains_key(&candidate)).then_some(candidate)
+            })
+            .ok_or_else(|| MuxError::Other("all host mux ports are in use".into()))?;
 
         let syn = TcpHeader {
             source_port,
@@ -365,13 +373,31 @@ impl MuxSession {
 
     /// Reads the next fully decoded mux packet without an external deadline.
     async fn read_packet_inner(&mut self) -> Result<MuxPacket, MuxError> {
+        let mut consecutive_frame_errors = 0usize;
         loop {
-            if let Some(packet) = self.decoder.next_packet()? {
-                self.mux_rx_seq = packet.rx_seq;
-                if packet.version == MuxVersion::V2 && packet.magic != 0 {
-                    self.magic = packet.magic;
+            match self.decoder.next_packet() {
+                Ok(Some(packet)) => {
+                    self.mux_rx_seq = packet.rx_seq;
+                    if packet.version == MuxVersion::V2 && packet.magic != 0 {
+                        self.magic = packet.magic;
+                    }
+                    return Ok(packet);
                 }
-                return Ok(packet);
+                Ok(None) => {}
+                Err(e) if e.is_recoverable() => {
+                    consecutive_frame_errors += 1;
+                    tracing::warn!(
+                        error = %e,
+                        consecutive_frame_errors,
+                        buffered = self.decoder.buffered(),
+                        "dropped corrupt mux frame prefix; resynchronising session"
+                    );
+                    if consecutive_frame_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
+                        return Err(MuxError::Frame(e));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(MuxError::Frame(e)),
             }
 
             let ep_in = self

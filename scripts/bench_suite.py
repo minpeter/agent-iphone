@@ -19,16 +19,19 @@ thresholds (exiting non-zero on regression or failure).
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import json
 import math
 import os
 import platform
+import queue
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -134,7 +137,13 @@ def run_cli_cmd(cli_bin: Path, args: list[str], timeout_s: float) -> None:
 
 
 class McpStdioSession:
-    """Minimal line-delimited JSON-RPC 2.0 client over stdio for `agent-iphone-mcp`."""
+    """Minimal line-delimited JSON-RPC 2.0 client over stdio for `agent-iphone-mcp`.
+
+    Uses background reader threads for stdout (fed into a queue with strict timeout
+    handling) and stderr (continuously drained into a bounded ring buffer) so
+    `--timeout` is always honored and verbose child logging can never deadlock the
+    stderr pipe.
+    """
 
     def __init__(self, mcp_bin: Path, extra_args: list[str] | None = None) -> None:
         self._proc = subprocess.Popen(
@@ -146,6 +155,41 @@ class McpStdioSession:
             bufsize=1,
         )
         self._next_id = 1
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self._stderr_lock = threading.Lock()
+        self._stdout_thread = threading.Thread(
+            target=self._pump_stdout, name="mcp-stdout-reader", daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._pump_stderr, name="mcp-stderr-reader", daemon=True
+        )
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _pump_stdout(self) -> None:
+        assert self._proc.stdout is not None
+        try:
+            for line in self._proc.stdout:
+                self._stdout_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._stdout_queue.put(None)
+
+    def _pump_stderr(self) -> None:
+        assert self._proc.stderr is not None
+        try:
+            for line in self._proc.stderr:
+                with self._stderr_lock:
+                    self._stderr_lines.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    def stderr_tail(self, max_chars: int = 300) -> str:
+        with self._stderr_lock:
+            joined = "\n".join(self._stderr_lines)
+        return joined[-max_chars:] if len(joined) > max_chars else joined
 
     def request(self, method: str, params: dict[str, Any] | None = None, timeout_s: float = 30.0) -> dict[str, Any]:
         assert self._proc.stdin is not None and self._proc.stdout is not None
@@ -157,13 +201,21 @@ class McpStdioSession:
         self._proc.stdin.write(json.dumps(payload) + "\n")
         self._proc.stdin.flush()
 
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            line = self._proc.stdout.readline()
-            if not line:
-                stderr_tail = ""
-                if self._proc.stderr is not None:
-                    stderr_tail = self._proc.stderr.read()[:300]
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for MCP response to {method} after {timeout_s:.2f}s"
+                )
+            try:
+                line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"Timed out waiting for MCP response to {method} after {timeout_s:.2f}s"
+                ) from exc
+            if line is None:
+                stderr_tail = self.stderr_tail(300)
                 raise RuntimeError(f"MCP server closed stdout unexpectedly: {stderr_tail}")
             line = line.strip()
             if not line:
@@ -173,7 +225,6 @@ class McpStdioSession:
                 if "error" in msg and msg["error"] is not None:
                     raise RuntimeError(f"MCP JSON-RPC error for {method}: {msg['error']}")
                 return msg
-        raise TimeoutError(f"Timed out waiting for MCP response to {method}")
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         assert self._proc.stdin is not None
@@ -192,8 +243,18 @@ class McpStdioSession:
         except Exception:
             try:
                 self._proc.kill()
+                self._proc.wait(timeout=2)
             except Exception:
                 pass
+        finally:
+            self._stdout_thread.join(timeout=1.0)
+            self._stderr_thread.join(timeout=1.0)
+            for stream in (self._proc.stdout, self._proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
 
 def synthetic_probe(delay_ms: float) -> Callable[[], None]:
@@ -372,12 +433,18 @@ def build_cases(
                 ("cli.version", "cli", lambda b=cli_bin: run_cli_cmd(b, ["--version"], args.timeout))
             )
             cases.append(
-                ("cli.doctor", "cli", lambda b=cli_bin: run_cli_cmd(b, ["doctor"], args.timeout))
+                (
+                    "cli.doctor",
+                    "cli",
+                    lambda b=cli_bin: run_cli_cmd(
+                        b, ["--mock", "--no-daemon", "doctor"], args.timeout
+                    ),
+                )
             )
 
         if use_mcp and mcp_bin is not None:
             def bench_mcp_init(b: Path = mcp_bin) -> None:
-                sess = McpStdioSession(b)
+                sess = McpStdioSession(b, ["--mock", "--no-daemon"])
                 try:
                     sess.request(
                         "initialize",
@@ -394,7 +461,7 @@ def build_cases(
 
             cases.append(("mcp.initialize", "mcp", bench_mcp_init))
 
-            live_sess = McpStdioSession(mcp_bin)
+            live_sess = McpStdioSession(mcp_bin, ["--mock", "--no-daemon"])
             sessions.append(live_sess)
             live_sess.request(
                 "initialize",

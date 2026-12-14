@@ -2,22 +2,25 @@
 //! pixel coordinate grid overlay, and compact MCP inline JPEG/PNG encoder.
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use base64::Engine;
-use image::{
-    DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage,
-    codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
-};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
+use crate::budget::{
+    MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat, enforce_image_budget,
+    fit_dimensions_in_box,
+};
 use crate::error::{VisionError, VisionResult};
 use crate::ocr::UiElement;
 
 /// Editorial Cobalt Set-of-Mark palette (`#3A5CFF`).
 pub const SOM_COBALT: Rgba<u8> = Rgba([58, 92, 255, 255]);
 pub const SOM_COBALT_LINE: Rgba<u8> = Rgba([58, 92, 255, 238]);
+pub const SOM_SWITCH_ON: Rgba<u8> = Rgba([16, 138, 72, 255]);
+pub const SOM_SWITCH_OFF: Rgba<u8> = Rgba([71, 85, 105, 255]);
 pub const SOM_WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
 pub const DEFAULT_INLINE_IMAGE_FORMAT: &str = "jpeg";
@@ -69,7 +72,15 @@ fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb
     }
 }
 
-fn stroke_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: Rgba<u8>) {
+fn stroke_rect(
+    img: &mut RgbaImage,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    color: Rgba<u8>,
+) {
     let w = width.max(1);
     fill_rect(img, x0, y0, x1, y0 + w - 1, color);
     fill_rect(img, x0, y1 - w + 1, x1, y1, color);
@@ -77,37 +88,85 @@ fn stroke_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, width: i
     fill_rect(img, x1 - w + 1, y0, x1, y1, color);
 }
 
-fn load_system_font(candidates: &[&str]) -> Option<FontVec> {
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
-                return Some(font);
+fn load_ttc_face_covering(bytes: &[u8], probe: Option<char>) -> Option<FontVec> {
+    if let Some(ch) = probe {
+        for idx in 0..8u32 {
+            if let Ok(font) = FontVec::try_from_vec_and_index(bytes.to_vec(), idx) {
+                if font.glyph_id(ch).0 != 0 {
+                    return Some(font);
+                }
+            } else {
+                break;
             }
+        }
+    }
+    FontVec::try_from_vec(bytes.to_vec()).ok()
+}
+
+fn load_system_font(candidates: &[&str], probe: Option<char>) -> Option<FontVec> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Some(font) = load_ttc_face_covering(&bytes, probe)
+        {
+            return Some(font);
         }
     }
     None
 }
 
-fn load_som_fonts() -> (Option<FontVec>, Option<FontVec>) {
-    let mono = load_system_font(&[
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf",
-        "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Monaco.ttf",
-        "C:/Windows/Fonts/consola.ttf",
-    ]);
-    let ko = load_system_font(&[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-        "C:/Windows/Fonts/malgun.ttf",
-    ]);
-    (mono, ko)
+pub(crate) fn load_som_fonts() -> &'static (Option<FontVec>, Option<FontVec>) {
+    static SOM_FONTS: OnceLock<(Option<FontVec>, Option<FontVec>)> = OnceLock::new();
+    SOM_FONTS.get_or_init(|| {
+        let mono = load_system_font(
+            &[
+                "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/System/Library/Fonts/SFNSMono.ttf",
+                "/System/Library/Fonts/Monaco.ttf",
+                "C:/Windows/Fonts/consola.ttf",
+            ],
+            Some('0'),
+        );
+        let ko = load_system_font(
+            &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "C:/Windows/Fonts/malgun.ttf",
+            ],
+            Some('가'),
+        );
+        (mono, ko)
+    })
+}
+
+fn pick_font_for_char<'a>(
+    ch: char,
+    mono: Option<&'a FontVec>,
+    ko: Option<&'a FontVec>,
+) -> Option<&'a FontVec> {
+    let (primary, secondary) = if ch.is_ascii() {
+        (mono, ko)
+    } else {
+        (ko, mono)
+    };
+    if let Some(f) = primary
+        && f.glyph_id(ch).0 != 0
+    {
+        return Some(f);
+    }
+    if let Some(f) = secondary
+        && f.glyph_id(ch).0 != 0
+    {
+        return Some(f);
+    }
+    None
 }
 
 /// Compact built-in 5x7 ASCII bitmap glyph rows for deterministic zero-font fallback.
@@ -156,34 +215,42 @@ fn builtin_glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-fn measure_text(text: &str, font_size: f32, mono: Option<&FontVec>, ko: Option<&FontVec>) -> (i32, i32) {
+pub(crate) fn measure_text(
+    text: &str,
+    font_size: f32,
+    mono: Option<&FontVec>,
+    ko: Option<&FontVec>,
+) -> (i32, i32) {
+    let px_scale = (font_size / 8.0).round().max(1.0) as i32;
     if mono.is_none() && ko.is_none() {
-        let px_scale = (font_size / 8.0).round().max(1.0) as i32;
         let w = (text.chars().count() as i32) * (6 * px_scale);
         let h = 7 * px_scale;
         return (w.max(1), h.max(7));
     }
     let scale = PxScale::from(font_size);
     let mut total_w = 0.0f32;
-    let mut max_h = font_size;
+    let mut max_ascent = font_size * 0.8;
+    let mut min_descent = -(font_size * 0.2);
     for ch in text.chars() {
-        let font = if ch.is_ascii() {
-            mono.or(ko)
-        } else {
-            ko.or(mono)
-        };
-        if let Some(f) = font {
+        if let Some(f) = pick_font_for_char(ch, mono, ko) {
             let sf = f.as_scaled(scale);
             let gid = sf.glyph_id(ch);
             total_w += sf.h_advance(gid);
-            max_h = max_h.max(sf.height());
+            max_ascent = max_ascent.max(sf.ascent());
+            min_descent = min_descent.min(sf.descent());
+        } else {
+            total_w += (6 * px_scale) as f32;
         }
     }
-    (total_w.ceil() as i32, max_h.ceil() as i32)
+    let total_h = (max_ascent - min_descent).max(font_size);
+    (
+        (total_w.ceil() as i32).max(1),
+        (total_h.ceil() as i32).max(7),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text(
+pub(crate) fn draw_text(
     img: &mut RgbaImage,
     x0: i32,
     y0: i32,
@@ -193,8 +260,8 @@ fn draw_text(
     mono: Option<&FontVec>,
     ko: Option<&FontVec>,
 ) {
+    let px_scale = (font_size / 8.0).round().max(1.0) as i32;
     if mono.is_none() && ko.is_none() {
-        let px_scale = (font_size / 8.0).round().max(1.0) as i32;
         let mut cursor_x = x0;
         for ch in text.chars() {
             let rows = builtin_glyph_5x7(ch);
@@ -213,29 +280,49 @@ fn draw_text(
     }
 
     let scale = PxScale::from(font_size);
+    let mut shared_ascent = font_size * 0.8;
+    for ch in text.chars() {
+        if let Some(f) = pick_font_for_char(ch, mono, ko) {
+            shared_ascent = shared_ascent.max(f.as_scaled(scale).ascent());
+        }
+    }
+    let baseline_y = y0 as f32 + shared_ascent;
     let mut cursor_x = x0 as f32;
     for ch in text.chars() {
-        let font = if ch.is_ascii() { mono.or(ko) } else { ko.or(mono) };
-        let Some(f) = font else { continue };
-        let sf = f.as_scaled(scale);
-        let gid = sf.glyph_id(ch);
-        let baseline_y = y0 as f32 + sf.ascent();
-        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-        if let Some(outlined) = f.outline_glyph(glyph) {
-            let bb = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let a = (f32::from(color[3]) * cov).round().clamp(0.0, 255.0) as u8;
-                if a > 0 {
-                    alpha_blend_pixel(
-                        img,
-                        bb.min.x.floor() as i32 + gx as i32,
-                        bb.min.y.floor() as i32 + gy as i32,
-                        Rgba([color[0], color[1], color[2], a]),
-                    );
+        if let Some(f) = pick_font_for_char(ch, mono, ko) {
+            let sf = f.as_scaled(scale);
+            let gid = sf.glyph_id(ch);
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            if let Some(outlined) = f.outline_glyph(glyph) {
+                let bb = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    let a = (f32::from(color[3]) * cov).round().clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        alpha_blend_pixel(
+                            img,
+                            bb.min.x.floor() as i32 + gx as i32,
+                            bb.min.y.floor() as i32 + gy as i32,
+                            Rgba([color[0], color[1], color[2], a]),
+                        );
+                    }
+                });
+            }
+            cursor_x += sf.h_advance(gid);
+        } else {
+            let rows = builtin_glyph_5x7(ch);
+            let bx = cursor_x.round() as i32;
+            let by = (baseline_y - (7 * px_scale) as f32).round().max(y0 as f32) as i32;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        let gx = bx + rx * px_scale;
+                        let gy = by + (ry as i32) * px_scale;
+                        fill_rect(img, gx, gy, gx + px_scale - 1, gy + px_scale - 1, color);
+                    }
                 }
-            });
+            }
+            cursor_x += (6 * px_scale) as f32;
         }
-        cursor_x += sf.h_advance(gid);
     }
 }
 
@@ -258,8 +345,8 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
     let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
     let (width, height) = (canvas.width() as i32, canvas.height() as i32);
 
-    let scale_f = (height as f32 / 1360.0).max(1.0);
-    let font_size = (12.0 * scale_f).round().max(11.0);
+    let scale_f = (width.max(height) as f32 / 1360.0).clamp(0.75, 2.5);
+    let font_size = (12.0 * scale_f).round().max(10.0);
     let line_w = (1.35 * scale_f).round().max(1.0) as i32;
     let pad_box = (3.0 * scale_f).round().max(2.0) as i32;
     let pad_x = (6.0 * scale_f).round().max(4.0) as i32;
@@ -268,12 +355,35 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
     let (mono, ko) = load_som_fonts();
     let mut box_coords: Vec<(&UiElement, i32, i32, i32, i32)> = Vec::new();
 
+    let is_switch_like = |el: &UiElement| -> bool {
+        let role_lc = el.role.trim().to_ascii_lowercase();
+        if role_lc.contains("switch") || role_lc.contains("toggle") || el.role.contains("토글") {
+            return true;
+        }
+        let b = el.bounds;
+        let lbl = el.label.trim();
+        let unlabeled = lbl.is_empty() || lbl.eq_ignore_ascii_case("ICON");
+        // iOS horizontal toggle pill on right half of screen (aspect ratio ~1.35..2.8)
+        unlabeled
+            && b.x >= width / 2
+            && b.height > 12
+            && b.width * 10 >= b.height * 13
+            && b.width * 10 <= b.height * 28
+            && b.height <= (110.0 * scale_f).round() as i32
+    };
+
     for el in elements {
         let b = el.bounds;
-        let x0 = (b.x - pad_box).max(1);
-        let y0 = (b.y - pad_box).max(1);
-        let x1 = (b.x + b.width + pad_box).min(width - 2);
-        let y1 = (b.y + b.height + pad_box).min(height - 2);
+        // Frame switch pills slightly further outward so Cobalt borders never obscure green/gray ON/OFF state.
+        let extra = if is_switch_like(el) {
+            (2.0 * scale_f).round() as i32
+        } else {
+            0
+        };
+        let x0 = (b.x - pad_box - extra).max(1);
+        let y0 = (b.y - pad_box - extra).max(1);
+        let x1 = (b.x + b.width + pad_box + extra).min(width - 2);
+        let y1 = (b.y + b.height + pad_box + extra).min(height - 2);
         if x1 <= x0 + 4 || y1 <= y0 + 4 {
             continue;
         }
@@ -284,9 +394,9 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
     let mut placed_tabs: Vec<(i32, i32, i32, i32)> = Vec::new();
     let overlaps_placed = |cand: (i32, i32, i32, i32), placed: &[(i32, i32, i32, i32)]| -> bool {
         let (cx0, cy0, cx1, cy1) = cand;
-        placed
-            .iter()
-            .any(|&(px0, py0, px1, py1)| !(cx1 + 2 < px0 || cx0 - 2 > px1 || cy1 + 1 < py0 || cy0 - 1 > py1))
+        placed.iter().any(|&(px0, py0, px1, py1)| {
+            !(cx1 + 2 < px0 || cx0 - 2 > px1 || cy1 + 1 < py0 || cy0 - 1 > py1)
+        })
     };
     let covers_other = |cand: (i32, i32, i32, i32), own_idx: usize| -> bool {
         let (cx0, cy0, cx1, cy1) = cand;
@@ -309,7 +419,7 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
         false
     };
 
-    for (own_idx, &(el, x0, y0, _x1, y1)) in box_coords.iter().enumerate() {
+    for (own_idx, &(el, x0, y0, x1, y1)) in box_coords.iter().enumerate() {
         let digits: String = el.ref_id.chars().filter(|c| c.is_ascii_digit()).collect();
         let code = if let Ok(n) = digits.parse::<u32>() {
             format!("{n:04}")
@@ -332,13 +442,40 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
         } else {
             String::new()
         };
-        let full_text = format!("{code} {clean_lbl}{role_suffix}").trim().to_string();
+        let full_text = format!("{code} {clean_lbl}{role_suffix}")
+            .trim()
+            .to_string();
         let compact_text = code.clone();
+        let switch_state = if is_switch_like(el) {
+            el.value
+                .as_deref()
+                .map(str::trim)
+                .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => Some(true),
+                    "off" | "0" | "false" => Some(false),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let switch_badge_text = match switch_state {
+            Some(true) => format!("{code} ON"),
+            Some(false) => format!("{code} OFF"),
+            None => compact_text.clone(),
+        };
+        let badge_bg = match switch_state {
+            Some(true) => SOM_SWITCH_ON,
+            Some(false) => SOM_SWITCH_OFF,
+            None => SOM_COBALT,
+        };
 
         let (tw_f, th_f) = measure_text(&full_text, font_size, mono.as_ref(), ko.as_ref());
         let (fw, fh) = (tw_f + pad_x * 2, th_f + pad_y * 2);
         let (tw_c, th_c) = measure_text(&compact_text, font_size, mono.as_ref(), ko.as_ref());
         let (cw, ch_h) = (tw_c + pad_x * 2, th_c + pad_y * 2);
+        let (tw_sw, th_sw) =
+            measure_text(&switch_badge_text, font_size, mono.as_ref(), ko.as_ref());
+        let (sww, swh) = (tw_sw + pad_x * 2, th_sw + pad_y * 2);
 
         let tx_f = x0.min((width - fw - 1).max(1));
         let tx_c = x0.min((width - cw - 1).max(1));
@@ -347,31 +484,137 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
         let ty_bot_f = y1.min(height - fh - 1);
         let ty_bot_c = y1.min(height - ch_h - 1);
 
-        let mut candidates = vec![
-            (full_text.as_str(), (tx_f, ty_top_f, tx_f + fw, ty_top_f + fh), true),
-            (compact_text.as_str(), (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h), true),
-            (full_text.as_str(), (tx_f, ty_bot_f, tx_f + fw, ty_bot_f + fh), true),
-            (compact_text.as_str(), (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h), true),
-        ];
-        if x0 >= cw + 3 {
+        let mut candidates = Vec::with_capacity(12);
+        // For toggle switches (and right-aligned switch-shaped pills), always prefer placing
+        // the ON/OFF state badge ("0018 OFF" / "0016 ON") ahead of plain numeric fallbacks:
+        // left gutter -> right gutter -> top -> bottom, so ON/OFF never gets silently dropped.
+        if is_switch_like(el) && switch_state.is_some() {
+            let cy_mid = ((y0 + y1) - swh) / 2;
+            let ty_mid = cy_mid.clamp(1, (height - swh - 1).max(1));
+            let tx_sw = x0.min((width - sww - 1).max(1));
+            let ty_top_sw = if y0 - swh >= 1 { y0 - swh } else { y0 };
+            let ty_bot_sw = y1.min(height - swh - 1);
+            if x0 >= sww + 5 {
+                candidates.push((
+                    switch_badge_text.as_str(),
+                    (x0 - sww - 3, ty_mid, x0 - 3, ty_mid + swh),
+                    true,
+                ));
+            }
+            if x1 + sww + 5 < width {
+                candidates.push((
+                    switch_badge_text.as_str(),
+                    (x1 + 3, ty_mid, x1 + 3 + sww, ty_mid + swh),
+                    true,
+                ));
+            }
+            candidates.push((
+                switch_badge_text.as_str(),
+                (tx_sw, ty_top_sw, tx_sw + sww, ty_top_sw + swh),
+                true,
+            ));
+            candidates.push((
+                switch_badge_text.as_str(),
+                (tx_sw, ty_bot_sw, tx_sw + sww, ty_bot_sw + swh),
+                true,
+            ));
+            candidates.push((
+                switch_badge_text.as_str(),
+                (tx_sw, ty_top_sw, tx_sw + sww, ty_top_sw + swh),
+                false,
+            ));
+            candidates.push((
+                switch_badge_text.as_str(),
+                (tx_sw, ty_bot_sw, tx_sw + sww, ty_bot_sw + swh),
+                false,
+            ));
+        } else if is_switch_like(el) && x0 >= sww + 5 {
+            let cy_mid = ((y0 + y1) - swh) / 2;
+            let ty_mid = cy_mid.clamp(1, (height - swh - 1).max(1));
+            candidates.push((
+                switch_badge_text.as_str(),
+                (x0 - sww - 3, ty_mid, x0 - 3, ty_mid + swh),
+                true,
+            ));
+        }
+        candidates.extend([
+            (
+                full_text.as_str(),
+                (tx_f, ty_top_f, tx_f + fw, ty_top_f + fh),
+                true,
+            ),
+            (
+                compact_text.as_str(),
+                (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
+                true,
+            ),
+            (
+                full_text.as_str(),
+                (tx_f, ty_bot_f, tx_f + fw, ty_bot_f + fh),
+                true,
+            ),
+            (
+                compact_text.as_str(),
+                (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h),
+                true,
+            ),
+        ]);
+        if !is_switch_like(el) && x0 >= cw + 3 {
             candidates.push((compact_text.as_str(), (x0 - cw, y0, x0, y0 + ch_h), true));
         }
-        candidates.push((compact_text.as_str(), (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h), false));
-        candidates.push((compact_text.as_str(), (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h), false));
+        if !is_switch_like(el) && x1 + cw + 3 < width {
+            candidates.push((
+                compact_text.as_str(),
+                (x1 + 2, y0, x1 + 2 + cw, y0 + ch_h),
+                true,
+            ));
+        }
+        candidates.push((
+            compact_text.as_str(),
+            (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
+            false,
+        ));
+        candidates.push((
+            compact_text.as_str(),
+            (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h),
+            false,
+        ));
 
-        let mut chosen_txt = compact_text.as_str();
-        let mut chosen_box = (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h);
-        for (txt, cbox, check_box) in candidates {
+        type BadgePlacement<'a> = (&'a str, (i32, i32, i32, i32));
+        let mut chosen: Option<BadgePlacement<'_>> = None;
+        for &(txt, cbox, check_box) in &candidates {
             if overlaps_placed(cbox, &placed_tabs) {
                 continue;
             }
             if check_box && covers_other(cbox, own_idx) {
                 continue;
             }
-            chosen_txt = txt;
-            chosen_box = cbox;
+            chosen = Some((txt, cbox));
             break;
         }
+        // On total collision (e.g. dense icon rows/keypads), choose the candidate with minimum
+        // overlap area against already-placed badges instead of blindly painting over the first one.
+        let (chosen_txt, chosen_box) = chosen.unwrap_or_else(|| {
+            let mut best = (
+                compact_text.as_str(),
+                (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
+            );
+            let mut best_overlap = i64::MAX;
+            for &(txt, cbox, _) in &candidates {
+                let (cx0, cy0, cx1, cy1) = cbox;
+                let mut overlap = 0i64;
+                for &(px0, py0, px1, py1) in &placed_tabs {
+                    let ix = (cx1.min(px1) - cx0.max(px0)).max(0);
+                    let iy = (cy1.min(py1) - cy0.max(py0)).max(0);
+                    overlap += i64::from(ix) * i64::from(iy);
+                }
+                if overlap < best_overlap {
+                    best_overlap = overlap;
+                    best = (txt, cbox);
+                }
+            }
+            best
+        });
 
         placed_tabs.push(chosen_box);
         fill_rect(
@@ -380,7 +623,7 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
             chosen_box.1,
             chosen_box.2,
             chosen_box.3,
-            SOM_COBALT,
+            badge_bg,
         );
         draw_text(
             &mut canvas,
@@ -403,36 +646,93 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
 
 /// Overlay a translucent pixel coordinate grid (`step` px spacing) onto PNG bytes.
 pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u8>> {
-    if step == 0 {
-        return Err(VisionError::InvalidParams("grid_step must be > 0".to_string()));
+    if step == 0 || step > i32::MAX as u32 {
+        return Err(VisionError::InvalidParams(format!(
+            "grid_step must be in 1..={}, got {step}",
+            i32::MAX
+        )));
     }
     let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
     let (w, h) = (canvas.width() as i32, canvas.height() as i32);
     let step_i = step as i32;
-    let line_color = Rgba([0, 195, 255, 110]);
-    let badge_bg = Rgba([0, 0, 0, 180]);
+    let line_color = Rgba([0, 195, 255, 115]);
+    let shadow_color = Rgba([0, 0, 0, 70]);
+    let badge_bg = Rgba([0, 0, 0, 185]);
     let badge_fg = Rgba([255, 255, 255, 245]);
     let (mono, _) = load_som_fonts();
-    let font_size = ((h as f32 / 1360.0).max(1.0) * 14.0).round();
+    let scale_f = (w.max(h) as f32 / 1360.0).clamp(0.75, 2.5);
+    let font_size = (14.0 * scale_f).round().max(10.0);
 
+    let mut last_x_label_right = 0i32;
     let mut x = step_i;
     while x < w {
+        if x + 1 < w {
+            fill_rect(&mut canvas, x + 1, 0, x + 1, h - 1, shadow_color);
+        }
         fill_rect(&mut canvas, x, 0, x, h - 1, line_color);
         let lbl = x.to_string();
         let (tw, th) = measure_text(&lbl, font_size, mono.as_ref(), None);
-        fill_rect(&mut canvas, x + 2, 2, (x + tw + 8).min(w - 1), th + 6, badge_bg);
-        draw_text(&mut canvas, x + 5, 4, &lbl, font_size, badge_fg, mono.as_ref(), None);
-        x += step_i;
+        if x + 2 > last_x_label_right + 4 && x + tw + 8 < w {
+            fill_rect(
+                &mut canvas,
+                x + 2,
+                2,
+                (x + tw + 8).min(w - 1),
+                (th + 6).min(h - 1),
+                badge_bg,
+            );
+            draw_text(
+                &mut canvas,
+                x + 5,
+                4,
+                &lbl,
+                font_size,
+                badge_fg,
+                mono.as_ref(),
+                None,
+            );
+            last_x_label_right = x + tw + 8;
+        }
+        match x.checked_add(step_i) {
+            Some(next) => x = next,
+            None => break,
+        }
     }
 
+    let mut last_y_label_bottom = (font_size.ceil() as i32) + 12;
     let mut y = step_i;
     while y < h {
+        if y + 1 < h {
+            fill_rect(&mut canvas, 0, y + 1, w - 1, y + 1, shadow_color);
+        }
         fill_rect(&mut canvas, 0, y, w - 1, y, line_color);
         let lbl = y.to_string();
         let (tw, th) = measure_text(&lbl, font_size, mono.as_ref(), None);
-        fill_rect(&mut canvas, 2, y + 2, tw + 8, (y + th + 6).min(h - 1), badge_bg);
-        draw_text(&mut canvas, 5, y + 4, &lbl, font_size, badge_fg, mono.as_ref(), None);
-        y += step_i;
+        if y + 2 > last_y_label_bottom + 4 && y + th + 6 < h {
+            fill_rect(
+                &mut canvas,
+                2,
+                y + 2,
+                (tw + 8).min(w - 1),
+                (y + th + 6).min(h - 1),
+                badge_bg,
+            );
+            draw_text(
+                &mut canvas,
+                5,
+                y + 4,
+                &lbl,
+                font_size,
+                badge_fg,
+                mono.as_ref(),
+                None,
+            );
+            last_y_label_bottom = y + th + 6;
+        }
+        match y.checked_add(step_i) {
+            Some(next) => y = next,
+            None => break,
+        }
     }
 
     let mut out = Cursor::new(Vec::new());
@@ -442,7 +742,8 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
     Ok(out.into_inner())
 }
 
-/// Encode raw screenshot bytes into a compact MCP inline image block (JPEG max_dim=1024 q=82 or PNG).
+/// Encode raw screenshot bytes into a compact MCP inline image block (strictly under the 2 MiB
+/// base64 budget; JPEG max_dim=1024 q=82 or PNG with automatic JPEG fallback when over budget).
 pub fn encode_inline_image(
     raw_bytes: &[u8],
     image_format: &str,
@@ -452,6 +753,22 @@ pub fn encode_inline_image(
 ) -> VisionResult<InlineImageBlock> {
     let mut img = image::load_from_memory(raw_bytes)?;
     let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(VisionError::InvalidParams(format!(
+            "Invalid image dimensions: {w}x{h}"
+        )));
+    }
+
+    let fmt = image_format.trim().to_ascii_lowercase();
+    let preferred_format = match fmt.as_str() {
+        "" | "jpeg" | "jpg" | "image/jpeg" => ScreenshotFormat::Jpeg,
+        "png" | "image/png" => ScreenshotFormat::Png,
+        other => {
+            return Err(VisionError::InvalidParams(format!(
+                "Unsupported inline image format {other:?}; expected 'jpeg' or 'png'"
+            )));
+        }
+    };
 
     if let Some((tw, th)) = target_size
         && tw > 0
@@ -463,30 +780,23 @@ pub fn encode_inline_image(
         && md > 0
         && w.max(h) > md
     {
-        let scale = f64::from(md) / f64::from(w.max(h));
-        let nw = (f64::from(w) * scale).round().max(1.0) as u32;
-        let nh = (f64::from(h) * scale).round().max(1.0) as u32;
+        let (nw, nh) = fit_dimensions_in_box(w, h, md);
         img = img.resize_exact(nw, nh, FilterType::Lanczos3);
     }
 
-    let fmt = image_format.trim().to_ascii_lowercase();
-    let mut buf = Vec::new();
-    let mime_type = if fmt == "png" || fmt == "image/png" {
-        let mut cursor = Cursor::new(&mut buf);
-        img.write_to(&mut cursor, ImageFormat::Png)?;
-        "image/png"
-    } else {
-        let rgb = img.to_rgb8();
-        let q = quality.clamp(1, 100);
-        let mut enc = JpegEncoder::new_with_quality(&mut buf, q);
-        enc.encode_image(&rgb)?;
-        "image/jpeg"
+    let cfg = ScreenshotBudgetConfig {
+        max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+        max_dim: 0,
+        preferred_format,
+        initial_jpeg_quality: quality.clamp(1, 100),
+        fast_filter: false,
     };
+    let encoded = enforce_image_budget(&img, &cfg)?;
 
     Ok(InlineImageBlock {
         block_type: "image".to_string(),
-        data: base64::engine::general_purpose::STANDARD.encode(&buf),
-        mime_type: mime_type.to_string(),
+        data: base64::engine::general_purpose::STANDARD.encode(&encoded.bytes),
+        mime_type: encoded.mime_type,
     })
 }
 
@@ -507,8 +817,32 @@ mod tests {
     fn draws_cobalt_som_badges_and_grid_and_encodes_inline_jpeg() {
         let png = synthetic_png(390, 844);
         let els = vec![
-            UiElement::new("@e1", "설정", Bounds { x: 20, y: 120, width: 120, height: 40 }, "button", Some(95.0), "ocr"),
-            UiElement::new("@e2", "ICON", Bounds { x: 300, y: 120, width: 48, height: 48 }, "button", Some(88.0), "omniparser"),
+            UiElement::new(
+                "@e1",
+                "설정",
+                Bounds {
+                    x: 20,
+                    y: 120,
+                    width: 120,
+                    height: 40,
+                },
+                "button",
+                Some(95.0),
+                "ocr",
+            ),
+            UiElement::new(
+                "@e2",
+                "ICON",
+                Bounds {
+                    x: 300,
+                    y: 120,
+                    width: 48,
+                    height: 48,
+                },
+                "button",
+                Some(88.0),
+                "omniparser",
+            ),
         ];
         let som_png = draw_som_markup(&png, &els).unwrap();
         assert_ne!(som_png, png);
@@ -525,5 +859,171 @@ mod tests {
         let block = encode_inline_image(&som_png, "jpeg", Some(512), None, 82).unwrap();
         assert_eq!(block.mime_type, "image/jpeg");
         assert!(!block.data.is_empty());
+    }
+
+    #[test]
+    fn switch_badge_places_to_left_without_occluding_switch_fill() {
+        // Draw a bright green iOS toggle switch on the right half of a 390x844 canvas.
+        let mut img = RgbImage::from_pixel(390, 844, Rgb([245, 245, 248]));
+        let sw = Bounds {
+            x: 310,
+            y: 300,
+            width: 52,
+            height: 30,
+        };
+        for y in sw.y..(sw.y + sw.height) {
+            for x in sw.x..(sw.x + sw.width) {
+                img.put_pixel(x as u32, y as u32, Rgb([52, 199, 89]));
+            }
+        }
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        let png = cur.into_inner();
+
+        let els = vec![UiElement::new(
+            "@e7",
+            "ICON",
+            sw,
+            "switch",
+            Some(91.0),
+            "aether-ui-omega",
+        )];
+        let som_png = draw_som_markup(&png, &els).unwrap();
+        let out = image::load_from_memory(&som_png).unwrap().to_rgb8();
+
+        // 1. Interior green fill of the switch must remain 100% unobstructed.
+        let center_px = out.get_pixel((sw.x + sw.width / 2) as u32, (sw.y + sw.height / 2) as u32);
+        assert_eq!(
+            *center_px,
+            Rgb([52, 199, 89]),
+            "switch interior must not be occluded by Cobalt SoM"
+        );
+
+        // 2. Cobalt badge should appear in the clean gutter to the LEFT of the switch (x < sw.x - 6).
+        let mut left_cobalt = 0usize;
+        for y in (sw.y - 6)..(sw.y + sw.height + 6) {
+            for x in (sw.x - 55)..(sw.x - 6) {
+                let p = out.get_pixel(x as u32, y as u32);
+                if p[0] == 58 && p[1] == 92 && p[2] == 255 {
+                    left_cobalt += 1;
+                }
+            }
+        }
+        assert!(
+            left_cobalt > 40,
+            "expected Cobalt badge to the left of switch, found {left_cobalt} pixels"
+        );
+    }
+
+    #[test]
+    fn switch_badge_uses_distinct_on_off_colors_when_value_present() {
+        let img = RgbImage::from_pixel(390, 844, Rgb([245, 245, 248]));
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        let png = cur.into_inner();
+
+        let sw_on = Bounds {
+            x: 310,
+            y: 260,
+            width: 52,
+            height: 30,
+        };
+        let sw_off = Bounds {
+            x: 310,
+            y: 340,
+            width: 52,
+            height: 30,
+        };
+        let mut el_on = UiElement::new(
+            "@e1",
+            "Wi-Fi (ON)",
+            sw_on,
+            "switch",
+            Some(92.0),
+            "aether-ui",
+        );
+        el_on.value = Some("on".to_string());
+        let mut el_off = UiElement::new(
+            "@e2",
+            "VPN (OFF)",
+            sw_off,
+            "switch",
+            Some(92.0),
+            "aether-ui",
+        );
+        el_off.value = Some("off".to_string());
+
+        let som_png = draw_som_markup(&png, &[el_on, el_off]).unwrap();
+        let out = image::load_from_memory(&som_png).unwrap().to_rgb8();
+
+        let mut on_emerald = 0usize;
+        for y in (sw_on.y - 6)..(sw_on.y + sw_on.height + 6) {
+            for x in (sw_on.x - 95)..(sw_on.x - 4) {
+                let p = out.get_pixel(x as u32, y as u32);
+                if p[0] == SOM_SWITCH_ON[0] && p[1] == SOM_SWITCH_ON[1] && p[2] == SOM_SWITCH_ON[2]
+                {
+                    on_emerald += 1;
+                }
+            }
+        }
+        let mut off_slate = 0usize;
+        for y in (sw_off.y - 6)..(sw_off.y + sw_off.height + 6) {
+            for x in (sw_off.x - 95)..(sw_off.x - 4) {
+                let p = out.get_pixel(x as u32, y as u32);
+                if p[0] == SOM_SWITCH_OFF[0]
+                    && p[1] == SOM_SWITCH_OFF[1]
+                    && p[2] == SOM_SWITCH_OFF[2]
+                {
+                    off_slate += 1;
+                }
+            }
+        }
+        assert!(
+            on_emerald > 40,
+            "expected emerald ON badge left of sw_on, got {on_emerald}"
+        );
+        assert!(
+            off_slate > 40,
+            "expected slate OFF badge left of sw_off, got {off_slate}"
+        );
+    }
+
+    #[test]
+    fn som_guards_grid_overflow_invalid_format_and_ax_switch_role() {
+        let img = RgbImage::from_pixel(400, 200, Rgb([240, 240, 244]));
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        let png = cur.into_inner();
+
+        assert!(draw_coordinate_grid(&png, u32::MAX).is_err());
+        assert!(draw_coordinate_grid(&png, 0).is_err());
+        assert!(encode_inline_image(&png, "webp", Some(640), None, 80).is_err());
+
+        let mut ax_sw = UiElement::new(
+            "@e1",
+            "Dark Mode (ON)",
+            Bounds {
+                x: 260,
+                y: 80,
+                width: 52,
+                height: 30,
+            },
+            "XCUIElementTypeSwitch",
+            Some(100.0),
+            "ax",
+        );
+        ax_sw.value = Some("on".to_string());
+        let som_png = draw_som_markup(&png, &[ax_sw]).unwrap();
+        let out = image::load_from_memory(&som_png).unwrap().to_rgb8();
+        let emerald_px = out
+            .pixels()
+            .filter(|p| {
+                p[0] == SOM_SWITCH_ON[0] && p[1] == SOM_SWITCH_ON[1] && p[2] == SOM_SWITCH_ON[2]
+            })
+            .count();
+        assert!(
+            emerald_px > 30,
+            "expected AX switch ON emerald badge, got {emerald_px}"
+        );
     }
 }

@@ -193,9 +193,8 @@ fn compute_hello_mac(
 }
 
 fn hmac_derive(key: &[u8], info: &[u8]) -> ProtocolResult<Zeroizing<[u8; 32]>> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).map_err(|e| {
-        ProtocolError::Pairing(format!("HMAC key derivation failed: {e}"))
-    })?;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+        .map_err(|e| ProtocolError::Pairing(format!("HMAC key derivation failed: {e}")))?;
     mac.update(info);
     let raw = mac.finalize().into_bytes();
     let mut out = Zeroizing::new([0u8; 32]);
@@ -261,10 +260,8 @@ impl RelaySessionCrypto {
         let peer_mac_slice = &hello_in[49..81];
 
         // Constant-time HMAC verification against pairing_secret.
-        let mut verifier =
-            <HmacSha256 as Mac>::new_from_slice(pairing_secret.as_bytes()).map_err(|e| {
-                ProtocolError::Pairing(format!("HMAC verifier init failed: {e}"))
-            })?;
+        let mut verifier = <HmacSha256 as Mac>::new_from_slice(pairing_secret.as_bytes())
+            .map_err(|e| ProtocolError::Pairing(format!("HMAC verifier init failed: {e}")))?;
         verifier.update(HANDSHAKE_DOMAIN_SEP);
         verifier.update(session_id.as_bytes());
         verifier.update(&[peer_role as u8]);
@@ -291,10 +288,8 @@ impl RelaySessionCrypto {
         };
 
         // Extract PRK binding DH shared secret + PSK + both ephemeral keys + nonces + session_id.
-        let mut prk_mac =
-            <HmacSha256 as Mac>::new_from_slice(pairing_secret.as_bytes()).map_err(|e| {
-                ProtocolError::Pairing(format!("PRK HMAC init failed: {e}"))
-            })?;
+        let mut prk_mac = <HmacSha256 as Mac>::new_from_slice(pairing_secret.as_bytes())
+            .map_err(|e| ProtocolError::Pairing(format!("PRK HMAC init failed: {e}")))?;
         prk_mac.update(shared.as_bytes());
         prk_mac.update(bridge_pub);
         prk_mac.update(ctrl_pub);
@@ -349,7 +344,12 @@ impl RelaySessionCrypto {
 
     /// Seal a plaintext payload into an authenticated wire frame (`len(4) || seq(8) || ct+tag`).
     pub fn seal_frame(&mut self, plaintext: &[u8]) -> ProtocolResult<Vec<u8>> {
-        seal_with_state(&self.tx_cipher, &self.tx_iv_prefix, &mut self.tx_seq, plaintext)
+        seal_with_state(
+            &self.tx_cipher,
+            &self.tx_iv_prefix,
+            &mut self.tx_seq,
+            plaintext,
+        )
     }
 
     /// Open and authenticate a wire frame body (`seq(8) || ct+tag`).
@@ -593,7 +593,9 @@ impl RelayFrame {
         match tag {
             1 => {
                 if raw.len() != 7 {
-                    return Err(ProtocolError::InvalidArgument("invalid OpenTcp frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid OpenTcp frame".to_owned(),
+                    ));
                 }
                 let channel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
                 let target_port = u16::from_be_bytes([raw[5], raw[6]]);
@@ -604,7 +606,9 @@ impl RelayFrame {
             }
             2 => {
                 if raw.len() < 8 {
-                    return Err(ProtocolError::InvalidArgument("invalid OpenAck frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid OpenAck frame".to_owned(),
+                    ));
                 }
                 let channel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
                 let ok = raw[5] != 0;
@@ -625,7 +629,9 @@ impl RelayFrame {
             }
             3 => {
                 if raw.len() < 5 {
-                    return Err(ProtocolError::InvalidArgument("invalid Data frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid Data frame".to_owned(),
+                    ));
                 }
                 let channel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
                 Ok(Self::Data {
@@ -635,7 +641,9 @@ impl RelayFrame {
             }
             4 => {
                 if raw.len() != 5 {
-                    return Err(ProtocolError::InvalidArgument("invalid Close frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid Close frame".to_owned(),
+                    ));
                 }
                 let channel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
                 Ok(Self::Close { channel_id })
@@ -663,7 +671,9 @@ impl RelayFrame {
             }
             6 => {
                 if raw.len() != 9 {
-                    return Err(ProtocolError::InvalidArgument("invalid Ping frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid Ping frame".to_owned(),
+                    ));
                 }
                 let ts_ms = u64::from_be_bytes([
                     raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
@@ -672,7 +682,9 @@ impl RelayFrame {
             }
             7 => {
                 if raw.len() != 9 {
-                    return Err(ProtocolError::InvalidArgument("invalid Pong frame".to_owned()));
+                    return Err(ProtocolError::InvalidArgument(
+                        "invalid Pong frame".to_owned(),
+                    ));
                 }
                 let ts_ms = u64::from_be_bytes([
                     raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
@@ -934,11 +946,7 @@ async fn handle_relay_client(
 /// Forward opaque TCP bytes in true full-duplex (half-close safe, non-head-of-line-blocking),
 /// tearing down the tunnel only when BOTH directions finish or neither direction observes traffic
 /// for `idle_timeout` (`B3`).
-async fn copy_bidirectional_with_idle_timeout(
-    a: TcpStream,
-    b: TcpStream,
-    idle_timeout: Duration,
-) {
+async fn copy_bidirectional_with_idle_timeout(a: TcpStream, b: TcpStream, idle_timeout: Duration) {
     let (mut ra, mut wa) = a.into_split();
     let (mut rb, mut wb) = b.into_split();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -1195,7 +1203,9 @@ impl WanRelayMuxBridge {
                                 .send(RelayFrame::OpenAck {
                                     channel_id,
                                     ok: false,
-                                    error: Some(format!("target port {target_port} is not allowed")),
+                                    error: Some(format!(
+                                        "target port {target_port} is not allowed"
+                                    )),
                                 })
                                 .await;
                             continue;
@@ -1487,7 +1497,10 @@ impl WanRelayMuxController {
 
     /// Measure live WAN RTT via encrypted `Ping` / `Pong` and compute an RTT-scaled
     /// [`TailnetTimeoutProfile`].
-    pub async fn ping_rtt(&self, timeout: Duration) -> ProtocolResult<(u32, TailnetTimeoutProfile)> {
+    pub async fn ping_rtt(
+        &self,
+        timeout: Duration,
+    ) -> ProtocolResult<(u32, TailnetTimeoutProfile)> {
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1799,12 +1812,8 @@ mod tests {
 
         let secret_a = PairingSecret::generate().unwrap();
         let secret_b = PairingSecret::generate().unwrap();
-        let bridge_cfg = WanRelayBridgeConfig::new(
-            relay.local_addr(),
-            "room-bad-secret",
-            "sess-1",
-            secret_a,
-        );
+        let bridge_cfg =
+            WanRelayBridgeConfig::new(relay.local_addr(), "room-bad-secret", "sess-1", secret_a);
         let relay_addr = relay.local_addr();
 
         let (bridge_res, ctrl_res) = tokio::join!(
@@ -1879,8 +1888,7 @@ mod tests {
         let room = "shared-room-b3-b4";
         // Default bridge config leaves `allowed_ports = Some(empty)` (deny all OpenTcp)
         // and uses `room` as shared `session_id`.
-        let bridge_cfg =
-            WanRelayBridgeConfig::new(relay.local_addr(), room, room, secret.clone());
+        let bridge_cfg = WanRelayBridgeConfig::new(relay.local_addr(), room, room, secret.clone());
         let (bridge_res, ctrl_res) = tokio::join!(
             WanRelayMuxBridge::connect_and_spawn(bridge_cfg),
             WanRelayMuxController::connect(
@@ -1906,7 +1914,10 @@ mod tests {
         let mut sock = TcpStream::connect(fwd.local_addr()).await.unwrap();
         let mut buf = [0u8; 16];
         let n = sock.read(&mut buf).await.unwrap_or(0);
-        assert_eq!(n, 0, "un-allowlisted OpenTcp port must be denied by default");
+        assert_eq!(
+            n, 0,
+            "un-allowlisted OpenTcp port must be denied by default"
+        );
         fwd.shutdown();
         bridge.shutdown();
 
@@ -1914,8 +1925,13 @@ mod tests {
         let dup_room = "dup-role-room";
         let relay_addr = relay.local_addr();
         let first_bridge = tokio::spawn(async move {
-            connect_and_register_room(relay_addr, RelayRole::Bridge, dup_room, Duration::from_secs(2))
-                .await
+            connect_and_register_room(
+                relay_addr,
+                RelayRole::Bridge,
+                dup_room,
+                Duration::from_secs(2),
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
         let second_err = connect_and_register_room(
@@ -2000,20 +2016,17 @@ mod tests {
         // Fresh bridge + controller must pair cleanly in the same room!
         let secret = PairingSecret::generate().unwrap();
         let cfg = WanRelayBridgeConfig::new(relay_addr, stale_room, stale_room, secret.clone());
-        let (b_res, c_res) = tokio::join!(
-            WanRelayMuxBridge::connect_and_spawn(cfg),
-            async {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                WanRelayMuxController::connect(
-                    relay_addr,
-                    stale_room,
-                    stale_room,
-                    &secret,
-                    Duration::from_secs(3),
-                )
-                .await
-            }
-        );
+        let (b_res, c_res) = tokio::join!(WanRelayMuxBridge::connect_and_spawn(cfg), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            WanRelayMuxController::connect(
+                relay_addr,
+                stale_room,
+                stale_room,
+                &secret,
+                Duration::from_secs(3),
+            )
+            .await
+        });
         let mut bridge = b_res.expect("fresh bridge must evict dead slot and pair");
         let controller = c_res.expect("controller must pair with fresh bridge");
         let (rtt_ms, _) = controller.ping_rtt(Duration::from_secs(3)).await.unwrap();
@@ -2040,20 +2053,11 @@ mod tests {
         let secret = PairingSecret::generate().unwrap();
         let room = "r8-cancel-safe-room";
         let cfg = WanRelayBridgeConfig::new(relay_addr, room, room, secret.clone());
-        let (b_res, c_res) = tokio::join!(
-            WanRelayMuxBridge::connect_and_spawn(cfg),
-            async {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                WanRelayMuxController::connect(
-                    relay_addr,
-                    room,
-                    room,
-                    &secret,
-                    Duration::from_secs(3),
-                )
+        let (b_res, c_res) = tokio::join!(WanRelayMuxBridge::connect_and_spawn(cfg), async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            WanRelayMuxController::connect(relay_addr, room, room, &secret, Duration::from_secs(3))
                 .await
-            }
-        );
+        });
         let mut bridge = b_res.unwrap();
         let controller = c_res.unwrap();
 
@@ -2063,11 +2067,17 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
         // `shutdown()` MUST still abort the live background task (not be a no-op).
-        assert!(!bridge.task.is_finished(), "bridge task should still be running before shutdown");
+        assert!(
+            !bridge.task.is_finished(),
+            "bridge task should still be running before shutdown"
+        );
         let abort_handle = bridge.task.abort_handle();
         bridge.shutdown();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(abort_handle.is_finished(), "shutdown after cancelled wait_closed must abort task");
+        assert!(
+            abort_handle.is_finished(),
+            "shutdown after cancelled wait_closed must abort task"
+        );
         drop(controller);
 
         // Also verify `wait_closed()` is idempotent when called twice on a completed handle.

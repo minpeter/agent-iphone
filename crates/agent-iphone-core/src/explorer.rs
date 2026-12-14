@@ -106,7 +106,10 @@ impl ScreenFingerprint {
                 });
             if let Some(text) = label {
                 if title_hint.is_none()
-                    && matches!(el.role.as_str(), "heading" | "navigation_bar" | "static_text")
+                    && matches!(
+                        el.role.as_str(),
+                        "heading" | "navigation_bar" | "static_text"
+                    )
                 {
                     title_hint = Some(text.to_string());
                 }
@@ -592,7 +595,11 @@ impl UiExplorer {
         client: &PhoneClient,
         opts: ExploreOptions,
     ) -> CoreResult<ExplorationReport> {
-        let history = ScreenHistory::new(opts.max_steps.saturating_mul(2).max(DEFAULT_SCREEN_HISTORY_CAPACITY));
+        let history = ScreenHistory::new(
+            opts.max_steps
+                .saturating_mul(2)
+                .max(DEFAULT_SCREEN_HISTORY_CAPACITY),
+        );
         let mut nodes: HashMap<String, ScreenNode> = HashMap::new();
         let mut node_order: Vec<String> = Vec::new();
         let mut tried_by_screen: HashMap<String, HashSet<String>> = HashMap::new();
@@ -640,8 +647,16 @@ impl UiExplorer {
                     format!("boundary:relaunch:{allowed_bundle}"),
                 );
                 history.record_screen(next_fp.clone());
-                let next_depth = *depth_by_sig.entry(next_fp.signature_hex.clone()).or_insert(0);
-                self.upsert_node(&mut nodes, &mut node_order, &next_fp, next_depth, &next_cands);
+                let next_depth = *depth_by_sig
+                    .entry(next_fp.signature_hex.clone())
+                    .or_insert(0);
+                self.upsert_node(
+                    &mut nodes,
+                    &mut node_order,
+                    &next_fp,
+                    next_depth,
+                    &next_cands,
+                );
                 current_fp = next_fp;
                 current_candidates = next_cands;
                 steps_executed += 1;
@@ -750,7 +765,9 @@ impl UiExplorer {
                 let (next_fp, next_cands) = self.snapshot_screen(client, &opts).await?;
                 history.record_transition(&cur_sig, &next_fp.signature_hex, "back");
                 history.record_screen(next_fp.clone());
-                let next_depth = *depth_by_sig.entry(next_fp.signature_hex.clone()).or_insert(0);
+                let next_depth = *depth_by_sig
+                    .entry(next_fp.signature_hex.clone())
+                    .or_insert(0);
                 self.upsert_node(
                     &mut nodes,
                     &mut node_order,
@@ -856,7 +873,11 @@ impl UiExplorer {
         Ok((fp, candidates))
     }
 
-    async fn navigate_back(&self, client: &PhoneClient, opts: &ExploreOptions) -> CoreResult<Value> {
+    async fn navigate_back(
+        &self,
+        client: &PhoneClient,
+        opts: &ExploreOptions,
+    ) -> CoreResult<Value> {
         client
             .act(&PhoneAction {
                 action: Some("swipe".into()),
@@ -1212,13 +1233,7 @@ mod tests {
         ) -> CoreResult<()> {
             self.inner.pinch(cx, cy, s, r, d, st).await
         }
-        async fn type_text(
-            &self,
-            t: &str,
-            m: &str,
-            c: bool,
-            s: bool,
-        ) -> CoreResult<String> {
+        async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
             self.inner.type_text(t, m, c, s).await
         }
         async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
@@ -1336,8 +1351,8 @@ mod tests {
         let backend = Arc::new(StatefulSettingsMock::new());
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
 
         let report = UiExplorer::new()
             .explore(
@@ -1419,8 +1434,7 @@ mod tests {
         }
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend, policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client = PhoneClient::new(backend, policy).with_runtime_dir(dir.path().to_path_buf());
 
         let report = UiExplorer::new()
             .explore(

@@ -132,18 +132,11 @@ impl ExecutionJournal {
 
     pub fn last_unknown(&self) -> Option<JournalEntry> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|e| e.effect.is_unknown())
-            .cloned()
+        guard.iter().rev().find(|e| e.effect.is_unknown()).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -447,7 +440,14 @@ mod tests {
     #[test]
     fn journal_ring_buffer_bounds_capacity_and_tracks_last_unknown() {
         let journal = ExecutionJournal::new(3);
-        journal.record("tap", Some("r1".into()), ActionEffect::Done, "ok", None, None);
+        journal.record(
+            "tap",
+            Some("r1".into()),
+            ActionEffect::Done,
+            "ok",
+            None,
+            None,
+        );
         let e2 = journal.record(
             "fill",
             Some("r2".into()),
@@ -509,8 +509,14 @@ mod tests {
     #[test]
     fn classifies_pre_dispatch_vs_transport_errors() {
         let timeout_err = CoreError::coded("TIMEOUT", "timed out");
-        assert_eq!(classify_error_effect(&timeout_err, false), ActionEffect::NotSent);
-        assert_eq!(classify_error_effect(&timeout_err, true), ActionEffect::Unknown);
+        assert_eq!(
+            classify_error_effect(&timeout_err, false),
+            ActionEffect::NotSent
+        );
+        assert_eq!(
+            classify_error_effect(&timeout_err, true),
+            ActionEffect::Unknown
+        );
 
         let invalid = CoreError::coded("INVALID_PARAMS", "bad");
         assert_eq!(classify_error_effect(&invalid, true), ActionEffect::NotSent);
@@ -558,18 +564,27 @@ mod tests {
             message: "The process identifier of the launched application could not be determined. It may have already terminated.".into(),
         });
         assert_eq!(launch_err.code(), "APP_LAUNCH_FAILED");
-        assert_eq!(classify_error_effect(&launch_err, true), ActionEffect::NotSent);
+        assert_eq!(
+            classify_error_effect(&launch_err, true),
+            ActionEffect::NotSent
+        );
 
         // Even a raw PROTOCOL_ERROR carrying CoreDeviceError 10004 must not taint the session.
         let raw_10004 = CoreError::coded(
             "PROTOCOL_ERROR",
             r#"CoreDeviceError code 10004: The process identifier of the launched application could not be determined. It may have already terminated."#,
         );
-        assert_eq!(classify_error_effect(&raw_10004, true), ActionEffect::NotSent);
+        assert_eq!(
+            classify_error_effect(&raw_10004, true),
+            ActionEffect::NotSent
+        );
 
         // Unrelated transport/protocol errors still classify as Unknown.
         let generic_proto = CoreError::coded("PROTOCOL_ERROR", "broken pipe during HID write");
-        assert_eq!(classify_error_effect(&generic_proto, true), ActionEffect::Unknown);
+        assert_eq!(
+            classify_error_effect(&generic_proto, true),
+            ActionEffect::Unknown
+        );
     }
 
     #[test]
@@ -580,21 +595,39 @@ mod tests {
         let blocked_before_obs = tracker.check_mutating_allowed("tap").unwrap_err();
         let env1 = blocked_before_obs.to_json_envelope();
         let hint1 = env1["hint"].as_str().expect("hint present");
-        assert!(!hint1.contains("clear_taint()"), "must not reference nonexistent clear_taint() tool: {hint1}");
-        assert!(hint1.contains("agent-iphone clear-taint"), "must guide operator CLI: {hint1}");
+        assert!(
+            !hint1.contains("clear_taint()"),
+            "must not reference nonexistent clear_taint() tool: {hint1}"
+        );
+        assert!(
+            hint1.contains("agent-iphone clear-taint"),
+            "must guide operator CLI: {hint1}"
+        );
 
         let requires_obs = tracker.clear_taint(false).unwrap_err();
         let env_req = requires_obs.to_json_envelope();
         let hint_req = env_req["hint"].as_str().expect("hint present");
-        assert!(!hint_req.contains("clear_taint()"), "must not reference nonexistent clear_taint() tool: {hint_req}");
-        assert!(hint_req.contains("agent-iphone clear-taint"), "must guide operator CLI: {hint_req}");
+        assert!(
+            !hint_req.contains("clear_taint()"),
+            "must not reference nonexistent clear_taint() tool: {hint_req}"
+        );
+        assert!(
+            hint_req.contains("agent-iphone clear-taint"),
+            "must guide operator CLI: {hint_req}"
+        );
 
         tracker.record_fresh_observe("obs-42");
         let blocked_after_obs = tracker.check_mutating_allowed("tap").unwrap_err();
         let env2 = blocked_after_obs.to_json_envelope();
         let hint2 = env2["hint"].as_str().expect("hint present");
-        assert!(!hint2.contains("clear_taint()"), "must not reference nonexistent clear_taint() tool: {hint2}");
-        assert!(hint2.contains("agent-iphone clear-taint"), "must guide operator CLI: {hint2}");
+        assert!(
+            !hint2.contains("clear_taint()"),
+            "must not reference nonexistent clear_taint() tool: {hint2}"
+        );
+        assert!(
+            hint2.contains("agent-iphone clear-taint"),
+            "must guide operator CLI: {hint2}"
+        );
     }
 
     #[test]
@@ -629,7 +662,10 @@ mod tests {
         std::fs::write(&path, b"{not-valid-json").unwrap();
         assert!(server_tracker.is_tainted());
         assert_eq!(
-            server_tracker.check_mutating_allowed("tap").unwrap_err().code(),
+            server_tracker
+                .check_mutating_allowed("tap")
+                .unwrap_err()
+                .code(),
             "SESSION_TAINTED"
         );
         // Force clear cleans up corrupt file.

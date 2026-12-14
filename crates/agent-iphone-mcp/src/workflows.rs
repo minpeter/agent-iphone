@@ -385,18 +385,53 @@ pub fn live_mirror_resource_descriptor() -> Value {
     })
 }
 
+fn sanitize_mirror_mime(mime_type: &str) -> Option<&'static str> {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn is_valid_strict_base64(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Build the MCP `resources/read` response payload for `ui://agent-iphone/live-mirror`.
+///
+/// Strictly whitelists `mime_type` (`image/jpeg` | `image/png` | `image/webp`) and validates
+/// `frame_base64` against `[A-Za-z0-9+/=]` to prevent HTML/XSS attribute injection in the
+/// MCP Apps WebView sidebar, falling back to the placeholder on invalid input.
 pub fn build_live_mirror_resource_read(
     lease: &FrameLease,
     frame_base64: Option<&str>,
     mime_type: &str,
 ) -> Value {
-    let img_markup = match frame_base64 {
-        Some(b64) if !b64.is_empty() => format!(
-            "<img id=\"mirrorFrame\" src=\"data:{mime_type};base64,{b64}\" alt=\"iPhone Live Mirror\" style=\"max-width:100%;border-radius:12px;\" />"
+    let img_markup = match (sanitize_mirror_mime(mime_type), frame_base64) {
+        (Some(safe_mime), Some(b64)) if is_valid_strict_base64(b64) => format!(
+            "<img id=\"mirrorFrame\" src=\"data:{safe_mime};base64,{b64}\" alt=\"iPhone Live Mirror\" style=\"max-width:100%;border-radius:12px;\" />"
         ),
         _ => "<div id=\"mirrorPlaceholder\" style=\"padding:24px;color:#94a3b8;\">Waiting for frame…</div>".to_string(),
     };
+    let safe_lease_id = escape_html_text(&lease.lease_id);
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />\
          <title>agent-iphone Live Mirror Sidebar</title></head>\
@@ -406,7 +441,7 @@ pub fn build_live_mirror_resource_read(
          <span id=\"leaseBadge\">Lease: {lease_id} ({secs}s)</span></div>\
          {img_markup}\
          </body></html>",
-        lease_id = lease.lease_id,
+        lease_id = safe_lease_id,
         secs = lease.duration.as_secs(),
     );
 
@@ -494,5 +529,35 @@ mod tests {
         std::thread::sleep(Duration::from_millis(35));
         assert!(!mgr.is_leased());
         assert!(mgr.current_lease().is_none());
+    }
+
+    #[test]
+    fn audit06_live_mirror_rejects_xss_mime_and_non_base64() {
+        let mgr = FrameLeaseManager::new(Duration::from_secs(5));
+        let lease = mgr.acquire_or_renew();
+
+        // Malicious mime_type attempting attribute breakout -> falls back to placeholder
+        let bad_mime = build_live_mirror_resource_read(
+            &lease,
+            Some("AAAA"),
+            "image/jpeg\" onerror=\"alert(1)",
+        );
+        let html_mime = bad_mime["contents"][0]["text"].as_str().unwrap();
+        assert!(!html_mime.contains("onerror"), "XSS leaked: {html_mime}");
+        assert!(!html_mime.contains("<img"), "must fall back to placeholder");
+        assert!(html_mime.contains("mirrorPlaceholder"));
+
+        // Non-base64 payload attempting attribute breakout -> falls back to placeholder
+        let bad_b64 =
+            build_live_mirror_resource_read(&lease, Some("AAAA\" onload=\"alert(1)"), "image/png");
+        let html_b64 = bad_b64["contents"][0]["text"].as_str().unwrap();
+        assert!(!html_b64.contains("onload"), "XSS leaked: {html_b64}");
+        assert!(!html_b64.contains("<img"), "must fall back to placeholder");
+        assert!(html_b64.contains("mirrorPlaceholder"));
+
+        // Valid whitelisted image/webp renders cleanly
+        let ok = build_live_mirror_resource_read(&lease, Some("UklGRg=="), "image/webp");
+        let html_ok = ok["contents"][0]["text"].as_str().unwrap();
+        assert!(html_ok.contains("data:image/webp;base64,UklGRg=="));
     }
 }

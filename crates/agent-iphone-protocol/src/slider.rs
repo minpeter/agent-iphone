@@ -173,7 +173,11 @@ pub struct SliderController {
 
 impl SliderController {
     /// Create a new closed-loop slider controller targeting `target_ratio` in `0.0..=1.0`.
-    pub fn new(target_ratio: f64, initial_ratio: f64, config: SliderConfig) -> ProtocolResult<Self> {
+    pub fn new(
+        target_ratio: f64,
+        initial_ratio: f64,
+        config: SliderConfig,
+    ) -> ProtocolResult<Self> {
         config.validate()?;
         if !target_ratio.is_finite() || !(0.0..=1.0).contains(&target_ratio) {
             return Err(ProtocolError::InvalidArgument(format!(
@@ -208,6 +212,16 @@ impl SliderController {
     /// Map a normalized ratio (`0.0..=1.0`) to a logical screen point on `track_frame`.
     pub fn ratio_to_point(&self, ratio: f64) -> Option<(f64, f64)> {
         let frame = self.track_frame?;
+        if !ratio.is_finite()
+            || !frame.x.is_finite()
+            || !frame.y.is_finite()
+            || !frame.w.is_finite()
+            || !frame.h.is_finite()
+            || frame.w <= 0.0
+            || frame.h <= 0.0
+        {
+            return None;
+        }
         let r = ratio.clamp(0.0, 1.0);
         let point = match self.config.orientation {
             SliderOrientation::Horizontal => (frame.x + frame.w * r, frame.y + frame.h / 2.0),
@@ -288,7 +302,15 @@ impl SliderController {
 
         self.iteration += 1;
         self.last_error = Some(error);
-        let commanded_ratio = (observed_ratio + delta).clamp(0.0, 1.0);
+        // When the slider stalled on the previous drag (e.g. inside a touch
+        // deadzone or thumb hysteresis), advance from `self.commanded_ratio`
+        // rather than repeating the exact same `observed_ratio + delta` point.
+        let anchor = if self.consecutive_stalls > 0 {
+            self.commanded_ratio
+        } else {
+            observed_ratio
+        };
+        let commanded_ratio = (anchor + delta).clamp(0.0, 1.0);
         self.commanded_ratio = commanded_ratio;
 
         Ok(SliderStepAction::DragTo {
@@ -301,21 +323,38 @@ impl SliderController {
     }
 }
 
-/// Parse an iOS AX slider value string (e.g. `"50%"`, `"72.5 %"`, `"0.42"`) into a
-/// normalized ratio in `0.0..=1.0`.
+fn parse_localized_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = trimmed.parse::<f64>() {
+        return Some(val);
+    }
+    if !trimmed.contains('.') && trimmed.matches(',').count() == 1 {
+        return trimmed.replace(',', ".").parse::<f64>().ok();
+    }
+    None
+}
+
+/// Parse an iOS AX slider value string (e.g. `"50%"`, `"72.5 %"`, `"72,5%"`, `"50％"`, `"0.42"`)
+/// into a normalized ratio in `0.0..=1.0`.
 pub fn parse_ax_slider_ratio(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(pct_str) = trimmed.strip_suffix('%') {
-        let pct: f64 = pct_str.trim().parse().ok()?;
+    if let Some(pct_str) = trimmed
+        .strip_suffix('%')
+        .or_else(|| trimmed.strip_suffix('％'))
+    {
+        let pct = parse_localized_f64(pct_str)?;
         if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
             return None;
         }
         return Some(pct / 100.0);
     }
-    let val: f64 = trimmed.parse().ok()?;
+    let val = parse_localized_f64(trimmed)?;
     if !val.is_finite() {
         return None;
     }
@@ -355,7 +394,8 @@ mod tests {
                 } => {
                     assert!(screen_point.is_some());
                     // Simulate slight under-response (80% of commanded move).
-                    plant_ratio = (plant_ratio + (commanded_ratio - plant_ratio) * 0.8).clamp(0.0, 1.0);
+                    plant_ratio =
+                        (plant_ratio + (commanded_ratio - plant_ratio) * 0.8).clamp(0.0, 1.0);
                 }
                 SliderStepAction::Converged {
                     final_ratio, error, ..
@@ -404,9 +444,18 @@ mod tests {
     #[test]
     fn detects_stall_after_consecutive_unresponsive_steps() {
         let mut ctrl = SliderController::new(0.80, 0.20, SliderConfig::default()).unwrap();
-        assert!(matches!(ctrl.step(0.20).unwrap(), SliderStepAction::DragTo { .. }));
-        assert!(matches!(ctrl.step(0.20).unwrap(), SliderStepAction::DragTo { .. }));
-        assert!(matches!(ctrl.step(0.20).unwrap(), SliderStepAction::DragTo { .. }));
+        assert!(matches!(
+            ctrl.step(0.20).unwrap(),
+            SliderStepAction::DragTo { .. }
+        ));
+        assert!(matches!(
+            ctrl.step(0.20).unwrap(),
+            SliderStepAction::DragTo { .. }
+        ));
+        assert!(matches!(
+            ctrl.step(0.20).unwrap(),
+            SliderStepAction::DragTo { .. }
+        ));
         let stalled = ctrl.step(0.20).unwrap();
         assert!(matches!(
             stalled,
@@ -426,5 +475,60 @@ mod tests {
         assert_eq!(parse_ax_slider_ratio("0%"), Some(0.0));
         assert_eq!(parse_ax_slider_ratio("bad"), None);
         assert_eq!(parse_ax_slider_ratio("150%"), None);
+        assert_eq!(parse_ax_slider_ratio("72,5%"), Some(0.725));
+        assert_eq!(parse_ax_slider_ratio("50,5%"), Some(0.505));
+        assert_eq!(parse_ax_slider_ratio("50％"), Some(0.5));
+        assert_eq!(parse_ax_slider_ratio("72,5 ％"), Some(0.725));
+        assert_eq!(parse_ax_slider_ratio("0,25"), Some(0.25));
+    }
+
+    #[test]
+    fn deadzone_stall_advances_commanded_ratio_and_rejects_degenerate_frames() {
+        // Degenerate or non-finite track frames must yield None instead of bogus points.
+        for bad_frame in [
+            AxRect {
+                x: 10.0,
+                y: 20.0,
+                w: 0.0,
+                h: 32.0,
+            },
+            AxRect {
+                x: 10.0,
+                y: 20.0,
+                w: 300.0,
+                h: -1.0,
+            },
+            AxRect {
+                x: f64::NAN,
+                y: 20.0,
+                w: 300.0,
+                h: 32.0,
+            },
+        ] {
+            let ctrl = SliderController::new(0.5, 0.2, SliderConfig::default())
+                .unwrap()
+                .with_track_frame(bad_frame);
+            assert_eq!(ctrl.ratio_to_point(0.5), None);
+        }
+
+        // Simulate a slider with a deadzone where the first drag doesn't move AX value:
+        // the next step must push further instead of repeating identical coordinates.
+        let mut ctrl = SliderController::new(0.28, 0.20, SliderConfig::default()).unwrap();
+        let first_cmd = match ctrl.step(0.20).unwrap() {
+            SliderStepAction::DragTo {
+                commanded_ratio, ..
+            } => commanded_ratio,
+            other => panic!("expected first DragTo, got {other:?}"),
+        };
+        let second_cmd = match ctrl.step(0.20).unwrap() {
+            SliderStepAction::DragTo {
+                commanded_ratio, ..
+            } => commanded_ratio,
+            other => panic!("expected second DragTo, got {other:?}"),
+        };
+        assert!(
+            second_cmd > first_cmd + 1e-6,
+            "stalled step must nudge past deadzone: first={first_cmd}, second={second_cmd}"
+        );
     }
 }

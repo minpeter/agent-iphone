@@ -142,29 +142,47 @@ impl HIDInputQuarantine {
         Ok(record)
     }
 
-    /// Returns `true` if a quarantine marker exists on disk for `udid`.
+    fn marker_present_or_suspicious(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(_) => true, // File, directory, or even dangling symlink -> fail closed!
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true, // EACCES / I/O error -> fail closed!
+        }
+    }
+
+    /// Returns `true` if a quarantine marker exists (or cannot be safely proven absent) for `udid`.
     pub fn is_quarantined(&self, udid: &str) -> bool {
-        self.quarantine_path(udid).exists()
+        Self::marker_present_or_suspicious(&self.quarantine_path(udid))
     }
 
     /// Read the persisted [`QuarantineRecord`] for `udid`, if quarantined.
     pub fn status(&self, udid: &str) -> CoreResult<Option<QuarantineRecord>> {
         let path = self.quarantine_path(udid);
-        if !path.exists() {
-            return Ok(None);
+        match fs::read(&path) {
+            Ok(raw) => {
+                let record: QuarantineRecord = serde_json::from_slice(&raw)?;
+                Ok(Some(record))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&path).is_ok() {
+                    return Err(CoreError::coded(
+                        "HID_INPUT_QUARANTINED",
+                        format!("Dangling symlink quarantine marker at {}", path.display()),
+                    ));
+                }
+                Ok(None)
+            }
+            Err(e) => Err(CoreError::Io(e)),
         }
-        let raw = fs::read(&path)?;
-        let record: QuarantineRecord = serde_json::from_slice(&raw)?;
-        Ok(Some(record))
     }
 
     /// Fail-closed check blocking ALL future processes while `udid` is quarantined.
     ///
-    /// Even if the `.quarantine.json` file is corrupted or unreadable, its presence
-    /// fails closed with `HID_INPUT_QUARANTINED`.
+    /// Even if the `.quarantine.json` file is corrupted, a dangling symlink, or unreadable
+    /// (`EACCES`), this fails closed with `HID_INPUT_QUARANTINED`.
     pub fn check_quarantine(&self, udid: &str) -> CoreResult<()> {
         let path = self.quarantine_path(udid);
-        if !path.exists() {
+        if !Self::marker_present_or_suspicious(&path) {
             return Ok(());
         }
         match fs::read(&path)
@@ -304,5 +322,19 @@ mod tests {
         let path = store.quarantine_path("../../etc/passwd");
         assert_eq!(path.parent().unwrap(), tmp.path());
         assert!(path.to_string_lossy().ends_with(".quarantine.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_quarantine_file_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let store = HIDInputQuarantine::new(tmp.path());
+        let udid = "device-dangling-symlink";
+        let path = store.quarantine_path(udid);
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.json"), &path).unwrap();
+
+        let err = store.check_quarantine(udid).unwrap_err();
+        assert_eq!(err.code(), "HID_INPUT_QUARANTINED");
+        assert!(store.is_quarantined(udid));
     }
 }

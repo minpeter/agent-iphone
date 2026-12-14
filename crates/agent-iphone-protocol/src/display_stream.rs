@@ -314,9 +314,7 @@ pub fn normalize_png_16bit_to_8bit(png_bytes: &[u8]) -> ProtocolResult<Vec<u8>> 
             let converted: image::RgbaImage = image::DynamicImage::ImageRgba16(buf).to_rgba8();
             converted.write_to(&mut out, image::ImageFormat::Png)
         }
-        other => other
-            .to_rgba8()
-            .write_to(&mut out, image::ImageFormat::Png),
+        other => other.to_rgba8().write_to(&mut out, image::ImageFormat::Png),
     }
     .map_err(|e| ProtocolError::InvalidArgument(format!("failed to encode 8-bit PNG: {e}")))?;
     Ok(out.into_inner())
@@ -384,9 +382,15 @@ fn spawn_audio_tap(
     })
 }
 
-fn ensure_annex_b_parameter_sets(nals: &[&[u8]], ps: Option<&ParameterSets>, is_key: bool) -> Vec<u8> {
+fn ensure_annex_b_parameter_sets(
+    nals: &[&[u8]],
+    ps: Option<&ParameterSets>,
+    is_key: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    let has_vps = nals.iter().any(|n| n.len() >= 2 && nal_type(n) == crate::mp4::NAL_VPS);
+    let has_vps = nals
+        .iter()
+        .any(|n| n.len() >= 2 && nal_type(n) == crate::mp4::NAL_VPS);
     if is_key && !has_vps {
         if let Some(p) = ps {
             for param_nal in [&p.vps, &p.sps, &p.pps] {
@@ -505,11 +509,7 @@ impl HidAuthGate {
                                 continue;
                             }
                             let nals = split_annex_b_nals(&annex_b);
-                            if params.is_none() {
-                                if let Some(ps) = ParameterSets::from_nals(nals.iter().copied()) {
-                                    params = Some(ps);
-                                }
-                            }
+                            let _ = refresh_parameter_sets(&mut params, &nals);
                             let is_key = nals
                                 .iter()
                                 .any(|n| n.len() >= 2 && is_keyframe_nal(nal_type(n)));
@@ -896,8 +896,7 @@ impl MediaStreamNegotiator for LiveDisplayNegotiator<'_> {
     }
 
     async fn stop_on_error(&mut self) {
-        let _ =
-            tokio::time::timeout(Duration::from_secs(3), self.client.stop_media_stream()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.client.stop_media_stream()).await;
     }
 }
 
@@ -1001,6 +1000,28 @@ pub struct StreamHealth {
     pub watchdog_warning: Option<String>,
 }
 
+/// Sanitize an optional recording duration limit, ignoring non-positive,
+/// `NaN`, or infinite values so `Duration::from_secs_f64` can never panic.
+fn sanitize_max_recording_duration(max_seconds: Option<f64>) -> Option<Duration> {
+    max_seconds
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Update `params` whenever an access unit carries a complete HEVC VPS/SPS/PPS
+/// triplet (for example, on initial IDR or after a portrait <-> landscape
+/// rotation mid-stream). Returns `true` when `params` was populated or changed.
+fn refresh_parameter_sets(params: &mut Option<ParameterSets>, nals: &[&[u8]]) -> bool {
+    let Some(ps) = ParameterSets::from_nals(nals.iter().copied()) else {
+        return false;
+    };
+    let changed = params.as_ref() != Some(&ps);
+    if changed {
+        *params = Some(ps);
+    }
+    changed
+}
+
 /// Active background HEVC RTP → ISO-BMFF MP4 recording handle.
 pub struct ActiveRecording {
     stop_flag: Arc<AtomicBool>,
@@ -1009,8 +1030,8 @@ pub struct ActiveRecording {
     video_tx: tokio::sync::broadcast::Sender<LiveHevcFrame>,
     audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
     latest_keyframe: Arc<std::sync::Mutex<Option<LiveHevcFrame>>>,
-    audio_task: tokio::task::JoinHandle<()>,
-    task: tokio::task::JoinHandle<()>,
+    audio_task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ActiveRecording {
@@ -1054,15 +1075,14 @@ impl ActiveRecording {
             let Some(video_udp) = video_udp else {
                 let mut st = status_bg.lock().await;
                 st.recording = false;
-                st.error = Some(
-                    "cannot record screen from an audio-only DisplayService stream".into(),
-                );
-                let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
-                    .await;
+                st.error =
+                    Some("cannot record screen from an audio-only DisplayService stream".into());
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream()).await;
                 return;
             };
             let started = Instant::now();
-            let max_dur = max_seconds.map(Duration::from_secs_f64);
+            let max_dur = sanitize_max_recording_duration(max_seconds);
             let mut depacketizer = HevcDepacketizer::new();
             let mut motion_meter = MotionMeter::default();
             let mut rctl_watchdog = RctlFreezeWatchdog::default();
@@ -1074,8 +1094,9 @@ impl ActiveRecording {
                     let mut st = status_bg.lock().await;
                     st.recording = false;
                     st.error = Some(err.to_string());
-                    let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
-                        .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
+                            .await;
                     return;
                 }
             };
@@ -1088,8 +1109,7 @@ impl ActiveRecording {
                         break;
                     }
                 }
-                match tokio::time::timeout(Duration::from_millis(250), video_udp.recv()).await
-                {
+                match tokio::time::timeout(Duration::from_millis(250), video_udp.recv()).await {
                     Ok(Ok(dg)) => {
                         let Some(pkt) = RtpPacket::parse(&dg.data) else {
                             continue;
@@ -1113,12 +1133,11 @@ impl ActiveRecording {
                             continue;
                         }
                         let nals = split_annex_b_nals(&annex_b);
-                        if params.is_none() {
-                            if let Some(ps) = ParameterSets::from_nals(nals.iter().copied()) {
+                        if refresh_parameter_sets(&mut params, &nals) {
+                            if let Some(ref ps) = params {
                                 let mut st = status_bg.lock().await;
                                 st.width = Some(ps.width());
                                 st.height = Some(ps.height());
-                                params = Some(ps);
                             }
                         }
                         if params.is_none() {
@@ -1161,7 +1180,8 @@ impl ActiveRecording {
                         h.rctl_recoveries = rctl_watchdog.recoveries();
                         drop(h);
                         if is_key || video_tx_bg.receiver_count() > 0 {
-                            let framed = ensure_annex_b_parameter_sets(&nals, params.as_ref(), is_key);
+                            let framed =
+                                ensure_annex_b_parameter_sets(&nals, params.as_ref(), is_key);
                             let live_frame = LiveHevcFrame {
                                 seq: cur_frames as u64,
                                 rtp_timestamp: pkt.timestamp,
@@ -1234,8 +1254,8 @@ impl ActiveRecording {
             video_tx,
             audio_tx,
             latest_keyframe,
-            audio_task,
-            task,
+            audio_task: Some(audio_task),
+            task: Some(task),
         }
     }
 
@@ -1265,11 +1285,33 @@ impl ActiveRecording {
         self.audio_tx.subscribe()
     }
 
-    pub async fn stop(self) -> RecordingStatus {
+    pub async fn stop(mut self) -> RecordingStatus {
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.audio_task.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(6), self.task).await;
+        if let Some(audio_task) = self.audio_task.take() {
+            audio_task.abort();
+        }
+        if let Some(task) = self.task.take() {
+            let abort_handle = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(6), task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
         self.status.lock().await.clone()
+    }
+}
+
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(audio_task) = self.audio_task.take() {
+            audio_task.abort();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1331,14 +1373,38 @@ mod tests {
 
     #[test]
     fn hid_gate_mode_defaults_to_audio_only_and_honors_env_override() {
-        assert_eq!(hid_gate_mode_from_env_value(None), DisplayStreamMode::AudioOnly);
-        assert_eq!(hid_gate_mode_from_env_value(Some("")), DisplayStreamMode::AudioOnly);
-        assert_eq!(hid_gate_mode_from_env_value(Some("0")), DisplayStreamMode::AudioOnly);
-        assert_eq!(hid_gate_mode_from_env_value(Some("false")), DisplayStreamMode::AudioOnly);
-        assert_eq!(hid_gate_mode_from_env_value(Some("1")), DisplayStreamMode::AudioAndVideo);
-        assert_eq!(hid_gate_mode_from_env_value(Some("TRUE")), DisplayStreamMode::AudioAndVideo);
-        assert_eq!(hid_gate_mode_from_env_value(Some("yes")), DisplayStreamMode::AudioAndVideo);
-        assert_eq!(hid_gate_mode_from_env_value(Some("on")), DisplayStreamMode::AudioAndVideo);
+        assert_eq!(
+            hid_gate_mode_from_env_value(None),
+            DisplayStreamMode::AudioOnly
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("")),
+            DisplayStreamMode::AudioOnly
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("0")),
+            DisplayStreamMode::AudioOnly
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("false")),
+            DisplayStreamMode::AudioOnly
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("1")),
+            DisplayStreamMode::AudioAndVideo
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("TRUE")),
+            DisplayStreamMode::AudioAndVideo
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("yes")),
+            DisplayStreamMode::AudioAndVideo
+        );
+        assert_eq!(
+            hid_gate_mode_from_env_value(Some("on")),
+            DisplayStreamMode::AudioAndVideo
+        );
     }
 
     #[test]
@@ -1488,9 +1554,11 @@ mod tests {
             video_calls: 0,
             stop_calls: 0,
         };
-        assert!(negotiate_media_stream(DisplayStreamMode::AudioAndVideo, &mut neg_err)
-            .await
-            .is_err());
+        assert!(
+            negotiate_media_stream(DisplayStreamMode::AudioAndVideo, &mut neg_err)
+                .await
+                .is_err()
+        );
         assert_eq!(neg_err.audio_calls, 1);
         assert_eq!(neg_err.video_calls, 1);
         assert_eq!(neg_err.stop_calls, 1);
@@ -1499,45 +1567,195 @@ mod tests {
     #[test]
     fn display_server_status_inactive_detection_is_conservative_and_accurate() {
         // Empty dictionary or empty streamConfig -> inactive
-        assert!(display_server_status_is_inactive(&plist::Value::Dictionary(
-            plist::Dictionary::new()
-        )));
+        assert!(display_server_status_is_inactive(
+            &plist::Value::Dictionary(plist::Dictionary::new())
+        ));
 
         let mut empty_cfg = plist::Dictionary::new();
         empty_cfg.insert(
             "streamConfig".into(),
             plist::Value::Dictionary(plist::Dictionary::new()),
         );
-        assert!(display_server_status_is_inactive(&plist::Value::Dictionary(
-            empty_cfg
-        )));
+        assert!(display_server_status_is_inactive(
+            &plist::Value::Dictionary(empty_cfg)
+        ));
 
         let mut active_false = plist::Dictionary::new();
         active_false.insert("isActive".into(), plist::Value::Boolean(false));
-        assert!(display_server_status_is_inactive(&plist::Value::Dictionary(
-            active_false
-        )));
+        assert!(display_server_status_is_inactive(
+            &plist::Value::Dictionary(active_false)
+        ));
 
         let mut stopped = plist::Dictionary::new();
         stopped.insert("state".into(), plist::Value::String("stopped".into()));
-        assert!(display_server_status_is_inactive(&plist::Value::Dictionary(
-            stopped
-        )));
+        assert!(display_server_status_is_inactive(
+            &plist::Value::Dictionary(stopped)
+        ));
 
         // Populated streamConfig -> active (not inactive)
         let mut inner = plist::Dictionary::new();
         inner.insert("audio".into(), plist::Value::Boolean(true));
         let mut live = plist::Dictionary::new();
         live.insert("streamConfig".into(), plist::Value::Dictionary(inner));
-        assert!(!display_server_status_is_inactive(&plist::Value::Dictionary(
-            live
-        )));
+        assert!(!display_server_status_is_inactive(
+            &plist::Value::Dictionary(live)
+        ));
 
         // Unknown non-empty schema -> conservative false (do not spuriously kill)
         let mut unknown = plist::Dictionary::new();
         unknown.insert("serverVersion".into(), plist::Value::Integer(2.into()));
-        assert!(!display_server_status_is_inactive(&plist::Value::Dictionary(
-            unknown
-        )));
+        assert!(!display_server_status_is_inactive(
+            &plist::Value::Dictionary(unknown)
+        ));
+    }
+
+    fn build_test_hevc_sps(width: u32, height: u32) -> Vec<u8> {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn push_bit(&mut self, b: u8) {
+                self.cur = (self.cur << 1) | (b & 1);
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn push_bits(&mut self, val: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.push_bit(((val >> i) & 1) as u8);
+                }
+            }
+            fn push_ue(&mut self, val: u32) {
+                let code_num = u64::from(val) + 1;
+                let len = 64 - code_num.leading_zeros() as usize;
+                for _ in 0..(len - 1) {
+                    self.push_bit(0);
+                }
+                self.push_bits(code_num, len);
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bits > 0 {
+                    self.cur <<= 8 - self.bits;
+                    self.bytes.push(self.cur);
+                }
+                self.bytes
+            }
+        }
+        let mut bw = BitWriter {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        };
+        bw.push_bits(0, 4); // vps_id
+        bw.push_bits(0, 3); // max_sub_layers_minus1
+        bw.push_bit(1); // temporal_id_nesting
+        bw.push_bits(0, 2); // profile_space
+        bw.push_bit(0); // tier_flag
+        bw.push_bits(1, 5); // profile_idc = Main
+        bw.push_bits(0x6000_0000, 32); // compat
+        bw.push_bits(0xB000_0000_0000, 48); // constraint
+        bw.push_bits(120, 8); // level_idc = 4.0
+        bw.push_ue(0); // sps_id
+        bw.push_ue(1); // chroma_format_idc = 4:2:0
+        bw.push_ue(width);
+        bw.push_ue(height);
+        bw.push_bit(0); // conformance_window_flag
+        bw.push_ue(0); // bit_depth_luma_minus8
+        bw.push_ue(0); // bit_depth_chroma_minus8
+        let mut nal = vec![crate::mp4::NAL_SPS << 1, 0x01];
+        nal.extend_from_slice(&bw.finish());
+        nal
+    }
+
+    #[test]
+    fn sanitize_max_recording_duration_handles_invalid_and_valid_values() {
+        assert_eq!(sanitize_max_recording_duration(None), None);
+        assert_eq!(sanitize_max_recording_duration(Some(-1.0)), None);
+        assert_eq!(sanitize_max_recording_duration(Some(0.0)), None);
+        assert_eq!(sanitize_max_recording_duration(Some(-0.0)), None);
+        assert_eq!(sanitize_max_recording_duration(Some(f64::NAN)), None);
+        assert_eq!(sanitize_max_recording_duration(Some(f64::INFINITY)), None);
+        assert_eq!(
+            sanitize_max_recording_duration(Some(f64::NEG_INFINITY)),
+            None
+        );
+        assert_eq!(
+            sanitize_max_recording_duration(Some(10.5)),
+            Some(Duration::from_secs_f64(10.5))
+        );
+    }
+
+    #[test]
+    fn refresh_parameter_sets_updates_dimensions_on_rotation() {
+        let vps = vec![crate::mp4::NAL_VPS << 1, 0x01, 0x0C, 0x01, 0xFF];
+        let pps = vec![crate::mp4::NAL_PPS << 1, 0x01, 0xC0, 0xF3];
+        let sps_portrait = build_test_hevc_sps(1179, 2556);
+        let sps_landscape = build_test_hevc_sps(2556, 1179);
+
+        let mut params = None;
+        let portrait_nals = [vps.as_slice(), sps_portrait.as_slice(), pps.as_slice()];
+        assert!(refresh_parameter_sets(&mut params, &portrait_nals));
+        assert_eq!(
+            params.as_ref().map(|p| (p.width(), p.height())),
+            Some((1179, 2556))
+        );
+
+        // Identical parameter sets report no change.
+        assert!(!refresh_parameter_sets(&mut params, &portrait_nals));
+
+        // Rotation emits updated VPS/SPS/PPS with swapped dimensions.
+        let landscape_nals = [vps.as_slice(), sps_landscape.as_slice(), pps.as_slice()];
+        assert!(refresh_parameter_sets(&mut params, &landscape_nals));
+        assert_eq!(
+            params.as_ref().map(|p| (p.width(), p.height())),
+            Some((2556, 1179))
+        );
+    }
+
+    #[tokio::test]
+    async fn active_recording_drop_aborts_spawned_tasks() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (video_tx, _) = tokio::sync::broadcast::channel(4);
+        let (audio_tx, _) = tokio::sync::broadcast::channel(4);
+        let audio_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let video_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let audio_abort = audio_task.abort_handle();
+        let video_abort = video_task.abort_handle();
+
+        let rec = ActiveRecording {
+            stop_flag: Arc::clone(&stop_flag),
+            status: Arc::new(Mutex::new(RecordingStatus {
+                recording: true,
+                output_path: None,
+                frames: 0,
+                keyframes: 0,
+                rtp_packets: 0,
+                bytes_written: 0,
+                width: None,
+                height: None,
+                error: None,
+            })),
+            health: Arc::new(Mutex::new(StreamHealth::default())),
+            video_tx,
+            audio_tx,
+            latest_keyframe: Arc::new(std::sync::Mutex::new(None)),
+            audio_task: Some(audio_task),
+            task: Some(video_task),
+        };
+        drop(rec);
+        tokio::task::yield_now().await;
+
+        assert!(stop_flag.load(Ordering::SeqCst));
+        assert!(audio_abort.is_finished());
+        assert!(video_abort.is_finished());
     }
 }

@@ -41,34 +41,37 @@ Via MCP: `phone_wait_auth(until_unlocked=True, timeout=120)`.
 Prefer native Accessibility tree reads for standard iOS UIs (fast, exact logical-point frames, zero Camera/keyboard interference), and use screenshots/OCR/SoM for canvas, WebView, or visual verification:
 
 ```bash
-agent-iphone read [--full] [--all] [--app] [--human]     # full AX tree with logical-point frames
+agent-iphone read --full --app --human                   # full AX tree with logical-point frames
 agent-iphone find 'label~="Wi" role=button enabled=true' # match elements by selector (supports hint/enabled/focused/selected)
-agent-iphone snapshot --som                              # screenshot + OCR/SoM @e1..@eN refs + diff
-agent-iphone screenshot out.png --grid                   # fast PNG with pixel coordinate grid
+agent-iphone observe --som                               # screenshot + AetherUI/OCR/SoM @e1..@eN refs + switch ON/OFF badges
+agent-iphone observe --elements-mode vision --som        # pure Vision + AetherUI-Omega 10-role detection (zero-AX canvas/WebView)
+agent-iphone observe --output out.png --grid             # PNG with pixel coordinate grid inside runtime screenshots dir
+agent-iphone screenshot --output fast.png --fast         # fast-budget PNG without OCR
 ```
 
-Via MCP: `phone_read`, `phone_find`, or `phone_observe` (`som=True` for `#3A5CFF` ref badges, `point_coords=True` for 1:1 logical-point coordinates matching `coord_space="point"`, or `grid=True` for pixel coordinates).
+Via MCP: `phone_read`, `phone_find`, or `phone_observe` (`som=True` for `#3A5CFF` ref badges + emerald/slate `ON`/`OFF` switch pills, `elements_mode="auto"|"ax"|"hybrid"|"vision"|"ocr"|"none"`, `point_coords=True` for 1:1 logical-point coordinates matching `coord_space="point"`, or `grid=True` for pixel coordinates).
 
 ### 3. Act safely & honor the outcome contract
 
 ```bash
-agent-iphone --allow-control tap 'role=button label="General"' [--long|--double|--no-wait]
+agent-iphone --allow-control tap 'role=button label="General"' --hold 0.1
 agent-iphone --allow-control tap @e3 --observe-after
-agent-iphone --allow-control tap 200 420 --coord-space point --observe-after
-agent-iphone --allow-control swipe up --drag
-agent-iphone --allow-control type "hello 안녕" --clear --submit --verify
-agent-iphone --allow-control scroll down --until "Developer Mode"   # up|down|left|right
-agent-iphone --allow-control pinch out --scale 2.0 --selector 'role=image'
-agent-iphone --allow-control launch com.apple.Preferences --restart
+agent-iphone --allow-control tap --x 200 --y 420 --coord-space point --observe-after
+agent-iphone --allow-control swipe up --observe-after
+agent-iphone --allow-control type "hello 안녕" --clear --submit
+agent-iphone --allow-control act scroll --direction down
+agent-iphone --allow-control act pinch --scale 2.0
+agent-iphone --allow-control launch com.apple.Preferences --kill-existing
 agent-iphone --allow-control key enter
 agent-iphone --allow-control button home
+agent-iphone --allow-control fill-secret --handle env://MY_SECRET_PIN
 ```
 
-Other utilities: `agent-iphone connect <IP>` (verify & save wireless IP), `agent-iphone diagnose [--wifi]` (redacted GitHub issue bundle), `agent-iphone config show|init` (`config.toml`), `agent-iphone scripts --show <name>`, `agent-iphone stop`, and `--human` / `--lang ko|en` for readable terminal output.
+Other utilities: `agent-iphone connect connect <IP>` (verify & save wireless IP), `agent-iphone diagnose --html replay.html` (redacted bundle + HTML timeline), `agent-iphone config show` (`config.toml`), `agent-iphone scripts` & `agent-iphone script --show <name>`, `agent-iphone daemon stop`, `agent-iphone ddi status|mount`, `agent-iphone add-mcp --client all`, `agent-iphone serve-mirror`, and `--human` / `--lang ko|en` for readable terminal output.
 
-For multi-step flows, use `agent-iphone act fill --ref @e5 --text "..." --clear --submit --observe-after`, `agent-iphone batch` (flow steps: `read_list` → `assert` → `when`/`else`, with `{{var.path}}` templating), or `agent-iphone script` / `run` for loops.
+For multi-step flows, use `agent-iphone act fill --ref @e5 --text "..." --clear --submit --observe-after`, `agent-iphone batch` (JSON file or inline JSON array of steps: `read_list` → `assert` → `when`/`else`, with `{{var.path}}` templating), `agent-iphone canvas observe|act|status` (multi-device `--canvas`), or `agent-iphone script --code ...` / `--name ...` for loops.
 
-**Outcome contract**: every device command reports `outcome: "done" | "not_sent" | "unknown"` (CLI exit codes `0`/`1`, `1`/`3`, `2`).
+**Outcome contract**: every device command reports `outcome: "done" | "not_sent" | "unknown"` (CLI exit codes `0`/`1`, `1`/`3`, `2`, `4` timeout).
 - `not_sent`: nothing reached the device; safe to retry.
 - `unknown`: input may have landed; **never auto-retry** — call `read` or `observe` first to inspect actual screen state.
 
@@ -76,11 +79,11 @@ For multi-step flows, use `agent-iphone act fill --ref @e5 --text "..." --clear 
 
 ```bash
 agent-iphone ax --max-elements 30
-agent-iphone --allow-control act ax_press --label "일반" --exact
-agent-iphone --allow-control act ax_press --labels 1 2 3 4 --exact
+agent-iphone --allow-control act ax_press --label "일반"
+agent-iphone --allow-control act '{"action":"ax_press","labels":["1","2","3","4"],"exact":true}'
 ```
 
-Via MCP: `phone_ax()` and `phone_act(action="ax_press", label=..., labels=[...], exact=True)`.
+Via MCP: `phone_ax()` and `phone_act(action="ax_press", label=..., labels=[...], exact=True)`. For compact 5-tool MCP setups, run `agent-iphone-mcp --profile compact --allow-control`.
 
 ### 4. Handle Face ID / PIN / 2FA & interruptions cleanly
 
@@ -88,8 +91,21 @@ Via MCP: `phone_ax()` and `phone_act(action="ax_press", label=..., labels=[...],
   ```bash
   agent-iphone wait-auth --timeout 120
   ```
-- **Real-device guards**: Pass `--banner-guard` before top-of-screen taps (`y < 25%`), `--call-guard` to abort cleanly on incoming calls, and `--wait-stable` when waiting for spinners/transitions.
+- **Real-device guards**: Pass `banner_guard: true` in `act` JSON before top-of-screen taps (`y < 25%`), `call_guard: true` to abort cleanly on incoming calls, and `--wait-stable` on `observe` when waiting for spinners/transitions.
 - **Emergency human takeover**: `agent-iphone pause` (`phone_pause`) detaches the virtual HID keyboard and freezes AI mutations. Resuming (`agent-iphone resume`) is operator-only from the terminal.
+
+## AetherUI ONNX Models & Multi-Device `--canvas`
+
+```bash
+agent-iphone models status                               # inspect OCR + AetherUI slots & SHA-256 status
+agent-iphone models download                             # download OCR + pinned dual-slot AetherUI weights
+agent-iphone models download-aether --variant dual       # nano|s|pro|omega-s|omega-pro|dual (minpeter/aether)
+agent-iphone models install-aether --file model.onnx --omega
+agent-iphone models verify                               # offline SHA-256 integrity audit
+agent-iphone observe --canvas --devices iphone=ios:auto  # multi-device composite canvas (`phone_canvas`)
+```
+
+Set `AGENT_IPHONE_AETHER_CONF` to tune the confidence threshold (defaults: `0.60` primary `aether-nano-v1`, `0.48` 10-role `aether-omega-s-v2`).
 
 ### 5. Finish a task vs. explicitly end the session
 
@@ -133,9 +149,10 @@ On Linux, install the templated user unit [contrib/agent-iphone@.service](contri
 ## Onboarding, Diagnostics & Recovery
 
 ```bash
-agent-iphone setup --device --fix-wifi   # verify host + device readiness & enable Wi-Fi flags over USB
-agent-iphone pair-wifi                   # save promptless RemotePairing record over USB for Wi-Fi RSD
-agent-iphone doctor --device             # check pairing, Dev Mode, DDI, unlock, AX tree, touch, Wi-Fi
+agent-iphone setup --device              # guided host + models + device readiness wizard
+agent-iphone connect pair                # cache promptless RemotePairing record over USB for Wi-Fi RSD
+agent-iphone ddi mount                   # personalize & auto-mount Cryptex Developer Disk Image
+agent-iphone doctor --device             # check pairing, Dev Mode, DDI, unlock, OCR/AetherUI, Wi-Fi
 agent-iphone doctor --reset-stream       # clear stale DisplayService session (CoreDevice error 9022)
 agent-iphone daemon status               # inspect keep_awake, session_engaged, stream_sleeping, lock
 agent-iphone daemon sleep                # immediately release HID/Camera & stop screen keep-awake

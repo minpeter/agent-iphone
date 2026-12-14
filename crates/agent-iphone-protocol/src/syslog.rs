@@ -162,10 +162,7 @@ impl SyslogRingBuffer {
 
     pub fn read(&self, filter: &SyslogFilter) -> Vec<SyslogEntry> {
         let level_min = filter.level.as_deref().map(level_rank);
-        let regex = filter
-            .grep
-            .as_deref()
-            .and_then(regex_lite_match);
+        let regex = filter.grep.as_deref().and_then(regex_lite_match);
         let limit = filter.max.unwrap_or(200);
 
         let mut out = Vec::new();
@@ -297,9 +294,33 @@ mod tests {
     #[test]
     fn ring_buffer_filters_by_seq_pid_level_and_evicts() {
         let mut buf = SyslogRingBuffer::new(64, 1);
-        buf.push("t1".into(), 100, "SpringBoard".into(), "info".into(), Some("com.apple.springboard".into()), None, "hello".into());
-        buf.push("t2".into(), 200, "MobileSafari".into(), "error".into(), Some("com.apple.mobilesafari".into()), None, "crash boom".into());
-        buf.push("t3".into(), 200, "MobileSafari".into(), "debug".into(), None, None, "trace".into());
+        buf.push(
+            "t1".into(),
+            100,
+            "SpringBoard".into(),
+            "info".into(),
+            Some("com.apple.springboard".into()),
+            None,
+            "hello".into(),
+        );
+        buf.push(
+            "t2".into(),
+            200,
+            "MobileSafari".into(),
+            "error".into(),
+            Some("com.apple.mobilesafari".into()),
+            None,
+            "crash boom".into(),
+        );
+        buf.push(
+            "t3".into(),
+            200,
+            "MobileSafari".into(),
+            "debug".into(),
+            None,
+            None,
+            "trace".into(),
+        );
 
         let hits = buf.read(&SyslogFilter {
             after: Some(1),

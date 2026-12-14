@@ -37,14 +37,33 @@ pub(crate) fn map_recognition_languages(lang: Option<&str>) -> Vec<&'static str>
             "ko" | "kor" | "ko-kr" => Some("ko-KR"),
             "en" | "eng" | "en-us" | "en-gb" => Some("en-US"),
             "ja" | "jpn" | "ja-jp" => Some("ja-JP"),
-            "zh-hant" | "zh-tw" | "zh-hk" | "chi-tra" => Some("zh-Hant"),
-            "zh" | "zh-hans" | "zh-cn" | "chi-sim" => Some("zh-Hans"),
+            "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" | "chi-tra" => Some("zh-Hant"),
+            "zh" | "zh-hans" | "zh-cn" | "zh-sg" | "chi-sim" => Some("zh-Hans"),
             "fr" | "fra" | "fre" | "fr-fr" => Some("fr-FR"),
             "de" | "deu" | "ger" | "de-de" => Some("de-DE"),
             "es" | "spa" | "es-es" => Some("es-ES"),
             "pt" | "por" | "pt-br" => Some("pt-BR"),
             "it" | "ita" | "it-it" => Some("it-IT"),
-            _ => None,
+            "ru" | "rus" | "ru-ru" => Some("ru-RU"),
+            "uk" | "ukr" | "uk-ua" => Some("uk-UA"),
+            "vi" | "vie" | "vi-vt" | "vi-vn" => Some("vi-VT"),
+            "th" | "tha" | "th-th" => Some("th-TH"),
+            other => match other.split('-').next().unwrap_or("") {
+                "ko" => Some("ko-KR"),
+                "en" => Some("en-US"),
+                "ja" => Some("ja-JP"),
+                "zh" => Some("zh-Hans"),
+                "fr" => Some("fr-FR"),
+                "de" => Some("de-DE"),
+                "es" => Some("es-ES"),
+                "pt" => Some("pt-BR"),
+                "it" => Some("it-IT"),
+                "ru" => Some("ru-RU"),
+                "uk" => Some("uk-UA"),
+                "vi" => Some("vi-VT"),
+                "th" => Some("th-TH"),
+                _ => None,
+            },
         };
         if let Some(code) = mapped
             && !out.contains(&code)
@@ -107,21 +126,49 @@ pub(crate) fn vision_rect_to_bounds(
     })
 }
 
-/// Sort detected items in row-bucketed reading order so 1–2px vertical jitter between
-/// frames does not shuffle `@e1..@eN` indices.
+/// Sort detected items in top-down Y-sweep reading order so 1–2px vertical jitter between
+/// frames does not shuffle `@e1..@eN` indices across fixed modulo bucket boundaries.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn sort_reading_order(items: &mut [(Bounds, String, f64)]) {
-    if items.is_empty() {
+    if items.len() <= 1 {
         return;
     }
     let mut heights: Vec<i32> = items.iter().map(|(b, _, _)| b.height.max(1)).collect();
     heights.sort_unstable();
     let median_h = heights[heights.len() / 2];
-    let row_bucket = (median_h / 2).max(4);
-    items.sort_by_key(|(b, _, _)| (b.y.div_euclid(row_bucket), b.x, b.y));
+    let row_tol = f64::from((median_h / 2).max(4));
+
+    // Sort initially by vertical center, then cluster contiguous same-row items and sort each row by x.
+    items.sort_by(|(a, _, _), (b, _, _)| {
+        let acy = f64::from(a.y) + f64::from(a.height) * 0.5;
+        let bcy = f64::from(b.y) + f64::from(b.height) * 0.5;
+        acy.total_cmp(&bcy)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+    });
+
+    let mut row_start = 0usize;
+    let mut row_cy_sum = f64::from(items[0].0.y) + f64::from(items[0].0.height) * 0.5;
+    let mut row_len = 1usize;
+
+    for idx in 1..items.len() {
+        let cy = f64::from(items[idx].0.y) + f64::from(items[idx].0.height) * 0.5;
+        let row_mean_cy = row_cy_sum / row_len as f64;
+        if (cy - row_mean_cy).abs() <= row_tol {
+            row_cy_sum += cy;
+            row_len += 1;
+        } else {
+            items[row_start..idx].sort_by_key(|(b, _, _)| (b.x, b.y));
+            row_start = idx;
+            row_cy_sum = cy;
+            row_len = 1;
+        }
+    }
+    items[row_start..].sort_by_key(|(b, _, _)| (b.x, b.y));
 }
 
 #[cfg(target_os = "macos")]
+#[allow(deprecated)]
 fn cached_supported_languages() -> Option<&'static [String]> {
     use std::panic::AssertUnwindSafe;
     use std::sync::OnceLock;
@@ -129,39 +176,49 @@ fn cached_supported_languages() -> Option<&'static [String]> {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::AnyClass;
     use objc2_vision::{
-        VNRecognizeTextRequest, VNRecognizeTextRequestRevision3, VNRequestTextRecognitionLevel,
+        VNRecognizeTextRequest, VNRecognizeTextRequestRevision2, VNRecognizeTextRequestRevision3,
+        VNRequestTextRecognitionLevel,
     };
 
-    static SUPPORTED: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    SUPPORTED
-        .get_or_init(|| {
-            objc2::exception::catch(AssertUnwindSafe(|| {
-                autoreleasepool(|_| {
-                    // Guard against pre-10.15 macOS where VNRecognizeTextRequest does not exist.
-                    AnyClass::get(c"VNRecognizeTextRequest")?;
-                    let req = VNRecognizeTextRequest::new();
-                    // SAFETY: `VNRecognizeTextRequestRevision3` is a valid Vision revision
-                    // constant on macOS 13+; if unsupported on older OSes, the subsequent
-                    // `supportedRecognitionLanguagesAndReturnError` returns `Err` (or throws,
-                    // caught by `objc2::exception::catch`).
+    static SUPPORTED: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(langs) = SUPPORTED.get() {
+        return Some(langs.as_slice());
+    }
+    let probed = objc2::exception::catch(AssertUnwindSafe(|| {
+        autoreleasepool(|_| {
+            AnyClass::get(c"VNRecognizeTextRequest")?;
+            for rev in [
+                Some(VNRecognizeTextRequestRevision3),
+                Some(VNRecognizeTextRequestRevision2),
+                None,
+            ] {
+                let req = VNRecognizeTextRequest::new();
+                if let Some(r) = rev {
+                    // SAFETY: Standard Vision revision constants; older macOS rejections
+                    // return `Err` or throw an ObjC exception caught above.
                     unsafe {
-                        req.setRevision(VNRecognizeTextRequestRevision3);
+                        req.setRevision(r);
                     }
-                    req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-                    // SAFETY: `req` is a validly initialized `VNRecognizeTextRequest`.
-                    let langs =
-                        unsafe { req.supportedRecognitionLanguagesAndReturnError() }.ok()?;
+                }
+                req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+                // SAFETY: `req` is a validly initialized `VNRecognizeTextRequest`.
+                if let Ok(langs) = unsafe { req.supportedRecognitionLanguagesAndReturnError() } {
                     let out: Vec<String> = langs
                         .iter()
                         .map(|s| autoreleasepool(|_| s.to_string()))
                         .collect();
-                    if out.is_empty() { None } else { Some(out) }
-                })
-            }))
-            .ok()
-            .flatten()
+                    if !out.is_empty() {
+                        return Some(out);
+                    }
+                }
+            }
+            None
         })
-        .as_deref()
+    }))
+    .ok()
+    .flatten()?;
+    let _ = SUPPORTED.set(probed);
+    SUPPORTED.get().map(Vec::as_slice)
 }
 
 #[cfg(target_os = "macos")]
@@ -181,11 +238,31 @@ impl AppleVisionEngine {
             VNRequest, VNRequestTextRecognitionLevel,
         };
 
-        // Header-only dimension inspection avoids decoding ~12 MB RGBA just to get width/height.
-        let (img_w, img_h) = image::ImageReader::new(Cursor::new(image_bytes))
+        // Header-only dimension inspection avoids decoding ~12 MB RGBA just to get width/height,
+        // while accounting for EXIF orientation (which VNImageRequestHandler honors on JPEG/HEIC).
+        let reader = image::ImageReader::new(Cursor::new(image_bytes))
             .with_guessed_format()
-            .map_err(VisionError::Io)?
-            .into_dimensions()?;
+            .map_err(VisionError::Io)?;
+        let (img_w, img_h) = match reader.into_decoder() {
+            Ok(mut decoder) => {
+                use image::ImageDecoder;
+                let (w, h) = decoder.dimensions();
+                let swaps_axes = decoder.orientation().ok().is_some_and(|o| {
+                    matches!(
+                        o,
+                        image::metadata::Orientation::Rotate90
+                            | image::metadata::Orientation::Rotate270
+                            | image::metadata::Orientation::Rotate90FlipH
+                            | image::metadata::Orientation::Rotate270FlipH
+                    )
+                });
+                if swaps_axes { (h, w) } else { (w, h) }
+            }
+            Err(_) => image::ImageReader::new(Cursor::new(image_bytes))
+                .with_guessed_format()
+                .map_err(VisionError::Io)?
+                .into_dimensions()?,
+        };
         if img_w == 0 || img_h == 0 {
             return Err(VisionError::InvalidParams(format!(
                 "invalid image dimensions: {img_w}x{img_h}"
@@ -455,6 +532,43 @@ mod tests {
         sort_reading_order(&mut items);
         let labels: Vec<&str> = items.iter().map(|(_, s, _)| s.as_str()).collect();
         assert_eq!(labels, vec!["Top", "Left", "Right"]);
+    }
+
+    #[test]
+    fn reading_order_sort_does_not_flip_across_modulo_bucket_boundary() {
+        let mut items = vec![
+            (
+                Bounds {
+                    x: 200,
+                    y: 104,
+                    width: 80,
+                    height: 30,
+                },
+                "Right".to_string(),
+                99.0,
+            ),
+            (
+                Bounds {
+                    x: 20,
+                    y: 105,
+                    width: 80,
+                    height: 30,
+                },
+                "Left".to_string(),
+                99.0,
+            ),
+        ];
+        sort_reading_order(&mut items);
+        let labels: Vec<&str> = items.iter().map(|(_, s, _)| s.as_str()).collect();
+        assert_eq!(labels, vec!["Left", "Right"]);
+    }
+
+    #[test]
+    fn map_recognition_languages_supports_regional_bcp47_and_rev3_langs() {
+        assert_eq!(
+            map_recognition_languages(Some("en-AU, ru-RU, es-MX, vi-VN")),
+            vec!["en-US", "ru-RU", "es-ES", "vi-VT"]
+        );
     }
 
     #[cfg(target_os = "macos")]

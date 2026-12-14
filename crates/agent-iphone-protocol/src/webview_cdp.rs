@@ -112,15 +112,15 @@ impl WebInspectorMessage {
             "WIRApplicationIdentifierKey".into(),
             plist::Value::String(app_id.to_owned()),
         );
-        args.insert("WIRPageIdentifierKey".into(), plist::Value::Integer(page_id.into()));
+        args.insert(
+            "WIRPageIdentifierKey".into(),
+            plist::Value::Integer(page_id.into()),
+        );
         args.insert(
             "WIRSenderKey".into(),
             plist::Value::String(sender_key.to_owned()),
         );
-        args.insert(
-            "WIRAutomaticallyPause".into(),
-            plist::Value::Boolean(false),
-        );
+        args.insert("WIRAutomaticallyPause".into(), plist::Value::Boolean(false));
         Self::new(RPC_FORWARD_SOCKET_SETUP, args)
     }
 
@@ -141,7 +141,10 @@ impl WebInspectorMessage {
             "WIRApplicationIdentifierKey".into(),
             plist::Value::String(app_id.to_owned()),
         );
-        args.insert("WIRPageIdentifierKey".into(), plist::Value::Integer(page_id.into()));
+        args.insert(
+            "WIRPageIdentifierKey".into(),
+            plist::Value::Integer(page_id.into()),
+        );
         args.insert(
             "WIRSenderKey".into(),
             plist::Value::String(sender_key.to_owned()),
@@ -178,14 +181,20 @@ impl WebInspectorMessage {
         if depth > MAX_WIR_ENVELOPE_DEPTH {
             return Err(ProtocolError::Service {
                 service: WEBINSPECTOR_SERVICE.to_owned(),
-                message: "WebInspector WIRFinalMessageKey nesting exceeded maximum depth".to_owned(),
+                message: "WebInspector WIRFinalMessageKey nesting exceeded maximum depth"
+                    .to_owned(),
             });
         }
-        let dict = value.as_dictionary().ok_or_else(|| ProtocolError::Service {
-            service: WEBINSPECTOR_SERVICE.to_owned(),
-            message: "expected top-level plist dictionary".to_owned(),
-        })?;
-        if let Some(inner_bytes) = dict.get("WIRFinalMessageKey").and_then(plist::Value::as_data) {
+        let dict = value
+            .as_dictionary()
+            .ok_or_else(|| ProtocolError::Service {
+                service: WEBINSPECTOR_SERVICE.to_owned(),
+                message: "expected top-level plist dictionary".to_owned(),
+            })?;
+        if let Some(inner_bytes) = dict
+            .get("WIRFinalMessageKey")
+            .and_then(plist::Value::as_data)
+        {
             let inner_val: plist::Value = plist::from_bytes(inner_bytes)?;
             return Self::from_plist_bounded(&inner_val, depth + 1);
         }
@@ -215,7 +224,10 @@ pub fn encode_webinspector_frame(msg: &WebInspectorMessage) -> ProtocolResult<Ve
     let mut inner_bplist = Vec::new();
     plist::to_writer_binary(&mut inner_bplist, &msg.to_plist())?;
     let mut outer = plist::Dictionary::new();
-    outer.insert("WIRFinalMessageKey".into(), plist::Value::Data(inner_bplist));
+    outer.insert(
+        "WIRFinalMessageKey".into(),
+        plist::Value::Data(inner_bplist),
+    );
     let mut payload = Vec::new();
     plist::to_writer_xml(&mut payload, &plist::Value::Dictionary(outer))?;
     let len = u32::try_from(payload.len()).map_err(|_| {
@@ -284,7 +296,10 @@ pub fn parse_connected_applications(msg: &WebInspectorMessage) -> Vec<WebInspect
             .get("WIRIsApplicationActiveKey")
             .and_then(plist::Value::as_unsigned_integer)
             .map(|v| v != 0)
-            .or_else(|| d.get("WIRIsApplicationActiveKey").and_then(plist::Value::as_boolean))
+            .or_else(|| {
+                d.get("WIRIsApplicationActiveKey")
+                    .and_then(plist::Value::as_boolean)
+            })
             .unwrap_or(false);
         let is_proxy = d
             .get("WIRIsApplicationProxyKey")
@@ -662,7 +677,9 @@ pub fn parse_cdp_console_event(event: &CdpEvent) -> Option<CdpConsoleEntry> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(redact_sensitive_url_query);
-            let line = frame.and_then(|f| f.get("lineNumber")).and_then(Value::as_u64);
+            let line = frame
+                .and_then(|f| f.get("lineNumber"))
+                .and_then(Value::as_u64);
             let column = frame
                 .and_then(|f| f.get("columnNumber"))
                 .and_then(Value::as_u64);
@@ -741,10 +758,13 @@ pub fn parse_cdp_evaluate_response(response: &CdpResponse) -> ProtocolResult<Cdp
             message: format!("CDP error: {err}"),
         });
     }
-    let result = response.result.as_ref().ok_or_else(|| ProtocolError::Service {
-        service: WEBINSPECTOR_SERVICE.to_owned(),
-        message: "CDP response missing `result`".to_owned(),
-    })?;
+    let result = response
+        .result
+        .as_ref()
+        .ok_or_else(|| ProtocolError::Service {
+            service: WEBINSPECTOR_SERVICE.to_owned(),
+            message: "CDP response missing `result`".to_owned(),
+        })?;
     let was_thrown = result
         .get("wasThrown")
         .and_then(Value::as_bool)
@@ -915,7 +935,11 @@ where
         }
     }
 
-    targets.sort_by(|a, b| a.app_id.cmp(&b.app_id).then_with(|| a.page_id.cmp(&b.page_id)));
+    targets.sort_by(|a, b| {
+        a.app_id
+            .cmp(&b.app_id)
+            .then_with(|| a.page_id.cmp(&b.page_id))
+    });
     Ok((apps, targets))
 }
 
@@ -1216,9 +1240,8 @@ where
             match parse_cdp_dom_root_node_id(&doc_resp) {
                 Ok(root_id) => {
                     if let Some(selector) = arg.map(str::trim).filter(|s| !s.is_empty()) {
-                        let q_req = build_cdp_dom_query_selector_all_request(
-                            next_id, root_id, selector,
-                        );
+                        let q_req =
+                            build_cdp_dom_query_selector_all_request(next_id, root_id, selector);
                         next_id += 1;
                         send_cdp_request(stream, &conn_id, &app_id, page_id, &sender_key, &q_req)
                             .await?;
@@ -1305,9 +1328,9 @@ where
                 &build_cdp_runtime_enable_request(2),
             )
             .await?;
-            let collect_deadline =
-                (tokio::time::Instant::now() + Duration::from_millis(collect_ms.clamp(50, 30_000)))
-                    .min(deadline);
+            let collect_deadline = (tokio::time::Instant::now()
+                + Duration::from_millis(collect_ms.clamp(50, 30_000)))
+            .min(deadline);
             let mut entries: Vec<CdpConsoleEntry> = Vec::new();
             while tokio::time::Instant::now() < collect_deadline {
                 let rem = collect_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1342,9 +1365,9 @@ where
                 &build_cdp_network_enable_request(1),
             )
             .await?;
-            let collect_deadline =
-                (tokio::time::Instant::now() + Duration::from_millis(collect_ms.clamp(50, 30_000)))
-                    .min(deadline);
+            let collect_deadline = (tokio::time::Instant::now()
+                + Duration::from_millis(collect_ms.clamp(50, 30_000)))
+            .min(deadline);
             let mut entries: Vec<CdpNetworkEntry> = Vec::new();
             while tokio::time::Instant::now() < collect_deadline {
                 let rem = collect_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1355,10 +1378,9 @@ where
                             && let Ok(event) = serde_json::from_slice::<CdpEvent>(raw_json)
                             && let Some(entry) = parse_cdp_network_event(&event)
                         {
-                            if let Some(existing) = entries
-                                .iter_mut()
-                                .find(|e| !e.request_id.is_empty() && e.request_id == entry.request_id)
-                            {
+                            if let Some(existing) = entries.iter_mut().find(|e| {
+                                !e.request_id.is_empty() && e.request_id == entry.request_id
+                            }) {
                                 if entry.method.is_some() {
                                     existing.method = entry.method;
                                 }
@@ -1368,7 +1390,9 @@ where
                                 if entry.mime_type.is_some() {
                                     existing.mime_type = entry.mime_type;
                                 }
-                                if existing.url_redacted.is_empty() && !entry.url_redacted.is_empty() {
+                                if existing.url_redacted.is_empty()
+                                    && !entry.url_redacted.is_empty()
+                                {
                                     existing.url_redacted = entry.url_redacted;
                                 }
                             } else {
@@ -1401,11 +1425,7 @@ mod tests {
         let req = build_cdp_evaluate_request(7, "document.title", true, false);
         let cdp_bytes = serde_json::to_vec(&req).unwrap();
         let msg = WebInspectorMessage::forward_socket_data(
-            &conn_id,
-            "PID:1234",
-            42,
-            "SENDER-1",
-            &cdp_bytes,
+            &conn_id, "PID:1234", 42, "SENDER-1", &cdp_bytes,
         );
         let framed = encode_webinspector_frame(&msg).unwrap();
         let decoded = decode_webinspector_frame(&framed).unwrap();
@@ -1416,7 +1436,10 @@ mod tests {
     #[test]
     fn parses_application_listing_and_cdp_eval_response() {
         let mut page = plist::Dictionary::new();
-        page.insert("WIRPageIdentifierKey".into(), plist::Value::Integer(3.into()));
+        page.insert(
+            "WIRPageIdentifierKey".into(),
+            plist::Value::Integer(3.into()),
+        );
         page.insert("WIRTitleKey".into(), plist::Value::String("Example".into()));
         page.insert(
             "WIRURLKey".into(),
@@ -1486,7 +1509,10 @@ mod tests {
                 "WIRApplicationNameKey".into(),
                 plist::Value::String("Safari".into()),
             );
-            app_entry.insert("WIRIsApplicationActiveKey".into(), plist::Value::Integer(1.into()));
+            app_entry.insert(
+                "WIRIsApplicationActiveKey".into(),
+                plist::Value::Integer(1.into()),
+            );
             let mut app_dict = plist::Dictionary::new();
             app_dict.insert("PID:400".into(), plist::Value::Dictionary(app_entry));
             let mut list_args = plist::Dictionary::new();
@@ -1512,8 +1538,14 @@ mod tests {
             );
 
             let mut page = plist::Dictionary::new();
-            page.insert("WIRPageIdentifierKey".into(), plist::Value::Integer(1.into()));
-            page.insert("WIRTitleKey".into(), plist::Value::String("Test Tab".into()));
+            page.insert(
+                "WIRPageIdentifierKey".into(),
+                plist::Value::Integer(1.into()),
+            );
+            page.insert(
+                "WIRTitleKey".into(),
+                plist::Value::String("Test Tab".into()),
+            );
             page.insert(
                 "WIRURLKey".into(),
                 plist::Value::String("https://minpeter.dev".into()),
@@ -1752,7 +1784,10 @@ mod tests {
 
             let _get_listing = read_webinspector_message(&mut fake_dev).await.unwrap();
             let mut page = plist::Dictionary::new();
-            page.insert("WIRPageIdentifierKey".into(), plist::Value::Integer(1.into()));
+            page.insert(
+                "WIRPageIdentifierKey".into(),
+                plist::Value::Integer(1.into()),
+            );
             page.insert("WIRTitleKey".into(), plist::Value::String("Tab".into()));
             page.insert(
                 "WIRURLKey".into(),

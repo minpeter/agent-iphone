@@ -599,14 +599,18 @@ fn write_pause_state_file(path: &Path, record: &PauseStateRecord) -> CoreResult<
 }
 
 fn read_pause_state_file(path: &Path) -> Option<Result<PauseStateRecord, String>> {
-    if !path.exists() {
-        return None;
-    }
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<PauseStateRecord>(&bytes) {
             Ok(rec) => Some(Ok(rec)),
             Err(err) => Some(Err(format!("invalid JSON: {err}"))),
         },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok() {
+                Some(Err("dangling symlink pause state marker".to_string()))
+            } else {
+                None
+            }
+        }
         Err(err) => Some(Err(format!("read error: {err}"))),
     }
 }
@@ -864,13 +868,13 @@ impl ControlPolicy {
 
     /// Look up a cached result by `command_id` / `request_id` in the bounded idempotency ring cache.
     pub fn lookup_idempotent(&self, command_id: &str) -> Option<Value> {
-        let rt = self.runtime.lock().unwrap();
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.idempotency.get(command_id).cloned()
     }
 
     /// Record a completed command result in the bounded idempotency ring cache.
     pub fn record_idempotent(&self, command_id: impl Into<String>, outcome: Value) {
-        let mut rt = self.runtime.lock().unwrap();
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.idempotency.insert(command_id, outcome);
     }
 
@@ -949,13 +953,27 @@ impl ControlPolicy {
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .is_some_and(|k| matches!(k.as_str(), "enter" | "return" | "kp_enter"));
-        let is_submit_type = matches!(action, "type_text" | "fill")
-            && params
+        let is_submit_type = matches!(action, "type_text" | "fill" | "fill_secret")
+            && (params
                 .get("submit")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains('\n') || t.contains('\r')));
 
         if is_enter_key || is_submit_type {
+            self.record_audit(
+                action,
+                params,
+                &ActionDecision {
+                    allowed: false,
+                    action: action.to_string(),
+                    reason: "APPROVAL_REQUIRED:messenger_enter_to_send".into(),
+                    dry_run: self.dry_run,
+                },
+            );
             return Err(CoreError::with_details(
                 "APPROVAL_REQUIRED",
                 format!(
@@ -1084,7 +1102,7 @@ impl ControlPolicy {
         self.validate_params(action, params)?;
 
         if !bypass_rate_limit && self.min_action_interval_ms > 0.0 {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if let Some(prev) = rt.last_action_at {
                 let elapsed_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
@@ -1237,8 +1255,16 @@ impl ControlPolicy {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(path) {
             let _ = writeln!(f, "{line}");
+            let _ = set_pause_file_mode_0600(path);
         }
     }
 }
@@ -1660,5 +1686,54 @@ mod tests {
         let (paused, reason) = p1.is_paused();
         assert!(paused);
         assert!(reason.unwrap().contains("failing closed"));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&pause_path).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("missing-pause.json"), &pause_path).unwrap();
+            let (paused_sym, _) = p1.is_paused();
+            assert!(
+                paused_sym,
+                "dangling symlink pause_state.json must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn messenger_enter_guard_blocks_newlines_and_audit_log_is_0600() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+        let mut policy = ControlPolicy::new(true, false);
+        policy.audit_log_path = Some(audit_path.clone());
+        policy.min_action_interval_ms = 0.0;
+
+        let err = policy
+            .check_action(
+                "type_text",
+                &serde_json::json!({"text": "hello\n", "submit": false}),
+                Some("com.iwilab.KakaoTalk"),
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED");
+
+        let err_cr = policy
+            .check_action(
+                "fill",
+                &serde_json::json!({"text": "send now\r", "submit": false}),
+                Some("com.iwilab.KakaoTalk"),
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err_cr.code(), "APPROVAL_REQUIRED");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "audit.jsonl must be 0600");
+        }
     }
 }

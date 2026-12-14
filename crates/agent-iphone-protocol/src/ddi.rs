@@ -48,17 +48,12 @@ pub const CRYPTEX_DDI_FILES: &[&str] = &[
 ];
 
 /// Required files for an iOS `17.0..=26.3` Personalized DDI bundle.
-pub const PERSONALIZED_DDI_FILES: &[&str] = &[
-    "BuildManifest.plist",
-    "Image.dmg",
-    "Image.dmg.trustcache",
-];
+pub const PERSONALIZED_DDI_FILES: &[&str] =
+    &["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"];
 
 /// Required files for a legacy iOS `< 17.0` Developer Disk Image bundle.
-pub const LEGACY_DDI_FILES: &[&str] = &[
-    "DeveloperDiskImage.dmg",
-    "DeveloperDiskImage.dmg.signature",
-];
+pub const LEGACY_DDI_FILES: &[&str] =
+    &["DeveloperDiskImage.dmg", "DeveloperDiskImage.dmg.signature"];
 
 /// Canonical RSD service name for `cryptexd` on iOS 27+.
 pub const RSD_SVC_CRYPTEXD: &str = "com.apple.mobile.cryptexd";
@@ -171,11 +166,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Verify an in-memory byte buffer against an expected hex SHA-256 digest.
-pub fn verify_sha256_bytes(
-    filename: &str,
-    bytes: &[u8],
-    expected_sha256: &str,
-) -> DdiVerifyResult {
+pub fn verify_sha256_bytes(filename: &str, bytes: &[u8], expected_sha256: &str) -> DdiVerifyResult {
     let expected = expected_sha256.trim().to_ascii_lowercase();
     let actual = sha256_hex(bytes);
     let verified = !expected.is_empty() && expected == actual;
@@ -254,12 +245,13 @@ pub fn default_ddi_cache_dir() -> PathBuf {
 
 /// Select the best matching [`CryptexDdiManifest`] for `device_os` from `catalog`.
 ///
-/// Prefers exact `major.minor` match, then highest build train within the same `major`.
+/// Prefers the highest patch/build version matching `major.minor`, then highest
+/// version/build train within the same `major`.
 pub fn select_ddi_for_ios_version(
     catalog: &[CryptexDdiManifest],
     device_os: IosOsVersion,
 ) -> Option<&CryptexDdiManifest> {
-    let mut exact_minor: Option<&CryptexDdiManifest> = None;
+    let mut exact_minor: Vec<&CryptexDdiManifest> = Vec::new();
     let mut same_major: Vec<&CryptexDdiManifest> = Vec::new();
 
     for entry in catalog {
@@ -267,23 +259,25 @@ pub fn select_ddi_for_ios_version(
             continue;
         };
         if ver.major == device_os.major && ver.minor == device_os.minor {
-            exact_minor = Some(entry);
-            break;
-        }
-        if ver.major == device_os.major {
+            exact_minor.push(entry);
+        } else if ver.major == device_os.major {
             same_major.push(entry);
         }
     }
 
-    if exact_minor.is_some() {
-        return exact_minor;
-    }
-
-    same_major.sort_by(|a, b| {
+    let cmp_manifest = |a: &&CryptexDdiManifest, b: &&CryptexDdiManifest| {
         let va = IosOsVersion::parse(&a.ios_version);
         let vb = IosOsVersion::parse(&b.ios_version);
         va.cmp(&vb)
-    });
+            .then_with(|| a.build_version.cmp(&b.build_version))
+    };
+
+    if !exact_minor.is_empty() {
+        exact_minor.sort_by(cmp_manifest);
+        return exact_minor.pop();
+    }
+
+    same_major.sort_by(cmp_manifest);
     same_major.pop()
 }
 
@@ -347,7 +341,8 @@ impl CryptexDdiStore {
 
     /// Directory where artifacts for a specific `build_version` are cached.
     pub fn build_dir(&self, build_version: &str) -> PathBuf {
-        self.root_dir.join(sanitize_cache_key_segment(build_version))
+        self.root_dir
+            .join(sanitize_cache_key_segment(build_version))
     }
 
     /// Collision-free `<os_version>_<build>` cache directory for a manifest or iOS build.
@@ -357,12 +352,39 @@ impl CryptexDdiStore {
         self.root_dir.join(format!("{os_seg}_{build_seg}"))
     }
 
+    /// Resolve `artifact.filename` strictly as a single filename inside `dir`,
+    /// rejecting path traversal (`..`), path separators (`/`, `\`), NUL bytes,
+    /// and absolute paths.
+    fn resolve_confined_artifact_path(dir: &Path, filename: &str) -> ProtocolResult<PathBuf> {
+        let trimmed = filename.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed == "."
+            || trimmed == ".."
+        {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "invalid DDI artifact filename (must be a single confined filename): {filename:?}"
+            )));
+        }
+        let rel = Path::new(trimmed);
+        let mut comps = rel.components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(dir.join(rel)),
+            _ => Err(ProtocolError::InvalidArgument(format!(
+                "DDI artifact filename escapes cache directory: {filename:?}"
+            ))),
+        }
+    }
+
     /// Store one artifact into an explicit `dir` after verifying its SHA-256 digest and optional size.
     fn store_verified_artifact_in_dir(
         dir: &Path,
         artifact: &CryptexDdiArtifact,
         bytes: &[u8],
     ) -> ProtocolResult<(PathBuf, DdiVerifyResult)> {
+        let path = Self::resolve_confined_artifact_path(dir, &artifact.filename)?;
         if let Some(expected_len) = artifact.size_bytes {
             if bytes.len() as u64 != expected_len {
                 return Err(ProtocolError::Service {
@@ -386,7 +408,6 @@ impl CryptexDdiStore {
             });
         }
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(&artifact.filename);
         write_file_atomic(&path, bytes)?;
         Ok((path, verify))
     }
@@ -421,7 +442,7 @@ impl CryptexDdiStore {
         let dir = self.version_build_dir(&manifest.ios_version, &manifest.build_version);
         let mut results = Vec::with_capacity(manifest.artifacts.len());
         for artifact in &manifest.artifacts {
-            let path = dir.join(&artifact.filename);
+            let path = Self::resolve_confined_artifact_path(&dir, &artifact.filename)?;
             if !path.exists() {
                 return Err(ProtocolError::Service {
                     service: RSD_SVC_CRYPTEXD.to_owned(),
@@ -503,7 +524,9 @@ impl DdiArtifactFetcher for HttpOrLocalDdiFetcher {
                 artifact.filename
             )));
         }
-        let max_bytes = artifact.size_bytes.unwrap_or(DEFAULT_MAX_DDI_ARTIFACT_BYTES);
+        let max_bytes = artifact
+            .size_bytes
+            .unwrap_or(DEFAULT_MAX_DDI_ARTIFACT_BYTES);
 
         if url.starts_with("http://") || url.starts_with("https://") {
             let timeout = self.timeout;
@@ -584,14 +607,16 @@ impl DdiArtifactFetcher for HttpOrLocalDdiFetcher {
         } else {
             PathBuf::from(&url)
         };
-        let meta = tokio::fs::metadata(&path).await.map_err(|e| ProtocolError::Service {
-            service: RSD_SVC_CRYPTEXD.to_owned(),
-            message: format!(
-                "local DDI artifact {} unreadable at {}: {e}",
-                artifact.filename,
-                path.display()
-            ),
-        })?;
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| ProtocolError::Service {
+                service: RSD_SVC_CRYPTEXD.to_owned(),
+                message: format!(
+                    "local DDI artifact {} unreadable at {}: {e}",
+                    artifact.filename,
+                    path.display()
+                ),
+            })?;
         if meta.len() > max_bytes {
             return Err(ProtocolError::Service {
                 service: RSD_SVC_CRYPTEXD.to_owned(),
@@ -646,9 +671,7 @@ pub fn find_mounted_ddi_cryptex(cryptexes: &[(String, String)]) -> Option<(Strin
                 || lower.starts_with("com.apple.ddi.")
                 || lower.ends_with(".developerdiskimage")
                 || lower.contains("developerdiskimage")
-                || lower
-                    .split(['.', '-', '_', '/'])
-                    .any(|seg| seg == "ddi")
+                || lower.split(['.', '-', '_', '/']).any(|seg| seg == "ddi")
         })
         .cloned()
 }
@@ -749,7 +772,10 @@ fn ensure_confined_existing_file(root_dir: &Path, candidate: &Path) -> ProtocolR
     })?;
     let canon_file = std::fs::canonicalize(candidate).map_err(|e| ProtocolError::Service {
         service: SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
-        message: format!("DDI asset missing or unreadable ({}): {e}", candidate.display()),
+        message: format!(
+            "DDI asset missing or unreadable ({}): {e}",
+            candidate.display()
+        ),
     })?;
     if !canon_file.starts_with(&canon_root) {
         return Err(ProtocolError::InvalidArgument(format!(
@@ -762,7 +788,10 @@ fn ensure_confined_existing_file(root_dir: &Path, candidate: &Path) -> ProtocolR
     if !meta.is_file() || meta.len() == 0 {
         return Err(ProtocolError::Service {
             service: SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
-            message: format!("DDI asset is empty or not a regular file: {}", candidate.display()),
+            message: format!(
+                "DDI asset is empty or not a regular file: {}",
+                candidate.display()
+            ),
         });
     }
     if meta.len() > DEFAULT_MAX_DDI_ARTIFACT_BYTES {
@@ -1137,10 +1166,8 @@ pub fn discover_personalized_ddi_assets_for_device(
         .join("Firmware")
         .join("Image.dmg.trustcache")
         .exists()
-        || std::fs::symlink_metadata(
-            resolved_dir.join("Firmware").join("Image.dmg.trustcache"),
-        )
-        .is_ok()
+        || std::fs::symlink_metadata(resolved_dir.join("Firmware").join("Image.dmg.trustcache"))
+            .is_ok()
     {
         resolved_dir.join("Firmware").join("Image.dmg.trustcache")
     } else {
@@ -1166,7 +1193,9 @@ pub fn discover_personalized_ddi_assets_for_device(
 /// Discover PersonalizedDMG assets (`image_path` + `trustcache_path`) inside `dir` (or `dir/Restore`)
 /// without filtering by device `(ApBoardID, ApChipID)`. Prefer
 /// [`discover_personalized_ddi_assets_for_device`] when device hardware IDs are known.
-pub fn discover_personalized_ddi_assets(dir: &Path) -> ProtocolResult<ResolvedPersonalizedDdiAssets> {
+pub fn discover_personalized_ddi_assets(
+    dir: &Path,
+) -> ProtocolResult<ResolvedPersonalizedDdiAssets> {
     discover_personalized_ddi_assets_for_device(dir, None, None)
 }
 
@@ -1434,7 +1463,19 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> ProtocolResult<()> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if target.exists() {
+                let _ = std::fs::remove_file(target);
+            }
+            std::fs::rename(&tmp_path, target)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, target);
+    if let Err(err) = rename_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
@@ -1594,8 +1635,7 @@ fn ensure_auto_ddi_bundle_for_build_with_roots_blocking(
                     if !manifest_ok {
                         false
                     } else if let Some((expected_sha, expected_size)) = pin {
-                        let size_ok = expected_size
-                            .is_none_or(|sz| existing.len() as u64 == sz);
+                        let size_ok = expected_size.is_none_or(|sz| existing.len() as u64 == sz);
                         if !size_ok {
                             false
                         } else {
@@ -1921,7 +1961,8 @@ where
             let mut verified = Vec::with_capacity(manifest.artifacts.len());
             for artifact in &manifest.artifacts {
                 let bytes = fetcher.fetch_artifact(artifact).await?;
-                let (_, res) = store.store_verified_artifact_for_manifest(manifest, artifact, &bytes)?;
+                let (_, res) =
+                    store.store_verified_artifact_for_manifest(manifest, artifact, &bytes)?;
                 verified.push(res);
             }
             verified
@@ -1973,15 +2014,14 @@ where
         }
     }
 
-    let manifest = select_ddi_for_ios_version(catalog, device_os).ok_or_else(|| {
-        ProtocolError::Service {
+    let manifest =
+        select_ddi_for_ios_version(catalog, device_os).ok_or_else(|| ProtocolError::Service {
             service: RSD_SVC_CRYPTEXD.to_owned(),
             message: format!(
                 "no Cryptex DDI manifest available for iOS {}.{}.{}",
                 device_os.major, device_os.minor, device_os.patch
             ),
-        }
-    })?;
+        })?;
 
     install_cryptex_ddi(
         manifest,
@@ -2192,10 +2232,7 @@ mod tests {
                 (200, tc_bytes.clone()),
             ),
             ("/27D50/Tampered.dmg".to_owned(), (200, tampered_bytes)),
-            (
-                "/27D50/Oversized.dmg".to_owned(),
-                (200, vec![b'X'; 64]),
-            ),
+            ("/27D50/Oversized.dmg".to_owned(), (200, vec![b'X'; 64])),
         ]))
         .await;
 
@@ -2310,7 +2347,10 @@ mod tests {
     fn filters_ddi_cryptex_identifiers_and_discovers_local_xcode_ddi() {
         let cryptexes = vec![
             ("com.apple.cryptex.app.os".to_owned(), "27.3".to_owned()),
-            ("com.apple.MobileAsset.OSBrain".to_owned(), "27.3".to_owned()),
+            (
+                "com.apple.MobileAsset.OSBrain".to_owned(),
+                "27.3".to_owned(),
+            ),
             (
                 "com.apple.MobileAsset.DeveloperDiskImage".to_owned(),
                 "27.3".to_owned(),
@@ -2574,9 +2614,21 @@ mod tests {
         // 1. Exact routing alignment between preflight.rs and ddi.rs:
         //    < 17.0 -> Legacy, 17.0..=26.3 -> PersonalizedDmg, >= 26.4 -> Cryptex
         let cases = [
-            (IosOsVersion::new(16, 7, 8), DdiMountMechanism::LegacyDeveloperDiskImage, 2usize),
-            (IosOsVersion::new(17, 0, 0), DdiMountMechanism::PersonalizedDmg, 3),
-            (IosOsVersion::new(26, 3, 9), DdiMountMechanism::PersonalizedDmg, 3),
+            (
+                IosOsVersion::new(16, 7, 8),
+                DdiMountMechanism::LegacyDeveloperDiskImage,
+                2usize,
+            ),
+            (
+                IosOsVersion::new(17, 0, 0),
+                DdiMountMechanism::PersonalizedDmg,
+                3,
+            ),
+            (
+                IosOsVersion::new(26, 3, 9),
+                DdiMountMechanism::PersonalizedDmg,
+                3,
+            ),
             (IosOsVersion::new(26, 4, 0), DdiMountMechanism::Cryptex, 5),
             (IosOsVersion::new(27, 3, 0), DdiMountMechanism::Cryptex, 5),
         ];
@@ -2653,14 +2705,23 @@ mod tests {
             tc_entry.insert("Info".into(), plist::Value::Dictionary(tc_info));
 
             let mut manifest = plist::Dictionary::new();
-            manifest.insert("PersonalizedDMG".into(), plist::Value::Dictionary(dmg_entry));
-            manifest.insert("LoadableTrustCache".into(), plist::Value::Dictionary(tc_entry));
+            manifest.insert(
+                "PersonalizedDMG".into(),
+                plist::Value::Dictionary(dmg_entry),
+            );
+            manifest.insert(
+                "LoadableTrustCache".into(),
+                plist::Value::Dictionary(tc_entry),
+            );
 
             let mut identity = plist::Dictionary::new();
             identity.insert("Manifest".into(), plist::Value::Dictionary(manifest));
 
             let mut root = plist::Dictionary::new();
-            root.insert("ProductBuildVersion".into(), plist::Value::String("27A5228h".into()));
+            root.insert(
+                "ProductBuildVersion".into(),
+                plist::Value::String("27A5228h".into()),
+            );
             root.insert(
                 "BuildIdentities".into(),
                 plist::Value::Array(vec![plist::Value::Dictionary(identity)]),
@@ -2670,12 +2731,14 @@ mod tests {
             xml
         };
 
-        let manifest_xml = make_manifest(
-            "022-22070-072.dmg",
-            "Firmware/022-22070-072.dmg.trustcache",
-        );
+        let manifest_xml =
+            make_manifest("022-22070-072.dmg", "Firmware/022-22070-072.dmg.trustcache");
         std::fs::write(restore_dir.join("BuildManifest.plist"), &manifest_xml).unwrap();
-        std::fs::write(restore_dir.join("022-22070-072.dmg"), b"xcode-personalized-dmg").unwrap();
+        std::fs::write(
+            restore_dir.join("022-22070-072.dmg"),
+            b"xcode-personalized-dmg",
+        )
+        .unwrap();
         std::fs::write(
             restore_dir.join("Firmware/022-22070-072.dmg.trustcache"),
             b"xcode-trustcache",
@@ -2692,27 +2755,19 @@ mod tests {
         assert_eq!(assets.build_version.as_deref(), Some("27A5228h"));
 
         // Local Xcode discovery ALSO recognizes BuildManifest.plist-referenced filenames for iOS 26.3!
-        let found = discover_local_xcode_ddi_dir_for_version_in(
-            IosOsVersion::new(26, 3, 0),
-            &[tmp.path()],
-        );
+        let found =
+            discover_local_xcode_ddi_dir_for_version_in(IosOsVersion::new(26, 3, 0), &[tmp.path()]);
         assert_eq!(found, Some(restore_dir.clone()));
 
         // A PersonalizedDMG-only directory (no Cryptex1* manifest entries and no cryptex_info/root_hash)
         // MUST NOT falsely match as a valid iOS 26.4+ / 27+ Cryptex DDI!
         assert_eq!(
-            discover_local_xcode_ddi_dir_for_version_in(
-                IosOsVersion::new(26, 4, 0),
-                &[tmp.path()],
-            ),
+            discover_local_xcode_ddi_dir_for_version_in(IosOsVersion::new(26, 4, 0), &[tmp.path()],),
             None,
             "PersonalizedDMG-only dir must not match as Cryptex DDI"
         );
         assert_eq!(
-            discover_local_xcode_ddi_dir_for_version_in(
-                IosOsVersion::new(27, 3, 0),
-                &[tmp.path()],
-            ),
+            discover_local_xcode_ddi_dir_for_version_in(IosOsVersion::new(27, 3, 0), &[tmp.path()],),
             None
         );
 
@@ -2739,7 +2794,11 @@ mod tests {
             plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(root)).unwrap();
             xml
         };
-        std::fs::write(cryptex_restore.join("BuildManifest.plist"), &cryptex_manifest_xml).unwrap();
+        std::fs::write(
+            cryptex_restore.join("BuildManifest.plist"),
+            &cryptex_manifest_xml,
+        )
+        .unwrap();
         std::fs::write(cryptex_restore.join("Image.dmg"), b"cryptex-dmg").unwrap();
         assert_eq!(
             discover_local_xcode_ddi_dir_for_version_in(
@@ -2778,7 +2837,10 @@ mod tests {
         let flat_assets = discover_personalized_ddi_assets(&flat_dir).unwrap();
         assert_eq!(flat_assets.build_manifest_path, None);
         assert_eq!(flat_assets.image_path, flat_dir.join("Image.dmg"));
-        assert_eq!(flat_assets.trustcache_path, flat_dir.join("Image.dmg.trustcache"));
+        assert_eq!(
+            flat_assets.trustcache_path,
+            flat_dir.join("Image.dmg.trustcache")
+        );
 
         // 4. Single-BuildIdentity pairing: DMG from identity 0 + TrustCache from identity 1 MUST be rejected!
         let split_dir = tmp.path().join("split-identities");
@@ -2791,7 +2853,10 @@ mod tests {
             let mut dmg_entry = plist::Dictionary::new();
             dmg_entry.insert("Info".into(), plist::Value::Dictionary(dmg_info));
             let mut m0 = plist::Dictionary::new();
-            m0.insert("PersonalizedDMG".into(), plist::Value::Dictionary(dmg_entry));
+            m0.insert(
+                "PersonalizedDMG".into(),
+                plist::Value::Dictionary(dmg_entry),
+            );
             let mut id0 = plist::Dictionary::new();
             id0.insert("Manifest".into(), plist::Value::Dictionary(m0));
 
@@ -2800,7 +2865,10 @@ mod tests {
             let mut tc_entry = plist::Dictionary::new();
             tc_entry.insert("Info".into(), plist::Value::Dictionary(tc_info));
             let mut m1 = plist::Dictionary::new();
-            m1.insert("LoadableTrustCache".into(), plist::Value::Dictionary(tc_entry));
+            m1.insert(
+                "LoadableTrustCache".into(),
+                plist::Value::Dictionary(tc_entry),
+            );
             let mut id1 = plist::Dictionary::new();
             id1.insert("Manifest".into(), plist::Value::Dictionary(m1));
 
@@ -2866,7 +2934,11 @@ mod tests {
             store.version_build_dir("26.3", "26C10"),
             store.version_build_dir("26.4", "26D10")
         );
-        assert!(store.version_build_dir("27.3", "27A5228h").ends_with("27.3_27A5228h"));
+        assert!(
+            store
+                .version_build_dir("27.3", "27A5228h")
+                .ends_with("27.3_27A5228h")
+        );
     }
 
     #[test]
@@ -2946,7 +3018,12 @@ mod tests {
             root.insert(
                 "BuildIdentities".into(),
                 plist::Value::Array(vec![
-                    make_pers_id("0x08", "0x8120", "board8.dmg", "Firmware/board8.dmg.trustcache"),
+                    make_pers_id(
+                        "0x08",
+                        "0x8120",
+                        "board8.dmg",
+                        "Firmware/board8.dmg.trustcache",
+                    ),
                     make_pers_id(
                         "0x10",
                         "0x8130",
@@ -2967,18 +3044,94 @@ mod tests {
             discover_personalized_ddi_assets_for_device(&multi_dir, Some(0x10), Some(0x8130))
                 .unwrap();
         assert!(selected_b.image_path.ends_with("board16.dmg"));
-        assert!(selected_b.trustcache_path.ends_with("board16.dmg.trustcache"));
+        assert!(
+            selected_b
+                .trustcache_path
+                .ends_with("board16.dmg.trustcache")
+        );
 
         let selected_a =
             discover_personalized_ddi_assets_for_device(&multi_dir, Some(0x08), Some(0x8120))
                 .unwrap();
         assert!(selected_a.image_path.ends_with("board8.dmg"));
-        assert!(selected_a.trustcache_path.ends_with("board8.dmg.trustcache"));
+        assert!(
+            selected_a
+                .trustcache_path
+                .ends_with("board8.dmg.trustcache")
+        );
 
         assert!(
             discover_personalized_ddi_assets_for_device(&multi_dir, Some(0x99), Some(0x9999))
                 .is_err(),
             "unknown (ApBoardID, ApChipID) must fail closed"
         );
+    }
+
+    #[test]
+    fn cryptex_ddi_store_rejects_path_traversal_and_selects_highest_patch_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CryptexDdiStore::new(tmp.path().join("cache"));
+        let payload = b"evil-payload";
+        let digest = sha256_hex(payload);
+
+        for bad_name in [
+            "../escape.dmg",
+            "../../outside.dmg",
+            "/tmp/abs.dmg",
+            "sub/nested.dmg",
+            "sub\\win.dmg",
+            "..",
+            "",
+        ] {
+            let art = CryptexDdiArtifact {
+                filename: bad_name.to_string(),
+                url: "https://example.invalid/ddi.dmg".into(),
+                sha256: digest.clone(),
+                size_bytes: Some(payload.len() as u64),
+            };
+            let manifest = CryptexDdiManifest {
+                ios_version: "27.3.0".into(),
+                build_version: "24C100".into(),
+                mount_mechanism: DdiMountMechanism::Cryptex,
+                artifacts: vec![art.clone()],
+            };
+            assert!(
+                store
+                    .store_verified_artifact_for_manifest(&manifest, &art, payload)
+                    .is_err(),
+                "store must reject traversal filename {bad_name:?}"
+            );
+            assert!(
+                store.verify_cached_manifest(&manifest).is_err(),
+                "verify must reject traversal filename {bad_name:?}"
+            );
+        }
+        assert!(!tmp.path().join("escape.dmg").exists());
+
+        // `select_ddi_for_ios_version` must pick the highest patch/build within `major.minor`.
+        let catalog = vec![
+            CryptexDdiManifest {
+                ios_version: "27.3.0".into(),
+                build_version: "24C100".into(),
+                mount_mechanism: DdiMountMechanism::Cryptex,
+                artifacts: vec![],
+            },
+            CryptexDdiManifest {
+                ios_version: "27.3.2".into(),
+                build_version: "24C210".into(),
+                mount_mechanism: DdiMountMechanism::Cryptex,
+                artifacts: vec![],
+            },
+            CryptexDdiManifest {
+                ios_version: "27.3.1".into(),
+                build_version: "24C150".into(),
+                mount_mechanism: DdiMountMechanism::Cryptex,
+                artifacts: vec![],
+            },
+        ];
+        let picked =
+            select_ddi_for_ios_version(&catalog, IosOsVersion::parse("27.3.0").unwrap()).unwrap();
+        assert_eq!(picked.ios_version, "27.3.2");
+        assert_eq!(picked.build_version, "24C210");
     }
 }

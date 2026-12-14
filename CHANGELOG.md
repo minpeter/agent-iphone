@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.0 - 2026-12-14
+
+### Features
+
+- **AetherUI ONNX UI detector & AX-aware dual-slot routing (`minpeter/aether`, Apache-2.0)**:
+  - Integrated commit- and SHA-256-pinned [`minpeter/aether`](https://huggingface.co/minpeter/aether) ONNX UI detection across all 5 variants (`aether-nano-v1`, `aether-s-v1`, `aether-pro-v2`, `aether-omega-s-v2`, `aether-omega-pro-v1`), defaulting to the dual-slot pair (`aether-nano-v1.onnx` primary + 10-role semantic `aether-omega-s-v2.onnx` secondary).
+  - Automatically routes between the fast primary detector on AX-rich screens and the lazily loaded 10-role semantic Omega detector on sparse/zero-AX screens (canvas/WebView/game UIs), with toolbar-peer confidence rescue and safe fallback when only the Omega slot is cached.
+  - Added typed CLI subcommands `agent-iphone models {status|download|download-aether|install-aether|verify|clear}` with `--variant` (`dual|nano|s|pro|omega-s|omega-pro`), unified `--base-url` / `AGENT_IPHONE_MODEL_BASE_URL`, per-slot SHA-256 verification status, and enriched `doctor` vision readiness hints.
+- **Deterministic toggle-switch `[ON/OFF]` state tagging & SoM color badges**:
+  - Added sub-millisecond RGB pixel switch state classification (`classify_switch_state_rgb`, `annotate_switch_states`) using track chroma and white-thumb horizontal balance across Light and Dark modes, guarding against solid-colored button false positives and left-column toggle misses.
+  - Annotates toggle switches with `role = "switch"`, `value = Some("on" | "off")`, and paired same-row text labels, while preserving AX `value` across Vision+AX fusion.
+  - Updated Set-of-Mark rendering (`draw_som_markup`) with `OnceLock` cached CJK/Korean font fallback (zero `.notdef` tofu), orientation-invariant scaling, and non-occluding emerald (`ON`) / slate (`OFF`) switch gutter badges.
+- **CLI operator UX (`--human`, `--lang en|ko`, `config`, `setup`, `batch` files)**:
+  - Added global `--human` readable terminal formatter and `--lang en|ko` (`AGENT_IPHONE_LANG`) localization across `observe`, `models`, `doctor`, `canvas`, `status`, `devices`, and errors while keeping JSON as the default contract.
+  - Added `agent-iphone config {show|path|init|get|set|unset}` (`0600` TOML config) and `agent-iphone setup`, plus file / `@file` / `-` (stdin) support in `batch`.
+- **PP-OCRv4 recognition & DBNet vision pipeline overhaul**:
+  - Switched `run_ppocr_rec_batch` right-padding to canonical `0.0` mid-gray zero-padding, added bounded width-ratio batch bucketing (`partition_rec_batches`), auto-softmax CTC confidence calibration, multi-space normalization (`normalize_ocr_whitespace`), 1–2 char decorative dot noise filtering, and Pareto-optimal `1088px` DBNet resizing for tall Retina displays (`>=2000px`).
+  - Added role-aware `dedup_ui_boxes_with_roles`, disclosure-chevron collapse protection, Dynamic Island status-bar filtering (`0.075` ignore band), OLED dark-mode blank-screen guard, directional area-bounded `fuse_ax_and_ocr`, and expanded OTP visual redaction (wide-spaced/split/fullwidth/alphanumeric/CJK codes).
+
+### Security & Reliability Hardening
+
+- **Core safety & session isolation (`agent-iphone-core`)**:
+  - Extended lock-screen input guards to `slider` and `fill_secret`, blocked clipboard/pasteboard secret injection in `fill_secret`, honored `dry_run` + HID quarantine in `unlock_with_passcode`, and enforced `0600` + UDID/LAN-IP/email redaction on `diagnose()` and `audit.jsonl`.
+  - Closed fail-open and race gaps across `ControlLock` (TOCTOU lease release & corrupt lease/epoch), `HardwareKillSwitch`, `HIDInputQuarantine`, `active_agent_pids.json` (`fs2` RMW locking), `VlmPilot` (`allow_while_locked` stripping & cross-verb duplicate commit guard), `CanvasOrchestrator` (mid-flight timeout taint/quarantine & fail-closed E-STOP), `FlowRunner` (`open_url` dispatch, no process-env exfiltration, hard safety halts never swallowed by `optional: true`), QuickJS `scripting` (AX handle tap, pinned `session_key`), `Selector` (case-insensitive roles & recursion cap), and `ipc`/`driver` (4 MiB bounded JSON-RPC frames, `kill_on_drop`, Android clipboard restoration).
+- **MCP server & HTTP/OAuth hardening (`agent-iphone-mcp`)**:
+  - Blocked `allow_while_locked` smuggling, closed local read-only gaps (`phone_record`, `phone_connect`, `phone_doctor(reset_stream)`, `phone_control_lock`), enforced strict `.png`/`.mp4` no-symlink runtime confinement, unified OAuth scopes and PKCE/DCR/form-encoded token validation, hardened HTTP header/body/session limits and constant-time auth comparison, tightened JSON-RPC 2.0 & `schema_compat` handling, updated v0.4.0 Aether/switch tool schemas, and isolated `whisper.cpp` audio temp files with `0600` permissions and `kill_on_drop`.
+- **CLI, Replay, Mirror & Installer (`agent-iphone-cli`, `scripts/`)**:
+  - Enforced the `0/1/2/3/4` exit-code contract across all subcommands, closed daemon dispatch parity gaps (`fill-secret`, `crashes`, `ddi`, `diagnose --html/--otel-out`), fixed `observe --canvas` fleet construction and `resume --udid` routing, hardened `serve-mirror` (mandatory `--allow-remote-approval` for non-loopback binds, header/body/read timeouts, `--token-env`), enforced anti-self-approval across `base_runtime_dir` and `repl estop clear`, hardened `replay_report` (`0600` atomic no-symlink writes, UUIDv4 OTel `traceId`, real span durations), and fixed `add-mcp`, `install.sh` (Rosetta 2, CRLF checksums, atomic install), `bench_suite.py`, `check-layers.py` (Rust 2024 `#[unsafe(...)]` & raw/char literal lexer), and `ci-headless-smoke.sh`.
+- **USB Mux & iOS Protocol (`agent-iphone-mux`, `agent-iphone-protocol`)**:
+  - Hardened V2 `FrameDecoder` resynchronization on corrupt frames and split tail headers, fixed fake-TCP `FIN|ACK`/backpressure/window/port-wrap handling, evicted dead `MuxEngine` instances with live `Listen` attach/detach events and hardened `PairRecordStore` (`0600` atomic writes + strict UDID validation).
+  - Fixed `NSKeyedArchiver` `NSDictionary` encoding in `build_translator_request`, eliminated `Notify::notify_waiters()` lost-wakeup races in `remote_ax`, refreshed HEVC `ParameterSets` on rotation in `display_stream`, added DDI path-traversal protection + highest-patch selection, correlated cross-packet mDNS `A`/`AAAA` records with OOM caps and `TTL=0` goodbye handling, fixed `lockstate` UTF-8 slicing and Touch ID detection, and improved `EndpointCache`, `parse_key_combo` (`+`), and `SliderController` deadzone convergence.
+- **Documentation & Verification**:
+  - Synchronized `README.md`, `SKILL.md`, `llms.txt`, and `docs/` with the pure-Rust v0.4.0 CLI and AetherUI commands and added automated Clap doc-command verification tests.
+
 ## 0.3.1 - 2026-12-14
 
 ### Features

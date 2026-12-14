@@ -88,7 +88,7 @@ struct McpCli {
     profile: String,
 
     /// Serve Streamable HTTP MCP on this loopback bind address (e.g. `127.0.0.1:8787`) instead of stdio.
-    #[arg(long, env = "AGENT_IPHONE_MCP_HTTP")]
+    #[arg(long, env = "AGENT_IPHONE_MCP_HTTP", conflicts_with = "relay_addr")]
     http: Option<String>,
 
     /// Optional Bearer token required on `POST /mcp` when `--http` is enabled.
@@ -116,7 +116,7 @@ struct McpCli {
     print_tools: bool,
 
     /// Connect outbound to an untrusted E2E-encrypted WAN relay hub (`host:port`) instead of stdio.
-    #[arg(long, env = "AGENT_IPHONE_RELAY_ADDR")]
+    #[arg(long, env = "AGENT_IPHONE_RELAY_ADDR", conflicts_with = "http")]
     relay_addr: Option<SocketAddr>,
 
     /// Shared WAN relay room identifier (required with `--relay-addr`).
@@ -177,7 +177,6 @@ async fn async_main() -> Result<()> {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let has_direct_target = platform != TargetPlatform::PhysicalIos
-        || args.udid.is_some()
         || args.wifi_host.is_some()
         || args.tailnet_ip.is_some()
         || args.wda_url.is_some()
@@ -283,9 +282,7 @@ async fn async_main() -> Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`--relay-addr` requires a non-empty `--relay-secret-handle <URI>`"
-                )
+                anyhow::anyhow!("`--relay-addr` requires a non-empty `--relay-secret-handle <URI>`")
             })?;
         let parsed_handle = SecretHandle::parse_uri(secret_handle_raw)?;
         let resolved = CompositeSecretProvider::default_production()
@@ -304,12 +301,8 @@ async fn async_main() -> Result<()> {
             .filter(|s| !s.is_empty())
             .unwrap_or(&room_id)
             .to_string();
-        let mut bridge_cfg = WanRelayBridgeConfig::new(
-            relay_addr,
-            room_id.clone(),
-            session_id,
-            pairing_secret,
-        );
+        let mut bridge_cfg =
+            WanRelayBridgeConfig::new(relay_addr, room_id.clone(), session_id, pairing_secret);
         bridge_cfg.mcp_handler = Some(Arc::new(McpRelayAdapter(Arc::clone(&server))));
         if let Some(target) = args.relay_forward_target {
             bridge_cfg.target_host = target.ip();

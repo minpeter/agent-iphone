@@ -55,9 +55,7 @@ pub const fn is_tailnet_ip(ip: IpAddr) -> bool {
 pub fn validate_tailnet_ip(raw: &str) -> ProtocolResult<IpAddr> {
     let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
     let ip: IpAddr = trimmed.parse().map_err(|_| {
-        ProtocolError::InvalidArgument(format!(
-            "invalid IP address for --tailnet-ip: '{raw}'"
-        ))
+        ProtocolError::InvalidArgument(format!("invalid IP address for --tailnet-ip: '{raw}'"))
     })?;
     if !is_tailnet_ip(ip) {
         return Err(ProtocolError::InvalidArgument(format!(
@@ -483,12 +481,7 @@ pub fn ipv4_header_checksum(header: &[u8]) -> ProtocolResult<u16> {
 ///
 /// The transport checksum field inside `payload` MUST be zeroed (or passed cleanly via
 /// `checksum_field_offset`) before computing.
-pub fn ipv4_transport_checksum(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    proto: u8,
-    payload: &[u8],
-) -> u16 {
+pub fn ipv4_transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> u16 {
     let mut acc = 0u32;
     acc = sum_16bit_words(acc, &src.octets());
     acc = sum_16bit_words(acc, &dst.octets());
@@ -591,7 +584,9 @@ impl LoopbackPacketReflector {
     /// Reflect an IPv4 or IPv6 L3 packet in place with full RFC 1071 checksum recalculation.
     pub fn reflect_packet_in_place(&self, packet: &mut [u8]) -> ProtocolResult<()> {
         let &first = packet.first().ok_or_else(|| {
-            ProtocolError::InvalidArgument("empty IP packet passed to LoopbackPacketReflector".to_owned())
+            ProtocolError::InvalidArgument(
+                "empty IP packet passed to LoopbackPacketReflector".to_owned(),
+            )
         })?;
         match first >> 4 {
             4 => self.reflect_ipv4_in_place(packet),

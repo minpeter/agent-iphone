@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -56,6 +58,8 @@ pub const DEFAULT_IDLE_STREAM_TIMEOUT_S: f64 = 45.0;
 pub const DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S: f64 = 0.0;
 /// Default client-side timeout for standard daemon IPC device RPCs.
 pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 45;
+/// Maximum incoming JSON-RPC line frame size accepted by the IPC daemon (4 MiB).
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns `true` when `err` indicates that no local daemon is listening on the IPC socket/pipe
 /// (so callers may optionally fall back to direct in-process execution).
@@ -230,6 +234,54 @@ async fn wait_for_peer_disconnect<R: AsyncBufRead + Unpin>(reader: &mut R) {
     }
 }
 
+fn is_mutating_hid_rpc(method: &str) -> bool {
+    matches!(
+        method.trim(),
+        "act"
+            | "phone_act"
+            | "batch"
+            | "phone_batch"
+            | "fill_secret"
+            | "phone_fill_secret"
+            | "unlock"
+            | "phone_unlock"
+            | "unlock_with_passcode"
+            | "flow"
+            | "phone_flow"
+            | "pilot"
+            | "phone_pilot"
+            | "canvas_act"
+    )
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+async fn read_bounded_ipc_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLarge);
+    }
+    let line = String::from_utf8(buf).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 in IPC frame: {e}"),
+        )
+    })?;
+    Ok(BoundedLine::Line(line))
+}
+
 async fn handle_ipc_connection<R, W>(
     read_half: R,
     mut write_half: W,
@@ -241,9 +293,7 @@ async fn handle_ipc_connection<R, W>(
     W: AsyncWrite + Unpin,
 {
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
     loop {
-        line.clear();
         let read_res = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
@@ -252,13 +302,32 @@ async fn handle_ipc_connection<R, W>(
                 }
                 continue;
             }
-            res = reader.read_line(&mut line) => res,
+            res = read_bounded_ipc_line(&mut reader, MAX_IPC_FRAME_BYTES) => res,
         };
-        let n = match read_res {
-            Ok(n) if n > 0 => n,
-            _ => break,
+        let line = match read_res {
+            Ok(BoundedLine::Line(l)) => l,
+            Ok(BoundedLine::TooLarge) => {
+                let resp = RpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: Value::Null,
+                    result: None,
+                    error: Some(serde_json::json!({
+                        "ok": false,
+                        "error": "IPC_FRAME_TOO_LARGE",
+                        "message": format!(
+                            "Incoming IPC JSON-RPC frame exceeded maximum size of {MAX_IPC_FRAME_BYTES} bytes."
+                        ),
+                    })),
+                };
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    let _ = write_half.write_all(out.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                }
+                break;
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
         };
-        let _ = n;
 
         let req = match serde_json::from_str::<RpcRequest>(&line) {
             Ok(r) => r,
@@ -281,9 +350,12 @@ async fn handle_ipc_connection<R, W>(
             }
         };
 
-        // `daemon_sleep` may be invoked fire-and-forget; all other RPCs are immediately cancelled
-        // if the client disconnects so orphaned requests never keep holding device locks/mutexes.
-        let cancel_on_disconnect = req.method != "daemon_sleep";
+        // `daemon_sleep` may be invoked fire-and-forget, and mutating HID RPCs must NOT be
+        // silently dropped mid-gesture on peer disconnect (so `act()` always finishes its own
+        // HID release / timeout / taint / quarantine accounting cleanly). Read-only RPCs are
+        // cancelled immediately on peer disconnect so orphaned calls never hold locks.
+        let cancel_on_disconnect =
+            req.method != "daemon_sleep" && !is_mutating_hid_rpc(&req.method);
         let resp_opt = if cancel_on_disconnect {
             tokio::select! {
                 resp = handle_rpc_request(req, &disp, peer) => Some(resp),
@@ -381,8 +453,12 @@ pub async fn serve_ipc_until<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    if let Some(parent) = endpoint.parent() {
+    if let Some(parent) = endpoint.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     if endpoint.exists() {
         let _ = std::fs::remove_file(&endpoint);
@@ -390,7 +466,7 @@ where
     let listener = tokio::net::UnixListener::bind(&endpoint)?;
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1046,6 +1122,121 @@ mod tests {
             }),
         )
         .await;
+        let _ = shut_tx.send(());
+        let _ = srv.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_caps_oversized_frames_enforces_socket_perms_and_protects_inflight_hid_act() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HidGuardDispatcher {
+            act_started: tokio::sync::Notify,
+            act_finished: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcDispatcher for HidGuardDispatcher {
+            async fn dispatch(&self, method: &str, _params: Value) -> CoreResult<Value> {
+                match method {
+                    "act" => {
+                        self.act_started.notify_one();
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        self.act_finished.store(true, Ordering::SeqCst);
+                        Ok(serde_json::json!({ "ok": true, "outcome": "done" }))
+                    }
+                    "status" => Ok(serde_json::json!({ "ok": true })),
+                    other => Err(CoreError::coded("UNKNOWN_METHOD", other)),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("priv-ipc");
+        let endpoint = sock_dir.join("daemon.sock");
+        let act_finished = Arc::new(AtomicBool::new(false));
+        let disp = Arc::new(HidGuardDispatcher {
+            act_started: tokio::sync::Notify::new(),
+            act_finished: Arc::clone(&act_finished),
+        });
+
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = endpoint.clone();
+        let disp_srv: Arc<dyn RpcDispatcher> = disp.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_ipc_until(ep_srv, disp_srv, async {
+                let _ = shut_rx.await;
+            })
+            .await;
+        });
+
+        for _ in 0..40 {
+            if endpoint.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 1. Verify parent dir is 0700 and socket file is 0600
+        let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+
+        // 2. Send a 5 MiB unterminated frame -> bounded IPC_FRAME_TOO_LARGE rejection (no OOM)
+        {
+            let stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let writer = tokio::spawn(async move {
+                let chunk = vec![b'a'; 64 * 1024];
+                for _ in 0..80 {
+                    if write_half.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = write_half.shutdown().await;
+            });
+            let mut reader = BufReader::new(read_half);
+            let mut resp_line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
+                .await
+                .expect("oversized IPC frame must be rejected promptly")
+                .unwrap();
+            let err = parse_rpc_response(&resp_line).unwrap_err();
+            assert_eq!(err.code(), "IPC_FRAME_TOO_LARGE");
+            let _ = writer.await;
+        }
+
+        // 3. Peer disconnect during in-flight mutating HID `act` MUST NOT silently cancel it
+        {
+            let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "act",
+                "params": { "action": "tap" }
+            });
+            let mut raw = serde_json::to_string(&req).unwrap();
+            raw.push('\n');
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            disp.act_started.notified().await;
+            // Drop socket mid-flight!
+            drop(stream);
+        }
+        for _ in 0..30 {
+            if act_finished.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            act_finished.load(Ordering::SeqCst),
+            "in-flight mutating HID `act` must finish cleanly despite peer disconnect"
+        );
+
         let _ = shut_tx.send(());
         let _ = srv.await;
     }

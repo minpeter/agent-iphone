@@ -19,14 +19,14 @@ use agent_iphone_protocol::{
     LiveActivityInfo, LiveAudioPacket, LiveHevcFrame, Orientation, PhysicalDeviceInfo,
     PreflightReport, PreflightSnapshot, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
     RSD_FEAT_START_MEDIA_STREAM, RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY,
-    RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus,
-    RsdServiceEntry, StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind,
-    WdaClientConfig, WdaHttpMethod, WdaHttpRequest, WdaSourceFormat, WebInspectorApp,
-    WebViewTarget, WifiServiceKind, build_wda_create_session_request,
-    build_wda_delete_session_request, build_wda_screenshot_request, build_wda_source_request,
-    build_wda_status_request, build_wda_tap_request, discover_devices,
-    discover_devices_with_options, evaluate_preflight, extract_live_activities,
-    list_crash_reports_afc, read_crash_report_afc, resolve_url_target_app, validate_url,
+    RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry,
+    StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig,
+    WdaHttpMethod, WdaHttpRequest, WdaSourceFormat, WebInspectorApp, WebViewTarget,
+    WifiServiceKind, build_wda_create_session_request, build_wda_delete_session_request,
+    build_wda_screenshot_request, build_wda_source_request, build_wda_status_request,
+    build_wda_tap_request, discover_devices, discover_devices_with_options, evaluate_preflight,
+    extract_live_activities, list_crash_reports_afc, read_crash_report_afc, resolve_url_target_app,
+    validate_url,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -135,7 +135,10 @@ pub trait PhoneBackend: Send + Sync {
         clear: bool,
         submit: bool,
     ) -> CoreResult<(String, Option<String>)> {
-        Ok((self.type_text(text, type_method, clear, submit).await?, None))
+        Ok((
+            self.type_text(text, type_method, clear, submit).await?,
+            None,
+        ))
     }
     async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()>;
     /// Press a hardware button, holding it for `hold_ms` (the side button needs a long press).
@@ -312,7 +315,10 @@ pub trait PhoneBackend: Send + Sync {
     async fn open_url(&self, _url: &str, _bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
         Err(CoreError::coded(
             "UNSUPPORTED",
-            format!("open_url is not supported on backend {:?}.", self.platform()),
+            format!(
+                "open_url is not supported on backend {:?}.",
+                self.platform()
+            ),
         ))
     }
 
@@ -763,14 +769,15 @@ impl IosCoreDeviceBackend {
         let guard = self.session.lock().await;
         let mut slot = SessionSlotGuard::new(guard);
         if slot.guard.is_none() {
-            let sess = tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
-                .await
-                .map_err(|_| {
-                    CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
-                        "connect before mounted_cryptexes timed out after {:.1}s",
-                        connect_timeout.as_secs_f64()
-                    )))
-                })??;
+            let sess =
+                tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
+                    .await
+                    .map_err(|_| {
+                        CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
+                            "connect before mounted_cryptexes timed out after {:.1}s",
+                            connect_timeout.as_secs_f64()
+                        )))
+                    })??;
             self.tunnel_generation.fetch_add(1, Ordering::SeqCst);
             *slot.guard = Some(sess);
         }
@@ -823,14 +830,15 @@ impl IosCoreDeviceBackend {
         let guard = self.session.lock().await;
         let mut slot = SessionSlotGuard::new(guard);
         if slot.guard.is_none() {
-            let sess = tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
-                .await
-                .map_err(|_| {
-                    CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
-                        "connect before install_cryptex_ddi_dir timed out after {:.1}s",
-                        connect_timeout.as_secs_f64()
-                    )))
-                })??;
+            let sess =
+                tokio::time::timeout(connect_timeout, ProtocolSession::connect(&self.config))
+                    .await
+                    .map_err(|_| {
+                        CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(format!(
+                            "connect before install_cryptex_ddi_dir timed out after {:.1}s",
+                            connect_timeout.as_secs_f64()
+                        )))
+                    })??;
             self.tunnel_generation.fetch_add(1, Ordering::SeqCst);
             *slot.guard = Some(sess);
         }
@@ -896,10 +904,7 @@ impl PhoneBackend for IosCoreDeviceBackend {
         &self,
         include_mdns: bool,
     ) -> CoreResult<(Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>)> {
-        Ok(
-            discover_devices_with_options(self.config.tunneld_addr.as_deref(), include_mdns)
-                .await,
-        )
+        Ok(discover_devices_with_options(self.config.tunneld_addr.as_deref(), include_mdns).await)
     }
 
     async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
@@ -1067,9 +1072,8 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
-        ios_call!(self, "press_button", |s| s.hid_press_button_ms(
-            button, hold_ms
-        ))
+        ios_call!(self, "press_button", |s| s
+            .hid_press_button_ms(button, hold_ms))
     }
 
     async fn keep_awake_pulse(&self) -> CoreResult<()> {
@@ -1110,12 +1114,8 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn reset_display_stream(&self) -> CoreResult<()> {
-        ios_call_timeout!(
-            self,
-            "reset_display_stream",
-            Duration::from_secs(8),
-            |s| s.sleep_hid_and_display()
-        )
+        ios_call_timeout!(self, "reset_display_stream", Duration::from_secs(8), |s| s
+            .sleep_hid_and_display())
     }
 
     async fn display_status(&self) -> CoreResult<Value> {
@@ -1270,16 +1270,13 @@ impl PhoneBackend for IosCoreDeviceBackend {
 
     async fn crashes(&self, udid: Option<&str>, limit: usize) -> CoreResult<Value> {
         let effective_limit = limit.max(1);
-        let target_udid = udid
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.config
-                    .udid
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+        let target_udid = udid.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+            self.config
+                .udid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
         let filter = CrashFilter {
             process: None,
             limit: Some(effective_limit),
@@ -1341,7 +1338,8 @@ impl PhoneBackend for IosCoreDeviceBackend {
                     )
                 })?;
             let resolved_udid = target.udid.clone();
-            let provider = target.to_provider(agent_iphone_protocol::muxd::addr().await, "agent-iphone");
+            let provider =
+                target.to_provider(agent_iphone_protocol::muxd::addr().await, "agent-iphone");
             let mut afc = AfcClient::connect(&provider).await.map_err(|e| {
                 CoreError::with_details(
                     "CRASH_REPORTS_UNAVAILABLE",
@@ -1434,7 +1432,9 @@ impl PhoneBackend for IosCoreDeviceBackend {
     async fn subscribe_audio_stream(
         &self,
     ) -> CoreResult<Option<tokio::sync::broadcast::Receiver<LiveAudioPacket>>> {
-        match ios_call!(self, "subscribe_audio_stream", |s| s.subscribe_audio_stream()) {
+        match ios_call!(self, "subscribe_audio_stream", |s| s
+            .subscribe_audio_stream())
+        {
             Ok(rx) => Ok(Some(rx)),
             Err(CoreError::Protocol(agent_iphone_protocol::ProtocolError::Unsupported(_))) => {
                 Ok(None)
@@ -1505,7 +1505,8 @@ impl PhoneBackend for IosCoreDeviceBackend {
 
     async fn uninstall_app(&self, bundle_id: &str) -> CoreResult<()> {
         let timeout = self.call_timeout().max(Duration::from_secs(60));
-        ios_call_timeout!(self, "uninstall_app", timeout, |s| s.uninstall_app(bundle_id))
+        ios_call_timeout!(self, "uninstall_app", timeout, |s| s
+            .uninstall_app(bundle_id))
     }
 
     async fn get_appearance(&self) -> CoreResult<String> {
@@ -1545,8 +1546,11 @@ impl PhoneBackend for IosCoreDeviceBackend {
         identifier: Option<&str>,
         remote_path: &str,
     ) -> CoreResult<Vec<String>> {
-        ios_call!(self, "list_files", |s| s
-            .list_files(domain, identifier, remote_path))
+        ios_call!(self, "list_files", |s| s.list_files(
+            domain,
+            identifier,
+            remote_path
+        ))
     }
 
     async fn capture_traffic(
@@ -1557,8 +1561,12 @@ impl PhoneBackend for IosCoreDeviceBackend {
         process_filter: Option<&str>,
     ) -> CoreResult<Value> {
         let timeout = self.call_timeout() + duration + Duration::from_secs(10);
-        let report = ios_call_timeout!(self, "capture_traffic", timeout, |s| s
-            .capture_traffic(duration, max_packets, pcap_path, process_filter))?;
+        let report = ios_call_timeout!(self, "capture_traffic", timeout, |s| s.capture_traffic(
+            duration,
+            max_packets,
+            pcap_path,
+            process_filter
+        ))?;
         Ok(serde_json::to_value(report)?)
     }
 
@@ -2316,7 +2324,10 @@ impl PhoneBackend for MockPhoneBackend {
             None => Err(CoreError::with_details(
                 "CRASH_REPORTS_UNAVAILABLE",
                 "No AFC crash report store configured on mock backend.",
-                Some("Populate MockPhoneBackend::crash_reports or connect a physical iOS device.".into()),
+                Some(
+                    "Populate MockPhoneBackend::crash_reports or connect a physical iOS device."
+                        .into(),
+                ),
                 serde_json::json!({
                     "udid": udid.unwrap_or("MOCK-00008140-0000000000000001"),
                     "platform": "mock",
@@ -2471,7 +2482,9 @@ impl PhoneBackend for MockPhoneBackend {
             })),
             other => Err(CoreError::coded(
                 "INVALID_PARAMS",
-                format!("unsupported webview inspect mode {other:?}; expected dom, console, or network"),
+                format!(
+                    "unsupported webview inspect mode {other:?}; expected dom, console, or network"
+                ),
             )),
         }
     }
@@ -2664,8 +2677,8 @@ impl PhoneBackend for MockPhoneBackend {
             }
             // Write standard 24-byte libpcap little-endian global header.
             let header: [u8; 24] = [
-                0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
             ];
             std::fs::write(path, header)?;
         }
@@ -2708,7 +2721,10 @@ impl PhoneBackend for MockPhoneBackend {
         if !restore_dir.exists() {
             return Err(CoreError::coded(
                 "FILE_NOT_FOUND",
-                format!("Cryptex restore directory does not exist: {}", restore_dir.display()),
+                format!(
+                    "Cryptex restore directory does not exist: {}",
+                    restore_dir.display()
+                ),
             ));
         }
         self.record(
@@ -3015,10 +3031,7 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
     ) {
         let id = format!("wda{:05}", *next_idx);
         *next_idx += 1;
-        let raw_type = node
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("Other");
+        let raw_type = node.get("type").and_then(Value::as_str).unwrap_or("Other");
         let role = map_wda_role(raw_type);
         let label = node
             .get("label")
@@ -3200,14 +3213,18 @@ impl PhoneBackend for WdaHttpBackend {
         let sid = self.session_id.lock().await.clone();
         let req = build_wda_screenshot_request(&self.config, sid.as_deref())?;
         let resp = self.execute_http(&req).await?;
-        let b64 = resp
-            .get("value")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::coded("WDA_PROTOCOL_ERROR", "WDA /screenshot missing base64 value"))?;
+        let b64 = resp.get("value").and_then(Value::as_str).ok_or_else(|| {
+            CoreError::coded("WDA_PROTOCOL_ERROR", "WDA /screenshot missing base64 value")
+        })?;
         let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let png_bytes = base64::engine::general_purpose::STANDARD
             .decode(cleaned)
-            .map_err(|e| CoreError::coded("WDA_PROTOCOL_ERROR", format!("Invalid base64 screenshot: {e}")))?;
+            .map_err(|e| {
+                CoreError::coded(
+                    "WDA_PROTOCOL_ERROR",
+                    format!("Invalid base64 screenshot: {e}"),
+                )
+            })?;
         if let Ok(img) = image::load_from_memory(&png_bytes) {
             let pw = (f64::from(img.width()) / 3.0).max(320.0);
             let ph = (f64::from(img.height()) / 3.0).max(480.0);

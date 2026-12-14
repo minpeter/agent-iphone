@@ -5,69 +5,85 @@
 ## Core Capabilities
 
 - **Full Accessibility Tree (`read` / `phone_read`)**: Queries `com.apple.accessibility.axAuditDaemon.remoteAXService` over DTX to read all on-screen elements with exact logical-point frames (`{x, y, w, h}`), roles, labels, values, traits, and second-pass identifiers (`--full`). Automatically restarts `axauditd` when stalled and supports multi-display (`iPhone Duo`) coordinate spaces.
-- **Vision + OCR + Set-of-Mark (`observe` / `phone_observe`)**: Captures screenshots via `ScreenCaptureService` or persistent HEVC `DisplayService` stream, extracts native Apple Vision / Tesseract / optional ONNX `@e1..@eN` refs, and renders `#3A5CFF` Set-of-Mark badges for canvas/game/WebView UIs where AX is sparse.
+- **Vision + OCR + AetherUI + Set-of-Mark (`observe` / `phone_observe`)**: Captures screenshots via `ScreenCaptureService` or persistent HEVC `DisplayService` stream, extracts native Apple Vision / Tesseract / ONNX OCR + [`minpeter/aether`](https://huggingface.co/minpeter/aether) UI detector (`aether-nano-v1` + 10-role `aether-omega-s-v2` with automatic AX-aware routing) `@e1..@eN` refs, detects toggle-switch `[ON/OFF]` state badges, and renders `#3A5CFF` Set-of-Mark overlays for canvas/game/WebView UIs where AX is sparse.
+- **Multi-Device `--canvas` (`canvas` / `observe --canvas` / `phone_canvas`)**: Auto-tiling composite observation with namespaced refs (`ios:<udid>:eN`, `android:<serial>:eN`, aliases) and concurrent failure-isolated batch actions.
 - **Selector Engine (`find` / `phone_find` & `tap` / `act`)**: Match elements by exact label (`"General"`), substring (`label~="Wi"`), regex (`label/Wi-.*/`), role (`role=button`), identifier (`id=WIFI`), hint (`hint~="Search"`), boolean state (`enabled=true`, `focused=false`, `selected=true`), container (`within="Settings"`), or `index=N`, with cover/off-screen detection, `--limit`, and disambiguation candidates.
 - **Honest Outcome Contract (`done` / `not_sent` / `unknown`)**:
   - `done` (exit `0` when `ok: true`, `1` when `ok: false`): command ran to completion.
   - `not_sent` (exit `1`, or `3` on policy refusal): nothing reached the iPhone; safe to retry.
   - `unknown` (exit `2`): input may have reached the iPhone; **never auto-retry** — read or observe the screen first. Batches and scripts automatically halt after any `unknown` outcome.
-- **Verified Typing & Clipboard Restore**: Pastes Unicode/Korean text via `PasteboardService` + `Cmd+V`, reads back the focused field's value via AX attribute query (`processDataFromHost:`), restores the user's previous clipboard, and withholds `Return` (`TYPE_NOT_VERIFIED`) if paste verification warns.
-- **Gestures & App Control**: Top-level `tap` (AX selector, `@eN`, `x y`, keypad sequence `tap 1 2 3`, `--long`, `--double`, `--no-wait`), `swipe` (direction/coords + cosine-eased `--drag`), two-finger multi-touch `pinch` (zoom, rotation, `--at`/`--selector`), 4-direction `scroll` (`up|down|left|right --until <selector>`), `type` (`--clear`, `--submit`, `--verify`), `key`, `button`, and `launch` with `--restart`, `--arg`, `--env`, and foreground verification.
-- **Automation Flows & Embedded QuickJS Scripts (`batch`, `script`, `run`, `scripts` / `phone_batch`, `phone_script`)**: Declarative flow steps (`read_list` with AX `@eN` refs, `assert`, `when`/`else`, plus `sleep` and `observe`) and sandboxed QuickJS scripts (`read()`, `tap()`, `readField()`, `readList()`, `syslog()`, `record()`) with 4-tier discovery (`env > .agent-iphone/scripts > ~/.config/agent-iphone/scripts > builtin`), `scripts --show <name>`, and memory/wall-clock limits.
-- **Resident Captures**:
-  - `record` (`phone_record`): Pure-Rust HEVC-in-MP4 screen recorder (`start|stop|status`) with RTP packet-loss tracking — no `ffmpeg` required.
-  - `syslog` (`phone_syslog`): In-memory ring buffer (`start|read|stop|status`, configurable `--buffer-entries` / `--buffer-mb`) with monotonic `seq` cursor, app/extension bundle-path filter, process/PID/level/regex filters, and `0600` JSONL rotation.
+  - `timeout` (exit `4`): wait condition timed out.
+- **Verified Typing, Zero-Touch Secrets & Clipboard Restore**: Pastes Unicode/Korean text via `PasteboardService` + `Cmd+V`, reads back the focused field's value via AX attribute query (`processDataFromHost:`), restores the user's previous clipboard, and withholds `Return` (`TYPE_NOT_VERIFIED`) if paste verification warns. Zero-touch `fill-secret` (`phone_fill_secret`) injects secrets from opaque handles (`env://`, `vault://`, `keychain://`) over HID only.
+- **Gestures & App Control**: Top-level `tap` (AX selector, `@eN`, `--x/--y`, `--hold`), `swipe` (direction/coords), `act scroll` / `act pinch` / `act slider` / `act ax_press`, `type` (`--clear`, `--submit`), `key`, `button`, `open-url`, `app install|uninstall`, and `launch` (`--kill-existing`).
+- **Automation Flows & Embedded QuickJS Scripts (`batch`, `script`, `scripts`, `flow` / `phone_batch`, `phone_script`)**: Declarative flow steps (`read_list` with AX `@eN` refs, `assert`, `when`/`else`, plus `sleep` and `observe`), Maestro-compatible YAML/JSON `flow` files, and sandboxed QuickJS scripts (`phone.read()`, `phone.tap()`, `phone.find()`, `phone.observe()`, `phone.act()`) with memory/wall-clock limits.
+- **Resident Captures, DDI & Live Mirror**:
+  - `record` (`phone_record`): Pure-Rust HEVC-in-MP4 screen recorder (`start|stop|status|clip`) — no `ffmpeg` required.
+  - `syslog` (`phone_syslog`): In-memory ring buffer (`start|read|stop|status`) with monotonic `seq` cursor and `--grep` filter.
+  - `ddi` (`status|mount`): Pure-Rust Cryptex Developer Disk Image inspection and zero-config auto-mount.
+  - `serve-mirror`: Loopback Web Live Mirror with One-Click Take Over, Privacy Curtain, and optional WebAuthn Passkey approval flow.
 - **Configuration, Direct Wi-Fi Connect, Diagnostics & Human UX**:
-  - `config.toml` (`agent-iphone config show|path|init`): Persistent defaults for `udid`, `[wifi]`, `[dnd]`, `[daemon]`, and `[script]`.
-  - `connect <IP>` (`phone_connect`): Validates IPv4/IPv6 (including link-local `%scope`), verifies paired UDID, and saves `0600` per-UDID address records used automatically by wireless tunnels.
-  - `diagnose` (`phone_diagnose`): Secret-redacted GitHub issue bundle (`0600` exclusive write) with optional `--wifi` unplug discovery timeline and `-- <cmd>` repro capture.
-  - `--human` & `--lang ko|en`: Plain-text UTF-8 terminal formatter and OS-locale-aware KO/EN hints across every CLI command.
-- **Safety, Session Lifecycle & Diagnostics**: Read-only by default (`--allow-control` required for mutations), user-configurable allowlist/denylist regex policy rules, messenger `Enter`-to-send guard, risky-keyword approval gate (`--confirm-risky`), multi-session `lock` (`acquire` engages 12s IndigoHID keep-awake; `wait|watch` waits event-driven with FIFO handoff and optional `--auto-acquire`; proactive `release` frees the lock and sleeps DisplayService/virtual HID while keeping screen keep-awake active between turns; `release --end-keep-awake` / `daemon sleep` explicitly stops keep-awake without pausing future sessions), screenshot-free `wait-ready` / `phone_wait_ready` (waits for lock free + unlocked + unpaused + departure from specified foreground apps with optional `--auto-acquire`), `daemon ensure` / `--auto-daemon` (auto-start + stale `build_stamp` auto-replace + `--idle-exit-timeout`), top-level `stop`, `banner-guard`, `call-guard`, `wait-auth`, `pause`/`resume`, Control Center `dnd on|off|status`, and host + device `doctor` (`--device`, `--fix-wifi`). See `docs/guides/lifecycle-and-keep-awake.md` and `contrib/agent-iphone@.service` for visual timelines and multi-device (iPhone + iPad) setup.
+  - `config.toml` (`agent-iphone config show|path|get|set|unset`): Persistent defaults (`0600`) for `udid`, `platform`, `lang`, and `model_dir`.
+  - `connect` (`list|connect <IP>|remove|pair|tailnet_plan`): Validates IPv4/IPv6, caches USB RemotePairing records, and persists `0600` per-UDID wireless addresses.
+  - `diagnose` (`phone_diagnose`): Secret-redacted diagnostic report (`0600`) with optional `--html` interactive replay and `--otel-out` OTel trace export.
+  - `--human` & `--lang ko|en`: Plain-text UTF-8 terminal formatter and KO/EN guidance across CLI commands.
+- **Safety, Session Lifecycle & Diagnostics**: Read-only by default (`--allow-control` required for mutations), user-configurable allowlist/denylist regex policy rules, messenger `Enter`/newline-to-send guard, risky-keyword approval gate (`--confirm-risky` / `--require-human-approval`), multi-session `lock` (`acquire`, event-driven `wait --auto-acquire`, proactive `release`, explicit `release --end-keep-awake`), screenshot-free `wait-ready` / `phone_wait_ready`, `wait-auth`, `pause`/`resume`, `estop`, `kill-switch`, `add-mcp`, and `doctor` (`--device`, `--reset-stream`, `--install-ddi`). See `docs/guides/lifecycle-and-keep-awake.md` and `contrib/agent-iphone@.service`.
 
 ## Quick CLI Reference
 
 ```bash
-agent-iphone setup [--device] [--fix-wifi] [--human]
-agent-iphone doctor [--device] [--fix-wifi] [--reset-stream] [--human]
-agent-iphone connect <iPhone-IP> [--port 49152] [--list] [--remove <UDID>]
-agent-iphone diagnose [--wifi --duration 30] [-- read --app]
-agent-iphone config [show|path|init]
-agent-iphone daemon start -d --allow-control [--idle-exit-timeout 0]
+agent-iphone setup --device --human
+agent-iphone doctor --device --human
+agent-iphone models status
+agent-iphone models download-aether --variant dual
+agent-iphone models verify
+agent-iphone connect connect 192.0.2.14 --port 49152
+agent-iphone connect list
+agent-iphone ddi status
+agent-iphone diagnose --output diag.json
+agent-iphone config show
+agent-iphone add-mcp --client all
+agent-iphone --allow-control daemon start --detach
 agent-iphone daemon sleep          # immediately release virtual HID/Camera & stop keep-awake
-agent-iphone stop                  # shortcut for `daemon stop`
+agent-iphone daemon stop
 
 # AX-tree workflow (add --human for readable terminal output)
-agent-iphone read [--full] [--all] [--app] [--human]
-agent-iphone find 'label~="Wi" role=button enabled=true' [--limit 10]
-agent-iphone --allow-control tap 'role=button label="General"' [--long|--double|--no-wait]
-agent-iphone --allow-control tap 1 2 3
-agent-iphone --allow-control swipe up --drag
-agent-iphone --allow-control scroll down --until "Developer Mode"  # supports up|down|left|right
-agent-iphone --allow-control pinch out --scale 2.0 [--selector "role=image"]
-agent-iphone --allow-control type "hello 안녕" --clear --submit --verify
+agent-iphone read --full --app --human
+agent-iphone find 'label~="Wi" role=button enabled=true' --limit 10
+agent-iphone --allow-control tap 'role=button label="General"' --hold 0.1
+agent-iphone --allow-control tap --x 200 --y 420 --coord-space point
+agent-iphone --allow-control swipe up
+agent-iphone --allow-control act scroll --direction down
+agent-iphone --allow-control act pinch --scale 2.0
+agent-iphone --allow-control type "hello 안녕" --clear --submit
 agent-iphone --allow-control key enter
 agent-iphone --allow-control button home
-agent-iphone --allow-control launch com.apple.Preferences --restart
+agent-iphone --allow-control launch com.apple.Preferences --kill-existing
+agent-iphone --allow-control fill-secret --handle env://MY_PIN
 
-# Vision / OCR workflow
-agent-iphone snapshot --som
+# Vision / AetherUI / Multi-Device Canvas workflow
+agent-iphone observe --som
+agent-iphone observe --elements-mode vision --som
+agent-iphone observe --canvas --devices iphone=ios:auto
 agent-iphone --allow-control tap @e1
 
-# Resident captures, DND & scripts
-agent-iphone record start /tmp/demo.mp4
+# Resident captures, mirror & scripts
+agent-iphone record start --output demo.mp4
 agent-iphone record stop
-agent-iphone syslog start --app com.apple.Preferences --level info --buffer-entries 100000 --buffer-mb 64
+agent-iphone syslog start
 agent-iphone syslog read --grep "network"
 agent-iphone syslog stop
-agent-iphone --allow-control dnd on
-agent-iphone scripts [--show settings-version]
-agent-iphone --allow-control run settings-version
+agent-iphone dnd status
+agent-iphone scripts
+agent-iphone --allow-control script --name settings-version
+agent-iphone serve-mirror --bind 127.0.0.1:8765
 ```
 
 ## MCP Setup
 
 ```bash
 claude mcp add agent-iphone -- agent-iphone-mcp --allow-control
+# Compact 5-tool MCP surface (recommended for small context windows):
+agent-iphone-mcp --profile compact --allow-control
 # Inspect/validate provider schema profiles (strict_mcp, gemini, openai, openapi):
 agent-iphone-mcp --print-tools --schema-profile gemini
 # Optional tool subset filter:

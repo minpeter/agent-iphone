@@ -351,7 +351,8 @@ async fn platform_neutral_android_backend_works_with_core_and_quickjs() {
 
     let mut policy = ControlPolicy::new(true, false);
     policy.min_action_interval_ms = 0.0;
-    let client = Arc::new(PhoneClient::new(backend, policy).with_runtime_dir(tmp.path().to_path_buf()));
+    let client =
+        Arc::new(PhoneClient::new(backend, policy).with_runtime_dir(tmp.path().to_path_buf()));
 
     assert_eq!(client.platform(), "android");
     assert_eq!(client.capabilities().await["platform"], "android");

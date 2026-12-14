@@ -53,6 +53,15 @@ pub const MUX_MAGIC_ALT: u32 = 0xface_face;
 /// Magic values this implementation will accept on inbound headers.
 pub const ACCEPTED_MAGICS: [u32; 2] = [MUX_MAGIC, MUX_MAGIC_ALT];
 
+/// True when `protocol` is one of the known Apple USB multiplex protocol IDs.
+#[must_use]
+pub const fn is_known_protocol(protocol: u32) -> bool {
+    matches!(
+        protocol,
+        MUX_PROTO_VERSION | MUX_PROTO_CONTROL | MUX_PROTO_SETUP | MUX_PROTO_TCP
+    )
+}
+
 /// True when `magic` is a magic this implementation understands.
 #[must_use]
 pub fn is_accepted_magic(magic: u32) -> bool {
@@ -170,6 +179,18 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
+impl FrameError {
+    /// True when the frame decoder discarded a corrupt prefix and the caller
+    /// can safely continue decoding to resynchronise onto the next valid frame.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::BadLength(_) | Self::BadMagic(_) | Self::UnknownProtocol(_)
+        )
+    }
+}
+
 /// Which header layout a peer is speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuxVersion {
@@ -242,6 +263,9 @@ impl MuxHeader {
                 let magic = u32::from_be_bytes(read4(buf, 8));
                 if !is_accepted_magic(magic) {
                     return Err(FrameError::BadMagic(magic));
+                }
+                if !is_known_protocol(protocol) {
+                    return Err(FrameError::UnknownProtocol(protocol));
                 }
                 let tx_seq = u16::from_be_bytes([buf[12], buf[13]]);
                 let rx_seq = u16::from_be_bytes([buf[14], buf[15]]);
@@ -618,12 +642,26 @@ impl FrameDecoder {
     }
 
     /// Drops the corrupt prefix at offset 0 while preserving any valid V2
-    /// header that starts later in the same buffered USB transfer.
+    /// header (including a split trailing header prefix of 1..15 bytes) that
+    /// starts later in the same buffered USB transfer.
     fn drop_corrupt_prefix(&mut self) {
-        if self.version == MuxVersion::V2 && self.buf.len() > MUX_HEADER_V2_LEN {
-            let max_start = self.buf.len() - MUX_HEADER_V2_LEN;
-            for start in 1..=max_start {
-                if MuxHeader::decode(&self.buf[start..], MuxVersion::V2).is_ok() {
+        if self.version == MuxVersion::V2 && self.buf.len() > 1 {
+            // First scan for a complete valid V2 header starting at `1..`.
+            if self.buf.len() > MUX_HEADER_V2_LEN {
+                let max_start = self.buf.len() - MUX_HEADER_V2_LEN;
+                for start in 1..=max_start {
+                    if MuxHeader::decode(&self.buf[start..], MuxVersion::V2).is_ok() {
+                        self.buf.drain(..start);
+                        return;
+                    }
+                }
+            }
+            // No complete header matched; check whether the tail (at most
+            // `MUX_HEADER_V2_LEN - 1` bytes) could be the start of a split V2
+            // header whose remaining bytes arrive in the next USB bulk read.
+            let tail_scan_start = self.buf.len().saturating_sub(MUX_HEADER_V2_LEN - 1).max(1);
+            for start in tail_scan_start..self.buf.len() {
+                if could_be_v2_header_prefix(&self.buf[start..]) {
                     self.buf.drain(..start);
                     return;
                 }
@@ -647,6 +685,48 @@ impl FrameDecoder {
     pub fn clear(&mut self) {
         self.buf.clear();
     }
+}
+
+fn could_be_v2_header_prefix(tail: &[u8]) -> bool {
+    if tail.is_empty() || tail.len() >= MUX_HEADER_V2_LEN {
+        return false;
+    }
+    // Bytes 0..4: big-endian protocol (known protocols are all < 256).
+    for &b in tail.iter().take(3) {
+        if b != 0 {
+            return false;
+        }
+    }
+    if tail.len() >= 4 {
+        let protocol = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        if !is_known_protocol(protocol) {
+            return false;
+        }
+    }
+    // Bytes 4..8: big-endian length in [MUX_HEADER_V2_LEN, 4 * USB_MTU].
+    // Since 4 * USB_MTU = 196_608 = 0x0003_0000, byte 4 must be 0 and byte 5 <= 3.
+    if tail.len() >= 5 && tail[4] != 0 {
+        return false;
+    }
+    if tail.len() >= 6 && tail[5] > 3 {
+        return false;
+    }
+    if tail.len() >= 8 {
+        let length = u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]) as usize;
+        if !(MUX_HEADER_V2_LEN..=4 * USB_MTU).contains(&length) {
+            return false;
+        }
+    }
+    // Bytes 8..12: big-endian magic prefix matching MUX_MAGIC or MUX_MAGIC_ALT.
+    if tail.len() >= 9 {
+        let magic_prefix = &tail[8..tail.len().min(12)];
+        let m1 = MUX_MAGIC.to_be_bytes();
+        let m2 = MUX_MAGIC_ALT.to_be_bytes();
+        if !m1.starts_with(magic_prefix) && !m2.starts_with(magic_prefix) {
+            return false;
+        }
+    }
+    true
 }
 
 fn read4(buf: &[u8], offset: usize) -> [u8; 4] {
@@ -831,6 +911,88 @@ mod tests {
         assert_eq!(pkt.tx_seq, 42);
         let (_, data) = MuxPacket::split_tcp(&pkt.payload).unwrap();
         assert_eq!(data, b"recovered");
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn decoder_preserves_split_tail_v2_header_across_corrupt_prefix() {
+        let header = TcpHeader {
+            source_port: 0x2002,
+            dest_port: 62078,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let valid = MuxPacket::tcp(&header, b"split-tail", 99, 12);
+
+        let mut decoder = FrameDecoder::new();
+        decoder.set_version(MuxVersion::V2);
+        // Feed corrupt prefix + only the first 10 bytes of the valid V2 header.
+        let mut first_chunk = vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34];
+        first_chunk.extend_from_slice(&valid[..10]);
+        decoder.extend_from_slice(&first_chunk);
+
+        // First call reports the corrupt prefix error and preserves the 10-byte tail.
+        assert!(decoder.next_packet().is_err());
+        assert_eq!(decoder.buffered(), 10);
+        // Not enough bytes for the full header yet.
+        assert_eq!(decoder.next_packet().unwrap(), None);
+
+        // Second USB bulk read delivers the remaining bytes of the valid packet.
+        decoder.extend_from_slice(&valid[10..]);
+        let pkt = decoder
+            .next_packet()
+            .expect("split tail packet should decode")
+            .expect("packet should be complete");
+        assert_eq!(pkt.tx_seq, 99);
+        assert_eq!(pkt.rx_seq, 12);
+        let (_, data) = MuxPacket::split_tcp(&pkt.payload).unwrap();
+        assert_eq!(data, b"split-tail");
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn decoder_rejects_unknown_protocol_and_resynchronizes() {
+        let bogus_hdr = MuxHeader::encode_v2(0xdead_beef, 20, 1, 0);
+        let mut bogus = bogus_hdr.to_vec();
+        bogus.extend_from_slice(&[1, 2, 3, 4]);
+
+        let valid = MuxPacket::tcp(
+            &TcpHeader {
+                source_port: 10,
+                dest_port: 20,
+                flags: tcp_flags::ACK,
+                window: 0x200,
+                ..TcpHeader::default()
+            },
+            b"after-unknown",
+            7,
+            3,
+        );
+
+        // Direct decode rejects UnknownProtocol.
+        assert_eq!(
+            MuxHeader::decode(&bogus, MuxVersion::V2),
+            Err(FrameError::UnknownProtocol(0xdead_beef))
+        );
+
+        // Stream resync skips the unknown-protocol frame and decodes the trailing valid packet.
+        let mut decoder = FrameDecoder::new();
+        decoder.set_version(MuxVersion::V2);
+        decoder.extend_from_slice(&bogus);
+        decoder.extend_from_slice(&valid);
+
+        let err = decoder.next_packet().unwrap_err();
+        assert_eq!(err, FrameError::UnknownProtocol(0xdead_beef));
+        assert!(err.is_recoverable());
+
+        let pkt = decoder
+            .next_packet()
+            .expect("resync after unknown protocol should succeed")
+            .expect("trailing valid packet should be decoded");
+        assert_eq!(pkt.tx_seq, 7);
+        let (_, data) = MuxPacket::split_tcp(&pkt.payload).unwrap();
+        assert_eq!(data, b"after-unknown");
         assert_eq!(decoder.buffered(), 0);
     }
 

@@ -636,14 +636,23 @@ mod tests {
 
     #[test]
     fn parses_aod_wire_states() {
-        assert_eq!(DisplayAodState::from_wire("InactiveOn"), DisplayAodState::InactiveOn);
+        assert_eq!(
+            DisplayAodState::from_wire("InactiveOn"),
+            DisplayAodState::InactiveOn
+        );
         assert_eq!(
             DisplayAodState::from_wire("active_dimmed"),
             DisplayAodState::ActiveDimmed
         );
         assert_eq!(DisplayAodState::from_wire("off"), DisplayAodState::Off);
-        assert_eq!(DisplayAodState::from_wire("active"), DisplayAodState::Active);
-        assert_eq!(DisplayAodState::from_wire("mystery"), DisplayAodState::Unknown);
+        assert_eq!(
+            DisplayAodState::from_wire("active"),
+            DisplayAodState::Active
+        );
+        assert_eq!(
+            DisplayAodState::from_wire("mystery"),
+            DisplayAodState::Unknown
+        );
     }
 
     #[tokio::test]
@@ -676,13 +685,19 @@ mod tests {
         let ev_app = engine
             .ingest_notification(DARWIN_NOTIFY_FRONTMOST_APP_CHANGED, None)
             .await;
-        assert_eq!(ev_app.notification, DarwinNotificationName::FrontmostAppChanged);
+        assert_eq!(
+            ev_app.notification,
+            DarwinNotificationName::FrontmostAppChanged
+        );
         assert_eq!(rx.recv().await.unwrap(), ev_app);
 
         let ev_inst = engine
             .ingest_notification(DARWIN_NOTIFY_APP_INSTALLED, None)
             .await;
-        assert_eq!(ev_inst.notification, DarwinNotificationName::ApplicationInstalled);
+        assert_eq!(
+            ev_inst.notification,
+            DarwinNotificationName::ApplicationInstalled
+        );
         assert_eq!(rx.recv().await.unwrap(), ev_inst);
 
         let ev_ring = engine

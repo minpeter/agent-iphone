@@ -13,7 +13,7 @@ flowchart TD
     subgraph Onboarding["Phase A. One-Time USB Onboarding"]
         Unlock1 --> Trust["2. Connect USB and Tap Trust (usbmuxd pairing saved)"]
         Trust --> DevMode["3. Enable Developer Mode (Settings -> Privacy & Security -> Restart)"]
-        DevMode --> DDI["4. Mount DDI and Pair Wi-Fi (doctor --device --fix-wifi / pair-wifi)"]
+        DevMode --> DDI["4. Mount DDI and Pair Wi-Fi (ddi mount / connect pair)"]
         DDI --> Unplug["5. Unplug USB (No-Root Wi-Fi RSD Ready)"]
     end
 
@@ -159,19 +159,20 @@ Run once per physical iOS/iPadOS 27+ device:
 
 1. **Connect over USB**, unlock the device, and tap **Trust This Computer**.
 2. **Enable Developer Mode**: `Settings → Privacy & Security → Developer Mode → ON → Restart` and enter the device passcode after reboot.
-3. **Verify host + 4-stage DDI preflight + Wi-Fi flags**:
+3. **Verify host + 4-stage DDI preflight**:
    ```bash
-   agent-iphone doctor --device --fix-wifi
+   agent-iphone doctor --device
+   agent-iphone ddi mount
    ```
-   *(Inspects pairing, Developer Mode, mounted DDI build compatibility `DDI_TOO_OLD`/`DDI_NOT_MOUNTED`, and live RSD service inventory.)*
+   *(Inspects pairing, Developer Mode, mounted DDI build compatibility `DDI_TOO_OLD`/`DDI_NOT_MOUNTED`, OCR/AetherUI readiness, and live RSD service inventory.)*
 4. **Save promptless Wi-Fi RemotePairing record**:
    ```bash
-   agent-iphone pair-wifi
+   agent-iphone connect pair
    ```
    This saves `~/.local/share/pymobiledevice3/remote_<UDID>.plist`.
 5. **Confirm wireless readiness** (unplug USB, find the device's LAN IP in `Settings → Wi-Fi`, and test):
    ```bash
-   agent-iphone --udid <UDID> --tunnel-mode wifi --wifi-host <DEVICE_IP> doctor --device
+   agent-iphone --udid <UDID> --transport wifi --wifi-host <DEVICE_IP> doctor --device
    ```
 
 ---

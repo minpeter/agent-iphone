@@ -18,14 +18,25 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, CoreResult};
 
-const ACTIONABLE_ROLES: &[&str] = &[
+/// Maximum allowed nesting depth for recursive relational selectors (`within`, `below`, etc.).
+pub const MAX_SELECTOR_DEPTH: usize = 16;
+
+const ACTIONABLE_ROLES_NORMALIZED: &[&str] = &[
     "button",
     "switch",
     "link",
     "tab",
-    "text_field",
-    "search_field",
+    "textfield",
+    "searchfield",
 ];
+
+fn normalize_role(role: &str) -> String {
+    role.trim()
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
 
 /// Normalize a Unicode string to NFC and trim surrounding whitespace.
 ///
@@ -57,8 +68,9 @@ impl TextMatch {
     }
 
     pub fn regex(source: &str) -> CoreResult<Self> {
-        let regex = Regex::new(source)
-            .map_err(|e| CoreError::coded("INVALID_ARGUMENT", format!("bad regex /{source}/: {e}")))?;
+        let regex = Regex::new(source).map_err(|e| {
+            CoreError::coded("INVALID_ARGUMENT", format!("bad regex /{source}/: {e}"))
+        })?;
         Ok(Self::Regex {
             source: source.to_string(),
             regex,
@@ -206,7 +218,10 @@ impl Selector {
     }
 
     pub fn matches_own(&self, el: &AxElement) -> bool {
-        if el.role == "application" && self.role.as_deref() != Some("application") {
+        let el_role_norm = normalize_role(&el.role);
+        if el_role_norm == "application"
+            && self.role.as_deref().map(normalize_role).as_deref() != Some("application")
+        {
             return false;
         }
         if let Some(m) = &self.label {
@@ -220,7 +235,7 @@ impl Selector {
             }
         }
         if let Some(r) = &self.role {
-            if el.role != *r {
+            if el_role_norm != normalize_role(r) {
                 return false;
             }
         }
@@ -461,7 +476,10 @@ fn text_match_from_op(op: char, val: &str) -> CoreResult<TextMatch> {
         '=' => Ok(TextMatch::exact(val)),
         '~' => Ok(TextMatch::contains(val)),
         '/' => TextMatch::regex(val),
-        _ => Err(CoreError::coded("INVALID_ARGUMENT", "invalid text operator")),
+        _ => Err(CoreError::coded(
+            "INVALID_ARGUMENT",
+            "invalid text operator",
+        )),
     }
 }
 
@@ -478,6 +496,16 @@ fn parse_bool_text(key: &str, raw: &str) -> CoreResult<bool> {
 
 /// Parse a CLI/text selector string (falls back to exact label if not structured syntax).
 pub fn parse_selector(source: &str) -> CoreResult<Selector> {
+    parse_selector_depth(source, 0)
+}
+
+fn parse_selector_depth(source: &str, depth: usize) -> CoreResult<Selector> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Err(CoreError::coded(
+            "INVALID_ARGUMENT",
+            format!("selector nesting exceeds maximum depth ({MAX_SELECTOR_DEPTH})"),
+        ));
+    }
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(CoreError::coded("INVALID_ARGUMENT", "empty selector"));
@@ -499,11 +527,15 @@ pub fn parse_selector(source: &str) -> CoreResult<Selector> {
             ("enabled", '=') => sel.enabled = Some(parse_bool_text("enabled", &val)?),
             ("focused", '=') => sel.focused = Some(parse_bool_text("focused", &val)?),
             ("selected", '=') => sel.selected = Some(parse_bool_text("selected", &val)?),
-            ("within", '=') => sel.within = Some(Box::new(parse_selector(&val)?)),
-            ("below", '=') => sel.below = Some(Box::new(parse_selector(&val)?)),
-            ("above", '=') => sel.above = Some(Box::new(parse_selector(&val)?)),
-            ("leftOf" | "left_of", '=') => sel.left_of = Some(Box::new(parse_selector(&val)?)),
-            ("rightOf" | "right_of", '=') => sel.right_of = Some(Box::new(parse_selector(&val)?)),
+            ("within", '=') => sel.within = Some(Box::new(parse_selector_depth(&val, depth + 1)?)),
+            ("below", '=') => sel.below = Some(Box::new(parse_selector_depth(&val, depth + 1)?)),
+            ("above", '=') => sel.above = Some(Box::new(parse_selector_depth(&val, depth + 1)?)),
+            ("leftOf" | "left_of", '=') => {
+                sel.left_of = Some(Box::new(parse_selector_depth(&val, depth + 1)?))
+            }
+            ("rightOf" | "right_of", '=') => {
+                sel.right_of = Some(Box::new(parse_selector_depth(&val, depth + 1)?))
+            }
             ("index", '=') => {
                 let idx: usize = val
                     .trim()
@@ -524,9 +556,19 @@ pub fn parse_selector(source: &str) -> CoreResult<Selector> {
 
 /// Parse either a JSON string or a JSON selector object (`{label, role, label_contains, ...}`).
 pub fn parse_selector_value(value: &Value) -> CoreResult<Selector> {
+    parse_selector_value_depth(value, 0)
+}
+
+fn parse_selector_value_depth(value: &Value, depth: usize) -> CoreResult<Selector> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Err(CoreError::coded(
+            "INVALID_ARGUMENT",
+            format!("selector nesting exceeds maximum depth ({MAX_SELECTOR_DEPTH})"),
+        ));
+    }
     match value {
-        Value::String(s) => parse_selector(s),
-        Value::Object(map) => parse_selector_object(map),
+        Value::String(s) => parse_selector_depth(s, depth),
+        Value::Object(map) => parse_selector_object_depth(map, depth),
         _ => Err(CoreError::coded(
             "INVALID_ARGUMENT",
             "a selector must be a string or an object",
@@ -546,7 +588,13 @@ fn field_str(key: &str, v: &Value) -> CoreResult<String> {
     }
 }
 
-fn parse_selector_object(map: &Map<String, Value>) -> CoreResult<Selector> {
+fn parse_selector_object_depth(map: &Map<String, Value>, depth: usize) -> CoreResult<Selector> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Err(CoreError::coded(
+            "INVALID_ARGUMENT",
+            format!("selector nesting exceeds maximum depth ({MAX_SELECTOR_DEPTH})"),
+        ));
+    }
     let mut sel = Selector::default();
     for (k, v) in map {
         if v.is_null() {
@@ -568,29 +616,44 @@ fn parse_selector_object(map: &Map<String, Value>) -> CoreResult<Selector> {
             "hint_regex" => sel.hint = Some(TextMatch::regex(&field_str(k, v)?)?),
             "enabled" => {
                 sel.enabled = Some(v.as_bool().ok_or_else(|| {
-                    CoreError::coded("INVALID_ARGUMENT", "selector field `enabled` must be a boolean")
+                    CoreError::coded(
+                        "INVALID_ARGUMENT",
+                        "selector field `enabled` must be a boolean",
+                    )
                 })?)
             }
             "focused" => {
                 sel.focused = Some(v.as_bool().ok_or_else(|| {
-                    CoreError::coded("INVALID_ARGUMENT", "selector field `focused` must be a boolean")
+                    CoreError::coded(
+                        "INVALID_ARGUMENT",
+                        "selector field `focused` must be a boolean",
+                    )
                 })?)
             }
             "selected" => {
                 sel.selected = Some(v.as_bool().ok_or_else(|| {
-                    CoreError::coded("INVALID_ARGUMENT", "selector field `selected` must be a boolean")
+                    CoreError::coded(
+                        "INVALID_ARGUMENT",
+                        "selector field `selected` must be a boolean",
+                    )
                 })?)
             }
-            "within" => sel.within = Some(Box::new(parse_selector_value(v)?)),
-            "below" => sel.below = Some(Box::new(parse_selector_value(v)?)),
-            "above" => sel.above = Some(Box::new(parse_selector_value(v)?)),
-            "leftOf" | "left_of" => sel.left_of = Some(Box::new(parse_selector_value(v)?)),
-            "rightOf" | "right_of" => sel.right_of = Some(Box::new(parse_selector_value(v)?)),
+            "within" => sel.within = Some(Box::new(parse_selector_value_depth(v, depth + 1)?)),
+            "below" => sel.below = Some(Box::new(parse_selector_value_depth(v, depth + 1)?)),
+            "above" => sel.above = Some(Box::new(parse_selector_value_depth(v, depth + 1)?)),
+            "leftOf" | "left_of" => {
+                sel.left_of = Some(Box::new(parse_selector_value_depth(v, depth + 1)?))
+            }
+            "rightOf" | "right_of" => {
+                sel.right_of = Some(Box::new(parse_selector_value_depth(v, depth + 1)?))
+            }
             "index" => {
                 let idx = v
                     .as_u64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                    .ok_or_else(|| CoreError::coded("INVALID_ARGUMENT", "index must be a number"))?;
+                    .ok_or_else(|| {
+                        CoreError::coded("INVALID_ARGUMENT", "index must be a number")
+                    })?;
                 sel.index = Some(idx as usize);
             }
             other => {
@@ -608,7 +671,12 @@ fn parse_selector_object(map: &Map<String, Value>) -> CoreResult<Selector> {
 }
 
 fn role_rank(role: &str) -> u8 {
-    if ACTIONABLE_ROLES.contains(&role) { 0 } else { 1 }
+    let norm = normalize_role(role);
+    if ACTIONABLE_ROLES_NORMALIZED.contains(&norm.as_str()) {
+        0
+    } else {
+        1
+    }
 }
 
 /// Collapse duplicate tap targets (same label, nested or identical frames), preferring actionable roles.
@@ -646,9 +714,11 @@ fn frames_collapse(a: AxRect, b: AxRect) -> bool {
     let (ax, ay) = a.center();
     let (bx, by) = b.center();
     let same_point = (ax - bx).abs() <= 2.0 && (ay - by).abs() <= 2.0;
-    let nested = a.intersection(&b).is_some_and(|inter| {
-        (inter.area() - a.area()).abs() < 1.0 || (inter.area() - b.area()).abs() < 1.0
-    });
+    let nested = a.area() > 0.0
+        && b.area() > 0.0
+        && a.intersection(&b).is_some_and(|inter| {
+            (inter.area() - a.area()).abs() < 1.0 || (inter.area() - b.area()).abs() < 1.0
+        });
     same_point || nested
 }
 
@@ -697,7 +767,10 @@ pub fn resolve_one<'a>(
     Err(CoreError::with_details(
         "AMBIGUOUS_SELECTOR",
         format!("{} elements match {desc}", matches.len()),
-        Some("Narrow it to one with role=, hint=, enabled=, focused=, selected=, within= or index=.".to_string()),
+        Some(
+            "Narrow it to one with role=, hint=, enabled=, focused=, selected=, within= or index=."
+                .to_string(),
+        ),
         serde_json::json!({
             "selector": desc,
             "candidates": candidates,
@@ -718,8 +791,10 @@ mod tests {
             .parent()
             .unwrap()
             .join("tests/fixtures/iphone_cli");
-        let mut init = parse_dump(&std::fs::read(dir.join("calculator-initial.bin")).unwrap()).unwrap();
-        let add = parse_dump(&std::fs::read(dir.join("calculator-additional.bin")).unwrap()).unwrap();
+        let mut init =
+            parse_dump(&std::fs::read(dir.join("calculator-initial.bin")).unwrap()).unwrap();
+        let add =
+            parse_dump(&std::fs::read(dir.join("calculator-additional.bin")).unwrap()).unwrap();
         init.absorb(&add);
         build_screen(&init, false, false)
     }
@@ -747,14 +822,24 @@ mod tests {
     #[test]
     fn resolves_real_calculator_fixture_elements() {
         let screen = load_calculator_screen();
-        let digits = parse_selector("label/^[0-9]$/").unwrap().find_in_screen(&screen);
-        assert!(digits.len() >= 10, "expected 0..9 digit keys in calculator fixture, got {}", digits.len());
+        let digits = parse_selector("label/^[0-9]$/")
+            .unwrap()
+            .find_in_screen(&screen);
+        assert!(
+            digits.len() >= 10,
+            "expected 0..9 digit keys in calculator fixture, got {}",
+            digits.len()
+        );
 
         let seven = resolve_one(&parse_selector("7").unwrap(), &screen, true).unwrap();
         assert_eq!(seven.label.as_deref(), Some("7"));
         assert!(seven.frame.is_some());
 
-        let missing = resolve_one(&parse_selector("DefinitelyNotPresent").unwrap(), &screen, true);
+        let missing = resolve_one(
+            &parse_selector("DefinitelyNotPresent").unwrap(),
+            &screen,
+            true,
+        );
         assert_eq!(missing.unwrap_err().code(), "NOT_FOUND");
     }
 
@@ -805,15 +890,21 @@ mod tests {
         assert_eq!(found_nfc[0].id, "e1");
 
         // Spatial predicates (text & JSON syntax)
-        let below = parse_selector(r#"role=button below="설정""#).unwrap().find(&elements);
+        let below = parse_selector(r#"role=button below="설정""#)
+            .unwrap()
+            .find(&elements);
         assert_eq!(below.len(), 1);
         assert_eq!(below[0].id, "e2");
 
-        let above = parse_selector(r#"role=button above="설정""#).unwrap().find(&elements);
+        let above = parse_selector(r#"role=button above="설정""#)
+            .unwrap()
+            .find(&elements);
         assert_eq!(above.len(), 1);
         assert_eq!(above[0].id, "e3");
 
-        let left = parse_selector(r#"role=button leftOf="설정""#).unwrap().find(&elements);
+        let left = parse_selector(r#"role=button leftOf="설정""#)
+            .unwrap()
+            .find(&elements);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "e4");
 
@@ -825,5 +916,124 @@ mod tests {
         .find(&elements);
         assert_eq!(right.len(), 1);
         assert_eq!(right[0].id, "e5");
+    }
+
+    #[test]
+    fn normalizes_camel_and_snake_roles_enforces_depth_limit_and_avoids_zero_area_collapse() {
+        let make_role_el = |id: &str, role: &str, label: &str, frame: AxRect| AxElement {
+            id: id.into(),
+            role: role.into(),
+            label: Some(label.into()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(frame),
+            traits: Vec::new(),
+            enabled: true,
+            focused: false,
+            selected: false,
+            parent: None,
+            depth: 1,
+            pid: 1,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+
+        // 1. Role matching normalizes camelCase, snake_case, and lowercase
+        let tf = make_role_el(
+            "tf1",
+            "textField",
+            "Email",
+            AxRect {
+                x: 20.0,
+                y: 100.0,
+                w: 200.0,
+                h: 40.0,
+            },
+        );
+        let sf = make_role_el(
+            "sf1",
+            "searchField",
+            "Search",
+            AxRect {
+                x: 20.0,
+                y: 40.0,
+                w: 200.0,
+                h: 36.0,
+            },
+        );
+        let els = vec![tf.clone(), sf.clone()];
+        assert_eq!(
+            parse_selector("role=textField").unwrap().find(&els).len(),
+            1
+        );
+        assert_eq!(
+            parse_selector("role=text_field").unwrap().find(&els).len(),
+            1
+        );
+        assert_eq!(
+            parse_selector("role=textfield").unwrap().find(&els).len(),
+            1
+        );
+        assert_eq!(
+            parse_selector("role=search_field")
+                .unwrap()
+                .find(&els)
+                .len(),
+            1
+        );
+        assert_eq!(
+            parse_selector("role=searchField").unwrap().find(&els).len(),
+            1
+        );
+        assert_eq!(role_rank("textField"), 0);
+        assert_eq!(role_rank("searchField"), 0);
+
+        // 2. 32-level nested `within` selector returns INVALID_ARGUMENT (both object and string)
+        let mut nested_val = serde_json::json!({ "label": "leaf" });
+        for _ in 0..32 {
+            nested_val = serde_json::json!({ "within": nested_val });
+        }
+        let err = parse_selector_value(&nested_val).unwrap_err();
+        assert_eq!(err.code(), "INVALID_ARGUMENT");
+
+        let mut nested_str = "label=leaf".to_string();
+        for _ in 0..18 {
+            let escaped = nested_str.replace('\\', "\\\\").replace('"', "\\\"");
+            nested_str = format!("within=\"{escaped}\"");
+        }
+        let err_str = parse_selector(&nested_str).unwrap_err();
+        assert_eq!(err_str.code(), "INVALID_ARGUMENT");
+
+        // 3. Zero-area frame does NOT falsely collapse with a distant 100x40 frame of the same label
+        let zero = make_role_el(
+            "z1",
+            "staticText",
+            "Submit",
+            AxRect {
+                x: 10.0,
+                y: 10.0,
+                w: 0.0,
+                h: 0.0,
+            },
+        );
+        let real = make_role_el(
+            "r1",
+            "button",
+            "Submit",
+            AxRect {
+                x: 200.0,
+                y: 400.0,
+                w: 100.0,
+                h: 40.0,
+            },
+        );
+        let deduped = dedupe_targets(&[&zero, &real]);
+        assert_eq!(
+            deduped.len(),
+            2,
+            "0x0 frame must not collapse with distant 100x40 frame"
+        );
     }
 }

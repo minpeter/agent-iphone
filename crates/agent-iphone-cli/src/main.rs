@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod add_mcp;
+mod config_file;
+mod human_format;
 mod mirror;
 mod repl;
 mod replay_report;
@@ -65,7 +67,12 @@ struct Cli {
     mock: bool,
 
     /// Target device platform: `ios` (physical iOS, default), `simulator` (Xcode iOS Simulator), or `android` (ADB).
-    #[arg(long, global = true, default_value = "ios", env = "AGENT_IPHONE_PLATFORM")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "ios",
+        env = "AGENT_IPHONE_PLATFORM"
+    )]
     platform: String,
 
     /// Target device UDID.
@@ -103,6 +110,14 @@ struct Cli {
     /// Bypass any running local daemon socket and connect directly in-process.
     #[arg(long, global = true)]
     no_daemon: bool,
+
+    /// Render clean human-readable terminal summaries instead of raw JSON.
+    #[arg(long, short = 'H', global = true)]
+    human: bool,
+
+    /// Language for `--human` output and localized error hints (`en` or `ko`).
+    #[arg(long, global = true, env = "AGENT_IPHONE_LANG")]
+    lang: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -473,6 +488,32 @@ enum Commands {
         /// Register with `--profile compact` (5-tool surface).
         #[arg(long)]
         compact: bool,
+        /// Optional explicit path/command for the `agent-iphone-mcp` binary (defaults to sibling executable).
+        #[arg(long)]
+        binary: Option<String>,
+        /// Optional Bearer token added as `Authorization: Bearer ...` header when `--http` is set.
+        #[arg(long)]
+        bearer_token: Option<String>,
+    },
+    /// Guided idempotent onboarding wizard (check readiness, fetch OCR + Aether models, optional `--add-mcp`).
+    Setup {
+        /// Include live device checks during setup diagnostics.
+        #[arg(long)]
+        device: bool,
+        /// Skip downloading ONNX OCR + AetherUI models during setup.
+        #[arg(long)]
+        skip_models: bool,
+        /// Optional MCP client target (`claude`, `cursor`, `codex`, `antigravity`, or `all`) to register.
+        #[arg(long)]
+        add_mcp: Option<String>,
+        /// Optional model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Inspect or edit persistent user defaults in `$XDG_CONFIG_HOME/agent-iphone/config.toml` (`0600`).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
     },
     /// Launch an interactive REPL shell for device inspection and control.
     Repl,
@@ -484,9 +525,12 @@ enum Commands {
         /// Target stream frames per second (1..=30, default: 2).
         #[arg(long, default_value_t = 2)]
         fps: u8,
-        /// Optional operator auth token (if omitted, a random per-launch token is generated).
-        #[arg(long)]
+        /// Optional operator auth token (prefer `AGENT_IPHONE_MIRROR_TOKEN` or `--token-handle` to avoid `/proc/cmdline` exposure).
+        #[arg(long, env = "AGENT_IPHONE_MIRROR_TOKEN")]
         token: Option<String>,
+        /// Optional opaque SecretHandle URI resolving to the operator mirror token (e.g. `env://AGENT_IPHONE_MIRROR_TOKEN`, `keychain://...`).
+        #[arg(long)]
+        token_handle: Option<String>,
         /// Enable out-of-band mobile/remote WebAuthn Passkey approvals via `/approve`.
         #[arg(long)]
         allow_remote_approval: bool,
@@ -506,20 +550,10 @@ enum Commands {
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Inspect or download local ONNX vision/OCR models (`status` | `download`).
+    /// Inspect, verify, download, install, or clear local ONNX vision/OCR & AetherUI models.
     Models {
-        /// Operation: `status` (default) or `download`.
-        #[arg(default_value = "status")]
-        action: String,
-        /// Optional local model cache directory override.
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// Optional base URL override for downloading vision model artifacts.
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Skip built-in SHA-256 verification (only effective when combined with `--base-url`).
-        #[arg(long)]
-        skip_sha256: bool,
+        #[command(subcommand)]
+        action: Option<ModelsCommand>,
     },
     /// Pure-Rust WebDriverAgent Mach-O/IPA code signing (BYO cert/profile or self-signed), verification, and sideloading.
     Wda(Box<WdaArgs>),
@@ -665,6 +699,106 @@ struct TapArgs {
     allow_while_locked: bool,
 }
 
+#[derive(Debug, Clone, Subcommand)]
+enum ConfigCommand {
+    /// Print current persistent CLI configuration and path.
+    Show,
+    /// Print the resolved `config.toml` file path.
+    Path,
+    /// Initialize `config.toml` (`0600`) if it does not yet exist.
+    Init,
+    /// Read a single config key (`udid`, `platform`, `lang`, `model_dir`, `transport`, `wifi_host`).
+    Get { key: String },
+    /// Set and persist a config key (`0600`).
+    Set { key: String, value: String },
+    /// Remove a config key from `config.toml`.
+    Unset { key: String },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum ModelsCommand {
+    /// Inspect cached OCR + AetherUI artifacts, byte sizes, variant identity, and SHA-256 status.
+    Status {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Download commit- and SHA-256-pinned ONNX OCR weights (and AetherUI dual-slot weights).
+    Download {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional base URL override for downloading OCR model artifacts.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional base URL override for downloading AetherUI weights (`AGENT_IPHONE_AETHER_BASE_URL`).
+        #[arg(long, env = "AGENT_IPHONE_AETHER_BASE_URL")]
+        aether_base_url: Option<String>,
+        /// Skip built-in SHA-256 verification (ONLY allowed with `--base-url` / `AGENT_IPHONE_MODEL_BASE_URL`).
+        #[arg(long)]
+        skip_sha256: bool,
+        /// AetherUI variant to install when Aether is included (`dual`, `nano`, `s`, `pro`, `omega-s`, `omega-pro`).
+        #[arg(long, alias = "model", default_value = "dual")]
+        variant: String,
+        /// Force downloading AetherUI weights even when `--base-url` is set.
+        #[arg(long, conflicts_with = "no_aether")]
+        include_aether: bool,
+        /// Skip downloading AetherUI weights (download OCR weights only).
+        #[arg(long, conflicts_with = "include_aether")]
+        no_aether: bool,
+    },
+    /// Download commit- and SHA-256-pinned `minpeter/aether` ONNX UI detector weights.
+    #[command(name = "download-aether", alias = "download_aether")]
+    DownloadAether {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional base URL override (`AGENT_IPHONE_AETHER_BASE_URL` or `AGENT_IPHONE_MODEL_BASE_URL`).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Skip built-in SHA-256 verification (ONLY allowed with a custom mirror base URL).
+        #[arg(long)]
+        skip_sha256: bool,
+        /// AetherUI variant: `dual` (`nano+omega-s`, default), `nano`, `s`, `pro`, `omega-s`, or `omega-pro`.
+        #[arg(long, alias = "model", default_value = "dual")]
+        variant: String,
+    },
+    /// Install a local `.onnx` file into the primary or `--omega` AetherUI detector slot.
+    #[command(name = "install-aether", alias = "install_aether")]
+    InstallAether {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Local `.onnx` file path to install.
+        #[arg(long)]
+        file: PathBuf,
+        /// Install into the secondary `aether_ui_omega_detect.onnx` slot instead of primary `aether_ui_detect.onnx`.
+        #[arg(long)]
+        omega: bool,
+    },
+    /// Perform an offline SHA-256 integrity audit of all cached OCR and AetherUI weights.
+    Verify {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Delete cached ONNX model files to recover from corruption or reset detector slots.
+    Clear {
+        /// Optional local model cache directory override.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Remove only AetherUI detector slots (`aether_ui_detect.onnx`, `aether_ui_omega_detect.onnx`).
+        #[arg(long, conflicts_with = "ocr_only")]
+        aether_only: bool,
+        /// Remove only OCR weights (`ocr_det.onnx`, `korean_rec.onnx`, `korean_dict.txt`).
+        #[arg(long, conflicts_with = "aether_only")]
+        ocr_only: bool,
+        /// Remove all cached OCR and AetherUI weights (default when neither `--aether-only` nor `--ocr-only` is set).
+        #[arg(long)]
+        all: bool,
+    },
+}
+
 #[derive(Debug, Clone, Args)]
 struct SwipeArgs {
     direction: Option<String>,
@@ -680,6 +814,13 @@ struct SwipeArgs {
     coord_space: String,
     #[arg(long)]
     duration: Option<f64>,
+    #[arg(long)]
+    confirm_risky: bool,
+    #[arg(long)]
+    observe_after: bool,
+    /// Permit swipes while the iPhone is locked (e.g. wake/dismiss lock screen).
+    #[arg(long)]
+    allow_while_locked: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -807,13 +948,19 @@ struct McpArgs {
     #[arg(long)]
     tools: Option<String>,
     /// Tool surface profile: `full` (default) or `compact` (5 tools).
-    #[arg(long, default_value = "full")]
+    #[arg(long, default_value = "full", env = "AGENT_IPHONE_TOOL_PROFILE")]
     profile: String,
-    /// Serve Streamable HTTP MCP on this bind address (e.g. `127.0.0.1:8787`) instead of stdio.
+    /// JSON Schema profile for tools/list: strict_mcp, gemini (default), openai, openapi.
+    #[arg(long, default_value = "gemini", env = "AGENT_IPHONE_SCHEMA_PROFILE")]
+    schema_profile: String,
+    /// Print the validated MCP tools/list catalog as JSON and exit (zero device I/O).
     #[arg(long)]
+    print_tools: bool,
+    /// Serve Streamable HTTP MCP on this bind address (e.g. `127.0.0.1:8787`) instead of stdio.
+    #[arg(long, env = "AGENT_IPHONE_MCP_HTTP", conflicts_with = "relay_addr")]
     http: Option<String>,
     /// Optional Bearer token required on `POST /mcp` when `--http` is enabled.
-    #[arg(long)]
+    #[arg(long, env = "AGENT_IPHONE_MCP_TOKEN")]
     bearer_token: Option<String>,
     /// Explicitly allow binding `--http` to a non-loopback address.
     #[arg(long)]
@@ -824,6 +971,21 @@ struct McpArgs {
     /// Out-of-band operator consent secret required on `POST /oauth/authorize` when `--enable-oauth` is set.
     #[arg(long, env = "AGENT_IPHONE_OAUTH_CONSENT_TOKEN")]
     oauth_consent_token: Option<String>,
+    /// Connect outbound to an untrusted E2E-encrypted WAN relay hub (`host:port`) instead of stdio.
+    #[arg(long, env = "AGENT_IPHONE_RELAY_ADDR", conflicts_with = "http")]
+    relay_addr: Option<SocketAddr>,
+    /// Shared WAN relay room identifier (required with `--relay-addr`).
+    #[arg(long, env = "AGENT_IPHONE_RELAY_ROOM")]
+    relay_room: Option<String>,
+    /// Optional shared WAN relay handshake session identifier (defaults to `--relay-room`).
+    #[arg(long, env = "AGENT_IPHONE_RELAY_SESSION")]
+    relay_session: Option<String>,
+    /// Opaque SecretHandle URI resolving to the 32-byte Base64URL WAN relay pairing secret (required with `--relay-addr`).
+    #[arg(long, env = "AGENT_IPHONE_RELAY_SECRET_HANDLE")]
+    relay_secret_handle: Option<String>,
+    /// Optional local TCP target (`ip:port`) allowlisted for multiplexed WAN relay forwarding.
+    #[arg(long)]
+    relay_forward_target: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -897,6 +1059,12 @@ struct ActArgs {
     steps: Option<usize>,
     #[arg(long)]
     hold: Option<f64>,
+    /// Pinch zoom scale factor (`> 0.0`, e.g. `2.0` to zoom in) when `action` is `pinch`.
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Two-finger rotation angle in degrees when `action` is `pinch` / `rotate`.
+    #[arg(long, allow_hyphen_values = true)]
+    rotate_deg: Option<f64>,
     /// Target normalized slider ratio (`0.0..=1.0`) when `action` is `slider`.
     #[arg(long)]
     target_ratio: Option<f64>,
@@ -946,23 +1114,136 @@ impl ActArgs {
         session: Option<String>,
     ) -> agent_iphone_core::CoreResult<PhoneAction> {
         let trimmed = self.action_or_json.trim();
+        let parse_val = |s: String| -> Value {
+            if s.trim_start().starts_with('{') {
+                serde_json::from_str(&s).unwrap_or(Value::String(s))
+            } else {
+                Value::String(s)
+            }
+        };
         let mut act = if trimmed.starts_with('{') {
-            serde_json::from_str::<PhoneAction>(trimmed)?
+            let mut parsed = serde_json::from_str::<PhoneAction>(trimmed)?;
+            if let Some(s) = self.selector {
+                parsed.selector = Some(parse_val(s));
+            }
+            if let Some(v) = self.element_ref {
+                parsed.element_ref = Some(v);
+            }
+            if let Some(v) = self.label {
+                parsed.label = Some(v);
+            }
+            if let Some(v) = self.identifier {
+                parsed.identifier = Some(v);
+            }
+            if let Some(v) = self.role {
+                parsed.role = Some(v);
+            }
+            if let Some(v) = self.observation_id {
+                parsed.observation_id = Some(v);
+            }
+            if let Some(v) = self.x {
+                parsed.x = Some(v);
+            }
+            if let Some(v) = self.y {
+                parsed.y = Some(v);
+            }
+            if let Some(v) = self.x2 {
+                parsed.x2 = Some(v);
+            }
+            if let Some(v) = self.y2 {
+                parsed.y2 = Some(v);
+            }
+            if let Some(v) = self.coord_space {
+                parsed.coord_space = Some(v);
+            }
+            if let Some(v) = self.text {
+                parsed.text = Some(v);
+            }
+            if let Some(v) = self.type_method {
+                parsed.type_method = Some(v);
+            }
+            if let Some(v) = self.bundle_id {
+                parsed.bundle_id = Some(v);
+            }
+            if let Some(v) = self.key {
+                parsed.key = Some(v);
+            }
+            if let Some(v) = self.count {
+                parsed.count = Some(v);
+            }
+            if let Some(v) = self.button {
+                parsed.button = Some(v);
+            }
+            if let Some(v) = self.direction {
+                parsed.direction = Some(v);
+            }
+            if let Some(v) = self.duration {
+                parsed.duration = Some(v);
+            }
+            if let Some(v) = self.steps {
+                parsed.steps = Some(v);
+            }
+            if let Some(v) = self.hold {
+                parsed.hold = Some(v);
+            }
+            if let Some(v) = self.scale {
+                parsed.scale = Some(v);
+            }
+            if let Some(v) = self.rotate_deg {
+                parsed.rotate_deg = Some(v);
+            }
+            if let Some(v) = self.target_ratio {
+                parsed.target_ratio = Some(v);
+            }
+            if let Some(v) = self.uri {
+                parsed.uri = Some(v);
+            }
+            if let Some(v) = self.local_path {
+                parsed.local_path = Some(v);
+            }
+            if let Some(v) = self.upgrade {
+                parsed.upgrade = Some(v);
+            }
+            if let Some(v) = self.latitude {
+                parsed.latitude = Some(v);
+            }
+            if let Some(v) = self.longitude {
+                parsed.longitude = Some(v);
+            }
+            if let Some(v) = self.appearance {
+                parsed.appearance = Some(v);
+            }
+            if let Some(v) = self.locale {
+                parsed.locale = Some(v);
+            }
+            if let Some(s) = self.until {
+                parsed.until = Some(parse_val(s));
+            }
+            if let Some(v) = self.max_steps {
+                parsed.max_steps = Some(v);
+            }
+            if self.clear {
+                parsed.clear = true;
+            }
+            if self.submit {
+                parsed.submit = true;
+            }
+            if self.kill_existing {
+                parsed.kill_existing = true;
+            }
+            if self.confirm_risky {
+                parsed.confirm_risky = true;
+            }
+            if self.observe_after {
+                parsed.observe_after = true;
+            }
+            if self.allow_while_locked {
+                parsed.allow_while_locked = true;
+            }
+            parsed
         } else {
-            let selector = self.selector.map(|s| {
-                if s.trim_start().starts_with('{') {
-                    serde_json::from_str(&s).unwrap_or(Value::String(s))
-                } else {
-                    Value::String(s)
-                }
-            });
-            let until = self.until.map(|s| {
-                if s.trim_start().starts_with('{') {
-                    serde_json::from_str(&s).unwrap_or(Value::String(s))
-                } else {
-                    Value::String(s)
-                }
-            });
+            let selector = self.selector.map(parse_val);
+            let until = self.until.map(parse_val);
             PhoneAction {
                 action: Some(trimmed.to_string()),
                 selector,
@@ -986,6 +1267,8 @@ impl ActArgs {
                 duration: self.duration,
                 steps: self.steps,
                 hold: self.hold,
+                scale: self.scale,
+                rotate_deg: self.rotate_deg,
                 target_ratio: self.target_ratio,
                 uri: self.uri,
                 local_path: self.local_path,
@@ -1357,10 +1640,7 @@ fn build_platform_client(
             if let Some(url) = wda_url {
                 drv = drv.with_wda_url(url)?;
             }
-            PhoneClient::new(
-                Arc::new(drv),
-                ControlPolicy::new(allow_control, dry_run),
-            )
+            PhoneClient::new(Arc::new(drv), ControlPolicy::new(allow_control, dry_run))
         }
         TargetPlatform::AndroidAdb => PhoneClient::new(
             Arc::new(AndroidAdbDriver::new(cfg.udid)),
@@ -1386,11 +1666,174 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
             | Commands::Capabilities
             | Commands::Schema
             | Commands::AddMcp { .. }
+            | Commands::Setup { .. }
+            | Commands::Config { .. }
             | Commands::Daemon { .. }
             | Commands::Models { .. }
             | Commands::Relay(_)
             | Commands::Repl
     )
+}
+
+fn command_human_tag(cmd: &Commands) -> &'static str {
+    match cmd {
+        Commands::Observe(_) | Commands::Screenshot { .. } => "observe",
+        Commands::Models { .. } => "models",
+        Commands::Doctor { .. } => "doctor",
+        Commands::Canvas(_) => "canvas",
+        Commands::Status => "status",
+        Commands::Devices { .. } => "devices",
+        Commands::Setup { .. } => "setup",
+        Commands::Config { .. } => "config",
+        Commands::Audio(_) => "audio",
+        Commands::Daemon { .. } => "daemon",
+        _ => "command",
+    }
+}
+
+fn exit_code_for_error_code(code: &str) -> i32 {
+    match code {
+        "SESSION_TAINTED" | "ACTION_OUTCOME_UNKNOWN" | "HID_INPUT_QUARANTINED" => 2,
+        "CONTROL_DISABLED"
+        | "POLICY_REFUSED"
+        | "PAUSED_BY_HUMAN"
+        | "TAKEOVER_ACTIVE"
+        | "CONTROL_LOCKED"
+        | "LOCKED_BY_OTHER"
+        | "DEVICE_ESTOPPED"
+        | "HARDWARE_KILL_SWITCH_TRIPPED"
+        | "KILL_SWITCH_TRIPPED"
+        | "APPROVAL_REQUIRED"
+        | "HUMAN_APPROVAL_REQUIRED"
+        | "RISKY_ACTION_CONFIRMATION_REQUIRED"
+        | "SELF_APPROVAL_BLOCKED"
+        | "OPERATOR_TTY_OR_PASSKEY_REQUIRED"
+        | "OPERATOR_ONLY"
+        | "BLOCKED_SYSTEM_APP"
+        | "BLOCKED_SENSITIVE_APP"
+        | "DEVICE_LOCKED"
+        | "PATH_NOT_ALLOWED"
+        | "RESUME_LOCAL_CLI_ONLY"
+        | "ESTOP_CLEAR_LOCAL_CLI_ONLY"
+        | "APPROVAL_DENIED"
+        | "APPROVAL_TAKEOVER" => 3,
+        "TIMEOUT" | "AX_TIMEOUT" | "LOCK_WAIT_TIMEOUT" | "SCRIPT_TIMEOUT" | "SECRET_TIMEOUT" => 4,
+        _ => 1,
+    }
+}
+
+fn exit_code_for_error(err: &agent_iphone_core::CoreError) -> i32 {
+    exit_code_for_error_code(err.code())
+}
+
+fn exit_code_for_payload(val: &Value) -> i32 {
+    if val
+        .get("outcome")
+        .and_then(Value::as_str)
+        .is_some_and(|o| o.eq_ignore_ascii_case("unknown"))
+    {
+        return 2;
+    }
+    if let Some(results) = val.get("results").and_then(Value::as_array)
+        && results.iter().any(|r| {
+            r.get("outcome")
+                .and_then(Value::as_str)
+                .is_some_and(|o| o.eq_ignore_ascii_case("unknown"))
+        })
+    {
+        return 2;
+    }
+    if val.get("ok").and_then(Value::as_bool) != Some(false) {
+        return 0;
+    }
+    if val
+        .get("timed_out")
+        .or_else(|| val.get("timeout"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return 4;
+    }
+    if let Some(code) = val
+        .get("error_code")
+        .or_else(|| val.get("error"))
+        .and_then(Value::as_str)
+    {
+        return exit_code_for_error_code(code);
+    }
+    if let Some(code) = val
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("error").or_else(|| o.get("code")))
+        .and_then(Value::as_str)
+    {
+        return exit_code_for_error_code(code);
+    }
+    // Inspect per-item errors in `canvas act` (`results[].error_code`), `batch`
+    // (`results[].error.error`), and `flow` (`step_results[].error_code`), prioritizing
+    // policy refusals (`3`) over timeouts (`4`) over generic errors (`1`).
+    let mut derived = 1i32;
+    for key in ["results", "step_results"] {
+        if let Some(items) = val.get(key).and_then(Value::as_array) {
+            for item in items {
+                let code = item
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("error").and_then(Value::as_str))
+                    .or_else(|| {
+                        item.get("error")
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("error").or_else(|| o.get("code")))
+                            .and_then(Value::as_str)
+                    });
+                if let Some(c) = code {
+                    let mapped = exit_code_for_error_code(c);
+                    if mapped == 2 {
+                        return 2;
+                    }
+                    if mapped == 3 {
+                        derived = 3;
+                    } else if mapped == 4 && derived != 3 {
+                        derived = 4;
+                    }
+                }
+            }
+        }
+    }
+    derived
+}
+
+fn print_cli_output(
+    cmd_tag: &str,
+    val: &Value,
+    human: bool,
+    lang: human_format::Lang,
+) -> Result<()> {
+    use std::io::Write;
+    let text = if human {
+        human_format::format_human_payload(cmd_tag, val, lang)
+    } else {
+        serde_json::to_string_pretty(val)?
+    };
+    if let Err(e) = writeln!(std::io::stdout(), "{text}")
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn print_cli_error(
+    err: &agent_iphone_core::CoreError,
+    human: bool,
+    lang: human_format::Lang,
+) -> Result<()> {
+    if human {
+        eprintln!("{}", human_format::format_human_error(err, lang));
+    } else {
+        eprintln!("{}", serde_json::to_string_pretty(&err.to_json_envelope())?);
+    }
+    Ok(())
 }
 
 fn enforce_cli_operator_security_gate(
@@ -1453,7 +1896,24 @@ async fn async_main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    if cli.udid.is_none() {
+        cli.udid = user_cfg.udid.clone();
+    }
+    if cli.transport.is_none() {
+        cli.transport = user_cfg.transport.clone();
+    }
+    if cli.wifi_host.is_none() {
+        cli.wifi_host = user_cfg.wifi_host.clone();
+    }
+    if cli.lang.is_none() {
+        cli.lang = user_cfg.lang.clone();
+    }
+    let effective_lang = human_format::Lang::parse(cli.lang.as_deref().unwrap_or("en"))?;
+    let human_mode = cli.human;
+    let cmd_tag = command_human_tag(&cli.command);
     let cfg = ConnectionConfig {
         udid: cli.udid.clone(),
         transport: cli.transport.clone(),
@@ -1493,24 +1953,33 @@ async fn async_main() -> Result<()> {
         client.base_runtime_dir(),
         has_controlling_tty(),
     ) {
-        eprintln!("{}", serde_json::to_string_pretty(&err.to_json_envelope())?);
-        std::process::exit(1);
+        print_cli_error(&err, human_mode, effective_lang)?;
+        std::process::exit(exit_code_for_error(&err));
     }
 
     let effective_allow_control = client.policy().allow_control;
     let daemon_ctx = DaemonDispatchCtx::from_cli(&cli, effective_allow_control, parsed_platform);
+    let detached_cli_snapshot = DetachedDaemonFlags::from_cli(&cli);
 
     match cli.command {
         Commands::Mcp(mcp_args) => {
             let McpArgs {
                 tools,
                 profile,
+                schema_profile,
+                print_tools,
                 http,
                 bearer_token,
                 allow_non_loopback,
                 enable_oauth,
                 oauth_consent_token,
+                relay_addr,
+                relay_room,
+                relay_session,
+                relay_secret_handle,
+                relay_forward_target,
             } = *mcp_args;
+            let schema_prof = SchemaProfile::parse(&schema_profile).map_err(anyhow::Error::msg)?;
             let tool_profile = ToolProfile::parse(&profile).map_err(anyhow::Error::msg)?;
             let filter: Option<Vec<String>> = tools.map(|s| {
                 s.split(',')
@@ -1522,6 +1991,7 @@ async fn async_main() -> Result<()> {
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
             let daemon_endpoint = if daemon_ctx.mock
+                || print_tools
                 || daemon_ctx.no_daemon
                 || daemon_ctx.dry_run
                 || (!has_socket_env && daemon_ctx.has_direct_target)
@@ -1531,14 +2001,94 @@ async fn async_main() -> Result<()> {
                 Some(default_ipc_endpoint())
             };
             let server = Arc::new(
-                McpServer::with_profiles(
-                    client,
-                    filter.as_deref(),
-                    SchemaProfile::Gemini,
-                    tool_profile,
-                )
-                .with_optional_daemon_endpoint(daemon_endpoint),
+                McpServer::with_profiles(client, filter.as_deref(), schema_prof, tool_profile)
+                    .with_optional_daemon_endpoint(daemon_endpoint),
             );
+            if print_tools {
+                let violations = agent_iphone_mcp::validate_catalog(server.tools(), schema_prof);
+                let payload = serde_json::json!({
+                    "ok": violations.is_empty(),
+                    "schema_profile": schema_prof.as_str(),
+                    "tool_profile": tool_profile.as_str(),
+                    "tool_count": server.tools().len(),
+                    "violations": violations,
+                    "tools": server.tools(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                if !violations.is_empty() {
+                    anyhow::bail!(
+                        "schema validation failed with {} violation(s)",
+                        violations.len()
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(relay_addr) = relay_addr {
+                struct CliMcpRelayAdapter(Arc<McpServer>);
+                #[async_trait::async_trait]
+                impl agent_iphone_protocol::RelayMcpHandler for CliMcpRelayAdapter {
+                    async fn handle_mcp_json(&self, request_json: &str) -> String {
+                        match self.0.handle_json_line(request_json).await {
+                            Some(resp) => {
+                                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+                            }
+                            None => String::new(),
+                        }
+                    }
+                }
+                let room_id = relay_room
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("`--relay-addr` requires a non-empty `--relay-room <ROOM>`")
+                    })?
+                    .to_string();
+                let secret_handle_raw = relay_secret_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`--relay-addr` requires a non-empty `--relay-secret-handle <URI>`"
+                        )
+                    })?;
+                let parsed_handle = SecretHandle::parse_uri(secret_handle_raw)?;
+                let resolved = CompositeSecretProvider::default_production()
+                    .resolve(&parsed_handle)
+                    .await?;
+                let pairing_secret =
+                    agent_iphone_protocol::PairingSecret::from_base64url(resolved.as_str()?)?;
+                server.register_agent_pid_guard();
+                let session_id = relay_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&room_id)
+                    .to_string();
+                let mut bridge_cfg = agent_iphone_protocol::WanRelayBridgeConfig::new(
+                    relay_addr,
+                    room_id.clone(),
+                    session_id,
+                    pairing_secret,
+                );
+                bridge_cfg.mcp_handler = Some(Arc::new(CliMcpRelayAdapter(Arc::clone(&server))));
+                if let Some(target) = relay_forward_target {
+                    bridge_cfg.target_host = target.ip();
+                    bridge_cfg.allowed_ports =
+                        Some(std::collections::BTreeSet::from([target.port()]));
+                }
+                let mut bridge =
+                    agent_iphone_protocol::WanRelayMuxBridge::connect_and_spawn(bridge_cfg).await?;
+                tokio::select! {
+                    _ = bridge.wait_closed() => {}
+                    _ = agent_iphone_core::wait_for_shutdown_signal() => {
+                        bridge.shutdown();
+                    }
+                }
+                server.teardown_on_shutdown().await;
+                return Ok(());
+            }
             if let Some(bind_raw) = http {
                 let bind_addr: SocketAddr = bind_raw.parse()?;
                 let cfg = HttpMcpConfig {
@@ -1558,6 +2108,8 @@ async fn async_main() -> Result<()> {
             client: target_client,
             http,
             compact,
+            binary,
+            bearer_token,
         } => {
             let clients = add_mcp::McpClientTarget::parse_list(&target_client)?;
             let out = add_mcp::run_add_mcp(&add_mcp::AddMcpOptions {
@@ -1567,8 +2119,163 @@ async fn async_main() -> Result<()> {
                 allow_control: cli.allow_control,
                 dry_run: cli.dry_run,
                 home_override: None,
+                binary_override: binary,
+                bearer_token,
             })?;
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+            return Ok(());
+        }
+        Commands::Config { action } => {
+            let cfg_path = config_file::default_config_path();
+            let act = action.unwrap_or(ConfigCommand::Show);
+            let out = match act {
+                ConfigCommand::Path => serde_json::json!({
+                    "ok": true,
+                    "path": cfg_path.display().to_string(),
+                    "exists": cfg_path.is_file(),
+                }),
+                ConfigCommand::Show => {
+                    let loaded = config_file::load_config_at(&cfg_path)?;
+                    serde_json::json!({
+                        "ok": true,
+                        "path": cfg_path.display().to_string(),
+                        "exists": cfg_path.is_file(),
+                        "config": loaded,
+                    })
+                }
+                ConfigCommand::Init => {
+                    let loaded = config_file::load_config_at(&cfg_path)?;
+                    if !cfg_path.exists() {
+                        config_file::save_config_at(&cfg_path, &loaded)?;
+                    }
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "init",
+                        "path": cfg_path.display().to_string(),
+                        "config": loaded,
+                    })
+                }
+                ConfigCommand::Get { key } => {
+                    let loaded = config_file::load_config_at(&cfg_path)?;
+                    let val = loaded.get(&key)?.map(ToString::to_string);
+                    serde_json::json!({
+                        "ok": true,
+                        "key": key,
+                        "value": val,
+                        "path": cfg_path.display().to_string(),
+                    })
+                }
+                ConfigCommand::Set { key, value } => {
+                    let mut loaded = config_file::load_config_at(&cfg_path)?;
+                    loaded.set(&key, value.clone())?;
+                    config_file::save_config_at(&cfg_path, &loaded)?;
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "set",
+                        "key": key,
+                        "value": loaded.get(&key)?,
+                        "path": cfg_path.display().to_string(),
+                    })
+                }
+                ConfigCommand::Unset { key } => {
+                    let mut loaded = config_file::load_config_at(&cfg_path)?;
+                    loaded.unset(&key)?;
+                    config_file::save_config_at(&cfg_path, &loaded)?;
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "unset",
+                        "key": key,
+                        "path": cfg_path.display().to_string(),
+                    })
+                }
+            };
+            print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+            return Ok(());
+        }
+        Commands::Setup {
+            device,
+            skip_models,
+            add_mcp: mcp_target,
+            dir,
+        } => {
+            let doctor_res = client.doctor(false, device).await?;
+            let models_step = if skip_models || cli.mock {
+                serde_json::json!({
+                    "skipped": true,
+                    "reason": if cli.mock { "mock mode" } else { "--skip-models" }
+                })
+            } else {
+                let dir_owned = dir.clone();
+                let dl = tokio::task::spawn_blocking(move || {
+                    let mut all = agent_iphone_vision::download_vision_models_with_options(
+                        dir_owned.as_deref(),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    let aether = agent_iphone_vision::download_aether_models_with_options(
+                        dir_owned.as_deref(),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    all.extend(aether);
+                    Ok::<_, agent_iphone_vision::VisionError>(all)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Setup model download panicked: {e}"))?;
+                match dl {
+                    Ok(outcomes) => serde_json::json!({
+                        "ok": true,
+                        "count": outcomes.len(),
+                        "outcomes": outcomes,
+                    }),
+                    Err(e) => serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                    }),
+                }
+            };
+            let mcp_step = if let Some(ref target) = mcp_target {
+                let clients = add_mcp::McpClientTarget::parse_list(target)?;
+                Some(add_mcp::run_add_mcp(&add_mcp::AddMcpOptions {
+                    clients,
+                    http_url: None,
+                    compact: false,
+                    allow_control: cli.allow_control,
+                    dry_run: cli.dry_run,
+                    home_override: None,
+                    binary_override: None,
+                    bearer_token: None,
+                })?)
+            } else {
+                None
+            };
+            let doctor_ok = doctor_res
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let models_ok = models_step
+                .get("skipped")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || models_step
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let out = serde_json::json!({
+                "ok": doctor_ok && models_ok,
+                "action": "setup",
+                "doctor": doctor_res,
+                "models": models_step,
+                "mcp": mcp_step,
+            });
+            client.teardown_on_process_exit().await;
+            print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+            let code = exit_code_for_payload(&out);
+            if code != 0 {
+                std::process::exit(code);
+            }
             return Ok(());
         }
         Commands::Repl => {
@@ -1656,16 +2363,13 @@ async fn async_main() -> Result<()> {
             handle.shutdown();
             return Ok(());
         }
-        Commands::Relay(relay_args)
-            if matches!(relay_args.action, RelayCommand::Serve { .. }) =>
-        {
+        Commands::Relay(relay_args) if matches!(relay_args.action, RelayCommand::Serve { .. }) => {
             let RelayCommand::Serve { listen } = relay_args.action else {
                 unreachable!();
             };
-            let handle =
-                agent_iphone_protocol::WanRelayServer::bind(listen, Default::default())
-                    .await?
-                    .spawn()?;
+            let handle = agent_iphone_protocol::WanRelayServer::bind(listen, Default::default())
+                .await?
+                .spawn()?;
             let ready = serde_json::json!({
                 "ok": true,
                 "action": "serve",
@@ -1680,16 +2384,30 @@ async fn async_main() -> Result<()> {
             bind,
             fps,
             token,
+            token_handle,
             allow_remote_approval,
         } => {
             let bind_addr: SocketAddr = bind.parse()?;
+            let resolved_token = if let Some(handle_raw) = token_handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let parsed_handle = SecretHandle::parse_uri(handle_raw)?;
+                let resolved = CompositeSecretProvider::default_production()
+                    .resolve(&parsed_handle)
+                    .await?;
+                Some(resolved.as_str()?.trim().to_string())
+            } else {
+                token
+            };
             let mirror_client = Arc::clone(&client);
             let mirror_res = tokio::select! {
                 r = async move {
                     if allow_remote_approval {
-                        mirror::serve_mirror_with_options(mirror_client, bind_addr, fps, token, true).await
+                        mirror::serve_mirror_with_options(mirror_client, bind_addr, fps, resolved_token, true).await
                     } else {
-                        mirror::serve_mirror(mirror_client, bind_addr, fps, token).await
+                        mirror::serve_mirror(mirror_client, bind_addr, fps, resolved_token).await
                     }
                 } => r,
                 _ = agent_iphone_core::wait_for_shutdown_signal() => Ok(()),
@@ -1711,7 +2429,11 @@ async fn async_main() -> Result<()> {
             ))
             .await?;
             client.teardown_on_process_exit().await;
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+            let code = exit_code_for_payload(&out);
+            if code != 0 {
+                std::process::exit(code);
+            }
             return Ok(());
         }
         Commands::Audio(audio_args) => {
@@ -1771,10 +2493,9 @@ async fn async_main() -> Result<()> {
                         match call_ipc(&ep, "phone_audio_capture", ipc_params).await {
                             Ok(val) => val,
                             Err(err) if is_daemon_unreachable(&err) => {
-                                Box::pin(client.capture_system_audio(
-                                    Some(duration),
-                                    out_str.as_deref(),
-                                ))
+                                Box::pin(
+                                    client.capture_system_audio(Some(duration), out_str.as_deref()),
+                                )
                                 .await?
                             }
                             Err(err) => return Err(err.into()),
@@ -1789,7 +2510,8 @@ async fn async_main() -> Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("capture_system_audio omitted wav_path"))?
                         .to_string();
                     let audio_res = if act == "capture" {
-                        AudioTranscriber::new(cfg).check_wav_silence(std::path::Path::new(&wav_str))?
+                        AudioTranscriber::new(cfg)
+                            .check_wav_silence(std::path::Path::new(&wav_str))?
                     } else {
                         AudioTranscriber::new(cfg)
                             .transcribe_wav_file(std::path::Path::new(&wav_str))
@@ -1830,7 +2552,11 @@ async fn async_main() -> Result<()> {
                 }
             };
             client.teardown_on_process_exit().await;
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+            let code = exit_code_for_payload(&out);
+            if code != 0 {
+                std::process::exit(code);
+            }
             return Ok(());
         }
         Commands::Daemon {
@@ -1845,6 +2571,7 @@ async fn async_main() -> Result<()> {
                 "start" | "serve" => {
                     if detach {
                         let spawned = spawn_detached_daemon(
+                            &detached_cli_snapshot,
                             &endpoint,
                             effective_allow_control,
                             operator_uid.or(DaemonConfig::from_env().operator_uid),
@@ -1863,16 +2590,18 @@ async fn async_main() -> Result<()> {
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                         let running = health.get("ok").and_then(Value::as_bool) == Some(true);
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "ok": running,
-                                "detached": true,
-                                "pid": spawned,
-                                "socket": endpoint.display().to_string(),
-                                "keep_awake": effective_allow_control,
-                            }))?
-                        );
+                        let out = serde_json::json!({
+                            "ok": running,
+                            "detached": true,
+                            "pid": spawned,
+                            "socket": endpoint.display().to_string(),
+                            "keep_awake": effective_allow_control,
+                        });
+                        print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+                        let code = exit_code_for_payload(&out);
+                        if code != 0 {
+                            std::process::exit(code);
+                        }
                         return Ok(());
                     }
                     let daemon_cfg = DaemonConfig::from_env();
@@ -1893,10 +2622,8 @@ async fn async_main() -> Result<()> {
                         DeviceFleetRouter::new(daemon_client.clone(), cli.udid.clone())
                             .with_base_runtime_dir(base_runtime_dir)
                             .with_factory(Arc::new(move |target_udid: &str| {
-                                let dev_runtime_dir = device_runtime_dir_for(
-                                    &factory_base_runtime_dir,
-                                    target_udid,
-                                )?;
+                                let dev_runtime_dir =
+                                    device_runtime_dir_for(&factory_base_runtime_dir, target_udid)?;
                                 let mut dev_cfg = factory_base_cfg.clone();
                                 dev_cfg.udid = Some(target_udid.to_string());
                                 let backend: Arc<dyn PhoneBackend> = if factory_mock {
@@ -2008,21 +2735,30 @@ async fn async_main() -> Result<()> {
                                     .args(["-TERM", &p.to_string()])
                                     .status();
                             }
+                            #[cfg(windows)]
+                            if let Some(p) = pid.filter(|&p| p > 1) {
+                                let _ = std::process::Command::new("taskkill")
+                                    .args(["/PID", &p.to_string(), "/F"])
+                                    .status();
+                            }
+                            let mut actually_stopped = false;
                             for _ in 0..20 {
                                 if call_ipc(&endpoint, "daemon_status", Value::Object(Map::new()))
                                     .await
                                     .is_err()
                                 {
+                                    actually_stopped = true;
                                     break;
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
                             serde_json::json!({
-                                "ok": true,
-                                "stopped": true,
+                                "ok": actually_stopped,
+                                "stopped": actually_stopped,
                                 "was_running": true,
                                 "pid": pid,
                                 "socket": endpoint.display().to_string(),
+                                "error": if actually_stopped { Value::Null } else { Value::String("DAEMON_STOP_TIMEOUT".into()) },
                             })
                         }
                         Err(err) if is_daemon_unreachable(&err) => {
@@ -2037,7 +2773,11 @@ async fn async_main() -> Result<()> {
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+                    let code = exit_code_for_payload(&out);
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
                 }
                 other => {
                     anyhow::bail!(
@@ -2048,6 +2788,37 @@ async fn async_main() -> Result<()> {
             return Ok(());
         }
         cmd => {
+            let cmd = match cmd {
+                Commands::Observe(a) if a.canvas => {
+                    let out = Box::pin(run_observe_canvas(
+                        *a,
+                        parsed_platform,
+                        cli.udid.clone(),
+                        cli.wda_url.clone(),
+                        cli.mock,
+                        cli.session.clone(),
+                        &cfg,
+                        Arc::clone(&client),
+                    ))
+                    .await;
+                    client.teardown_on_process_exit().await;
+                    match out {
+                        Ok(val) => {
+                            print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
+                            let code = exit_code_for_payload(&val);
+                            if code != 0 {
+                                std::process::exit(code);
+                            }
+                        }
+                        Err(err) => {
+                            print_cli_error(&err, human_mode, effective_lang)?;
+                            std::process::exit(exit_code_for_error(&err));
+                        }
+                    }
+                    return Ok(());
+                }
+                other => other,
+            };
             let (outcome, used_in_process) =
                 if let Some(ipc_res) = Box::pin(try_dispatch_via_daemon(&daemon_ctx, &cmd)).await {
                     (ipc_res, false)
@@ -2073,25 +2844,15 @@ async fn async_main() -> Result<()> {
             }
             match outcome {
                 Ok(val) => {
-                    use std::io::Write;
-                    let text = serde_json::to_string_pretty(&val)?;
-                    if let Err(e) = writeln!(std::io::stdout(), "{text}") {
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
-                            return Err(e.into());
-                        }
-                    }
-                    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-                        let timed_out = val
-                            .get("timed_out")
-                            .or_else(|| val.get("timeout"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        std::process::exit(if timed_out { 4 } else { 1 });
+                    print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
+                    let code = exit_code_for_payload(&val);
+                    if code != 0 {
+                        std::process::exit(code);
                     }
                 }
                 Err(err) => {
-                    eprintln!("{}", serde_json::to_string_pretty(&err.to_json_envelope())?);
-                    std::process::exit(1);
+                    print_cli_error(&err, human_mode, effective_lang)?;
+                    std::process::exit(exit_code_for_error(&err));
                 }
             }
         }
@@ -2101,29 +2862,30 @@ async fn async_main() -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_canvas_subcommand(
-    args: CanvasArgs,
+fn build_canvas_fleet(
+    raw_devices: &[String],
     parsed_platform: TargetPlatform,
     cli_udid: Option<String>,
     cli_wda_url: Option<String>,
     cli_mock: bool,
-    cli_session: Option<String>,
     cfg: &ConnectionConfig,
     client: Arc<PhoneClient>,
-) -> Result<Value> {
-    let op = args.op.trim().to_ascii_lowercase();
+) -> agent_iphone_core::CoreResult<(
+    Vec<agent_iphone_core::CanvasDeviceSpec>,
+    Arc<DeviceFleetRouter>,
+)> {
     let default_platform = match parsed_platform {
         TargetPlatform::PhysicalIos => CanvasPlatform::Ios,
         TargetPlatform::IosSimulator => CanvasPlatform::IosSimulator,
         TargetPlatform::AndroidAdb => CanvasPlatform::Android,
     };
-    let mut raw_devices = args.devices;
-    if raw_devices.is_empty()
+    let mut specs_input = raw_devices.to_vec();
+    if specs_input.is_empty()
         && let Some(ref u) = cli_udid
     {
-        raw_devices.push(u.clone());
+        specs_input.push(u.clone());
     }
-    let devices = parse_canvas_device_specs(&raw_devices, default_platform)?;
+    let devices = parse_canvas_device_specs(&specs_input, default_platform)?;
     let platform_map: std::collections::HashMap<String, CanvasPlatform> = devices
         .iter()
         .map(|d| (d.device_id.to_ascii_lowercase(), d.platform))
@@ -2151,7 +2913,11 @@ async fn run_canvas_subcommand(
                             Arc::new(AndroidAdbDriver::new(Some(target_udid.to_string())))
                         }
                         CanvasPlatform::IosSimulator => {
-                            Arc::new(IosSimulatorDriver::new(target_udid.to_string()))
+                            let mut sim = IosSimulatorDriver::new(target_udid.to_string());
+                            if let Some(ref wda_url) = factory_wda {
+                                sim = sim.with_wda_url(wda_url)?;
+                            }
+                            Arc::new(sim)
                         }
                         CanvasPlatform::Ios => {
                             if let Some(ref wda_url) = factory_wda {
@@ -2167,6 +2933,30 @@ async fn run_canvas_subcommand(
                 Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
             })),
     );
+    Ok((devices, fleet))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_canvas_subcommand(
+    args: CanvasArgs,
+    parsed_platform: TargetPlatform,
+    cli_udid: Option<String>,
+    cli_wda_url: Option<String>,
+    cli_mock: bool,
+    cli_session: Option<String>,
+    cfg: &ConnectionConfig,
+    client: Arc<PhoneClient>,
+) -> Result<Value> {
+    let op = args.op.trim().to_ascii_lowercase();
+    let (devices, fleet) = build_canvas_fleet(
+        &args.devices,
+        parsed_platform,
+        cli_udid,
+        cli_wda_url,
+        cli_mock,
+        cfg,
+        client,
+    )?;
     let orch = CanvasOrchestrator::new(fleet);
     let out: Value = match op.as_str() {
         "observe" => {
@@ -2240,38 +3030,35 @@ async fn run_canvas_subcommand(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_observe_canvas(
-    client: Arc<PhoneClient>,
     a: ObserveArgs,
+    parsed_platform: TargetPlatform,
+    cli_udid: Option<String>,
+    cli_wda_url: Option<String>,
+    cli_mock: bool,
     session: Option<String>,
+    cfg: &ConnectionConfig,
+    client: Arc<PhoneClient>,
 ) -> agent_iphone_core::CoreResult<Value> {
-    let default_platform = match client.backend().platform() {
-        "android" => CanvasPlatform::Android,
-        "ios_simulator" => CanvasPlatform::IosSimulator,
-        _ => CanvasPlatform::Ios,
-    };
-    let devices = parse_canvas_device_specs(&a.devices, default_platform)?;
-    let base_runtime_dir = client.base_runtime_dir().to_path_buf();
-    let factory_base_dir = base_runtime_dir.clone();
-    let factory_parent = Arc::clone(&client);
-    let is_mock = client.backend().is_mock();
-    let fleet = Arc::new(
-        DeviceFleetRouter::new(Arc::clone(&client), None)
-            .with_base_runtime_dir(base_runtime_dir)
-            .with_factory(Arc::new(move |target_udid: &str| {
-                let dev_dir = device_runtime_dir_for(&factory_base_dir, target_udid)?;
-                let backend: Arc<dyn PhoneBackend> = if is_mock {
-                    Arc::new(MockPhoneBackend::default())
-                } else {
-                    Arc::new(IosCoreDeviceBackend::new(ConnectionConfig {
-                        udid: Some(target_udid.to_string()),
-                        ..Default::default()
-                    }))
-                };
-                Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
-            })),
-    );
-    let layout = CanvasLayoutMode::parse(&a.layout).unwrap_or(CanvasLayoutMode::Auto);
+    let layout = CanvasLayoutMode::parse(&a.layout).ok_or_else(|| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported --layout {:?}; expected auto, horizontal, vertical, or grid",
+                a.layout
+            ),
+        )
+    })?;
+    let (devices, fleet) = build_canvas_fleet(
+        &a.devices,
+        parsed_platform,
+        cli_udid,
+        cli_wda_url,
+        cli_mock,
+        cfg,
+        client,
+    )?;
     let mut obs = CanvasOrchestrator::new(fleet)
         .observe(&CanvasObserveOptions {
             devices,
@@ -2292,6 +3079,101 @@ async fn run_observe_canvas(
         .await?;
     obs.inline_image = None;
     Ok(serde_json::to_value(obs)?)
+}
+
+fn load_batch_steps(spec: &str) -> agent_iphone_core::CoreResult<Vec<Value>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            "batch requires a JSON array or path to a JSON file of steps",
+        ));
+    }
+    let raw = if trimmed.starts_with('[') {
+        trimmed.to_string()
+    } else if trimmed == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+        if path_str.is_empty() {
+            return Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                "batch @file path must not be empty",
+            ));
+        }
+        let p = std::path::Path::new(path_str);
+        std::fs::read_to_string(p).map_err(|e| {
+            agent_iphone_core::CoreError::coded(
+                "IO_ERROR",
+                format!("Failed reading batch steps file {}: {e}", p.display()),
+            )
+        })?
+    };
+    let parsed: Value = serde_json::from_str(&raw)?;
+    match parsed {
+        Value::Array(steps) => Ok(steps),
+        _ => Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            "batch steps input must be a JSON array of step objects",
+        )),
+    }
+}
+
+fn parse_file_domain_strict(raw: &str) -> agent_iphone_core::CoreResult<FileDomain> {
+    FileDomain::parse(raw).ok_or_else(|| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported --domain {raw:?}; expected temporary, appDataContainer, appGroupDataContainer, or systemCrashLogs"
+            ),
+        )
+    })
+}
+
+fn parse_file_transport_strict(raw: &str) -> agent_iphone_core::CoreResult<FileTransport> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "coredevice" | "core_device" => Ok(FileTransport::Coredevice),
+        "afc" => Ok(FileTransport::Afc),
+        other => Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Unsupported --transport {other:?}; expected 'coredevice' or 'afc'"),
+        )),
+    }
+}
+
+fn validate_clip_duration(dur: f64) -> agent_iphone_core::CoreResult<f64> {
+    if !dur.is_finite() || !(0.1..=3600.0).contains(&dur) {
+        return Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("record clip --max-seconds must be finite in 0.1..=3600.0 (got {dur:?})"),
+        ));
+    }
+    Ok(dur)
+}
+
+fn parse_aether_variant_selection(
+    raw: &str,
+) -> agent_iphone_core::CoreResult<Vec<agent_iphone_vision::AetherModelVariant>> {
+    use agent_iphone_vision::AetherModelVariant;
+    let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if norm == "dual" || norm == "default" {
+        return Ok(vec![AetherModelVariant::Nano, AetherModelVariant::OmegaS]);
+    }
+    if norm == "all" {
+        return Ok(AetherModelVariant::ALL.to_vec());
+    }
+    let single = AetherModelVariant::parse(&norm).ok_or_else(|| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported Aether --variant {raw:?}; expected dual, nano, s, pro, omega-s, omega-pro, or all"
+            ),
+        )
+    })?;
+    Ok(vec![single])
 }
 
 async fn run_subcommand(
@@ -2344,7 +3226,23 @@ async fn run_subcommand_inner(
             let a = *a;
             let _ = a.no_image; // Accepted for CLI compatibility; stdout never embeds base64 blobs.
             if a.canvas {
-                return Box::pin(run_observe_canvas(client, a, session)).await;
+                let parsed_platform = match client.backend().platform() {
+                    "android" => TargetPlatform::AndroidAdb,
+                    "ios_simulator" => TargetPlatform::IosSimulator,
+                    _ => TargetPlatform::PhysicalIos,
+                };
+                let is_mock = client.backend().is_mock();
+                return Box::pin(run_observe_canvas(
+                    a,
+                    parsed_platform,
+                    udid,
+                    None,
+                    is_mock,
+                    session,
+                    &ConnectionConfig::default(),
+                    client,
+                ))
+                .await;
             }
             let mut obs = client
                 .observe(&ObserveOptions {
@@ -2467,6 +3365,9 @@ async fn run_subcommand_inner(
                 y2,
                 coord_space,
                 duration,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
             } = *swipe_args;
             client
                 .act(&PhoneAction {
@@ -2478,6 +3379,10 @@ async fn run_subcommand_inner(
                     y2,
                     coord_space: Some(coord_space),
                     duration,
+                    confirm_risky,
+                    observe_after,
+                    allow_while_locked,
+                    include_image: Some(false),
                     session_key: session,
                     ..Default::default()
                 })
@@ -2584,7 +3489,7 @@ async fn run_subcommand_inner(
             continue_on_error,
             list_elements_at_end,
         } => {
-            let steps: Vec<Value> = serde_json::from_str(&steps_json)?;
+            let steps = load_batch_steps(&steps_json)?;
             let args = match args_json.as_deref() {
                 None => None,
                 Some(raw) => match serde_json::from_str::<Value>(raw)? {
@@ -2736,7 +3641,14 @@ async fn run_subcommand_inner(
                 None,
                 Some(client.base_runtime_dir()),
             )?;
-            client.resume_local_operator().await
+            let res = if let Some(ref target_udid) = udid {
+                let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), target_udid)?;
+                let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
+                dev_client.resume_local_operator().await?
+            } else {
+                client.resume_local_operator().await?
+            };
+            Ok(res)
         }
         Commands::Push(push_args) => {
             let PushArgs {
@@ -2746,12 +3658,8 @@ async fn run_subcommand_inner(
                 identifier,
                 transport,
             } = *push_args;
-            let dom = FileDomain::parse(&domain).unwrap_or(FileDomain::Temporary);
-            let tr = if transport == "afc" {
-                FileTransport::Afc
-            } else {
-                FileTransport::Coredevice
-            };
+            let dom = parse_file_domain_strict(&domain)?;
+            let tr = parse_file_transport_strict(&transport)?;
             client
                 .push_file(
                     &local_path,
@@ -2772,12 +3680,8 @@ async fn run_subcommand_inner(
                 identifier,
                 transport,
             } = *pull_args;
-            let dom = FileDomain::parse(&domain).unwrap_or(FileDomain::Temporary);
-            let tr = if transport == "afc" {
-                FileTransport::Afc
-            } else {
-                FileTransport::Coredevice
-            };
+            let dom = parse_file_domain_strict(&domain)?;
+            let tr = parse_file_transport_strict(&transport)?;
             client
                 .pull_file(
                     &remote_path,
@@ -2822,11 +3726,14 @@ async fn run_subcommand_inner(
             max_seconds,
         } => {
             if action.eq_ignore_ascii_case("clip") {
-                let dur = max_seconds.unwrap_or(3.0);
+                let dur = validate_clip_duration(max_seconds.unwrap_or(3.0))?;
                 let _ = client
                     .record("start", output.as_deref(), display_id, rotation, Some(dur))
                     .await?;
-                tokio::time::sleep(std::time::Duration::from_secs_f64(dur + 0.5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(dur + 0.5)) => {}
+                    _ = agent_iphone_core::wait_for_shutdown_signal() => {}
+                }
                 client.record("stop", None, None, None, None).await
             } else {
                 client
@@ -2967,9 +3874,9 @@ async fn run_subcommand_inner(
             let mut res = client.diagnose(output.as_deref()).await?;
             let entries = client.journal().recent(200);
             if let Some(ref html_path) = html {
-                replay_report::write_html_replay_report(html_path, &res, &entries).map_err(|e| {
-                    agent_iphone_core::CoreError::coded("HTML_REPORT_FAILED", e.to_string())
-                })?;
+                replay_report::write_html_replay_report(html_path, &res, &entries).map_err(
+                    |e| agent_iphone_core::CoreError::coded("HTML_REPORT_FAILED", e.to_string()),
+                )?;
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert(
                         "html_report_path".into(),
@@ -2995,40 +3902,9 @@ async fn run_subcommand_inner(
             limit,
             include_retired,
         } => {
-            let mut res = client.crashes(limit).await?;
-            if let Some(ref proc_filter) = process {
-                let needle = proc_filter.to_ascii_lowercase();
-                if let Some(reports) = res.get_mut("reports").and_then(Value::as_array_mut) {
-                    reports.retain(|r| {
-                        let name = r
-                            .get("process_name")
-                            .or_else(|| r.get("name"))
-                            .or_else(|| r.get("filename"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        name.contains(&needle)
-                    });
-                    let count = reports.len();
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("count".into(), serde_json::json!(count));
-                    }
-                }
-            }
-            if !include_retired
-                && let Some(reports) = res.get_mut("reports").and_then(Value::as_array_mut)
-            {
-                reports.retain(|r| !r.get("retired").and_then(Value::as_bool).unwrap_or(false));
-                let count = reports.len();
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("count".into(), serde_json::json!(count));
-                }
-            }
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("process_filter".into(), serde_json::json!(process));
-                obj.insert("include_retired".into(), serde_json::json!(include_retired));
-            }
-            Ok(res)
+            client
+                .crashes_filtered(limit, process.as_deref(), include_retired)
+                .await
         }
         Commands::FillSecret {
             handle,
@@ -3143,12 +4019,8 @@ async fn run_subcommand_inner(
                     ));
                 }
             };
-            let card = client.decide_approval_operator(
-                &card_id,
-                kind,
-                &by,
-                passkey_assertion.as_ref(),
-            )?;
+            let card =
+                client.decide_approval_operator(&card_id, kind, &by, passkey_assertion.as_ref())?;
             Ok(serde_json::json!({
                 "ok": true,
                 "approval": card,
@@ -3267,7 +4139,7 @@ async fn run_subcommand_inner(
             let ks = if reset {
                 verify_current_process_not_agent_descendant_in_dir(
                     None,
-                    Some(client.runtime_dir()),
+                    Some(client.base_runtime_dir()),
                 )?;
                 client.reset_kill_switch_operator()?
             } else if let Some(reason) = trip {
@@ -3413,58 +4285,264 @@ async fn run_subcommand_inner(
                 format!("Unsupported ddi action {other:?}; expected 'status' or 'mount'"),
             )),
         },
-        Commands::Models {
-            action,
-            dir,
-            base_url,
-            skip_sha256,
-        } => match action.trim().to_ascii_lowercase().as_str() {
-            "status" => {
-                let cache = agent_iphone_vision::inspect_model_cache(dir.as_deref());
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "action": "status",
-                    "cache": cache,
-                }))
+        Commands::Models { action } => {
+            let sub = action.unwrap_or(ModelsCommand::Status { dir: None });
+            match sub {
+                ModelsCommand::Status { dir } => {
+                    Ok(build_models_status_payload(dir.as_deref(), false))
+                }
+                ModelsCommand::Verify { dir } => {
+                    Ok(build_models_status_payload(dir.as_deref(), true))
+                }
+                ModelsCommand::Clear {
+                    dir,
+                    aether_only,
+                    ocr_only,
+                    all,
+                } => {
+                    let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                    let cache_dir = PathBuf::from(&vision.cache_dir);
+                    let clear_aether = aether_only || all || (!aether_only && !ocr_only);
+                    let clear_ocr = ocr_only || all || (!aether_only && !ocr_only);
+                    let mut targets: Vec<&str> = Vec::new();
+                    if clear_ocr {
+                        targets.extend(["ocr_det.onnx", "korean_rec.onnx", "korean_dict.txt"]);
+                    }
+                    if clear_aether {
+                        targets.extend([
+                            agent_iphone_vision::AETHER_UI_DETECT_FILENAME,
+                            agent_iphone_vision::AETHER_UI_OMEGA_FILENAME,
+                        ]);
+                    }
+                    let mut removed = Vec::new();
+                    for fname in targets {
+                        let p = cache_dir.join(fname);
+                        if p.is_file() {
+                            std::fs::remove_file(&p)?;
+                            removed.push(fname.to_string());
+                        }
+                    }
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "clear",
+                        "cache_dir": cache_dir.display().to_string(),
+                        "removed": removed,
+                        "removed_count": removed.len(),
+                    }))
+                }
+                ModelsCommand::Download {
+                    dir,
+                    base_url,
+                    aether_base_url,
+                    skip_sha256,
+                    variant,
+                    include_aether,
+                    no_aether,
+                } => {
+                    let env_base =
+                        std::env::var(agent_iphone_vision::onnx_vision::VISION_MODEL_BASE_URL_ENV)
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
+                    let has_custom_ocr_base = base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                        || env_base.is_some();
+                    let effective_aether_base = aether_base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            if include_aether {
+                                base_url
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .or_else(|| env_base.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    if skip_sha256 && !has_custom_ocr_base && effective_aether_base.is_none() {
+                        return Err(agent_iphone_core::CoreError::coded(
+                            "INVALID_PARAMS",
+                            "`--skip-sha256` is only permitted when using a custom `--base-url` / `--aether-base-url` mirror.",
+                        ));
+                    }
+                    let variants = parse_aether_variant_selection(&variant)?;
+                    let will_download_aether = if no_aether {
+                        false
+                    } else if include_aether || effective_aether_base.is_some() {
+                        true
+                    } else {
+                        !has_custom_ocr_base
+                    };
+                    let aether_skipped_reason: Option<String> = if will_download_aether {
+                        None
+                    } else if no_aether {
+                        Some("skipped due to --no-aether".to_string())
+                    } else {
+                        Some(
+                            "skipped because custom --base-url targets OCR mirror only; pass --include-aether or --aether-base-url to fetch AetherUI weights."
+                                .to_string(),
+                        )
+                    };
+                    let dir_owned = dir.clone();
+                    let base_owned = base_url.clone();
+                    let aether_base_owned = effective_aether_base.clone();
+                    let outcomes = tokio::task::spawn_blocking(move || {
+                        let mut all = agent_iphone_vision::download_vision_models_with_options(
+                            dir_owned.as_deref(),
+                            base_owned.as_deref(),
+                            None,
+                            skip_sha256,
+                        )?;
+                        if will_download_aether {
+                            let aether_skip = skip_sha256 && aether_base_owned.is_some();
+                            let aether =
+                                agent_iphone_vision::download_aether_variants_with_options(
+                                    dir_owned.as_deref(),
+                                    &variants,
+                                    aether_base_owned.as_deref(),
+                                    None,
+                                    aether_skip,
+                                )?;
+                            all.extend(aether);
+                        }
+                        Ok::<_, agent_iphone_vision::VisionError>(all)
+                    })
+                    .await
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_DOWNLOAD_FAILED",
+                            format!("Model download task join error: {e}"),
+                        )
+                    })?
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_DOWNLOAD_FAILED",
+                            e.to_string(),
+                        )
+                    })?;
+                    let mut resp = serde_json::json!({
+                        "ok": true,
+                        "action": "download",
+                        "count": outcomes.len(),
+                        "outcomes": outcomes,
+                        "aether_included": will_download_aether,
+                    });
+                    if let Some(reason) = aether_skipped_reason
+                        && let Some(obj) = resp.as_object_mut()
+                    {
+                        obj.insert(
+                            "aether_skipped_reason".into(),
+                            Value::String(reason.clone()),
+                        );
+                        obj.insert("hint".into(), Value::String(reason));
+                    }
+                    Ok(resp)
+                }
+                ModelsCommand::DownloadAether {
+                    dir,
+                    base_url,
+                    skip_sha256,
+                    variant,
+                } => {
+                    let effective_base = base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            std::env::var("AGENT_IPHONE_AETHER_BASE_URL")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            std::env::var(
+                                agent_iphone_vision::onnx_vision::VISION_MODEL_BASE_URL_ENV,
+                            )
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                        });
+                    if skip_sha256 && effective_base.is_none() {
+                        return Err(agent_iphone_core::CoreError::coded(
+                            "INVALID_PARAMS",
+                            "`--skip-sha256` is only permitted when using a custom `--base-url` mirror.",
+                        ));
+                    }
+                    let variants = parse_aether_variant_selection(&variant)?;
+                    let dir_owned = dir.clone();
+                    let outcomes = tokio::task::spawn_blocking(move || {
+                        agent_iphone_vision::download_aether_variants_with_options(
+                            dir_owned.as_deref(),
+                            &variants,
+                            effective_base.as_deref(),
+                            None,
+                            skip_sha256,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_DOWNLOAD_FAILED",
+                            format!("Aether download task join error: {e}"),
+                        )
+                    })?
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_DOWNLOAD_FAILED",
+                            e.to_string(),
+                        )
+                    })?;
+                    let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                    let aether_auto_routing_ready = agent_iphone_vision::aether_auto_routing_ready(
+                        std::path::Path::new(&vision.cache_dir),
+                    );
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "download-aether",
+                        "variant": variant,
+                        "count": outcomes.len(),
+                        "outcomes": outcomes,
+                        "aether_auto_routing_ready": aether_auto_routing_ready,
+                        "vision": vision,
+                    }))
+                }
+                ModelsCommand::InstallAether { dir, file, omega } => {
+                    let dir_owned = dir.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        agent_iphone_vision::install_aether_ui_model(
+                            &file,
+                            dir_owned.as_deref(),
+                            omega,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_INSTALL_FAILED",
+                            format!("Model install task join error: {e}"),
+                        )
+                    })?
+                    .map_err(|e| {
+                        agent_iphone_core::CoreError::coded(
+                            "VISION_MODEL_INSTALL_FAILED",
+                            e.to_string(),
+                        )
+                    })?;
+                    let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "install-aether",
+                        "outcome": outcome,
+                        "vision": vision,
+                    }))
+                }
             }
-            "download" => {
-                let dir_owned = dir.clone();
-                let base_owned = base_url.clone();
-                let outcomes = tokio::task::spawn_blocking(move || {
-                    // C2.3: Always keep built-in pinned SHA-256 hashes intact for default upstream
-                    // URLs; honor explicit `--skip-sha256` cleanly for custom `--base-url` mirrors.
-                    agent_iphone_vision::download_vision_models_with_options(
-                        dir_owned.as_deref(),
-                        base_owned.as_deref(),
-                        None,
-                        skip_sha256,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    agent_iphone_core::CoreError::coded(
-                        "VISION_MODEL_DOWNLOAD_FAILED",
-                        format!("Model download task join error: {e}"),
-                    )
-                })?
-                .map_err(|e| {
-                    agent_iphone_core::CoreError::coded(
-                        "VISION_MODEL_DOWNLOAD_FAILED",
-                        e.to_string(),
-                    )
-                })?;
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "action": "download",
-                    "count": outcomes.len(),
-                    "outcomes": outcomes,
-                }))
-            }
-            other => Err(agent_iphone_core::CoreError::coded(
-                "INVALID_PARAMS",
-                format!("Unsupported models action {other:?}; expected 'status' or 'download'"),
-            )),
-        },
+        }
         Commands::Wda(wda_args) => match wda_args.action {
             WdaCommand::Sign {
                 ipa,
@@ -3576,7 +4654,10 @@ async fn run_subcommand_inner(
                     )
                     .await?;
                 if let Some(obj) = res.as_object_mut() {
-                    obj.insert("signing_mode".into(), serde_json::Value::String(signing_mode.into()));
+                    obj.insert(
+                        "signing_mode".into(),
+                        serde_json::Value::String(signing_mode.into()),
+                    );
                 }
                 Ok(res)
             }
@@ -3838,7 +4919,9 @@ async fn run_subcommand_inner(
         | Commands::Repl
         | Commands::ServeMirror { .. }
         | Commands::Audio(_)
-        | Commands::Canvas(_) => unreachable!(),
+        | Commands::Canvas(_)
+        | Commands::Setup { .. }
+        | Commands::Config { .. } => unreachable!(),
     }
 }
 
@@ -3892,7 +4975,8 @@ fn build_external_approval_broker_server(
             ),
         ));
     }
-    let mut server = ExternalApprovalBrokerServer::new(broker, socket).with_socket_mode(parsed_mode);
+    let mut server =
+        ExternalApprovalBrokerServer::new(broker, socket).with_socket_mode(parsed_mode);
     if !allow_client_uid.is_empty() {
         let allowed: std::collections::BTreeSet<u32> = allow_client_uid.iter().copied().collect();
         server = server.with_allowed_peer_uids(allowed);
@@ -3962,9 +5046,7 @@ fn resolve_wda_signing_materials(
             identity = identity.with_intermediate_certs(matching_intermediates);
         }
         if !allow_self_signed {
-            let expected_bundle = bundle_id_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let expected_bundle = bundle_id_override.map(str::trim).filter(|s| !s.is_empty());
             let expected_udid = target_udid.map(str::trim).filter(|s| !s.is_empty());
             let ca_refs: Vec<&[u8]> = trusted_ca_certs.iter().map(Vec::as_slice).collect();
             agent_iphone_protocol::verify_signing_materials(
@@ -3996,7 +5078,7 @@ fn resolve_wda_signing_materials(
     if !allow_self_signed {
         return Err(agent_iphone_core::CoreError::coded(
             "WDA_SIGNING_CREDENTIALS_REQUIRED",
-            "WDA signing requires `--cert` + `--key` + `--mobileprovision` (or install a pre-signed `.ipa` via `agent-iphone install-app`). Pass `--allow-self-signed` explicitly only for offline/local testing (stock iOS AMFI rejects self-signed IPAs).",
+            "WDA signing requires `--cert` + `--key` + `--mobileprovision` (or install a pre-signed `.ipa` via `agent-iphone --allow-control app install <path.ipa> --confirm-risky`). Pass `--allow-self-signed` explicitly only for offline/local testing (stock iOS AMFI rejects self-signed IPAs).",
         ));
     }
 
@@ -4176,10 +5258,18 @@ async fn run_live_ddi_install(
         match std::fs::read_to_string(path) {
             Ok(raw) => match agent_iphone_protocol::ddi::parse_ddi_manifest_json(&raw) {
                 Ok(parsed) => catalog = parsed,
-                Err(err) => manifest_error = Some(format!("Failed to parse DDI manifest {}: {err}", path.display())),
+                Err(err) => {
+                    manifest_error = Some(format!(
+                        "Failed to parse DDI manifest {}: {err}",
+                        path.display()
+                    ))
+                }
             },
             Err(err) => {
-                manifest_error = Some(format!("Failed to read DDI manifest {}: {err}", path.display()));
+                manifest_error = Some(format!(
+                    "Failed to read DDI manifest {}: {err}",
+                    path.display()
+                ));
             }
         }
     }
@@ -4200,6 +5290,40 @@ async fn run_live_ddi_install(
     }
 
     if catalog.is_empty() {
+        if ddi_manifest_arg.is_none() {
+            match client.auto_mount_ddi(None, None).await {
+                Ok(auto_res) => {
+                    let already = auto_res
+                        .get("already_mounted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let installed = auto_res
+                        .get("installed")
+                        .or_else(|| auto_res.get("ok"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return serde_json::json!({
+                        "requested": true,
+                        "installed": installed,
+                        "already_mounted": already,
+                        "cache_dir": cache_dir.display().to_string(),
+                        "plan": plan,
+                        "outcome": auto_res,
+                    });
+                }
+                Err(err) => {
+                    return serde_json::json!({
+                        "requested": true,
+                        "installed": false,
+                        "already_mounted": false,
+                        "cache_dir": cache_dir.display().to_string(),
+                        "plan": plan,
+                        "error": err.to_string(),
+                        "next_step": "Run `agent-iphone ddi mount` while unlocked over USB, or pass `--ddi-manifest <path/to/manifest.json>`.",
+                    });
+                }
+            }
+        }
         return serde_json::json!({
             "requested": true,
             "installed": false,
@@ -4207,7 +5331,7 @@ async fn run_live_ddi_install(
             "cache_dir": cache_dir.display().to_string(),
             "plan": plan,
             "error": "No Cryptex DDI manifest provided or cached.",
-            "next_step": "Pass `--ddi-manifest <path/to/manifest.json>`, or mount the Developer Disk Image via Xcode or `pymobiledevice3 mounter auto-mount`.",
+            "next_step": "Run `agent-iphone ddi mount` while unlocked over USB, or pass `--ddi-manifest <path/to/manifest.json>`.",
         });
     }
 
@@ -4253,7 +5377,7 @@ async fn run_live_ddi_install(
             "manifest_path": manifest_path.map(|p| p.display().to_string()),
             "plan": plan,
             "error": err.to_string(),
-            "next_step": "Stage the verified DDI artifacts or mount the Developer Disk Image via Xcode / `pymobiledevice3 mounter auto-mount`.",
+            "next_step": "Stage the verified DDI artifacts or run `agent-iphone ddi mount` while unlocked over USB.",
         }),
     }
 }
@@ -4344,42 +5468,238 @@ async fn try_dispatch_via_daemon(
 /// Without a long-lived daemon, per-process state (syslog ring buffer, keep-awake,
 /// control lock) dies with the command that created it. `daemon start --detach`
 /// gives those commands a home and returns as soon as the socket answers.
+fn build_models_status_payload(dir: Option<&std::path::Path>, strict_verify: bool) -> Value {
+    use agent_iphone_vision::onnx_vision::LocalOcrModelsStatus;
+    let cache = agent_iphone_vision::inspect_model_cache(dir);
+    let vision = agent_iphone_vision::detect_vision_info(dir);
+    let cache_path = std::path::Path::new(&vision.cache_dir);
+    let active_detector_file =
+        agent_iphone_vision::active_icon_detector_file(cache_path).map(|(f, _)| f);
+    let aether_auto_routing_ready = agent_iphone_vision::aether_auto_routing_ready(cache_path);
+    let ocr_verify = agent_iphone_vision::verify_ocr_models_local_only(dir);
+    let aether_slots = agent_iphone_vision::inspect_aether_slots(dir, true);
+
+    let (corrupt_ocr, missing_ocr): (Vec<String>, Vec<String>) = match &ocr_verify {
+        LocalOcrModelsStatus::Ready { .. } => (Vec::new(), Vec::new()),
+        LocalOcrModelsStatus::Missing { missing_files, .. } => (Vec::new(), missing_files.clone()),
+        LocalOcrModelsStatus::Corrupt {
+            corrupt_files,
+            missing_files,
+            ..
+        } => (corrupt_files.clone(), missing_files.clone()),
+    };
+
+    let mut artifacts: Vec<Value> = Vec::new();
+    let mut any_corrupt = !corrupt_ocr.is_empty();
+    let mut any_ocr_missing = !missing_ocr.is_empty();
+    for fname in ["ocr_det.onnx", "korean_rec.onnx", "korean_dict.txt"] {
+        let p = cache_path.join(fname);
+        let meta = std::fs::metadata(&p).ok().filter(|m| m.is_file());
+        let size_bytes = meta.as_ref().map(|m| m.len());
+        let present = meta.is_some();
+        let verification = if corrupt_ocr.iter().any(|c| c == fname) {
+            any_corrupt = true;
+            "corrupt"
+        } else if !present || missing_ocr.iter().any(|m| m == fname) {
+            any_ocr_missing = true;
+            "missing"
+        } else {
+            "verified"
+        };
+        artifacts.push(serde_json::json!({
+            "kind": "ocr",
+            "filename": fname,
+            "present": present,
+            "size_bytes": size_bytes,
+            "verification": verification,
+        }));
+    }
+
+    for slot in &aether_slots {
+        let verification = if !slot.present {
+            "missing"
+        } else if slot.size_bytes.unwrap_or(0) == 0 {
+            any_corrupt = true;
+            "corrupt"
+        } else if slot.verified == Some(true) {
+            "verified"
+        } else {
+            "custom"
+        };
+        let sha256_prefix = slot
+            .sha256
+            .as_deref()
+            .map(|h| h.chars().take(12).collect::<String>());
+        artifacts.push(serde_json::json!({
+            "kind": "aether",
+            "slot": slot.slot,
+            "filename": slot.filename,
+            "present": slot.present,
+            "size_bytes": slot.size_bytes,
+            "sha256_prefix": sha256_prefix,
+            "detected_variant": slot.detected_variant,
+            "verification": verification,
+        }));
+    }
+
+    let ok = if strict_verify {
+        !any_corrupt && !any_ocr_missing
+    } else {
+        !any_corrupt
+    };
+    let next_step: Option<&str> = if any_corrupt {
+        Some(
+            "Corrupt model file(s) detected. Run `agent-iphone models clear --all && agent-iphone models download`.",
+        )
+    } else if any_ocr_missing && !aether_auto_routing_ready {
+        Some("Run `agent-iphone models download` to install OCR and dual-slot AetherUI weights.")
+    } else if !aether_auto_routing_ready {
+        Some("Run `agent-iphone models download-aether` to enable dual-slot AetherUI detection.")
+    } else {
+        None
+    };
+    let summary = if any_corrupt {
+        "corrupt model artifact(s) detected"
+    } else if !any_ocr_missing && aether_auto_routing_ready {
+        "OCR and dual-slot AetherUI models verified and ready"
+    } else if !any_ocr_missing {
+        "OCR models verified; AetherUI dual-slot incomplete"
+    } else {
+        "OCR models missing from local cache"
+    };
+
+    serde_json::json!({
+        "ok": ok,
+        "action": if strict_verify { "verify" } else { "status" },
+        "cache_dir": vision.cache_dir,
+        "summary": summary,
+        "next_step": next_step,
+        "artifacts": artifacts,
+        "aether_slots": aether_slots,
+        "cache": cache,
+        "vision": vision,
+        "active_detector_file": active_detector_file,
+        "aether_auto_routing_ready": aether_auto_routing_ready,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct DetachedDaemonFlags {
+    require_human_approval: bool,
+    require_passkey: bool,
+    dry_run: bool,
+    mock: bool,
+    platform: String,
+    udid: Option<String>,
+    transport: Option<String>,
+    wifi_host: Option<String>,
+    wifi_port: Option<u16>,
+    tailnet_ip: Option<String>,
+    wda_url: Option<String>,
+    tunneld: Option<String>,
+    session: Option<String>,
+}
+
+impl DetachedDaemonFlags {
+    fn from_cli(cli: &Cli) -> Self {
+        Self {
+            require_human_approval: cli.require_human_approval,
+            require_passkey: cli.require_passkey,
+            dry_run: cli.dry_run,
+            mock: cli.mock,
+            platform: cli.platform.clone(),
+            udid: cli.udid.clone(),
+            transport: cli.transport.clone(),
+            wifi_host: cli.wifi_host.clone(),
+            wifi_port: cli.wifi_port,
+            tailnet_ip: cli.tailnet_ip.clone(),
+            wda_url: cli.wda_url.clone(),
+            tunneld: cli.tunneld.clone(),
+            session: cli.session.clone(),
+        }
+    }
+}
+
+fn build_detached_daemon_args(
+    flags: &DetachedDaemonFlags,
+    endpoint: &std::path::Path,
+    allow_control: bool,
+    operator_uid: Option<u32>,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = Vec::new();
+    if allow_control {
+        args.push("--allow-control".into());
+    }
+    if flags.require_human_approval {
+        args.push("--require-human-approval".into());
+    }
+    if flags.require_passkey {
+        args.push("--require-passkey".into());
+    }
+    if flags.dry_run {
+        args.push("--dry-run".into());
+    }
+    if flags.mock {
+        args.push("--mock".into());
+    }
+    if !flags.platform.is_empty() && flags.platform != "ios" {
+        args.push("--platform".into());
+        args.push(flags.platform.clone().into());
+    }
+    if let Some(ref udid) = flags.udid {
+        args.push("--udid".into());
+        args.push(udid.clone().into());
+    }
+    if let Some(ref transport) = flags.transport {
+        args.push("--transport".into());
+        args.push(transport.clone().into());
+    }
+    if let Some(ref wifi_host) = flags.wifi_host {
+        args.push("--wifi-host".into());
+        args.push(wifi_host.clone().into());
+    }
+    if let Some(wifi_port) = flags.wifi_port {
+        args.push("--wifi-port".into());
+        args.push(wifi_port.to_string().into());
+    }
+    if let Some(ref tailnet_ip) = flags.tailnet_ip {
+        args.push("--tailnet-ip".into());
+        args.push(tailnet_ip.clone().into());
+    }
+    if let Some(ref wda_url) = flags.wda_url {
+        args.push("--wda-url".into());
+        args.push(wda_url.clone().into());
+    }
+    if let Some(ref tunneld) = flags.tunneld {
+        args.push("--tunneld".into());
+        args.push(tunneld.clone().into());
+    }
+    if let Some(ref session) = flags.session {
+        args.push("--session".into());
+        args.push(session.clone().into());
+    }
+    args.push("daemon".into());
+    args.push("start".into());
+    args.push("--socket".into());
+    args.push(endpoint.as_os_str().to_os_string());
+    if let Some(uid) = operator_uid {
+        args.push("--operator-uid".into());
+        args.push(uid.to_string().into());
+    }
+    args
+}
+
 fn spawn_detached_daemon(
+    flags: &DetachedDaemonFlags,
     endpoint: &std::path::Path,
     allow_control: bool,
     operator_uid: Option<u32>,
 ) -> anyhow::Result<u32> {
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
 
     let exe = std::env::current_exe()?;
-
-    // Reuse this invocation's global flags (`--mock`, `--udid`, `--transport`,
-    // `--wifi-host`, `--no-daemon`, …) so the daemon sees the same device setup,
-    // then swap the `daemon ...` tail for a socket-pinned `daemon start`.
-    let mut global: Vec<OsString> = Vec::new();
-    if allow_control {
-        global.push("--allow-control".into());
-    }
-    for arg in std::env::args_os().skip(1) {
-        if arg == *OsStr::new("daemon") {
-            break;
-        }
-        if arg == *OsStr::new("--allow-control") {
-            continue;
-        }
-        global.push(arg);
-    }
-
-    let mut daemon_args: Vec<OsString> = vec![
-        "daemon".into(),
-        "start".into(),
-        "--socket".into(),
-        endpoint.as_os_str().to_os_string(),
-    ];
-    if let Some(uid) = operator_uid {
-        daemon_args.push("--operator-uid".into());
-        daemon_args.push(uid.to_string().into());
-    }
+    let direct = build_detached_daemon_args(flags, endpoint, allow_control, operator_uid);
 
     let spawn = |program: OsString, args: Vec<OsString>| -> std::io::Result<std::process::Child> {
         let mut cmd = std::process::Command::new(program);
@@ -4389,9 +5709,6 @@ fn spawn_detached_daemon(
             .stderr(std::process::Stdio::null());
         cmd.spawn()
     };
-
-    let mut direct: Vec<OsString> = global.clone();
-    direct.extend(daemon_args.clone());
 
     // `setsid` puts the daemon in its own session, so closing the terminal or
     // Ctrl-C in the parent shell cannot take it down. Fall back to a plain child
@@ -4407,7 +5724,10 @@ fn spawn_detached_daemon(
     Ok(child.id())
 }
 
-fn explain_read_only_daemon(err: agent_iphone_core::CoreError, allow_control: bool) -> agent_iphone_core::CoreError {
+fn explain_read_only_daemon(
+    err: agent_iphone_core::CoreError,
+    allow_control: bool,
+) -> agent_iphone_core::CoreError {
     use agent_iphone_core::CoreError;
     if !allow_control || err.code() != "CONTROL_DISABLED" {
         return err;
@@ -4449,7 +5769,10 @@ async fn try_dispatch_via_daemon_at(
     } = cmd
         && action.eq_ignore_ascii_case("clip")
     {
-        let dur = max_seconds.unwrap_or(3.0);
+        let dur = match validate_clip_duration(max_seconds.unwrap_or(3.0)) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
         let mut start_params = serde_json::json!({
             "action": "start",
             "output_path": output,
@@ -4476,7 +5799,10 @@ async fn try_dispatch_via_daemon_at(
         }
         match call_ipc(endpoint, "record", start_params).await {
             Ok(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(dur + 0.5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(dur + 0.5)) => {}
+                    _ = agent_iphone_core::wait_for_shutdown_signal() => {}
+                }
                 return Some(call_ipc(endpoint, "record", stop_params).await);
             }
             Err(err) if is_daemon_unreachable(&err) => return None,
@@ -4641,6 +5967,9 @@ async fn try_dispatch_via_daemon_at(
                 y2,
                 coord_space,
                 duration,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
             } = swipe_args.as_ref();
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
@@ -4656,6 +5985,9 @@ async fn try_dispatch_via_daemon_at(
                 y2: *y2,
                 coord_space: Some(coord_space.clone()),
                 duration: *duration,
+                confirm_risky: *confirm_risky,
+                observe_after: *observe_after,
+                allow_while_locked: *allow_while_locked,
                 session_key: session,
                 ..Default::default()
             };
@@ -4830,9 +6162,9 @@ async fn try_dispatch_via_daemon_at(
                     "Mutating device control requires --allow-control.",
                 )));
             }
-            let steps: Vec<Value> = match serde_json::from_str(steps_json) {
+            let steps: Vec<Value> = match load_batch_steps(steps_json) {
                 Ok(s) => s,
-                Err(e) => return Some(Err(e.into())),
+                Err(e) => return Some(Err(e)),
             };
             let args = match args_json {
                 None => None,
@@ -4842,7 +6174,7 @@ async fn try_dispatch_via_daemon_at(
                         return Some(Err(agent_iphone_core::CoreError::coded(
                             "INVALID_PARAMS",
                             "--args-json must be a JSON object of template values",
-                        )))
+                        )));
                     }
                     Err(e) => return Some(Err(e.into())),
                 },
@@ -5074,16 +6406,65 @@ async fn try_dispatch_via_daemon_at(
         }
         Commands::Diagnose {
             output,
-            html,
-            otel_out,
+            html: _,
+            otel_out: _,
+        } => (
+            "diagnose",
+            serde_json::json!({
+                "output_path": resolve_abs_path(output.as_ref()),
+            }),
+        ),
+        Commands::Crashes {
+            process,
+            limit,
+            include_retired,
+        } => (
+            "crashes",
+            serde_json::json!({
+                "process": process,
+                "limit": limit,
+                "include_retired": include_retired,
+            }),
+        ),
+        Commands::FillSecret {
+            handle,
+            clear,
+            submit,
+            type_method,
+            approval_card_id,
         } => {
-            if html.is_some() || otel_out.is_some() {
+            if !cli.allow_control {
+                return Some(Err(control_disabled_error(
+                    "Mutating device control (`fill-secret`) requires --allow-control.",
+                )));
+            }
+            (
+                "fill_secret",
+                serde_json::json!({
+                    "handle": handle,
+                    "clear": clear,
+                    "submit": submit,
+                    "type_method": type_method,
+                    "approval_card_id": approval_card_id,
+                    "session_key": session,
+                }),
+            )
+        }
+        Commands::Ddi {
+            action,
+            dir,
+            manifest,
+            base_url,
+        } => {
+            if manifest.is_some() {
                 return None;
             }
             (
-                "diagnose",
+                "ddi",
                 serde_json::json!({
-                    "output_path": resolve_abs_path(output.as_ref()),
+                    "action": action,
+                    "dir": dir.as_ref().map(|p| resolve_abs_path_buf(p)),
+                    "base_url": base_url,
                 }),
             )
         }
@@ -5100,6 +6481,12 @@ async fn try_dispatch_via_daemon_at(
                     "Mutating device control requires --allow-control.",
                 )));
             }
+            if let Err(e) = parse_file_domain_strict(domain) {
+                return Some(Err(e));
+            }
+            if let Err(e) = parse_file_transport_strict(transport) {
+                return Some(Err(e));
+            }
             (
                 "push",
                 serde_json::json!({
@@ -5107,7 +6494,7 @@ async fn try_dispatch_via_daemon_at(
                     "remote_path": remote_path,
                     "domain": domain,
                     "identifier": identifier,
-                    "transport": transport,
+                    "transport": transport.to_ascii_lowercase(),
                     "session_key": session,
                 }),
             )
@@ -5121,6 +6508,12 @@ async fn try_dispatch_via_daemon_at(
                 identifier,
                 transport,
             } = pull_args.as_ref();
+            if let Err(e) = parse_file_domain_strict(domain) {
+                return Some(Err(e));
+            }
+            if let Err(e) = parse_file_transport_strict(transport) {
+                return Some(Err(e));
+            }
             (
                 "pull",
                 serde_json::json!({
@@ -5129,7 +6522,7 @@ async fn try_dispatch_via_daemon_at(
                     "overwrite": overwrite,
                     "domain": domain,
                     "identifier": identifier,
-                    "transport": transport,
+                    "transport": transport.to_ascii_lowercase(),
                 }),
             )
         }
@@ -5170,8 +6563,10 @@ async fn try_dispatch_via_daemon_at(
             expr,
             await_promise,
         } => {
-            if matches!(action.trim().to_ascii_lowercase().as_str(), "eval" | "evaluate")
-                && !cli.allow_control
+            if matches!(
+                action.trim().to_ascii_lowercase().as_str(),
+                "eval" | "evaluate"
+            ) && !cli.allow_control
             {
                 return Some(Err(control_disabled_error(
                     "Mutating device control (`webview eval`) requires --allow-control.",
@@ -5467,7 +6862,6 @@ async fn try_dispatch_via_daemon_at(
         | Commands::Approvals(_)
         | Commands::Approve { .. }
         | Commands::Passkey { .. }
-        | Commands::Ddi { .. }
         | Commands::Models { .. }
         | Commands::Wda(_)
         | Commands::Relay(_)
@@ -5475,12 +6869,12 @@ async fn try_dispatch_via_daemon_at(
         | Commands::Mcp(_)
         | Commands::Daemon { .. }
         | Commands::AddMcp { .. }
+        | Commands::Setup { .. }
+        | Commands::Config { .. }
         | Commands::Repl
         | Commands::ServeMirror { .. }
         | Commands::Audio(_)
         | Commands::Canvas(_)
-        | Commands::Crashes { .. }
-        | Commands::FillSecret { .. }
         | Commands::Unlock { .. }
         | Commands::Estop { .. }
         | Commands::Macro(_) => {
@@ -5509,6 +6903,45 @@ async fn try_dispatch_via_daemon_at(
 
     match call_ipc(endpoint, method, params).await {
         Ok(mut val) => {
+            if method == "diagnose"
+                && let Commands::Diagnose { html, otel_out, .. } = cmd
+            {
+                let entries: Vec<agent_iphone_core::JournalEntry> = val
+                    .get("journal_entries")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if let Some(html_path) = html {
+                    if let Err(e) =
+                        replay_report::write_html_replay_report(html_path, &val, &entries)
+                    {
+                        return Some(Err(agent_iphone_core::CoreError::coded(
+                            "HTML_REPORT_FAILED",
+                            e.to_string(),
+                        )));
+                    }
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "html_report_path".into(),
+                            Value::String(html_path.display().to_string()),
+                        );
+                    }
+                }
+                if let Some(otel_path) = otel_out {
+                    if let Err(e) = replay_report::write_otel_trace_json(otel_path, &val, &entries)
+                    {
+                        return Some(Err(agent_iphone_core::CoreError::coded(
+                            "OTEL_EXPORT_FAILED",
+                            e.to_string(),
+                        )));
+                    }
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "otel_trace_path".into(),
+                            Value::String(otel_path.display().to_string()),
+                        );
+                    }
+                }
+            }
             if method == "clear_taint" {
                 let force = matches!(cmd, Commands::ClearTaint { force: true });
                 let local_base = cli.effective_runtime_dir();
@@ -5566,9 +6999,7 @@ mod daemon_hint_tests {
 
         // Unrelated errors are never rewritten.
         let other = CoreError::coded("TIMEOUT", "timed out");
-        assert!(explain_read_only_daemon(other, true)
-            .to_json_envelope()["hint"]
-            .is_null());
+        assert!(explain_read_only_daemon(other, true).to_json_envelope()["hint"].is_null());
     }
 }
 
@@ -5724,21 +7155,25 @@ mod cli_tests {
         #[cfg(unix)]
         impl Drop for SockCleanup {
             fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
 
         #[cfg(unix)]
         let (sock, _cleanup) = {
-            // Keep Unix socket path well below macOS's 104-byte sun_path limit.
+            use std::os::unix::fs::PermissionsExt;
+            // Keep Unix socket path well below macOS's 104-byte sun_path limit AND inside a 0700 dir.
             let base = if std::path::Path::new("/tmp").is_dir() {
                 PathBuf::from("/tmp")
             } else {
                 std::env::temp_dir()
             };
-            let p = base.join(format!("ai-cli-ipc-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&p);
-            let guard = SockCleanup(p.clone());
+            let dir = base.join(format!("ai-ipc-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let p = dir.join("d.sock");
+            let guard = SockCleanup(dir);
             (p, guard)
         };
         #[cfg(windows)]
@@ -5899,9 +7334,14 @@ mod cli_tests {
             session: Some("sess-strict".into()),
             ..control_ctx
         };
-        let strict_tap =
-            Cli::try_parse_from(["agent-iphone", "--allow-control", "tap", "송금", "--confirm-risky"])
-                .unwrap();
+        let strict_tap = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "tap",
+            "송금",
+            "--confirm-risky",
+        ])
+        .unwrap();
         let _ = try_dispatch_via_daemon_at(&strict_ctx, &strict_tap.command, &sock)
             .await
             .unwrap()
@@ -5927,9 +7367,14 @@ mod cli_tests {
             session: None,
             ..strict_ctx
         };
-        let pk_tap =
-            Cli::try_parse_from(["agent-iphone", "--allow-control", "--require-passkey", "tap", "송금"])
-                .unwrap();
+        let pk_tap = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "--require-passkey",
+            "tap",
+            "송금",
+        ])
+        .unwrap();
         let _ = try_dispatch_via_daemon_at(&passkey_ctx, &pk_tap.command, &sock)
             .await
             .unwrap()
@@ -6020,6 +7465,7 @@ mod cli_tests {
                 fps,
                 token,
                 allow_remote_approval,
+                ..
             } => {
                 assert_eq!(bind, "127.0.0.1:9000");
                 assert_eq!(fps, 5);
@@ -6055,15 +7501,16 @@ mod cli_tests {
 
     #[tokio::test]
     async fn honest_ddi_install_never_fakes_success_without_manifest() {
-        let preflight = agent_iphone_core::evaluate_preflight(&agent_iphone_core::PreflightSnapshot {
-            device_id: "TEST-UDID".into(),
-            reachable: true,
-            paired_and_trusted: true,
-            os_version: Some("27.3".into()),
-            developer_mode_enabled: Some(true),
-            ddi_mounted: false,
-            ..Default::default()
-        });
+        let preflight =
+            agent_iphone_core::evaluate_preflight(&agent_iphone_core::PreflightSnapshot {
+                device_id: "TEST-UDID".into(),
+                reachable: true,
+                paired_and_trusted: true,
+                os_version: Some("27.3".into()),
+                developer_mode_enabled: Some(true),
+                ddi_mounted: false,
+                ..Default::default()
+            });
         assert!(preflight.needs_ddi_install());
         let doctor_res = serde_json::json!({
             "ok": false,
@@ -6132,7 +7579,10 @@ mod cli_tests {
         .unwrap();
         assert_eq!(tn_cli.tailnet_ip.as_deref(), Some("100.88.1.2"));
         assert_eq!(tn_cli.wda_url.as_deref(), Some("http://127.0.0.1:8100"));
-        assert!(DaemonDispatchCtx::from_cli(&tn_cli, false, TargetPlatform::PhysicalIos).has_direct_target);
+        assert!(
+            DaemonDispatchCtx::from_cli(&tn_cli, false, TargetPlatform::PhysicalIos)
+                .has_direct_target
+        );
 
         let mcp_cli = Cli::try_parse_from([
             "agent-iphone",
@@ -6240,14 +7690,16 @@ mod cli_tests {
     #[test]
     fn new_platform_ddi_passkey_models_and_extended_subcommands_parse() {
         // --platform flag & client factory
-        let sim_cli = Cli::try_parse_from(["agent-iphone", "--platform", "simulator", "status"]).unwrap();
+        let sim_cli =
+            Cli::try_parse_from(["agent-iphone", "--platform", "simulator", "status"]).unwrap();
         assert_eq!(sim_cli.platform, "simulator");
         assert!(
             DaemonDispatchCtx::from_cli(&sim_cli, false, TargetPlatform::IosSimulator)
                 .has_direct_target
         );
 
-        let and_cli = Cli::try_parse_from(["agent-iphone", "--platform", "android", "status"]).unwrap();
+        let and_cli =
+            Cli::try_parse_from(["agent-iphone", "--platform", "android", "status"]).unwrap();
         assert_eq!(and_cli.platform, "android");
         let (_, sim_plat) = build_platform_client(
             "simulator",
@@ -6282,14 +7734,8 @@ mod cli_tests {
         );
 
         // ddi status / mount
-        let ddi_mount = Cli::try_parse_from([
-            "agent-iphone",
-            "ddi",
-            "mount",
-            "--dir",
-            "/tmp/Restore",
-        ])
-        .unwrap();
+        let ddi_mount =
+            Cli::try_parse_from(["agent-iphone", "ddi", "mount", "--dir", "/tmp/Restore"]).unwrap();
         match ddi_mount.command {
             Commands::Ddi {
                 action,
@@ -6306,7 +7752,8 @@ mod cli_tests {
         }
 
         // passkey list / revoke / invite
-        let pk_revoke = Cli::try_parse_from(["agent-iphone", "passkey", "revoke", "cred-1"]).unwrap();
+        let pk_revoke =
+            Cli::try_parse_from(["agent-iphone", "passkey", "revoke", "cred-1"]).unwrap();
         match pk_revoke.command {
             Commands::Passkey {
                 action: Some(PasskeyCommand::Revoke { credential_id }),
@@ -6348,17 +7795,19 @@ mod cli_tests {
         .unwrap();
         match models_dl.command {
             Commands::Models {
-                action,
-                dir,
-                base_url,
-                skip_sha256,
+                action:
+                    Some(ModelsCommand::Download {
+                        dir,
+                        base_url,
+                        skip_sha256,
+                        ..
+                    }),
             } => {
-                assert_eq!(action, "download");
                 assert_eq!(dir, Some(PathBuf::from("/tmp/models")));
                 assert_eq!(base_url.as_deref(), Some("https://example.invalid/models"));
                 assert!(!skip_sha256);
             }
-            other => panic!("expected Models, got {other:?}"),
+            other => panic!("expected Models::Download, got {other:?}"),
         }
 
         // open-url & app install/uninstall
@@ -6416,7 +7865,10 @@ mod cli_tests {
         .unwrap();
         match loc_cli.command {
             Commands::DeviceEnv {
-                action: DeviceEnvCommand::Location { lat, lon, clear, .. },
+                action:
+                    DeviceEnvCommand::Location {
+                        lat, lon, clear, ..
+                    },
             } => {
                 assert!(!clear);
                 assert!((lat.unwrap() - (-33.8688)).abs() < 1e-6);
@@ -6424,7 +7876,8 @@ mod cli_tests {
             }
             other => panic!("expected DeviceEnv::Location, got {other:?}"),
         }
-        let app_dark = Cli::try_parse_from(["agent-iphone", "simulate", "appearance", "dark"]).unwrap();
+        let app_dark =
+            Cli::try_parse_from(["agent-iphone", "simulate", "appearance", "dark"]).unwrap();
         assert!(matches!(
             app_dark.command,
             Commands::DeviceEnv {
@@ -6456,7 +7909,13 @@ mod cli_tests {
             "Safari",
         ])
         .unwrap();
-        assert!(matches!(traffic_cli.command, Commands::Traffic { max_packets: 50, .. }));
+        assert!(matches!(
+            traffic_cli.command,
+            Commands::Traffic {
+                max_packets: 50,
+                ..
+            }
+        ));
 
         let flow_cli = Cli::try_parse_from([
             "agent-iphone",
@@ -6715,10 +8174,9 @@ mod cli_tests {
             None,
             None,
             Commands::Models {
-                action: "status".into(),
-                dir: Some(tmp.path().join("vision-cache")),
-                base_url: None,
-                skip_sha256: false,
+                action: Some(ModelsCommand::Status {
+                    dir: Some(tmp.path().join("vision-cache")),
+                }),
             },
         )
         .await
@@ -6747,10 +8205,21 @@ mod cli_tests {
         );
 
         #[cfg(unix)]
-        let sock = {
-            let p = PathBuf::from(format!("/tmp/ai-cli-fleet-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&p);
-            p
+        struct FleetSockDirCleanup(PathBuf);
+        #[cfg(unix)]
+        impl Drop for FleetSockDirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        #[cfg(unix)]
+        let (sock, _sock_cleanup) = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = PathBuf::from(format!("/tmp/ai-flt-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (dir.join("d.sock"), FleetSockDirCleanup(dir))
         };
         #[cfg(windows)]
         let sock = PathBuf::from(format!(
@@ -6770,7 +8239,10 @@ mod cli_tests {
 
         let mut ready = false;
         for _ in 0..50 {
-            if call_ipc(&sock, "status", serde_json::json!({})).await.is_ok() {
+            if call_ipc(&sock, "status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
                 ready = true;
                 break;
             }
@@ -6778,13 +8250,8 @@ mod cli_tests {
         }
         assert!(ready, "fleet IPC daemon should be listening");
 
-        let cli_a = Cli::try_parse_from([
-            "agent-iphone",
-            "--udid",
-            "00008140-DEV-A",
-            "status",
-        ])
-        .unwrap();
+        let cli_a =
+            Cli::try_parse_from(["agent-iphone", "--udid", "00008140-DEV-A", "status"]).unwrap();
         let ctx_a = DaemonDispatchCtx::from_cli(&cli_a, true, TargetPlatform::PhysicalIos);
         assert!(!ctx_a.has_direct_target);
         let res_a = try_dispatch_via_daemon_at(&ctx_a, &cli_a.command, &sock)
@@ -6793,13 +8260,8 @@ mod cli_tests {
             .unwrap();
         assert_eq!(res_a["ok"], true);
 
-        let cli_b = Cli::try_parse_from([
-            "agent-iphone",
-            "--udid",
-            "00008140-DEV-B",
-            "status",
-        ])
-        .unwrap();
+        let cli_b =
+            Cli::try_parse_from(["agent-iphone", "--udid", "00008140-DEV-B", "status"]).unwrap();
         let ctx_b = DaemonDispatchCtx::from_cli(&cli_b, true, TargetPlatform::PhysicalIos);
         let res_b = try_dispatch_via_daemon_at(&ctx_b, &cli_b.command, &sock)
             .await
@@ -6820,9 +8282,8 @@ mod cli_tests {
     #[tokio::test]
     async fn r2_fix1_and_fix3_per_device_disk_estop_and_unconditional_operator_tty_gate() {
         let tmp = tempfile::tempdir().unwrap();
-        let parent = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()),
-        );
+        let parent =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
         let dir_a = device_runtime_dir_for(parent.base_runtime_dir(), "00008140-DEV-A").unwrap();
         let dir_b = device_runtime_dir_for(parent.base_runtime_dir(), "00008140-DEV-B").unwrap();
         let dev_a = parent.for_fleet_device(Arc::new(MockPhoneBackend::default()), dir_a.clone());
@@ -6854,7 +8315,10 @@ mod cli_tests {
             coord_space: Some("point".into()),
             ..Default::default()
         };
-        assert_eq!(dev_a.act(&safe_tap).await.unwrap_err().code(), "DEVICE_ESTOPPED");
+        assert_eq!(
+            dev_a.act(&safe_tap).await.unwrap_err().code(),
+            "DEVICE_ESTOPPED"
+        );
         assert_eq!(dev_b.act(&safe_tap).await.unwrap()["ok"], true);
 
         // 2. Unconditional operator TTY gate blocks ALL privileged commands when `has_tty == false`
@@ -6996,8 +8460,10 @@ mod cli_tests {
         assert!(matches!(
             models_skip.command,
             Commands::Models {
-                skip_sha256: true,
-                ..
+                action: Some(ModelsCommand::Download {
+                    skip_sha256: true,
+                    ..
+                })
             }
         ));
 
@@ -7648,9 +9114,18 @@ mod cli_tests {
         assert_eq!(parse_socket_mode("600").unwrap(), 0o600);
         assert_eq!(parse_socket_mode("0660").unwrap(), 0o660);
         assert_eq!(parse_socket_mode("0o660").unwrap(), 0o660);
-        assert_eq!(parse_socket_mode("0666").unwrap_err().code(), "INVALID_PARAMS");
-        assert_eq!(parse_socket_mode("0777").unwrap_err().code(), "INVALID_PARAMS");
-        assert_eq!(parse_socket_mode("bad").unwrap_err().code(), "INVALID_PARAMS");
+        assert_eq!(
+            parse_socket_mode("0666").unwrap_err().code(),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            parse_socket_mode("0777").unwrap_err().code(),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            parse_socket_mode("bad").unwrap_err().code(),
+            "INVALID_PARAMS"
+        );
 
         // 5. `build_external_approval_broker_server` wires `0600` default, rejects group-accessible
         //    `0660` without explicit `--allow-client-uid`, and accepts `0660` with an allowlist.
@@ -7716,9 +9191,8 @@ mod cli_tests {
         );
 
         // 6. CLI `dnd status` vs mutating `dnd on` honest behavior (`C3.6`).
-        let cli_client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("dnd-rt")),
-        );
+        let cli_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("dnd-rt")));
         let dnd_status = run_subcommand(
             Arc::clone(&cli_client),
             None,
@@ -7776,9 +9250,8 @@ mod cli_tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("rt")),
-        );
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("rt")));
         let base_url = format!("http://{addr}");
 
         // 1. Custom `--base-url` WITHOUT `--skip-sha256` MUST fail pinned SHA-256 verification.
@@ -7789,10 +9262,15 @@ mod cli_tests {
             None,
             None,
             Commands::Models {
-                action: "download".into(),
-                dir: Some(strict_dir),
-                base_url: Some(base_url.clone()),
-                skip_sha256: false,
+                action: Some(ModelsCommand::Download {
+                    dir: Some(strict_dir),
+                    base_url: Some(base_url.clone()),
+                    aether_base_url: None,
+                    skip_sha256: false,
+                    variant: "dual".into(),
+                    include_aether: false,
+                    no_aether: false,
+                }),
             },
         )
         .await
@@ -7806,29 +9284,108 @@ mod cli_tests {
             "expected SHA-256 failure without --skip-sha256, got: {strict_err}"
         );
 
-        // 2. Custom `--base-url` WITH `--skip-sha256` MUST succeed via `download_vision_models_with_options`.
+        // 2. Custom `--base-url` WITH `--skip-sha256` MUST succeed and explicitly report `aether_included == false`.
         let custom_dir = tmp.path().join("models-custom");
         let ok_res = run_subcommand(
-            client,
+            Arc::clone(&client),
             None,
             None,
             None,
             Commands::Models {
-                action: "download".into(),
-                dir: Some(custom_dir.clone()),
-                base_url: Some(base_url),
-                skip_sha256: true,
+                action: Some(ModelsCommand::Download {
+                    dir: Some(custom_dir.clone()),
+                    base_url: Some(base_url.clone()),
+                    aether_base_url: None,
+                    skip_sha256: true,
+                    variant: "dual".into(),
+                    include_aether: false,
+                    no_aether: false,
+                }),
             },
         )
         .await
         .expect("models download --base-url ... --skip-sha256 should succeed");
         assert_eq!(ok_res["ok"], true);
         assert_eq!(ok_res["action"], "download");
+        assert_eq!(ok_res["aether_included"], false);
+        assert!(ok_res["hint"].as_str().is_some_and(|h| !h.is_empty()));
         assert!(ok_res["count"].as_u64().unwrap_or(0) >= 3);
         assert_eq!(
             std::fs::read(custom_dir.join("ocr_det.onnx")).unwrap(),
             b"custom-mirror-onnx-weight-bytes"
         );
+
+        // 3. `models download-aether --variant s` writes primary slot only; `--variant omega-s` writes omega slot only.
+        let aether_dir = tmp.path().join("aether-variants");
+        let s_res = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::DownloadAether {
+                    dir: Some(aether_dir.clone()),
+                    base_url: Some(base_url.clone()),
+                    skip_sha256: true,
+                    variant: "s".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(s_res["ok"], true);
+        assert!(
+            aether_dir
+                .join(agent_iphone_vision::AETHER_UI_DETECT_FILENAME)
+                .is_file()
+        );
+        assert!(
+            !aether_dir
+                .join(agent_iphone_vision::AETHER_UI_OMEGA_FILENAME)
+                .exists()
+        );
+
+        let om_res = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::DownloadAether {
+                    dir: Some(aether_dir.clone()),
+                    base_url: Some(base_url),
+                    skip_sha256: true,
+                    variant: "omega-s".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(om_res["ok"], true);
+        assert!(
+            aether_dir
+                .join(agent_iphone_vision::AETHER_UI_OMEGA_FILENAME)
+                .is_file()
+        );
+
+        // 4. Invalid variant fails with INVALID_PARAMS
+        let bad_var = run_subcommand(
+            client,
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::DownloadAether {
+                    dir: Some(aether_dir),
+                    base_url: None,
+                    skip_sha256: false,
+                    variant: "bogus".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_var.code(), "INVALID_PARAMS");
 
         mirror_task.abort();
     }
@@ -7836,14 +9393,20 @@ mod cli_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_clear_taint_propagates_to_running_daemon_over_ipc() {
-        use agent_iphone_core::{ControlPolicy, MockPhoneBackend, ObserveOptions, PhoneBackend, PhoneClient, serve_ipc_until};
+        use agent_iphone_core::{
+            ControlPolicy, MockPhoneBackend, ObserveOptions, PhoneBackend, PhoneClient,
+            serve_ipc_until,
+        };
 
         let tmp = tempfile::tempdir().unwrap();
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
         let daemon_client = Arc::new(
-            PhoneClient::new(Arc::new(MockPhoneBackend::default()) as Arc<dyn PhoneBackend>, policy)
-                .with_runtime_dir(tmp.path().to_path_buf()),
+            PhoneClient::new(
+                Arc::new(MockPhoneBackend::default()) as Arc<dyn PhoneBackend>,
+                policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
         );
         daemon_client
             .taint_tracker()
@@ -7855,15 +9418,22 @@ mod cli_tests {
         } else {
             std::env::temp_dir()
         };
-        let sock = base.join(format!("ai-cli-clear-taint-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
+        let sock_dir = base.join(format!("ai-tnt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = sock_dir.join("d.sock");
         struct SockCleanup(PathBuf);
         impl Drop for SockCleanup {
             fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let _cleanup = SockCleanup(sock.clone());
+        let _cleanup = SockCleanup(sock_dir);
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let srv_sock = sock.clone();
@@ -7877,7 +9447,10 @@ mod cli_tests {
 
         let mut ready = false;
         for _ in 0..50 {
-            if call_ipc(&sock, "status", serde_json::json!({})).await.is_ok() {
+            if call_ipc(&sock, "status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
                 ready = true;
                 break;
             }
@@ -7941,12 +9514,19 @@ mod cli_tests {
             end_keep_awake: true,
             force: true,
         }));
-        let err = enforce_cli_operator_security_gate(&force_cmd, tmp.path(), false)
-            .expect_err("lock release --force must fail closed without an interactive operator TTY");
+        let err = enforce_cli_operator_security_gate(&force_cmd, tmp.path(), false).expect_err(
+            "lock release --force must fail closed without an interactive operator TTY",
+        );
         assert_eq!(err.code(), "OPERATOR_TTY_OR_PASSKEY_REQUIRED");
 
-        let parsed = Cli::try_parse_from(["agent-iphone", "lock", "release", "--force", "--end-keep-awake"])
-            .expect("lock release --force should parse");
+        let parsed = Cli::try_parse_from([
+            "agent-iphone",
+            "lock",
+            "release",
+            "--force",
+            "--end-keep-awake",
+        ])
+        .expect("lock release --force should parse");
         assert!(matches!(
             parsed.command,
             Commands::Lock(ref args) if args.force && args.end_keep_awake && args.operation == "release"
@@ -8009,6 +9589,440 @@ mod cli_tests {
                 assert!(args.emit_events);
             }
             other => panic!("expected Canvas, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_models_install_aether_and_status_reports_active_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_model = tmp.path().join("aether_ui_nano_v1.onnx");
+        std::fs::write(&src_model, b"fake-aether-ui-nano-v1-onnx").unwrap();
+        let cache_dir = tmp.path().join("cache");
+
+        let parsed = Cli::try_parse_from([
+            "agent-iphone",
+            "models",
+            "install-aether",
+            "--file",
+            src_model.to_str().unwrap(),
+            "--dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Models {
+                action: Some(ModelsCommand::InstallAether { omega: false, .. })
+            }
+        ));
+
+        let client = Arc::new(PhoneClient::mock(false, false));
+        let installed = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::InstallAether {
+                    dir: Some(cache_dir.clone()),
+                    file: src_model,
+                    omega: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed["ok"], true);
+        assert_eq!(installed["action"], "install-aether");
+        assert_eq!(
+            installed["outcome"]["filename"],
+            agent_iphone_vision::AETHER_UI_DETECT_FILENAME
+        );
+        assert!(
+            cache_dir
+                .join(agent_iphone_vision::AETHER_UI_DETECT_FILENAME)
+                .is_file()
+        );
+
+        let status = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::Status {
+                    dir: Some(cache_dir.clone()),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(
+            status["active_detector_file"],
+            agent_iphone_vision::AETHER_UI_DETECT_FILENAME
+        );
+
+        // Corrupt OCR weight -> `models status` and `models verify` flag it as corrupt,
+        // and `models clear --aether-only` deletes only Aether slots while preserving OCR!
+        std::fs::write(cache_dir.join("ocr_det.onnx"), b"bad!").unwrap();
+        let corrupt_status = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::Status {
+                    dir: Some(cache_dir.clone()),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(corrupt_status["ok"], false);
+        assert!(corrupt_status["next_step"].as_str().is_some());
+        let artifacts = corrupt_status["artifacts"].as_array().unwrap();
+        let det_art = artifacts
+            .iter()
+            .find(|a| a["filename"] == "ocr_det.onnx")
+            .unwrap();
+        assert_eq!(det_art["verification"], "corrupt");
+
+        let cleared = run_subcommand(
+            client,
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::Clear {
+                    dir: Some(cache_dir.clone()),
+                    aether_only: true,
+                    ocr_only: false,
+                    all: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared["ok"], true);
+        assert!(
+            !cache_dir
+                .join(agent_iphone_vision::AETHER_UI_DETECT_FILENAME)
+                .exists()
+        );
+        assert!(cache_dir.join("ocr_det.onnx").is_file());
+    }
+
+    #[tokio::test]
+    async fn cli_v040_exit_codes_detached_args_batch_file_act_merge_clip_validation_and_doc_commands()
+     {
+        // 1. Exit code contract (0/1/2/3/4)
+        use agent_iphone_core::CoreError;
+        assert_eq!(
+            exit_code_for_error(&CoreError::coded("CONTROL_DISABLED", "ro")),
+            3
+        );
+        assert_eq!(
+            exit_code_for_error(&CoreError::coded("PAUSED_BY_HUMAN", "p")),
+            3
+        );
+        assert_eq!(
+            exit_code_for_error(&CoreError::coded("SESSION_TAINTED", "t")),
+            2
+        );
+        assert_eq!(
+            exit_code_for_error(&CoreError::coded("AX_TIMEOUT", "to")),
+            4
+        );
+        assert_eq!(exit_code_for_error(&CoreError::coded("INTERNAL", "x")), 1);
+        assert_eq!(exit_code_for_payload(&serde_json::json!({"ok": true})), 0);
+        assert_eq!(
+            exit_code_for_payload(&serde_json::json!({"ok": false, "outcome": "unknown"})),
+            2
+        );
+        assert_eq!(
+            exit_code_for_payload(&serde_json::json!({"ok": false, "error": "CONTROL_DISABLED"})),
+            3
+        );
+        assert_eq!(
+            exit_code_for_payload(&serde_json::json!({
+                "ok": false,
+                "outcome": "not_sent",
+                "results": [{"ok": false, "error_code": "CONTROL_DISABLED"}]
+            })),
+            3
+        );
+        assert_eq!(
+            exit_code_for_payload(&serde_json::json!({"ok": false, "timeout": true})),
+            4
+        );
+        assert_eq!(
+            exit_code_for_payload(&serde_json::json!({
+                "ok": false,
+                "results": [{"outcome": "unknown"}]
+            })),
+            2
+        );
+
+        // 2. Detached daemon args preserve trailing global security flags (`--require-passkey`, `--udid`)
+        let parsed = Cli::try_parse_from([
+            "agent-iphone",
+            "daemon",
+            "start",
+            "--detach",
+            "--require-passkey",
+            "--udid",
+            "00008140-DETACH",
+        ])
+        .unwrap();
+        let flags = DetachedDaemonFlags::from_cli(&parsed);
+        let argv: Vec<String> =
+            build_detached_daemon_args(&flags, std::path::Path::new("/tmp/d.sock"), true, None)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(argv.contains(&"--require-passkey".to_string()));
+        assert!(argv.contains(&"--udid".to_string()));
+        assert!(argv.contains(&"00008140-DETACH".to_string()));
+
+        // 3. `act '<JSON>'` merges companion CLI flags
+        let act_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "act",
+            r#"{"action":"tap","label":"Pay"}"#,
+            "--confirm-risky",
+            "--observe-after",
+        ])
+        .unwrap();
+        if let Commands::Act(args) = act_cli.command {
+            let pa = args.into_phone_action(None).unwrap();
+            assert!(pa.confirm_risky);
+            assert!(pa.observe_after);
+            assert_eq!(pa.label.as_deref(), Some("Pay"));
+        } else {
+            panic!("expected Act");
+        }
+
+        // 4. `batch` loads steps from file path or inline array
+        let tmp = tempfile::tempdir().unwrap();
+        let batch_file = tmp.path().join("steps.json");
+        std::fs::write(&batch_file, r#"[{"action":"home"}]"#).unwrap();
+        assert_eq!(
+            load_batch_steps(batch_file.to_str().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_batch_steps(&format!("@{}", batch_file.display()))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(load_batch_steps("@").unwrap_err().code(), "INVALID_PARAMS");
+        assert_eq!(load_batch_steps(r#"[{"action":"home"}]"#).unwrap().len(), 1);
+        assert!(load_batch_steps(tmp.path().join("missing.json").to_str().unwrap()).is_err());
+
+        // 5. `record clip` rejects non-positive / NaN / infinite max-seconds
+        for bad in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                validate_clip_duration(bad).unwrap_err().code(),
+                "INVALID_PARAMS"
+            );
+        }
+
+        // 6. `push` / `pull` reject invalid domain / transport
+        assert_eq!(
+            parse_file_domain_strict("bogus").unwrap_err().code(),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            parse_file_transport_strict("ftp").unwrap_err().code(),
+            "INVALID_PARAMS"
+        );
+        assert!(parse_file_transport_strict("AFC").is_ok());
+
+        // 7. `models` rejects invalid flag combos & `--skip-sha256` without mirror
+        assert!(Cli::try_parse_from(["agent-iphone", "models", "status", "--omega"]).is_err());
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let skip_err = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: Some(ModelsCommand::Download {
+                    dir: Some(tmp.path().join("m")),
+                    base_url: None,
+                    aether_base_url: None,
+                    skip_sha256: true,
+                    variant: "dual".into(),
+                    include_aether: false,
+                    no_aether: false,
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(skip_err.code(), "INVALID_PARAMS");
+
+        // 8. `observe --canvas` rejects invalid `--layout`
+        let bad_layout_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "--mock",
+            "observe",
+            "--canvas",
+            "--layout",
+            "bogus",
+        ])
+        .unwrap();
+        if let Commands::Observe(obs_args) = bad_layout_cli.command {
+            let err = run_observe_canvas(
+                *obs_args,
+                TargetPlatform::PhysicalIos,
+                None,
+                None,
+                true,
+                None,
+                &ConnectionConfig::default(),
+                Arc::clone(&client),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS");
+        }
+
+        // 9. `agent-iphone mcp` supports `--schema-profile` / `--print-tools` and rejects `--http` + `--relay-addr`
+        assert!(
+            Cli::try_parse_from([
+                "agent-iphone",
+                "mcp",
+                "--schema-profile",
+                "openai",
+                "--print-tools",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agent-iphone",
+                "mcp",
+                "--http",
+                "127.0.0.1:8787",
+                "--relay-addr",
+                "127.0.0.1:9443",
+            ])
+            .is_err()
+        );
+
+        // 10. `resume` with `--udid` clears per-device pause_state.json
+        let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), "00008140-DEV-A").unwrap();
+        let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
+        dev_client.pause(Some("test pause".into())).await.unwrap();
+        assert!(dev_client.policy().is_paused().0);
+        let resumed = run_subcommand(
+            Arc::clone(&client),
+            None,
+            Some("00008140-DEV-A".into()),
+            None,
+            Commands::Resume,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["paused"], false);
+        assert!(!dev_client.policy().is_paused().0);
+
+        // 11. WDA signing error references `app install`, never non-existent `install-app`
+        let wda_err =
+            resolve_wda_signing_materials(None, None, None, &[], false, None, None, None, "Test")
+                .unwrap_err();
+        assert!(wda_err.to_string().contains("app install"));
+        assert!(!wda_err.to_string().contains("install-app"));
+
+        // 12. Documented CLI commands in README.md, SKILL.md, and llms.txt parse cleanly!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        for doc_name in ["README.md", "SKILL.md", "llms.txt"] {
+            let content = std::fs::read_to_string(repo_root.join(doc_name))
+                .unwrap_or_else(|e| panic!("failed reading {doc_name}: {e}"));
+            if doc_name != "README.md" {
+                assert!(
+                    content.contains("models"),
+                    "{doc_name} must document models"
+                );
+                assert!(
+                    content.contains("download-aether"),
+                    "{doc_name} must document download-aether"
+                );
+                assert!(
+                    content.contains("canvas"),
+                    "{doc_name} must document canvas"
+                );
+                assert!(content.contains("ddi"), "{doc_name} must document ddi");
+            }
+            let mut in_bash_fence = false;
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.starts_with("```bash") || line.starts_with("```sh") {
+                    in_bash_fence = true;
+                    continue;
+                }
+                if line.starts_with("```") {
+                    in_bash_fence = false;
+                    continue;
+                }
+                if !in_bash_fence || !line.starts_with("agent-iphone ") {
+                    continue;
+                }
+                // Strip inline `# ...` comments outside quotes and skip multi-line JSON blocks
+                let cmd_part = line.split(" #").next().unwrap_or(line).trim();
+                if cmd_part.ends_with('[')
+                    || cmd_part.contains('\'') && cmd_part.matches('\'').count() % 2 != 0
+                {
+                    continue;
+                }
+                let mut tokens: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                let mut quote: Option<char> = None;
+                for ch in cmd_part.chars() {
+                    match quote {
+                        Some(q) if ch == q => quote = None,
+                        Some(_) => cur.push(ch),
+                        None if ch == '\'' || ch == '"' => quote = Some(ch),
+                        None if ch.is_whitespace() => {
+                            if !cur.is_empty() {
+                                tokens.push(std::mem::take(&mut cur));
+                            }
+                        }
+                        None => cur.push(ch),
+                    }
+                }
+                if !cur.is_empty() {
+                    tokens.push(cur);
+                }
+                if tokens.is_empty() || tokens[0] != "agent-iphone" {
+                    continue;
+                }
+                // Replace `<PLACEHOLDER>` args with safe concrete literals
+                let sanitized: Vec<String> = tokens
+                    .into_iter()
+                    .map(|t| {
+                        if t.starts_with('<') && t.ends_with('>') {
+                            "placeholder".to_string()
+                        } else {
+                            t
+                        }
+                    })
+                    .collect();
+                assert!(
+                    Cli::try_parse_from(&sanitized).is_ok(),
+                    "documented command in {doc_name} failed Clap parse: {cmd_part:?} -> {sanitized:?}"
+                );
+            }
         }
     }
 }

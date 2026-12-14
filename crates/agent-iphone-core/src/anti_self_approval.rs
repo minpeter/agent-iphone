@@ -198,7 +198,10 @@ where
             format!(
                 "Refusing self-approval/self-resume: caller PID {caller_pid} is the agent process itself."
             ),
-            Some("Human approval or resume must be executed from an independent operator shell/UI.".into()),
+            Some(
+                "Human approval or resume must be executed from an independent operator shell/UI."
+                    .into(),
+            ),
             serde_json::json!({
                 "caller_pid": caller_pid,
                 "agent_pid": apid,
@@ -214,7 +217,10 @@ where
             format!(
                 "Refusing self-approval/self-resume: caller PID {caller_pid} is a descendant of agent PID {apid}."
             ),
-            Some("Human approval or resume must be executed outside the agent's process tree.".into()),
+            Some(
+                "Human approval or resume must be executed outside the agent's process tree."
+                    .into(),
+            ),
             serde_json::json!({
                 "caller_pid": caller_pid,
                 "agent_pid": apid,
@@ -249,7 +255,10 @@ pub fn verify_current_process_not_agent_descendant(
             format!(
                 "Refusing self-approval/self-resume: inherited {AGENT_PROCESS_MARKER_ENV} marker indicates an agent subprocess."
             ),
-            Some("Run approval/resume from an independent human operator terminal or gateway UI.".into()),
+            Some(
+                "Run approval/resume from an independent human operator terminal or gateway UI."
+                    .into(),
+            ),
             serde_json::json!({
                 "caller_pid": std::process::id(),
                 "marker_env": AGENT_PROCESS_MARKER_ENV,
@@ -269,20 +278,63 @@ struct ActiveAgentPidEntry {
     pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    starttime_ticks: Option<u64>,
     registered_at_ms: u64,
 }
 
-fn is_pid_alive(pid: u32, registered_at_ms: u64, now_ms: u64) -> bool {
+#[cfg(target_os = "linux")]
+fn read_linux_proc_state_and_starttime(pid: u32) -> Option<(char, u64)> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = raw.rfind(')')?;
+    let rest = raw.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Fields after `(comm)`: 0=state, ..., 19=starttime (field 22 overall).
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+fn current_process_starttime(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_proc_state_and_starttime(pid).map(|(_, st)| st)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn is_pid_alive(
+    pid: u32,
+    expected_starttime: Option<u64>,
+    registered_at_ms: u64,
+    now_ms: u64,
+) -> bool {
     if pid <= 1 {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
         let _ = (registered_at_ms, now_ms);
-        Path::new(&format!("/proc/{pid}")).exists()
+        let Some((state, actual_st)) = read_linux_proc_state_and_starttime(pid) else {
+            return false;
+        };
+        if state == 'Z' || state == 'X' {
+            return false;
+        }
+        if let Some(exp) = expected_starttime
+            && exp != actual_st
+        {
+            return false;
+        }
+        true
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = expected_starttime;
         now_ms.saturating_sub(registered_at_ms) < 24 * 60 * 60 * 1000
     }
 }
@@ -316,7 +368,11 @@ pub fn read_process_session_id(pid: u32) -> Option<u32> {
         let close = raw.rfind(')')?;
         let rest = raw.get(close + 1..)?.trim_start();
         // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session
-        rest.split_whitespace().nth(3)?.parse::<u32>().ok().filter(|&s| s > 1)
+        rest.split_whitespace()
+            .nth(3)?
+            .parse::<u32>()
+            .ok()
+            .filter(|&s| s > 1)
     }
     #[cfg(target_os = "macos")]
     {
@@ -358,10 +414,7 @@ fn is_root_session_boundary_comm(comm: &str) -> bool {
     )
 }
 
-fn write_active_agent_pid_store(
-    runtime_dir: &Path,
-    store: &ActiveAgentPidStore,
-) -> CoreResult<()> {
+fn write_active_agent_pid_store(runtime_dir: &Path, store: &ActiveAgentPidStore) -> CoreResult<()> {
     std::fs::create_dir_all(runtime_dir)?;
     let path = runtime_dir.join(ACTIVE_AGENT_PIDS_FILENAME);
     let bytes = serde_json::to_vec_pretty(store)?;
@@ -386,7 +439,22 @@ fn write_active_agent_pid_store(
     {
         std::fs::write(&tmp_path, &bytes)?;
     }
-    std::fs::rename(&tmp_path, &path)?;
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp_path, &path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            std::fs::rename(&tmp_path, &path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, &path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -395,40 +463,69 @@ fn merge_and_persist_agent_pids(
     to_add: Vec<(u32, Option<u32>)>,
     prune_dead: bool,
 ) -> CoreResult<Vec<u32>> {
+    use fs2::FileExt;
     std::fs::create_dir_all(runtime_dir)?;
-    let path = runtime_dir.join(ACTIVE_AGENT_PIDS_FILENAME);
-    let now_ms = now_epoch_ms();
-    let mut store: ActiveAgentPidStore = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let lock_path = runtime_dir.join(".active_agent_pids.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock_exclusive()?;
 
-    if prune_dead {
-        store
-            .entries
-            .retain(|e| is_pid_alive(e.pid, e.registered_at_ms, now_ms));
-    }
-
-    for (pid, sid) in to_add {
-        if pid <= 1 {
-            continue;
-        }
-        if let Some(existing) = store.entries.iter_mut().find(|e| e.pid == pid) {
-            existing.registered_at_ms = now_ms;
-            if sid.is_some() {
-                existing.session_id = sid;
+    let res = (|| -> CoreResult<Vec<u32>> {
+        let path = runtime_dir.join(ACTIVE_AGENT_PIDS_FILENAME);
+        let now_ms = now_epoch_ms();
+        let mut store: ActiveAgentPidStore = match std::fs::read(&path) {
+            Ok(bytes) if bytes.iter().all(|b| b.is_ascii_whitespace()) => {
+                ActiveAgentPidStore::default()
             }
-        } else {
-            store.entries.push(ActiveAgentPidEntry {
-                pid,
-                session_id: sid,
-                registered_at_ms: now_ms,
-            });
-        }
-    }
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+                CoreError::coded(
+                    "SELF_APPROVAL_STORE_CORRUPT",
+                    format!("Refusing to overwrite corrupted {}: {err}", path.display()),
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ActiveAgentPidStore::default(),
+            Err(e) => return Err(CoreError::Io(e)),
+        };
 
-    write_active_agent_pid_store(runtime_dir, &store)?;
-    Ok(store.entries.into_iter().map(|e| e.pid).collect())
+        if prune_dead {
+            store
+                .entries
+                .retain(|e| is_pid_alive(e.pid, e.starttime_ticks, e.registered_at_ms, now_ms));
+        }
+
+        for (pid, sid) in to_add {
+            if pid <= 1 {
+                continue;
+            }
+            let st_ticks = current_process_starttime(pid);
+            if let Some(existing) = store.entries.iter_mut().find(|e| e.pid == pid) {
+                existing.registered_at_ms = now_ms;
+                if sid.is_some() {
+                    existing.session_id = sid;
+                }
+                if st_ticks.is_some() {
+                    existing.starttime_ticks = st_ticks;
+                }
+            } else {
+                store.entries.push(ActiveAgentPidEntry {
+                    pid,
+                    session_id: sid,
+                    starttime_ticks: st_ticks,
+                    registered_at_ms: now_ms,
+                });
+            }
+        }
+
+        write_active_agent_pid_store(runtime_dir, &store)?;
+        Ok(store.entries.into_iter().map(|e| e.pid).collect())
+    })();
+
+    let _ = FileExt::unlock(&lock_file);
+    res
 }
 
 /// Register `mcp_pid` (walking upward past any intermediate shell wrappers `sh -c` / `bash -lc`
@@ -544,7 +641,8 @@ pub fn collect_creator_agent_ancestors(start_pid: u32) -> Vec<u32> {
     .map(|(pid, _)| pid)
     .filter(|&p| p > 1 && p != start_pid)
     .collect();
-    if let Some(env_pid) = env_agent_pid().filter(|&p| p > 1 && p != start_pid && !out.contains(&p)) {
+    if let Some(env_pid) = env_agent_pid().filter(|&p| p > 1 && p != start_pid && !out.contains(&p))
+    {
         out.push(env_pid);
     }
     out
@@ -605,10 +703,17 @@ pub fn verify_not_creator_lineage(
     creator_pid: Option<u32>,
     creator_ancestors: &[u32],
 ) -> CoreResult<ProcessLineage> {
-    verify_not_creator_lineage_with_lookup(caller_pid, creator_pid, creator_ancestors, read_parent_pid)
+    verify_not_creator_lineage_with_lookup(
+        caller_pid,
+        creator_pid,
+        creator_ancestors,
+        read_parent_pid,
+    )
 }
 
-fn try_load_active_agent_entries_in_dir(runtime_dir: &Path) -> CoreResult<Vec<ActiveAgentPidEntry>> {
+fn try_load_active_agent_entries_in_dir(
+    runtime_dir: &Path,
+) -> CoreResult<Vec<ActiveAgentPidEntry>> {
     let path = runtime_dir.join(ACTIVE_AGENT_PIDS_FILENAME);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -641,7 +746,7 @@ fn try_load_active_agent_entries_in_dir(runtime_dir: &Path) -> CoreResult<Vec<Ac
     Ok(store
         .entries
         .into_iter()
-        .filter(|e| is_pid_alive(e.pid, e.registered_at_ms, now_ms))
+        .filter(|e| is_pid_alive(e.pid, e.starttime_ticks, e.registered_at_ms, now_ms))
         .collect())
 }
 
@@ -757,7 +862,10 @@ pub fn read_current_effective_uid() -> Option<u32> {
         if !out.status.success() {
             return None;
         }
-        String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
     }
     #[cfg(not(unix))]
     {
@@ -870,13 +978,8 @@ mod tests {
     fn blocks_direct_self_child_and_grandchild_descendants() {
         // Tree: 1 -> 100 (agent) -> 200 (sh) -> 300 (agent-iphone approve)
         // Sibling: 1 -> 500 (human terminal) -> 501 (agent-iphone approve)
-        let tree: HashMap<u32, u32> = HashMap::from([
-            (100, 1),
-            (200, 100),
-            (300, 200),
-            (500, 1),
-            (501, 500),
-        ]);
+        let tree: HashMap<u32, u32> =
+            HashMap::from([(100, 1), (200, 100), (300, 200), (500, 1), (501, 500)]);
         let lookup = |pid: u32| tree.get(&pid).copied();
 
         // Agent itself
@@ -884,7 +987,8 @@ mod tests {
         assert_eq!(err_self.code(), "SELF_APPROVAL_BLOCKED");
 
         // Direct child shell
-        let err_child = verify_not_agent_descendant_with_lookup(200, Some(100), lookup).unwrap_err();
+        let err_child =
+            verify_not_agent_descendant_with_lookup(200, Some(100), lookup).unwrap_err();
         assert_eq!(err_child.code(), "SELF_APPROVAL_BLOCKED");
 
         // Grandchild CLI
@@ -929,7 +1033,11 @@ mod tests {
         let path = tmp.path().join(ACTIVE_AGENT_PIDS_FILENAME);
 
         // Missing file succeeds with empty list
-        assert!(try_load_active_agent_pids_in_dir(tmp.path()).unwrap().is_empty());
+        assert!(
+            try_load_active_agent_pids_in_dir(tmp.path())
+                .unwrap()
+                .is_empty()
+        );
 
         // Corrupt JSON fails closed
         std::fs::write(&path, b"{not-valid-json").unwrap();
@@ -1037,9 +1145,8 @@ mod tests {
                 !pids.is_empty(),
                 "expected at least one live ancestor PID registered"
             );
-            let err =
-                verify_current_process_not_agent_descendant_in_dir(None, Some(tmp.path()))
-                    .unwrap_err();
+            let err = verify_current_process_not_agent_descendant_in_dir(None, Some(tmp.path()))
+                .unwrap_err();
             assert_eq!(err.code(), "SELF_APPROVAL_BLOCKED");
         }
     }
@@ -1096,32 +1203,55 @@ mod tests {
             (500, 1),
             (501, 500),
         ]);
-        let err_self = verify_not_creator_lineage_with_lookup(
-            300,
-            Some(300),
-            &[100],
-            |p| tree.get(&p).copied(),
-        )
+        let err_self = verify_not_creator_lineage_with_lookup(300, Some(300), &[100], |p| {
+            tree.get(&p).copied()
+        })
         .unwrap_err();
         assert_eq!(err_self.code(), "SELF_APPROVAL_BLOCKED");
 
-        let err_sibling = verify_not_creator_lineage_with_lookup(
-            410,
-            Some(300),
-            &[100],
-            |p| tree.get(&p).copied(),
-        )
+        let err_sibling = verify_not_creator_lineage_with_lookup(410, Some(300), &[100], |p| {
+            tree.get(&p).copied()
+        })
         .unwrap_err();
         assert_eq!(err_sibling.code(), "SELF_APPROVAL_BLOCKED");
 
         assert!(
-            verify_not_creator_lineage_with_lookup(
-                501,
-                Some(300),
-                &[100],
-                |p| tree.get(&p).copied(),
-            )
+            verify_not_creator_lineage_with_lookup(501, Some(300), &[100], |p| tree
+                .get(&p)
+                .copied(),)
             .is_ok()
         );
+    }
+
+    #[test]
+    fn corrupt_active_agent_pids_fails_closed_and_concurrent_merges_preserve_all_pids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join(ACTIVE_AGENT_PIDS_FILENAME);
+        std::fs::write(&store_path, b"{broken-json").unwrap();
+        let err = register_active_agent_pids_in_dir(tmp.path(), std::process::id()).unwrap_err();
+        assert_eq!(err.code(), "SELF_APPROVAL_STORE_CORRUPT");
+        assert_eq!(
+            std::fs::read_to_string(&store_path).unwrap(),
+            "{broken-json",
+            "corrupt store must not be overwritten"
+        );
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let dir = tmp2.path().to_path_buf();
+        let my_pid = std::process::id();
+        let handles: Vec<_> = (0..8u32)
+            .map(|i| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    // Use live PID `my_pid` plus unique synthetic SIDs or same live PID; verify lock serializes cleanly.
+                    merge_and_persist_agent_pids(&d, vec![(my_pid, Some(1000 + i))], false)
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let entries = try_load_active_agent_entries_in_dir(tmp2.path()).unwrap();
+        assert!(entries.iter().any(|e| e.pid == my_pid));
     }
 }

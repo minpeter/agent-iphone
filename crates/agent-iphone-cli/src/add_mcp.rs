@@ -87,7 +87,7 @@ impl McpClientTarget {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AddMcpOptions {
     pub clients: Vec<McpClientTarget>,
     pub http_url: Option<String>,
@@ -95,28 +95,72 @@ pub struct AddMcpOptions {
     pub allow_control: bool,
     pub dry_run: bool,
     pub home_override: Option<PathBuf>,
+    pub binary_override: Option<String>,
+    pub bearer_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RegisteredClientReport {
-    pub client: String,
-    pub config_path: String,
-    pub written: bool,
-    pub entry: Value,
+fn validate_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Invalid --http URL {raw:?}: must start with http:// or https://")
+        })?;
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("Invalid --http URL {raw:?}: must not contain whitespace or control characters");
+    }
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with(':') {
+        bail!("Invalid --http URL {raw:?}: missing host");
+    }
+    if trimmed.ends_with("/mcp") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{}/mcp", trimmed.trim_end_matches('/')))
+    }
 }
 
-/// Build the `mcpServers.agent-iphone` JSON entry for stdio or Streamable HTTP mode.
-pub fn build_mcp_server_entry(opts: &AddMcpOptions) -> Value {
+fn resolve_mcp_binary_command(override_cmd: Option<&str>) -> String {
+    if let Some(custom) = override_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        return custom.to_string();
+    }
+    let bin_name = if cfg!(windows) {
+        "agent-iphone-mcp.exe"
+    } else {
+        "agent-iphone-mcp"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join(bin_name);
+        if sibling.is_file() {
+            return sibling.display().to_string();
+        }
+    }
+    "agent-iphone-mcp".to_string()
+}
+
+/// Build the `mcpServers.agent-iphone` JSON entry for stdio or Streamable HTTP mode,
+/// validating `--http` URLs and stdio-only flag combinations.
+pub fn build_mcp_server_entry_checked(opts: &AddMcpOptions) -> Result<Value> {
     if let Some(ref url) = opts.http_url {
-        let endpoint = if url.ends_with("/mcp") {
-            url.clone()
-        } else {
-            format!("{}/mcp", url.trim_end_matches('/'))
-        };
-        return serde_json::json!({
-            "type": "http",
-            "url": endpoint,
-        });
+        let endpoint = validate_http_url(url)?;
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("http".into()));
+        obj.insert("url".into(), Value::String(endpoint));
+        if let Some(tok) = opts
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert(
+                "headers".into(),
+                serde_json::json!({ "Authorization": format!("Bearer {tok}") }),
+            );
+        }
+        return Ok(Value::Object(obj));
     }
 
     let mut args: Vec<String> = Vec::new();
@@ -127,10 +171,10 @@ pub fn build_mcp_server_entry(opts: &AddMcpOptions) -> Value {
         args.push("--profile".into());
         args.push("compact".into());
     }
-    serde_json::json!({
-        "command": "agent-iphone-mcp",
+    Ok(serde_json::json!({
+        "command": resolve_mcp_binary_command(opts.binary_override.as_deref()),
         "args": args,
-    })
+    }))
 }
 
 /// Merge `entry` into `path` under `mcpServers["agent-iphone"]` without removing other servers.
@@ -152,7 +196,10 @@ pub fn upsert_mcp_config_file(path: &Path, entry: &Value, dry_run: bool) -> Resu
         .entry("mcpServers".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     if !servers.is_object() {
-        *servers = Value::Object(Map::new());
+        bail!(
+            "Existing `mcpServers` in {} is not a JSON object; refusing to overwrite",
+            path.display()
+        );
     }
     if let Some(obj) = servers.as_object_mut() {
         obj.insert("agent-iphone".to_string(), entry.clone());
@@ -165,10 +212,44 @@ pub fn upsert_mcp_config_file(path: &Path, entry: &Value, dry_run: bool) -> Resu
                 .with_context(|| format!("Failed creating {}", parent.display()))?;
         }
         let pretty = serde_json::to_string_pretty(&updated)?;
-        std::fs::write(path, format!("{pretty}\n"))
-            .with_context(|| format!("Failed writing {}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mcp.json");
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, format!("{pretty}\n"))
+            .with_context(|| format!("Failed writing temp config {}", tmp_path.display()))?;
+        #[cfg(windows)]
+        let rename_res = match std::fs::rename(&tmp_path, path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                std::fs::rename(&tmp_path, path)
+            }
+        };
+        #[cfg(not(windows))]
+        let rename_res = std::fs::rename(&tmp_path, path);
+        if let Err(err) = rename_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("Failed renaming into {}", path.display()));
+        }
     }
     Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RegisteredClientReport {
+    client: String,
+    config_path: String,
+    written: bool,
+    entry: Value,
 }
 
 /// Execute `agent-iphone add-mcp` across all selected client targets.
@@ -177,7 +258,14 @@ pub fn run_add_mcp(opts: &AddMcpOptions) -> Result<Value> {
         Some(ref h) => h.clone(),
         None => dirs::home_dir().context("Could not determine home directory")?,
     };
-    let entry = build_mcp_server_entry(opts);
+    let entry = build_mcp_server_entry_checked(opts)?;
+    let mut warnings: Vec<String> = Vec::new();
+    if opts.http_url.is_some() && (opts.allow_control || opts.compact) {
+        warnings.push(
+            "In --http mode, --allow-control and --compact are configured on the HTTP MCP server process rather than the client config entry."
+                .to_string(),
+        );
+    }
     let mut results = Vec::new();
     for client in &opts.clients {
         let path = client.config_path(&home);
@@ -189,13 +277,19 @@ pub fn run_add_mcp(opts: &AddMcpOptions) -> Result<Value> {
             entry: entry.clone(),
         });
     }
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "ok": true,
         "dry_run": opts.dry_run,
         "compact": opts.compact,
         "transport": if opts.http_url.is_some() { "http" } else { "stdio" },
         "registered": results,
-    }))
+    });
+    if !warnings.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("warnings".into(), serde_json::json!(warnings));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -207,7 +301,10 @@ mod tests {
         let all = McpClientTarget::parse_list("all").unwrap();
         assert_eq!(all.len(), 4);
         let one = McpClientTarget::parse_list("cursor,antigravity").unwrap();
-        assert_eq!(one, vec![McpClientTarget::Cursor, McpClientTarget::Antigravity]);
+        assert_eq!(
+            one,
+            vec![McpClientTarget::Cursor, McpClientTarget::Antigravity]
+        );
         assert!(McpClientTarget::parse_list("unknown-client").is_err());
     }
 
@@ -229,6 +326,8 @@ mod tests {
             allow_control: true,
             dry_run: true,
             home_override: Some(tmp.path().to_path_buf()),
+            binary_override: Some("agent-iphone-mcp".into()),
+            bearer_token: None,
         };
         let dry_res = run_add_mcp(&dry_opts).unwrap();
         assert_eq!(dry_res["dry_run"], true);
@@ -263,9 +362,42 @@ mod tests {
             allow_control: false,
             dry_run: true,
             home_override: None,
+            binary_override: None,
+            bearer_token: Some("tok-123".into()),
         };
-        let entry = build_mcp_server_entry(&opts);
+        let entry = build_mcp_server_entry_checked(&opts).unwrap();
         assert_eq!(entry["type"], "http");
         assert_eq!(entry["url"], "http://127.0.0.1:8787/mcp");
+        assert_eq!(entry["headers"]["Authorization"], "Bearer tok-123");
+    }
+
+    #[test]
+    fn rejects_malformed_http_urls_and_non_object_mcp_servers() {
+        for bad in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://",
+            "http://:8787",
+            "http://127.0.0.1:8787 bad",
+        ] {
+            let opts = AddMcpOptions {
+                clients: vec![McpClientTarget::Claude],
+                http_url: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(
+                build_mcp_server_entry_checked(&opts).is_err(),
+                "expected error for malformed URL {bad:?}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_cfg = tmp.path().join("mcp.json");
+        std::fs::write(&bad_cfg, r#"{"mcpServers": ["not-an-object"]}"#).unwrap();
+        let entry = serde_json::json!({"command": "agent-iphone-mcp", "args": []});
+        assert!(upsert_mcp_config_file(&bad_cfg, &entry, false).is_err());
+        let preserved = std::fs::read_to_string(&bad_cfg).unwrap();
+        assert!(preserved.contains("not-an-object"));
     }
 }

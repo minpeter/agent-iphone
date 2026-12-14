@@ -28,7 +28,9 @@ use const_oid::ObjectIdentifier;
 use const_oid::db::rfc5912::{
     ECDSA_WITH_SHA_256, ID_EC_PUBLIC_KEY, ID_KP_SERVER_AUTH, SECP_256_R_1,
 };
-use der::asn1::{BitString, GeneralizedTime, Ia5String, OctetString, SetOfVec, UtcTime, Utf8StringRef};
+use der::asn1::{
+    BitString, GeneralizedTime, Ia5String, OctetString, SetOfVec, UtcTime, Utf8StringRef,
+};
 use der::{Any, DateTime, Decode, Encode};
 use pem_rfc7468::LineEnding;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -56,7 +58,9 @@ use zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, ProtocolResult};
-use crate::traffic::{TrafficCaptureReport, redact_sensitive_url_query, report_from_mitm_exchanges};
+use crate::traffic::{
+    TrafficCaptureReport, redact_sensitive_url_query, report_from_mitm_exchanges,
+};
 
 /// Virtual setup host served directly by [`MitmTrafficProxy`] for one-tap CA installation.
 pub const MITM_SETUP_HOST: &str = "agent-iphone.mitm";
@@ -83,14 +87,7 @@ const OID_ORGANIZATION: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.1
 
 const APPLE_BYPASS_SUFFIXES: &[&str] = &["apple.com", "icloud.com", "mzstatic.com"];
 
-const FINANCIAL_BYPASS_KEYWORDS: &[&str] = &[
-    "bank",
-    "pay",
-    "wallet",
-    "card",
-    "toss",
-    "kakaopay",
-];
+const FINANCIAL_BYPASS_KEYWORDS: &[&str] = &["bank", "pay", "wallet", "card", "toss", "kakaopay"];
 
 const STRIPPED_HEADERS: &[&str] = &[
     "authorization",
@@ -210,8 +207,9 @@ impl MitmCertificateAuthority {
             path_len_constraint: Some(0),
         };
         extensions.push(
-            bc.to_extension(&ca_subject, &extensions)
-                .map_err(|e| ProtocolError::Connection(format!("encode CA BasicConstraints: {e}")))?,
+            bc.to_extension(&ca_subject, &extensions).map_err(|e| {
+                ProtocolError::Connection(format!("encode CA BasicConstraints: {e}"))
+            })?,
         );
         let ku = KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign);
         extensions.push(
@@ -672,7 +670,13 @@ impl ProxySharedState {
         id
     }
 
-    fn update_tunnel_stats(&self, id: u64, request_bytes: u64, response_bytes: u64, duration_ms: u64) {
+    fn update_tunnel_stats(
+        &self,
+        id: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+        duration_ms: u64,
+    ) {
         if let Ok(mut guard) = self.exchanges.lock() {
             if let Some(entry) = guard.iter_mut().rev().find(|e| e.id == id) {
                 entry.request_bytes = request_bytes;
@@ -1045,7 +1049,10 @@ fn scrub_bearer_tokens(input: &str) -> String {
             i += 7;
             let start = i;
             while i < bytes.len()
-                && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b'&')
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b'&'
+                )
             {
                 i += 1;
             }
@@ -1151,9 +1158,7 @@ fn scrub_json_sensitive_keys(input: &str) -> String {
                             i = v_end + 1;
                             continue;
                         }
-                    } else if k < bytes.len()
-                        && (bytes[k].is_ascii_digit() || bytes[k] == b'-')
-                    {
+                    } else if k < bytes.len() && (bytes[k].is_ascii_digit() || bytes[k] == b'-') {
                         let mut v_end = k;
                         while v_end < bytes.len()
                             && !matches!(bytes[v_end], b',' | b'}' | b']' | b' ' | b'\r' | b'\n')
@@ -1175,7 +1180,10 @@ fn scrub_json_sensitive_keys(input: &str) -> String {
 }
 
 fn scrub_form_sensitive_keys(input: &str) -> String {
-    if !input.contains('=') || input.trim_start().starts_with('{') || input.trim_start().starts_with('[') {
+    if !input.contains('=')
+        || input.trim_start().starts_with('{')
+        || input.trim_start().starts_with('[')
+    {
         return input.to_owned();
     }
     let mut parts = Vec::new();
@@ -1237,7 +1245,9 @@ async fn handle_client_connection(
     state: Arc<ProxySharedState>,
 ) -> ProtocolResult<()> {
     let mut buf = Vec::with_capacity(4096);
-    let Some((head_end, parsed)) = read_http_request_head(&mut client, &mut buf, state.config.io_timeout).await? else {
+    let Some((head_end, parsed)) =
+        read_http_request_head(&mut client, &mut buf, state.config.io_timeout).await?
+    else {
         return Ok(());
     };
 
@@ -1268,7 +1278,9 @@ async fn handle_connect_tunnel(
 ) -> ProtocolResult<()> {
     let Some((host, port)) = parse_host_port(target, 443) else {
         let _ = client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         return Ok(());
     };
@@ -1361,43 +1373,44 @@ async fn handle_connect_tunnel(
 
     let server_cfg = state.ca.server_config_for_host(&host)?;
     let acceptor = TlsAcceptor::from(server_cfg);
-    let client_tls = match tokio::time::timeout(state.config.io_timeout, acceptor.accept(client)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            debug!(host = %host, "TLS accept failed ({err}); caching pinned passthrough");
-            state.mark_pinned_passthrough(&host_lower);
-            state.record_exchange(MitmHttpExchange {
-                id: 0,
-                timestamp_epoch_ms: now_epoch_ms(),
-                method: "CONNECT".to_owned(),
-                scheme: "https".to_owned(),
-                host,
-                port,
-                path_redacted: "/".to_owned(),
-                status_code: None,
-                content_type: None,
-                duration_ms: 0,
-                request_bytes: 0,
-                response_bytes: 0,
-                decrypted: false,
-                bypass_reason: Some("tls_pinning_detected".to_owned()),
-                request_headers: BTreeMap::new(),
-                response_headers: BTreeMap::new(),
-                request_body_preview: None,
-                response_body_preview: None,
-            });
-            return Ok(());
-        }
-        Err(_) => return Ok(()),
-    };
+    let client_tls =
+        match tokio::time::timeout(state.config.io_timeout, acceptor.accept(client)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                debug!(host = %host, "TLS accept failed ({err}); caching pinned passthrough");
+                state.mark_pinned_passthrough(&host_lower);
+                state.record_exchange(MitmHttpExchange {
+                    id: 0,
+                    timestamp_epoch_ms: now_epoch_ms(),
+                    method: "CONNECT".to_owned(),
+                    scheme: "https".to_owned(),
+                    host,
+                    port,
+                    path_redacted: "/".to_owned(),
+                    status_code: None,
+                    content_type: None,
+                    duration_ms: 0,
+                    request_bytes: 0,
+                    response_bytes: 0,
+                    decrypted: false,
+                    bypass_reason: Some("tls_pinning_detected".to_owned()),
+                    request_headers: BTreeMap::new(),
+                    response_headers: BTreeMap::new(),
+                    request_body_preview: None,
+                    response_body_preview: None,
+                });
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
 
     // Connect upstream TLS using the already-validated SocketAddr.
-    let upstream_tcp = tokio::time::timeout(
-        state.config.io_timeout,
-        TcpStream::connect(resolved_addr),
-    )
-    .await
-    .map_err(|_| ProtocolError::Timeout(format!("upstream connect to {host}:{port} timed out")))??;
+    let upstream_tcp =
+        tokio::time::timeout(state.config.io_timeout, TcpStream::connect(resolved_addr))
+            .await
+            .map_err(|_| {
+                ProtocolError::Timeout(format!("upstream connect to {host}:{port} timed out"))
+            })??;
 
     let server_name = ServerName::try_from(host.clone()).map_err(|e| {
         ProtocolError::InvalidArgument(format!("invalid TLS ServerName {host:?}: {e}"))
@@ -1408,7 +1421,9 @@ async fn handle_connect_tunnel(
         connector.connect(server_name, upstream_tcp),
     )
     .await
-    .map_err(|_| ProtocolError::Timeout(format!("upstream TLS handshake to {host}:{port} timed out")))?
+    .map_err(|_| {
+        ProtocolError::Timeout(format!("upstream TLS handshake to {host}:{port} timed out"))
+    })?
     .map_err(|e| ProtocolError::Connection(format!("upstream TLS handshake failed: {e}")))?;
 
     proxy_http1_exchange_loop(client_tls, upstream_tls, "https", &host, port, &state).await
@@ -1438,7 +1453,9 @@ async fn handle_plain_http(
 
     let Some(host) = target_host else {
         let _ = client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         return Ok(());
     };
@@ -1458,12 +1475,14 @@ async fn handle_plain_http(
     };
 
     let started = Instant::now();
-    let mut upstream = tokio::time::timeout(
-        state.config.io_timeout,
-        TcpStream::connect(resolved_addr),
-    )
-    .await
-    .map_err(|_| ProtocolError::Timeout(format!("upstream HTTP connect to {host}:{target_port} timed out")))??;
+    let mut upstream =
+        tokio::time::timeout(state.config.io_timeout, TcpStream::connect(resolved_addr))
+            .await
+            .map_err(|_| {
+                ProtocolError::Timeout(format!(
+                    "upstream HTTP connect to {host}:{target_port} timed out"
+                ))
+            })??;
 
     // Rewrite absolute-form proxy request line to origin-form and strip `Proxy-Connection`.
     let mut rewritten = format!("{} {} HTTP/1.1\r\n", parsed.method, origin_path).into_bytes();
@@ -1509,7 +1528,11 @@ async fn handle_plain_http(
     let mut resp_leftover = resp_buf.split_off(resp_head_end);
     client.write_all(&resp_buf).await?;
 
-    let resp_framing = body_framing_for_response(&parsed.method, resp_parsed.status_code, &resp_parsed.headers);
+    let resp_framing = body_framing_for_response(
+        &parsed.method,
+        resp_parsed.status_code,
+        &resp_parsed.headers,
+    );
     let resp_body = forward_http_body(
         &mut upstream,
         &mut client,
@@ -1606,7 +1629,8 @@ where
         upstream.flush().await?;
 
         let Some((resp_head_end, resp)) =
-            read_http_response_head(&mut upstream, &mut upstream_buf, state.config.io_timeout).await?
+            read_http_response_head(&mut upstream, &mut upstream_buf, state.config.io_timeout)
+                .await?
         else {
             break;
         };
@@ -1735,9 +1759,9 @@ async fn read_http_response_head<R: AsyncRead + Unpin>(
         if let Some(end) = find_header_end(buf) {
             let mut headers_storage = [httparse::EMPTY_HEADER; MAX_PARSE_HEADERS];
             let mut resp = httparse::Response::new(&mut headers_storage);
-            let status = resp
-                .parse(&buf[..end])
-                .map_err(|e| ProtocolError::Connection(format!("HTTP response parse error: {e}")))?;
+            let status = resp.parse(&buf[..end]).map_err(|e| {
+                ProtocolError::Connection(format!("HTTP response parse error: {e}"))
+            })?;
             if let httparse::Status::Complete(parsed_len) = status {
                 let status_code = resp.code.unwrap_or(200);
                 let headers = resp
@@ -1791,7 +1815,9 @@ fn body_framing_for_request(headers: &[(String, String)]) -> BodyFraming {
     if header_has_token(headers, "transfer-encoding", "chunked") {
         return BodyFraming::Chunked;
     }
-    if let Some(cl) = find_header(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+    if let Some(cl) =
+        find_header(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
+    {
         if cl > 0 {
             return BodyFraming::ContentLength(cl);
         }
@@ -1814,7 +1840,9 @@ fn body_framing_for_response(
     if header_has_token(headers, "transfer-encoding", "chunked") {
         return BodyFraming::Chunked;
     }
-    if let Some(cl) = find_header(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+    if let Some(cl) =
+        find_header(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
+    {
         return if cl == 0 {
             BodyFraming::Empty
         } else {
@@ -1911,7 +1939,9 @@ where
                     let to_read = scratch.len().min(rem);
                     let n = tokio::time::timeout(timeout, reader.read(&mut scratch[..to_read]))
                         .await
-                        .map_err(|_| ProtocolError::Timeout("chunk body read timed out".into()))??;
+                        .map_err(|_| {
+                            ProtocolError::Timeout("chunk body read timed out".into())
+                        })??;
                     if n == 0 {
                         return Err(ProtocolError::Connection(
                             "unexpected EOF inside HTTP chunk".into(),
@@ -2208,9 +2238,9 @@ fn build_upstream_client_config(
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for der in extra_roots_der {
-        roots
-            .add(CertificateDer::from(der.clone()))
-            .map_err(|e| ProtocolError::InvalidArgument(format!("invalid extra upstream root: {e}")))?;
+        roots.add(CertificateDer::from(der.clone())).map_err(|e| {
+            ProtocolError::InvalidArgument(format!("invalid extra upstream root: {e}"))
+        })?;
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -2442,12 +2472,16 @@ mod tests {
         let (dns_der, _) = ca.issue_leaf_certificate("api.example.com").unwrap();
         let dns_cert = Certificate::from_der(&dns_der).unwrap();
         let (_, san): (bool, SubjectAltName) = dns_cert.tbs_certificate.get().unwrap().unwrap();
-        assert!(matches!(san.0.first(), Some(GeneralName::DnsName(n)) if n.as_str() == "api.example.com"));
+        assert!(
+            matches!(san.0.first(), Some(GeneralName::DnsName(n)) if n.as_str() == "api.example.com")
+        );
 
         let (ip_der, _) = ca.issue_leaf_certificate("127.0.0.1").unwrap();
         let ip_cert = Certificate::from_der(&ip_der).unwrap();
         let (_, ip_san): (bool, SubjectAltName) = ip_cert.tbs_certificate.get().unwrap().unwrap();
-        assert!(matches!(ip_san.0.first(), Some(GeneralName::IpAddress(b)) if b.as_bytes() == [127, 0, 0, 1]));
+        assert!(
+            matches!(ip_san.0.first(), Some(GeneralName::IpAddress(b)) if b.as_bytes() == [127, 0, 0, 1])
+        );
 
         let cfg1 = ca.server_config_for_host("api.example.com").unwrap();
         let cfg2 = ca.server_config_for_host("API.EXAMPLE.COM").unwrap();
@@ -2458,18 +2492,36 @@ mod tests {
     #[test]
     fn ssrf_and_sensitive_bypass_rules_work() {
         // Loopback refused in production, allowed only in test mode
-        assert!(is_forbidden_upstream_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), false));
-        assert!(!is_forbidden_upstream_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), true));
-        assert!(is_forbidden_upstream_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), false));
-        assert!(!is_forbidden_upstream_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), true));
+        assert!(is_forbidden_upstream_ip(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false
+        ));
+        assert!(!is_forbidden_upstream_ip(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            true
+        ));
+        assert!(is_forbidden_upstream_ip(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            false
+        ));
+        assert!(!is_forbidden_upstream_ip(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            true
+        ));
 
         // Cloud metadata, unspecified, multicast ALWAYS refused even with test loopback
         assert!(is_forbidden_upstream_ip(
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
             true
         ));
-        assert!(is_forbidden_upstream_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true));
-        assert!(is_forbidden_upstream_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true));
+        assert!(is_forbidden_upstream_ip(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            true
+        ));
+        assert!(is_forbidden_upstream_ip(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            true
+        ));
         assert!(is_forbidden_upstream_ip(
             "fe80::1".parse::<IpAddr>().unwrap(),
             true
@@ -2494,7 +2546,10 @@ mod tests {
         assert!(is_sensitive_bypass_host("api.kakaobank.com", &[]));
         assert!(is_sensitive_bypass_host("api.kakaopay.com", &[]));
         assert!(is_sensitive_bypass_host("api.toss.im", &[]));
-        assert!(is_sensitive_bypass_host("custom.internal.corp", &["internal.corp".into()]));
+        assert!(is_sensitive_bypass_host(
+            "custom.internal.corp",
+            &["internal.corp".into()]
+        ));
         assert!(!is_sensitive_bypass_host("api.example.com", &[]));
     }
 
@@ -2509,7 +2564,10 @@ mod tests {
             ("Content-Type".into(), "application/json".into()),
         ]);
         assert_eq!(headers.len(), 1);
-        assert_eq!(headers.get("content-type").map(String::as_str), Some("application/json"));
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
 
         let body = br#"{"password":"MySecret123","otp":482910,"auth":"Bearer abc.def.ghi","jwt":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c","ok":"visible"}"#;
         let preview = scrub_body_preview(body, Some("application/json")).unwrap();
@@ -2616,7 +2674,11 @@ mod tests {
         tcp.write_all(connect_req.as_bytes()).await.unwrap();
         let mut resp_line = [0u8; 64];
         let n = tcp.read(&mut resp_line).await.unwrap();
-        assert!(std::str::from_utf8(&resp_line[..n]).unwrap().starts_with("HTTP/1.1 200"));
+        assert!(
+            std::str::from_utf8(&resp_line[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
 
         let connector = TlsConnector::from(client_tls_cfg);
         let sni = ServerName::try_from("127.0.0.1").unwrap();
@@ -2714,13 +2776,21 @@ mod tests {
 
         let mut tcp = TcpStream::connect(proxy.listen_addr()).await.unwrap();
         tcp.write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream_addr.port()).as_bytes(),
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n",
+                upstream_addr.port()
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
         let mut buf = [0u8; 64];
         let n = tcp.read(&mut buf).await.unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 200"));
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
 
         let mut tls = TlsConnector::from(Arc::clone(&upstream_only_client))
             .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
@@ -2755,7 +2825,11 @@ mod tests {
 
         let mut tcp1 = TcpStream::connect(proxy2.listen_addr()).await.unwrap();
         tcp1.write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream_addr.port()).as_bytes(),
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n",
+                upstream_addr.port()
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -2771,7 +2845,11 @@ mod tests {
         // Second CONNECT transparently passes through to upstream!
         let mut tcp2 = TcpStream::connect(proxy2.listen_addr()).await.unwrap();
         tcp2.write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream_addr.port()).as_bytes(),
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n",
+                upstream_addr.port()
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -2789,9 +2867,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(40)).await;
         let exs2 = proxy2.exchanges();
-        assert!(exs2
-            .iter()
-            .any(|e| !e.decrypted && e.bypass_reason.as_deref() == Some("tls_pinned_passthrough")));
+        assert!(
+            exs2.iter()
+                .any(|e| !e.decrypted
+                    && e.bypass_reason.as_deref() == Some("tls_pinned_passthrough"))
+        );
 
         upstream_task.abort();
         proxy2.shutdown();
@@ -2817,7 +2897,10 @@ mod tests {
             tcp.read_to_end(&mut resp).await.unwrap();
             let head_end = find_header_end(&resp).unwrap();
             let head = std::str::from_utf8(&resp[..head_end]).unwrap();
-            assert!(head.starts_with("HTTP/1.1 200 OK"), "path={path} head={head}");
+            assert!(
+                head.starts_with("HTTP/1.1 200 OK"),
+                "path={path} head={head}"
+            );
             assert!(head.contains(expected_ct), "path={path} head={head}");
             assert!(!resp[head_end..].is_empty());
         }
@@ -2932,7 +3015,9 @@ mod tests {
         assert!(forwarded.starts_with("GET /v1/profile HTTP/1.1\r\n"));
         assert!(forwarded.contains("X-Custom-Header: keep-me\r\n"));
         assert!(
-            !forwarded.to_ascii_lowercase().contains("proxy-authorization"),
+            !forwarded
+                .to_ascii_lowercase()
+                .contains("proxy-authorization"),
             "decrypted HTTPS upstream MUST NOT receive Proxy-Authorization: {forwarded}"
         );
         assert!(

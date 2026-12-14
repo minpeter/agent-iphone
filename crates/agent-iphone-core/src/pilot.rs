@@ -53,16 +53,7 @@ const MAX_VLM_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Commit-like button/target keywords guarded against duplicate autonomous execution.
 pub const PILOT_COMMIT_KEYWORDS: &[&str] = &[
-    "pay",
-    "buy",
-    "send",
-    "submit",
-    "transfer",
-    "delete",
-    "결제",
-    "송금",
-    "전송",
-    "삭제",
+    "pay", "buy", "send", "submit", "transfer", "delete", "결제", "송금", "전송", "삭제",
 ];
 
 /// Supported multimodal VLM HTTP wire protocols.
@@ -454,10 +445,7 @@ pub fn build_openai_chat_request(config: &PilotConfig, input: &PilotModelInput) 
     if let Some(ref b64) = input.image_base64
         && !b64.is_empty()
     {
-        let mime = input
-            .image_mime_type
-            .as_deref()
-            .unwrap_or("image/jpeg");
+        let mime = input.image_mime_type.as_deref().unwrap_or("image/jpeg");
         user_content.push(serde_json::json!({
             "type": "image_url",
             "image_url": {
@@ -494,10 +482,7 @@ pub fn build_anthropic_messages_request(
     if let Some(ref b64) = input.image_base64
         && !b64.is_empty()
     {
-        let mime = input
-            .image_mime_type
-            .as_deref()
-            .unwrap_or("image/jpeg");
+        let mime = input.image_mime_type.as_deref().unwrap_or("image/jpeg");
         user_blocks.push(serde_json::json!({
             "type": "image",
             "source": {
@@ -609,11 +594,7 @@ fn parse_http_origin(raw_url: &str) -> CoreResult<ParsedOrigin> {
             format!("Pilot base_url must use http:// or https:// scheme (got {trimmed:?})."),
         ));
     };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
     if authority.is_empty() || authority.contains('@') {
         return Err(CoreError::coded(
             "PILOT_ENDPOINT_NOT_ALLOWLISTED",
@@ -630,7 +611,10 @@ fn parse_http_origin(raw_url: &str) -> CoreResult<ParsedOrigin> {
         };
         let port = if let Some(p_str) = tail.strip_prefix(':') {
             p_str.parse::<u16>().map_err(|_| {
-                CoreError::coded("PILOT_ENDPOINT_NOT_ALLOWLISTED", "Invalid port in pilot base_url.")
+                CoreError::coded(
+                    "PILOT_ENDPOINT_NOT_ALLOWLISTED",
+                    "Invalid port in pilot base_url.",
+                )
             })?
         } else if tail.is_empty() {
             default_port
@@ -643,7 +627,10 @@ fn parse_http_origin(raw_url: &str) -> CoreResult<ParsedOrigin> {
         (ipv6_host.to_ascii_lowercase(), port)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         let port = p_str.parse::<u16>().map_err(|_| {
-            CoreError::coded("PILOT_ENDPOINT_NOT_ALLOWLISTED", "Invalid port in pilot base_url.")
+            CoreError::coded(
+                "PILOT_ENDPOINT_NOT_ALLOWLISTED",
+                "Invalid port in pilot base_url.",
+            )
         })?;
         (h.to_ascii_lowercase(), port)
     } else {
@@ -697,7 +684,9 @@ fn unwrap_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         && segs[4] == 0
         && segs[5] == 0
     {
-        return Some(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]));
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
     }
     // Deprecated IPv4-compatible IPv6 ::a.b.c.d (excluding :: and ::1).
     if segs[0] == 0
@@ -708,7 +697,9 @@ fn unwrap_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         && segs[5] == 0
         && (segs[6] != 0 || segs[7] > 1)
     {
-        return Some(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]));
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
     }
     None
 }
@@ -867,9 +858,8 @@ pub fn validate_pilot_config_policy(config: &PilotConfig) -> CoreResult<()> {
         //    - Official provider HTTPS origins (`https://api.openai.com`, `https://api.anthropic.com`)
         //    - Operator-configured origins (`AGENT_IPHONE_PILOT_BASE_URL` / `AGENT_IPHONE_PILOT_ALLOWED_ORIGINS`)
         //    - Local loopback (`localhost` / `127.0.0.1` / `[::1]`) ONLY when no secret handle is attached
-        let endpoint_allowed = is_official_origin
-            || is_operator_origin
-            || (is_loopback && handle_opt.is_none());
+        let endpoint_allowed =
+            is_official_origin || is_operator_origin || (is_loopback && handle_opt.is_none());
         if !endpoint_allowed {
             return Err(CoreError::with_details(
                 "PILOT_ENDPOINT_NOT_ALLOWLISTED",
@@ -917,7 +907,10 @@ fn validate_resolved_pilot_dns(config: &PilotConfig) -> CoreResult<Vec<SocketAdd
         .map_err(|e| {
             CoreError::coded(
                 "PILOT_HTTP_ERROR",
-                format!("DNS resolution failed for pilot host {:?}: {e}", origin.host),
+                format!(
+                    "DNS resolution failed for pilot host {:?}: {e}",
+                    origin.host
+                ),
             )
         })?
         .collect();
@@ -935,10 +928,15 @@ fn validate_resolved_pilot_dns(config: &PilotConfig) -> CoreResult<Vec<SocketAdd
         if is_always_forbidden_pilot_ip(ip) {
             return Err(CoreError::coded(
                 "PILOT_ENDPOINT_NOT_ALLOWLISTED",
-                format!("Pilot host {:?} resolved to forbidden SSRF IP {ip}.", origin.host),
+                format!(
+                    "Pilot host {:?} resolved to forbidden SSRF IP {ip}.",
+                    origin.host
+                ),
             ));
         }
-        if !is_loopback && !is_operator_origin && !config.trusted_operator_config
+        if !is_loopback
+            && !is_operator_origin
+            && !config.trusted_operator_config
             && (ip.is_loopback() || is_private_or_cgnat_ip(ip))
         {
             return Err(CoreError::coded(
@@ -1014,7 +1012,9 @@ impl PilotModelClient for UreqPilotModelClient {
         let timeout = config.request_timeout;
         let cfg_clone = config.clone();
         let key_opt = match api_key {
-            Some(sec) => Some(ZeroizingSecret::from_string(sec.as_str()?.trim().to_string())),
+            Some(sec) => Some(ZeroizingSecret::from_string(
+                sec.as_str()?.trim().to_string(),
+            )),
             None => None,
         };
 
@@ -1060,7 +1060,10 @@ impl PilotModelClient for UreqPilotModelClient {
             let mut resp = req.send(body_bytes.as_slice()).map_err(|e| {
                 CoreError::coded(
                     "PILOT_HTTP_ERROR",
-                    format!("VLM HTTP request to {url} failed: {}", redact_for_logging(&e.to_string())),
+                    format!(
+                        "VLM HTTP request to {url} failed: {}",
+                        redact_for_logging(&e.to_string())
+                    ),
                 )
             })?;
             let status = resp.status().as_u16();
@@ -1109,23 +1112,36 @@ impl PilotModelClient for UreqPilotModelClient {
 }
 
 /// Returns `true` if `label` matches a commit-like keyword (`pay`, `buy`, `send`, `submit`,
-/// `transfer`, `delete`, `결제`, `송금`, `전송`, `삭제`).
+/// `transfer`, `delete`, `결제`, `송금`, `전송`, `삭제`), excluding safe cancel/dismiss labels
+/// in [`crate::policy::DEFAULT_SAFE_LABELS`].
 pub fn is_commit_like_label(label: &str) -> bool {
-    let lowered = label.trim().to_ascii_lowercase();
+    let lowered = label.trim().to_lowercase();
     if lowered.is_empty() {
+        return false;
+    }
+    if crate::policy::DEFAULT_SAFE_LABELS
+        .iter()
+        .any(|safe| lowered == safe.trim().to_lowercase())
+    {
         return false;
     }
     PILOT_COMMIT_KEYWORDS.iter().any(|kw| lowered.contains(kw))
 }
 
 fn is_policy_risky_label(label: &str) -> bool {
-    let lower = label.trim().to_ascii_lowercase();
+    let lower = label.trim().to_lowercase();
     if lower.is_empty() {
+        return false;
+    }
+    if crate::policy::DEFAULT_SAFE_LABELS
+        .iter()
+        .any(|safe| lower == safe.trim().to_lowercase())
+    {
         return false;
     }
     crate::policy::DEFAULT_RISKY_LABEL_KEYWORDS
         .iter()
-        .any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+        .any(|kw| lower.contains(&kw.to_lowercase()))
 }
 
 /// Hit-test a HID coordinate `(hx, hy)` against observed pixel element bounds (`B1` Commit-Guard
@@ -1193,7 +1209,13 @@ fn hit_test_action_coords_label(
     let fallback_geom = screen_geometry_for_observation(obs);
     let geom_ref = screen_geom.or(fallback_geom.as_ref());
     let (hx, hy) = to_hid_point(x, y, space, geom_ref).ok()?;
-    hit_test_elements_at_hid(hx, hy, obs.geometry.width, obs.geometry.height, &obs.elements)
+    hit_test_elements_at_hid(
+        hx,
+        hy,
+        obs.geometry.width,
+        obs.geometry.height,
+        &obs.elements,
+    )
 }
 
 fn resolve_action_target_descriptor(
@@ -1228,9 +1250,7 @@ fn resolve_action_target_descriptor(
             .find(|el| el.ref_id.eq_ignore_ascii_case(trimmed))
             .map(|el| el.label.trim().to_string())
             .filter(|s| !s.is_empty());
-        let key = matched_label
-            .clone()
-            .unwrap_or_else(|| trimmed.to_string());
+        let key = matched_label.clone().unwrap_or_else(|| trimmed.to_string());
         return (matched_label, key);
     }
     if let Some(ref lbl) = action.label
@@ -1256,7 +1276,7 @@ fn build_commit_guard_key(
     action: &PhoneAction,
     obs: &PhoneObservation,
     screen_geom: Option<&agent_iphone_vision::ScreenGeometry>,
-) -> Option<(String, String, String)> {
+) -> Option<((String, String), String)> {
     let raw_action = action
         .action
         .as_deref()
@@ -1320,9 +1340,8 @@ fn build_commit_guard_key(
         .trim()
         .to_ascii_lowercase();
     Some((
-        bundle_key,
+        (bundle_key, matched.trim().to_lowercase()),
         norm_action.to_string(),
-        matched.trim().to_ascii_lowercase(),
     ))
 }
 
@@ -1391,10 +1410,11 @@ impl VlmPilot {
         let max_steps = config.max_steps.clamp(1, MAX_PILOT_STEPS);
         let mut steps = Vec::new();
         let mut prior_steps = Vec::new();
-        let mut executed_commits: HashSet<(String, String, String)> = HashSet::new();
+        let mut executed_commits: HashSet<(String, String)> = HashSet::new();
 
         for step_index in 1..=max_steps {
-            if started.elapsed() >= config.max_duration {
+            let remaining = config.max_duration.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return Ok(PilotRunReport {
                     goal: config.goal.clone(),
                     provider: config.provider,
@@ -1415,7 +1435,20 @@ impl VlmPilot {
                 session_key: config.session_key.clone(),
                 ..Default::default()
             };
-            let obs = client.observe(&obs_opts).await?;
+            let obs = match tokio::time::timeout(remaining, client.observe(&obs_opts)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Ok(PilotRunReport {
+                        goal: config.goal.clone(),
+                        provider: config.provider,
+                        model: config.model.clone(),
+                        outcome: PilotOutcome::TimedOut,
+                        steps_executed: steps.len(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        steps,
+                    });
+                }
+            };
 
             // 2. Read foreground bundle & stuck/loop diagnosis from ScreenHistory.
             let foreground_bundle = client
@@ -1458,10 +1491,38 @@ impl VlmPilot {
                 prior_steps: prior_steps.clone(),
             };
 
-            // 3. Query VLM for structured decision.
-            let decision = model_client
-                .decide(config, &model_input, api_key.as_ref())
-                .await?;
+            // 3. Query VLM for structured decision, bounded by remaining max_duration.
+            let remaining = config.max_duration.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(PilotRunReport {
+                    goal: config.goal.clone(),
+                    provider: config.provider,
+                    model: config.model.clone(),
+                    outcome: PilotOutcome::TimedOut,
+                    steps_executed: steps.len(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    steps,
+                });
+            }
+            let decision = match tokio::time::timeout(
+                remaining,
+                model_client.decide(config, &model_input, api_key.as_ref()),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Ok(PilotRunReport {
+                        goal: config.goal.clone(),
+                        provider: config.provider,
+                        model: config.model.clone(),
+                        outcome: PilotOutcome::TimedOut,
+                        steps_executed: steps.len(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        steps,
+                    });
+                }
+            };
 
             match decision.status {
                 PilotDecisionStatus::Done => {
@@ -1487,9 +1548,7 @@ impl VlmPilot {
                     });
                 }
                 PilotDecisionStatus::NeedHuman => {
-                    let reason = decision
-                        .result
-                        .unwrap_or_else(|| decision.thought.clone());
+                    let reason = decision.result.unwrap_or_else(|| decision.thought.clone());
                     steps.push(PilotStepRecord {
                         step_index,
                         observation_id: obs.observation_id,
@@ -1510,9 +1569,7 @@ impl VlmPilot {
                     });
                 }
                 PilotDecisionStatus::Blocked => {
-                    let reason = decision
-                        .result
-                        .unwrap_or_else(|| decision.thought.clone());
+                    let reason = decision.result.unwrap_or_else(|| decision.thought.clone());
                     steps.push(PilotStepRecord {
                         step_index,
                         observation_id: obs.observation_id,
@@ -1544,37 +1601,44 @@ impl VlmPilot {
                     }
                     // Never allow an untrusted VLM to choose a foreign `session_key` (which could
                     // inherit another session's AllowTask grants), forge/blank `approval_card_id`
-                    // (which would bypass first-commit gating), or escalate `confirm_risky` (`B1`).
+                    // (which would bypass first-commit gating), bypass the lock-screen guard via
+                    // `allow_while_locked`, suppress `require_human_approval`, or escalate
+                    // `confirm_risky` (`B1`).
                     action.session_key = config.session_key.clone();
                     action.approval_card_id = None;
+                    action.allow_while_locked = false;
+                    action.require_human_approval = client.policy().require_human_approval;
                     action.confirm_risky = action.confirm_risky && config.confirm_risky;
 
                     // 4. Commit-Guard:
-                    //    (a) Refuse duplicate commit-like taps/actions (`PILOT_DUPLICATE_COMMIT_BLOCKED`).
+                    //    (a) Refuse duplicate commit-like taps/actions keyed on
+                    //        `(bundle_key, matched_target)` across action verbs
+                    //        (`PILOT_DUPLICATE_COMMIT_BLOCKED`).
                     //    (b) Gate EVEN THE FIRST commit-like action (including raw `(x, y)` taps in
                     //        any coordinate space or decoy-labeled actions) when `confirm_risky == false`
-                    //        and no human `approval_card_id` is attached (`B1`).
+                    //        or `client.policy().require_human_approval` is enabled and no human
+                    //        `approval_card_id` is attached (`B1`).
                     let live_screen_geom = client.ensure_geometry().await.ok();
-                    let commit_key = build_commit_guard_key(
+                    let commit_guard = build_commit_guard_key(
                         foreground_bundle.as_deref(),
                         &action,
                         &obs,
                         live_screen_geom.as_ref(),
                     );
-                    if let Some(ref key) = commit_key
-                        && executed_commits.contains(key)
+                    if let Some((ref dedupe_key, ref norm_action)) = commit_guard
+                        && executed_commits.contains(dedupe_key)
                     {
                         return Err(CoreError::with_details(
                             "PILOT_DUPLICATE_COMMIT_BLOCKED",
                             format!(
                                 "Commit-Guard refused duplicate commit action {:?} on {:?} in bundle {:?}.",
-                                key.1, key.2, key.0
+                                norm_action, dedupe_key.1, dedupe_key.0
                             ),
                             Some("Verify whether the previous commit succeeded before retrying manually.".into()),
                             serde_json::json!({
-                                "foreground_bundle": key.0,
-                                "action": key.1,
-                                "target": key.2,
+                                "foreground_bundle": dedupe_key.0,
+                                "action": norm_action,
+                                "target": dedupe_key.1,
                                 "step_index": step_index,
                             }),
                         ));
@@ -1582,8 +1646,8 @@ impl VlmPilot {
 
                     let act_summary = summarize_action(&action, &obs, live_screen_geom.as_ref());
 
-                    if let Some(ref key) = commit_key
-                        && !config.confirm_risky
+                    if let Some((ref dedupe_key, ref norm_action)) = commit_guard
+                        && (!config.confirm_risky || client.policy().require_human_approval)
                         && action
                             .approval_card_id
                             .as_deref()
@@ -1591,7 +1655,12 @@ impl VlmPilot {
                             .is_none_or(str::is_empty)
                     {
                         let approval_err = client
-                            .request_pilot_commit_approval(&action, &key.1, &key.2, config.require_passkey)
+                            .request_pilot_commit_approval(
+                                &action,
+                                norm_action,
+                                &dedupe_key.1,
+                                config.require_passkey,
+                            )
                             .await;
                         let envelope = approval_err.to_json_envelope();
                         let approval_card_id = envelope
@@ -1625,8 +1694,8 @@ impl VlmPilot {
                     // 5. Execute strictly via PhoneClient::act (100% policy + ApprovalBroker enforced!).
                     match client.act(&action).await {
                         Ok(_act_res) => {
-                            if let Some(key) = commit_key {
-                                executed_commits.insert(key);
+                            if let Some((dedupe_key, _)) = commit_guard {
+                                executed_commits.insert(dedupe_key);
                             }
                             prior_steps.push(format!(
                                 "Step {step_index}: {act_summary} — {}",
@@ -1677,7 +1746,10 @@ impl VlmPilot {
             }
 
             if !config.step_delay.is_zero() && step_index < max_steps {
-                tokio::time::sleep(config.step_delay).await;
+                let remaining = config.max_duration.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(config.step_delay.min(remaining)).await;
+                }
             }
         }
 
@@ -1851,10 +1923,7 @@ mod tests {
         let fenced = "```json\n{\"thought\":\"tapping\",\"status\":\"continue\",\"action\":{\"action\":\"tap\",\"ref\":\"@e1\"}}\n```";
         let dec = parse_pilot_decision_json(fenced).unwrap();
         assert_eq!(dec.status, PilotDecisionStatus::Continue);
-        assert_eq!(
-            dec.action.unwrap().element_ref.as_deref(),
-            Some("@e1")
-        );
+        assert_eq!(dec.action.unwrap().element_ref.as_deref(), Some("@e1"));
     }
 
     #[tokio::test]
@@ -1866,8 +1935,8 @@ mod tests {
 
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
 
         let secrets = InMemorySecretProvider::default();
         secrets.insert("OPENAI_KEY", "sk-test-secret-value-12345");
@@ -1992,8 +2061,8 @@ mod tests {
         //    refused by Commit-Guard with PILOT_DUPLICATE_COMMIT_BLOCKED!
         let mut policy2 = ControlPolicy::new(true, false);
         policy2.min_action_interval_ms = 0.0;
-        let client_dup = PhoneClient::new(backend.clone(), policy2)
-            .with_runtime_dir(dir.path().join("dup-rt"));
+        let client_dup =
+            PhoneClient::new(backend.clone(), policy2).with_runtime_dir(dir.path().join("dup-rt"));
         let dup_model = ScriptedPilotModel::new(vec![
             PilotDecision {
                 thought: "First tap on 결제하기".into(),
@@ -2038,8 +2107,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = Arc::new(MockPhoneBackend::default());
         let policy = ControlPolicy::new(true, false);
-        let client = PhoneClient::new(backend.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
         let secrets = InMemorySecretProvider::default();
         secrets.insert("STOLEN_KEY", "super-secret");
         let model = ScriptedPilotModel::new(vec![]);
@@ -2139,22 +2208,17 @@ mod tests {
         };
         let ureq_cfg = ureq::config::Config::default();
         let next_to = ureq::unversioned::transport::NextTimeout::default();
-        let uri_ok: ureq::http::Uri = "https://api.openai.com/v1/chat/completions".parse().unwrap();
-        let resolved = ureq::unversioned::resolver::Resolver::resolve(
-            &resolver,
-            &uri_ok,
-            &ureq_cfg,
-            next_to,
-        )
-        .unwrap();
+        let uri_ok: ureq::http::Uri = "https://api.openai.com/v1/chat/completions"
+            .parse()
+            .unwrap();
+        let resolved =
+            ureq::unversioned::resolver::Resolver::resolve(&resolver, &uri_ok, &ureq_cfg, next_to)
+                .unwrap();
         assert_eq!(&resolved[..], &[pinned_addr]);
         let uri_wrong: ureq::http::Uri = "https://evil.example/v1".parse().unwrap();
         assert!(
             ureq::unversioned::resolver::Resolver::resolve(
-                &resolver,
-                &uri_wrong,
-                &ureq_cfg,
-                next_to,
+                &resolver, &uri_wrong, &ureq_cfg, next_to,
             )
             .is_err()
         );
@@ -2198,14 +2262,19 @@ mod tests {
                 approval_card_id, ..
             } => {
                 let cid = approval_card_id.expect("expected real approval_card_id");
-                let card = client.approval_broker().get_card(&cid).expect("card stored");
+                let card = client
+                    .approval_broker()
+                    .get_card(&cid)
+                    .expect("card stored");
                 assert!(
                     card.requires_passkey,
                     "pilot commit approval card must inherit require_passkey=true"
                 );
                 assert!(card.passkey_challenge_id.is_some());
             }
-            other => panic!("expected PausedForApproval on first raw-coord decoy commit, got {other:?}"),
+            other => {
+                panic!("expected PausedForApproval on first raw-coord decoy commit, got {other:?}")
+            }
         }
     }
 
@@ -2213,8 +2282,12 @@ mod tests {
     async fn r7_pilot_blocks_blank_card_id_spoofed_session_and_redeems_commit_card() {
         // 1. NAT64-embedded private/loopback and IPv4-compatible metadata IPv6 are blocked.
         assert!(is_private_or_cgnat_ip("64:ff9b::10.0.0.1".parse().unwrap()));
-        assert!(is_private_or_cgnat_ip("64:ff9b::127.0.0.1".parse().unwrap()));
-        assert!(is_always_forbidden_pilot_ip("::169.254.169.254".parse().unwrap()));
+        assert!(is_private_or_cgnat_ip(
+            "64:ff9b::127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_always_forbidden_pilot_ip(
+            "::169.254.169.254".parse().unwrap()
+        ));
 
         // 2. Prompt-injected VLM emitting `"approval_card_id": "   "` + spoofed `session_key`
         //    on a Pilot-only commit label ("Send") MUST still pause for approval and bind to
@@ -2255,14 +2328,28 @@ mod tests {
             } => approval_card_id.expect("expected real approval_card_id"),
             other => panic!("blank approval_card_id must NOT bypass first-commit guard: {other:?}"),
         };
-        let card = client.approval_broker().get_card(&cid).expect("card stored");
-        assert_eq!(card.binding.tool, "tap", "card must bind to normalized action verb, not phone_act");
-        assert_eq!(card.binding.session_id, "pilot-sess", "card must pin config.session_key");
+        let card = client
+            .approval_broker()
+            .get_card(&cid)
+            .expect("card stored");
+        assert_eq!(
+            card.binding.tool, "tap",
+            "card must bind to normalized action verb, not phone_act"
+        );
+        assert_eq!(
+            card.binding.session_id, "pilot-sess",
+            "card must pin config.session_key"
+        );
 
         // 3. Approving the issued card and retrying the exact action via `PhoneClient::act` MUST redeem cleanly!
         client
             .approval_broker()
-            .decide(&cid, crate::approval::ApprovalDecisionKind::AllowOnce, "human", None)
+            .decide(
+                &cid,
+                crate::approval::ApprovalDecisionKind::AllowOnce,
+                "human",
+                None,
+            )
             .unwrap();
         let retry_action = PhoneAction {
             action: Some("tap".into()),
@@ -2274,7 +2361,172 @@ mod tests {
             approval_card_id: Some(cid),
             ..Default::default()
         };
-        let act_res = client.act(&retry_action).await.expect("approved pilot card must redeem in act()");
+        let act_res = client
+            .act(&retry_action)
+            .await
+            .expect("approved pilot card must redeem in act()");
         assert_eq!(act_res["ok"], true);
+    }
+
+    #[test]
+    fn commit_like_label_excludes_default_safe_cancel_labels() {
+        assert!(!is_commit_like_label("결제 취소"));
+        assert!(!is_commit_like_label("삭제 취소"));
+        assert!(!is_commit_like_label("Cancel"));
+        assert!(is_commit_like_label("결제하기"));
+        assert!(is_commit_like_label("Pay Now"));
+        assert!(is_commit_like_label("Delete Account"));
+    }
+
+    #[tokio::test]
+    async fn pilot_clears_allow_while_locked_enforces_human_approval_and_blocks_cross_verb_duplicate_commit()
+     {
+        // 1. VLM emitting `allow_while_locked: true` on a locked screen MUST be blocked with DEVICE_LOCKED.
+        let dir = tempfile::tempdir().unwrap();
+        let locked_backend = Arc::new(MockPhoneBackend::default());
+        *locked_backend.ax_screen.lock().await =
+            make_mock_screen("com.apple.springboard", &[("Press home to unlock", 700.0)]);
+        let mut policy_locked = ControlPolicy::new(true, false);
+        policy_locked.min_action_interval_ms = 0.0;
+        let client_locked = PhoneClient::new(locked_backend, policy_locked)
+            .with_runtime_dir(dir.path().join("locked-rt"));
+        let locked_model = ScriptedPilotModel::new(vec![PilotDecision {
+            thought: "Bypass lock screen".into(),
+            status: PilotDecisionStatus::Continue,
+            result: None,
+            action: Some(PhoneAction {
+                action: Some("tap".into()),
+                x: Some(0.5),
+                y: Some(0.5),
+                coord_space: Some("normalized".into()),
+                allow_while_locked: true,
+                ..Default::default()
+            }),
+        }]);
+        let cfg_locked = PilotConfig::new(
+            "Tap on lock screen",
+            PilotProvider::OpenAiCompatible,
+            "http://127.0.0.1:8080/v1",
+            "gpt-4o",
+        )
+        .with_step_delay(Duration::ZERO);
+        let err = VlmPilot::run(&client_locked, &cfg_locked, &locked_model)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "DEVICE_LOCKED");
+
+        // 2. When `policy.require_human_approval == true`, even `confirm_risky=true` MUST pause
+        //    on the first Pilot commit keyword ("Send").
+        let approval_backend = Arc::new(MockPhoneBackend::default());
+        *approval_backend.ax_screen.lock().await =
+            make_mock_screen("com.example.mail", &[("Send", 400.0)]);
+        let mut policy_req = ControlPolicy::new(true, false);
+        policy_req.min_action_interval_ms = 0.0;
+        policy_req.require_human_approval = true;
+        let client_req = PhoneClient::new(approval_backend, policy_req)
+            .with_runtime_dir(dir.path().join("req-approval-rt"));
+        let send_model = ScriptedPilotModel::new(vec![PilotDecision {
+            thought: "Send email".into(),
+            status: PilotDecisionStatus::Continue,
+            result: None,
+            action: Some(PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Send".into()),
+                confirm_risky: true,
+                ..Default::default()
+            }),
+        }]);
+        let cfg_confirm = PilotConfig::new(
+            "Send email",
+            PilotProvider::OpenAiCompatible,
+            "http://127.0.0.1:8080/v1",
+            "gpt-4o",
+        )
+        .with_confirm_risky(true)
+        .with_step_delay(Duration::ZERO);
+        let report = VlmPilot::run(&client_req, &cfg_confirm, &send_model)
+            .await
+            .unwrap();
+        assert!(
+            matches!(report.outcome, PilotOutcome::PausedForApproval { .. }),
+            "expected PausedForApproval when policy.require_human_approval=true, got {:?}",
+            report.outcome
+        );
+
+        // 3. Cross-verb duplicate commit (`tap("Pay")` followed by `ax_press("Pay")`) MUST be
+        //    blocked with `PILOT_DUPLICATE_COMMIT_BLOCKED`.
+        let dup_backend = Arc::new(MockPhoneBackend::default());
+        *dup_backend.ax_screen.lock().await =
+            make_mock_screen("com.example.shop", &[("Pay", 400.0)]);
+        let mut policy_dup = ControlPolicy::new(true, false);
+        policy_dup.min_action_interval_ms = 0.0;
+        let client_dup = PhoneClient::new(dup_backend, policy_dup)
+            .with_runtime_dir(dir.path().join("dup-cross-verb-rt"));
+        let cross_verb_model = ScriptedPilotModel::new(vec![
+            PilotDecision {
+                thought: "Tap Pay".into(),
+                status: PilotDecisionStatus::Continue,
+                result: None,
+                action: Some(PhoneAction {
+                    action: Some("tap".into()),
+                    label: Some("Pay".into()),
+                    confirm_risky: true,
+                    ..Default::default()
+                }),
+            },
+            PilotDecision {
+                thought: "Retry Pay via ax_press".into(),
+                status: PilotDecisionStatus::Continue,
+                result: None,
+                action: Some(PhoneAction {
+                    action: Some("ax_press".into()),
+                    label: Some("Pay".into()),
+                    confirm_risky: true,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        let err = VlmPilot::run(&client_dup, &cfg_confirm, &cross_verb_model)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "PILOT_DUPLICATE_COMMIT_BLOCKED");
+    }
+
+    #[tokio::test]
+    async fn pilot_bounds_decide_with_remaining_max_duration() {
+        struct SlowModel;
+        #[async_trait]
+        impl PilotModelClient for SlowModel {
+            async fn decide(
+                &self,
+                _config: &PilotConfig,
+                _input: &PilotModelInput,
+                _api_key: Option<&ZeroizingSecret>,
+            ) -> CoreResult<PilotDecision> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(PilotDecision {
+                    thought: "done".into(),
+                    status: PilotDecisionStatus::Done,
+                    result: None,
+                    action: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let client = PhoneClient::new(backend, ControlPolicy::new(true, false))
+            .with_runtime_dir(dir.path().to_path_buf());
+        let mut cfg = PilotConfig::new(
+            "Slow model timeout",
+            PilotProvider::OpenAiCompatible,
+            "http://127.0.0.1:8080/v1",
+            "gpt-4o",
+        )
+        .with_step_delay(Duration::ZERO);
+        cfg.max_duration = Duration::from_millis(80);
+
+        let report = VlmPilot::run(&client, &cfg, &SlowModel).await.unwrap();
+        assert_eq!(report.outcome, PilotOutcome::TimedOut);
     }
 }

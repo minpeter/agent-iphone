@@ -340,7 +340,9 @@ pub fn parse_springboard_icon_state(value: &Value) -> Vec<IconEntry> {
 }
 
 fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_icon_item(item: &Value, page: usize, slot: usize) -> Option<IconEntry> {
@@ -524,7 +526,10 @@ mod tests {
         assert_eq!(parsed.len(), 4);
 
         assert_eq!(parsed[0].kind, "app");
-        assert_eq!(parsed[0].bundle_id.as_deref(), Some("com.apple.mobilephone"));
+        assert_eq!(
+            parsed[0].bundle_id.as_deref(),
+            Some("com.apple.mobilephone")
+        );
 
         assert_eq!(parsed[1].kind, "app");
         assert_eq!(parsed[1].bundle_id.as_deref(), Some("com.example.reader"));
@@ -609,10 +614,7 @@ mod tests {
         assert!(parsed[1].children.is_empty());
 
         assert_eq!(parsed[2].kind, "app");
-        assert_eq!(
-            parsed[2].bundle_id.as_deref(),
-            Some("com.example.nested")
-        );
+        assert_eq!(parsed[2].bundle_id.as_deref(), Some("com.example.nested"));
     }
 
     #[test]

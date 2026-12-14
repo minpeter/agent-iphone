@@ -80,10 +80,29 @@ pub fn frame_centre(el: &AxElement) -> Option<(f64, f64)> {
         .map(|f| (f.x + f.w / 2.0, f.y + f.h / 2.0))
 }
 
+fn is_keypad_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    let s = r.strip_prefix("xcuielementtype").unwrap_or(&r);
+    matches!(s, "button" | "key" | "keyboardkey" | "keyboard_key")
+}
+
 /// Centres (in points) of the keypad digits, indexed by digit, when all ten are on screen.
+///
+/// Requires `on_screen && enabled` and positive dimensions, preferring interactive `button`/`key`
+/// roles over static text badges so lock-screen notifications cannot steal keypad coordinates.
 pub fn passcode_keypad(screen: &AxScreen) -> Option<[(f64, f64); 10]> {
-    let mut centres: [Option<(f64, f64)>; 10] = [None; 10];
+    // Store `(centre, is_interactive_role, y)` per digit; prefer interactive roles & lower keypad y.
+    let mut best: [Option<((f64, f64), bool)>; 10] = [None; 10];
     for el in &screen.elements {
+        if !el.on_screen || !el.enabled {
+            continue;
+        }
+        let Some(frame) = el.frame.as_ref() else {
+            continue;
+        };
+        if !frame.w.is_finite() || !frame.h.is_finite() || frame.w <= 0.0 || frame.h <= 0.0 {
+            continue;
+        }
         let Some(label) = el.label.as_deref() else {
             continue;
         };
@@ -91,13 +110,31 @@ pub fn passcode_keypad(screen: &AxScreen) -> Option<[(f64, f64); 10]> {
         let (Some(c), None) = (chars.next(), chars.next()) else {
             continue;
         };
-        if let (Some(digit), Some(centre)) = (c.to_digit(10), frame_centre(el)) {
-            centres[digit as usize].get_or_insert(centre);
+        let Some(digit) = c.to_digit(10) else {
+            continue;
+        };
+        let Some(centre) = frame_centre(el) else {
+            continue;
+        };
+        let interactive = is_keypad_role(&el.role);
+        let slot = &mut best[digit as usize];
+        let replace = match *slot {
+            None => true,
+            Some((prev_c, prev_int)) => {
+                (interactive && !prev_int) || (interactive == prev_int && centre.1 > prev_c.1)
+            }
+        };
+        if replace {
+            *slot = Some((centre, interactive));
         }
     }
     let mut keypad = [(0.0, 0.0); 10];
-    for (slot, centre) in keypad.iter_mut().zip(centres) {
-        *slot = centre?;
+    for (slot, entry) in keypad.iter_mut().zip(best) {
+        *slot = entry?.0;
+    }
+    // Sanity check: the `0` key sits below `1`/`2`/`3` on every iOS numeric keypad.
+    if keypad[0].1 <= keypad[1].1 && keypad[0].1 <= keypad[2].1 && keypad[0].1 <= keypad[3].1 {
+        return None;
     }
     Some(keypad)
 }
@@ -273,5 +310,28 @@ mod tests {
                 "UNSUPPORTED_PASSCODE"
             );
         }
+    }
+
+    #[test]
+    fn passcode_keypad_ignores_top_notification_digit_and_selects_keypad_button() {
+        let mut elements = keypad_screen().elements;
+        let mut fake_badge = el("1", Some((20.0, 40.0, 24.0, 24.0)));
+        fake_badge.role = "staticText".to_string();
+        elements.insert(0, fake_badge);
+        let mut hidden_two = el("2", Some((10.0, 10.0, 24.0, 24.0)));
+        hidden_two.on_screen = false;
+        elements.insert(0, hidden_two);
+
+        let keypad = passcode_keypad(&screen(elements)).expect("valid keypad");
+        assert!(
+            (keypad[1].0 - 84.5).abs() < 0.01 && (keypad[1].1 - 243.5).abs() < 0.01,
+            "digit 1 must resolve to keypad button center, got {:?}",
+            keypad[1]
+        );
+        assert!(
+            (keypad[2].0 - 187.5).abs() < 0.01 && (keypad[2].1 - 243.5).abs() < 0.01,
+            "digit 2 must ignore off-screen element, got {:?}",
+            keypad[2]
+        );
     }
 }

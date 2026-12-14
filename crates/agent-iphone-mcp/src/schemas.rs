@@ -112,25 +112,45 @@ pub struct RegionParam {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ObserveParams {
+    /// Optional screenshot output filename/path (`.png` or `.jpg`) confined inside `<runtime_dir>/screenshots/`.
     pub output_path: Option<String>,
+    /// Screen capture backend method: `auto` (default), `display_service`, `screenshot`, `simulator`, or `adb`.
     pub method: Option<String>,
+    /// Element extraction mode: `auto` (default), `ax` (Accessibility tree), `hybrid` (AX + AetherUI/Omega vision + OCR), `vision` (AetherUI / AetherUI-Omega ONNX UI detector + OCR), `ocr` (OCR text only), or `none` (screenshot only).
     pub elements_mode: Option<String>,
+    /// Optional OCR language hint (e.g. `en`, `ko`, `ja`).
     pub ocr_lang: Option<String>,
+    /// Maximum image edge in pixels for the returned/saved screenshot (default: `1280`).
     pub max_dim: Option<u32>,
+    /// Optional crop region `{x, y, width, height}` in screenshot pixels.
     pub region: Option<RegionParam>,
+    /// Overlay a coordinate grid on the captured screenshot.
     pub grid: Option<bool>,
+    /// Coordinate grid spacing in pixels/points when `grid=true`.
     pub grid_step: Option<u32>,
+    /// Overlay Cobalt `#3A5CFF` Set-of-Mark `@e1..@eN` badges on detected UI elements.
     pub som: Option<bool>,
+    /// Include perceptual pixel diff score against the previous observation.
     pub include_diff: Option<bool>,
+    /// Return element `bounds` and `center` in iOS logical points instead of pixels.
     pub point_coords: Option<bool>,
+    /// Include a compact inline JPEG/PNG image block in the MCP response (default: `true`).
     pub include_image: Option<bool>,
+    /// Inline image encoding format: `jpeg` (default) or `png`.
     pub image_format: Option<String>,
+    /// JPEG compression quality (`1..=100`, default: `75`) when `image_format="jpeg"`.
     pub image_quality: Option<u8>,
+    /// Wait for consecutive frames to visually settle before returning the observation.
     pub wait_stable: Option<bool>,
+    /// Maximum wait duration in seconds when `wait_stable=true`.
     pub stable_timeout: Option<f64>,
+    /// Required quiet settle window in seconds when `wait_stable=true`.
     pub stable_settle: Option<f64>,
+    /// Frame polling interval in seconds when `wait_stable=true`.
     pub stable_poll_interval: Option<f64>,
+    /// Perceptual diff threshold for stability when `wait_stable=true`.
     pub stable_threshold: Option<f64>,
+    /// Private per-worker key when several workers share this MCP connection. Reuse on every call.
     pub session_key: Option<String>,
     /// Optional target device UDID/serial for multi-device concurrent fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,7 +649,7 @@ pub struct CanvasParams {
     pub output_path: Option<String>,
     /// Include inline composite image block (default: `true` for observe).
     pub include_image: Option<bool>,
-    /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
+    /// Element extraction mode per tile (`auto`, `ax`, `hybrid`, `vision`, `ocr`, `none`).
     pub elements_mode: Option<String>,
     /// Overlay Set-of-Mark badges on per-tile observations.
     pub som: Option<bool>,
@@ -690,7 +710,7 @@ pub struct CompactDescribeParams {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CompactControlParams {
-    /// Control/lifecycle operation: `lock`, `pause`, `resume`, `wait`, `wait_auth`, `wait_ready`, `connect`, `record`, `estop`, `flow`, `explore`, `pilot`, `mitm` (`start`/`stop`/`status`/`exchanges`/`export_ca`).
+    /// Control/lifecycle operation: `lock`, `pause`, `wait`, `wait_auth`, `wait_ready`, `connect`, `record`, `estop`, `flow`, `explore`, `pilot`, `mitm` (`start`/`stop`/`status`/`exchanges`/`export_ca`).
     pub op: String,
     /// Optional operation-specific parameters object.
     pub params: Option<Map<String, Value>>,
@@ -700,57 +720,174 @@ pub struct CompactControlParams {
     pub udid: Option<String>,
 }
 
-fn sanitize_schema_node(node: &mut Value, defs: &Map<String, Value>, in_items: bool) {
+/// Extended `phone_act` schema for `--profile compact` supporting multiplexed `batch`,
+/// `fill_secret`, `push`, `pull`, and `dnd` actions alongside standard HID/app actions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CompactActParams {
+    pub action: Option<String>,
+    pub kind: Option<String>,
+    pub selector: Option<Value>,
+    #[serde(rename = "ref")]
+    pub element_ref: Option<String>,
+    pub label: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub exact: Option<bool>,
+    pub max_elements: Option<usize>,
+    pub ax_timeout: Option<f64>,
+    pub identifier: Option<String>,
+    pub role: Option<String>,
+    pub observation_id: Option<String>,
+    pub request_id: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub coord_space: Option<String>,
+    pub text: Option<String>,
+    pub type_method: Option<String>,
+    pub clear: Option<bool>,
+    pub submit: Option<bool>,
+    pub bundle_id: Option<String>,
+    pub kill_existing: Option<bool>,
+    pub key: Option<String>,
+    pub count: Option<usize>,
+    pub button: Option<String>,
+    pub direction: Option<String>,
+    pub no_wait: Option<bool>,
+    pub duration: Option<f64>,
+    /// Ordered step objects array for `action="batch"`, or interpolation step count for swipe/drag.
+    pub steps: Option<Value>,
+    pub hold: Option<f64>,
+    pub confirm_risky: Option<bool>,
+    pub scale: Option<f64>,
+    pub rotate_deg: Option<f64>,
+    pub until: Option<Value>,
+    pub max_steps: Option<usize>,
+    pub arguments: Option<Vec<String>>,
+    pub environment: Option<HashMap<String, String>>,
+    pub banner_guard: Option<bool>,
+    pub banner_wait_timeout: Option<f64>,
+    pub call_guard: Option<bool>,
+    pub observe_after: Option<bool>,
+    pub observe_delay: Option<f64>,
+    pub observe_output_path: Option<String>,
+    pub observe_elements: Option<String>,
+    pub observe_max_dim: Option<u32>,
+    pub grid: Option<bool>,
+    pub grid_step: Option<u32>,
+    pub som: Option<bool>,
+    pub wait_stable: Option<bool>,
+    pub stable_timeout: Option<f64>,
+    pub stable_settle: Option<f64>,
+    pub stable_poll_interval: Option<f64>,
+    pub stable_threshold: Option<f64>,
+    pub point_coords: Option<bool>,
+    pub include_image: Option<bool>,
+    pub image_format: Option<String>,
+    pub image_quality: Option<u8>,
+    pub session_key: Option<String>,
+    /// Optional single-use out-of-band human `ApprovalCard` ID authorizing a risky action.
+    pub approval_card_id: Option<String>,
+    /// Target normalized ratio (`0.0..=1.0`) for closed-loop `action="slider"` drags (`0.5%` convergence tolerance).
+    pub target_ratio: Option<f64>,
+    /// Target web or custom-scheme URL/deep-link for `action="open_url"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Local path for `action="install_app"`, `action="push"`, or `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    /// Whether `action="install_app"` should upgrade an existing installation (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<bool>,
+    /// Simulated GPS latitude (`-90.0..=90.0`) for `action="set_location"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    /// Simulated GPS longitude (`-180.0..=180.0`) for `action="set_location"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    /// Target UI appearance (`"light"` or `"dark"`) for `action="set_appearance"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<String>,
+    /// Optional BCP-47 locale override (e.g. `"ko_KR"`, `"en_US"`) for `action="launch_app"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Opaque secret handle URI (e.g. `env://MY_PIN`, `memory://APP_PIN`) for `action="fill_secret"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Remote file path for `action="push"` or `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    /// CoreDevice file domain for `action="push"` or `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Transport override (`"coredevice"` or `"afc"`) for `action="push"` or `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// Overwrite local destination file when `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    /// List remote directory entries without downloading when `action="pull"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_only: Option<bool>,
+    /// DND/Focus sub-operation (`"status"`, `"on"`, `"off"`, `"toggle"`) when `action="dnd"` (default: `"status"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnd_action: Option<String>,
+    /// Optional Focus mode name when `action="dnd"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// Optional Focus control name when `action="dnd"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// Template substitution args object when `action="batch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Map<String, Value>>,
+    /// Stop batch execution on first error (default: `true`) when `action="batch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_on_error: Option<bool>,
+    /// Optional Maestro YAML/JSON flow string when `action="batch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_yaml: Option<String>,
+    /// Optional `MacroRecording` JSON object when `action="batch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macro_recording: Option<Value>,
+    /// Append AX elements list at end when `action="batch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_elements_at_end: Option<bool>,
+    /// Optional target device UDID/serial for multi-device concurrent fleet routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+}
+
+/// Preserve canonical JSON Schema (`format`, `additionalProperties`, nullable `type`/`anyOf`)
+/// while inlining local `#/definitions/` references (preserving referring `description`) and
+/// ensuring boolean schemas / array items always carry concrete object types.
+fn inline_canonical_schema_node(node: &mut Value, defs: &Map<String, Value>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
     if node.is_boolean() {
-        *node = if in_items {
-            serde_json::json!({ "type": "object" })
-        } else {
-            serde_json::json!({})
-        };
+        *node = serde_json::json!({ "type": "object" });
         return;
     }
 
-    // Inline local `$ref` into `definitions` so every tool schema is self-contained.
-    if let Some(ref_str) = node
+    if let Some(ref_key) = node
         .as_object()
         .and_then(|o| o.get("$ref"))
         .and_then(Value::as_str)
-        .and_then(|s| s.strip_prefix("#/definitions/"))
+        .and_then(|s| {
+            s.strip_prefix("#/definitions/")
+                .or_else(|| s.strip_prefix("#/$defs/"))
+        })
+        .map(ToString::to_string)
     {
-        if let Some(target) = defs.get(ref_str) {
-            *node = target.clone();
-        }
-    }
-
-    // Unwrap nullable `anyOf` / `oneOf` (`[T, {"type": "null"}]` -> `T`).
-    for combiner in ["anyOf", "oneOf"] {
-        let replacement = node
-            .as_object()
-            .and_then(|o| o.get(combiner))
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                let non_null: Vec<&Value> = arr
-                    .iter()
-                    .filter(|item| {
-                        item.as_object()
-                            .and_then(|m| m.get("type"))
-                            .and_then(Value::as_str)
-                            != Some("null")
-                    })
-                    .collect();
-                if non_null.len() == 1 {
-                    Some(non_null[0].clone())
-                } else {
-                    None
-                }
-            });
-        if let Some(mut inner) = replacement {
+        if let Some(target) = defs.get(&ref_key) {
             let desc = node.as_object().and_then(|o| o.get("description")).cloned();
-            sanitize_schema_node(&mut inner, defs, in_items);
-            if let (Some(d), Some(inner_obj)) = (desc, inner.as_object_mut()) {
-                inner_obj.entry("description").or_insert(d);
+            let mut inlined = target.clone();
+            inline_canonical_schema_node(&mut inlined, defs, depth + 1);
+            if let (Some(d), Some(obj)) = (desc, inlined.as_object_mut()) {
+                obj.entry("description".to_string()).or_insert(d);
             }
-            *node = inner;
+            *node = inlined;
             return;
         }
     }
@@ -759,34 +896,28 @@ fn sanitize_schema_node(node: &mut Value, defs: &Map<String, Value>, in_items: b
         return;
     };
 
-    obj.remove("format");
-    if obj
-        .get("additionalProperties")
-        .is_some_and(Value::is_boolean)
-    {
-        obj.remove("additionalProperties");
-    }
-
-    // Simplify `type: ["T", "null"]` -> `type: "T"` (Gemini/OpenAPI requires single-string type).
-    if let Some(arr) = obj.get("type").and_then(Value::as_array) {
-        let non_null: Vec<&str> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|t| *t != "null")
-            .collect();
-        if non_null.len() == 1 {
-            obj.insert("type".into(), Value::String(non_null[0].to_string()));
+    for combiner in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get_mut(combiner).and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                inline_canonical_schema_node(item, defs, depth + 1);
+            }
         }
     }
 
     if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
         for (_, v) in props.iter_mut() {
-            sanitize_schema_node(v, defs, false);
+            inline_canonical_schema_node(v, defs, depth + 1);
         }
     }
 
     if let Some(items) = obj.get_mut("items") {
-        sanitize_schema_node(items, defs, true);
+        inline_canonical_schema_node(items, defs, depth + 1);
+    }
+
+    if let Some(addl) = obj.get_mut("additionalProperties") {
+        if addl.is_object() {
+            inline_canonical_schema_node(addl, defs, depth + 1);
+        }
     }
 
     // Ensure every array schema has a concrete object `items` with a string `type`.
@@ -803,24 +934,25 @@ fn sanitize_schema_node(node: &mut Value, defs: &Map<String, Value>, in_items: b
 
 fn schema_json<T: JsonSchema>() -> Value {
     let mut val = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| serde_json::json!({}));
-    let defs = val
-        .as_object_mut()
-        .and_then(|o| o.remove("definitions"))
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let mut defs = Map::new();
     if let Some(obj) = val.as_object_mut() {
+        for key in ["definitions", "$defs"] {
+            if let Some(Value::Object(m)) = obj.remove(key) {
+                for (k, v) in m {
+                    defs.insert(k, v);
+                }
+            }
+        }
         obj.remove("$schema");
         obj.remove("title");
     }
-    sanitize_schema_node(&mut val, &defs, false);
+    inline_canonical_schema_node(&mut val, &defs, 0);
     val
 }
 
-/// Canonical list of `phone_*` MCP tool definitions.
-pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+/// Canonical un-normalized `phone_*` MCP tool definitions (profile-specific stripping is
+/// applied by [`crate::schema_compat::normalize_schema_for_profile`]).
+fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
     let control_note = if control_enabled {
         "Control is ENABLED for this session."
     } else {
@@ -835,7 +967,7 @@ pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_capabilities".into(),
-            description: "Inspect supported features on this Rust CoreDevice bridge (Apple Vision/Tesseract/ONNX OCR, HID, RemoteAX, stale-screen guard, control_enabled).".into(),
+            description: "Inspect supported features on this Rust CoreDevice bridge (v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, Apple Vision/Tesseract/ONNX OCR, HID, RemoteAX, stale-screen guard, control_enabled).".into(),
             input_schema: schema_json::<SessionOnlyParams>(),
         },
         McpToolDefinition {
@@ -875,7 +1007,7 @@ pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_observe".into(),
-            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via Apple Vision / ONNX / Tesseract OCR with optional Cobalt #3A5CFF Set-of-Mark badges and compact inline JPEG/PNG.".into(),
+            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and Apple Vision / ONNX / Tesseract OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Each element returns `ref`, `role`, `label`, `value` (including toggle switch `\"on\"`/`\"off\"` states and paired labels), `bounds`, `center`, `coord_source` (`\"tree\"`|`\"pixels\"`), and top-level `elements_engine`, with optional Cobalt #3A5CFF Set-of-Mark badges and compact inline JPEG/PNG.".into(),
             input_schema: schema_json::<ObserveParams>(),
         },
         McpToolDefinition {
@@ -910,7 +1042,7 @@ pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_doctor".into(),
-            description: "Run local workstation diagnostics and optional iPhone device readiness checks (pairing, Developer Mode, zero-config Cryptex DDI auto-mount & inspection via `install_ddi=true` and optional `ddi_dir`, AX tree, Wi-Fi).".into(),
+            description: "Run local workstation diagnostics and optional iPhone device readiness checks (pairing, Developer Mode, zero-config Cryptex DDI auto-mount & inspection via `install_ddi=true` and optional `ddi_dir`, v0.4.0 AetherUI / AetherUI-Omega vision detector readiness in `checks.ocr` and `checks.vision_detector`, AX tree, Wi-Fi).".into(),
             input_schema: schema_json::<DoctorParams>(),
         },
         McpToolDefinition {
@@ -983,9 +1115,7 @@ pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
     ]
 }
 
-/// Compact 5-tool MCP surface (`--profile compact`) for token-efficient LLM agents:
-/// `phone_describe`, `phone_observe`, `phone_act`, `phone_eval`, `phone_control`.
-pub fn build_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
     let control_note = if control_enabled {
         "Control is ENABLED for this session."
     } else {
@@ -1000,13 +1130,13 @@ pub fn build_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         },
         McpToolDefinition {
             name: "phone_observe".into(),
-            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via OCR/Vision with optional Cobalt #3A5CFF Set-of-Mark badges and inline image.".into(),
+            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Elements return `ref`, `role`, `label`, `value` (including toggle switch `\"on\"`/`\"off\"` states), `bounds`, `center`, `coord_source`, and `elements_engine`, with optional Cobalt #3A5CFF Set-of-Mark badges and inline image.".into(),
             input_schema: schema_json::<ObserveParams>(),
         },
         McpToolDefinition {
             name: "phone_act".into(),
             description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
-            input_schema: schema_json::<ActParams>(),
+            input_schema: schema_json::<CompactActParams>(),
         },
         McpToolDefinition {
             name: "phone_eval".into(),
@@ -1015,10 +1145,29 @@ pub fn build_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         },
         McpToolDefinition {
             name: "phone_control".into(),
-            description: "Coordinate device lifecycle & synchronization multiplexed by `op`: lock, pause, resume, wait, wait_auth, wait_ready, connect, record, estop, flow, explore, pilot, mitm/mitm_proxy.".into(),
+            description: "Coordinate device lifecycle & synchronization multiplexed by `op`: lock, pause, wait, wait_auth, wait_ready, connect, record, estop, flow, explore, pilot, mitm/mitm_proxy.".into(),
             input_schema: schema_json::<CompactControlParams>(),
         },
     ]
+}
+
+/// Canonical list of `phone_*` MCP tool definitions (Gemini-safe default normalization).
+pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    build_tool_definitions_for_profiles(
+        control_enabled,
+        crate::schema_compat::SchemaProfile::Gemini,
+        ToolProfile::Full,
+    )
+}
+
+/// Compact 5-tool MCP surface (`--profile compact`) for token-efficient LLM agents:
+/// `phone_describe`, `phone_observe`, `phone_act`, `phone_eval`, `phone_control`.
+pub fn build_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    build_tool_definitions_for_profiles(
+        control_enabled,
+        crate::schema_compat::SchemaProfile::Gemini,
+        ToolProfile::Compact,
+    )
 }
 
 /// Build tool definitions normalized for a specific [`crate::SchemaProfile`] (full profile).
@@ -1036,8 +1185,8 @@ pub fn build_tool_definitions_for_profiles(
     tool_profile: ToolProfile,
 ) -> Vec<McpToolDefinition> {
     let base = match tool_profile {
-        ToolProfile::Full => build_tool_definitions(control_enabled),
-        ToolProfile::Compact => build_compact_tool_definitions(control_enabled),
+        ToolProfile::Full => build_raw_tool_definitions(control_enabled),
+        ToolProfile::Compact => build_raw_compact_tool_definitions(control_enabled),
     };
     base.into_iter()
         .map(|mut tool| {

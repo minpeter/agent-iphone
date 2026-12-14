@@ -50,11 +50,7 @@ pub const MAX_PASTEBOARD_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 /// Canonical source pasteboard name stamped into `sourceMetadata` to keep writes local-only.
 pub const AGENT_PASTEBOARD_SOURCE_NAME: &str = "agent-iphone";
 
-const TEXT_UTIS: [&str; 3] = [
-    "public.utf8-plain-text",
-    "public.plain-text",
-    "public.text",
-];
+const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
 
 /// Role of a dedicated pasteboard connection inside [`PasteboardPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -380,7 +376,10 @@ pub trait PasteboardReader: Send + Sync {
     /// Pull a full multi-item [`PasteboardSnapshot`] with the requested [`DataInclusionPolicy`].
     ///
     /// Default implementation wraps [`Self::pull_text`] so plain-text mock readers remain compatible.
-    async fn pull_snapshot(&self, _policy: DataInclusionPolicy) -> ProtocolResult<PasteboardSnapshot> {
+    async fn pull_snapshot(
+        &self,
+        _policy: DataInclusionPolicy,
+    ) -> ProtocolResult<PasteboardSnapshot> {
         let text = self.pull_text().await?;
         Ok(snapshot_from_optional_text(text))
     }
@@ -1248,8 +1247,14 @@ mod tests {
             backup.items[0].types,
             vec!["public.png", "public.html", "public.utf8-plain-text"]
         );
-        assert_eq!(backup.items[0].data[0], ("public.png".into(), png_bytes.clone()));
-        assert_eq!(backup.items[0].data[1], ("public.html".into(), html_bytes.clone()));
+        assert_eq!(
+            backup.items[0].data[0],
+            ("public.png".into(), png_bytes.clone())
+        );
+        assert_eq!(
+            backup.items[0].data[1],
+            ("public.html".into(), html_bytes.clone())
+        );
         assert_eq!(
             backup.items[0].data[2],
             ("public.utf8-plain-text".into(), text_bytes.clone())
@@ -1289,7 +1294,10 @@ mod tests {
             sm.get("pasteboardName"),
             Some(&XPCObject::String("agent-iphone".into()))
         );
-        assert_eq!(sm.get("nonce"), Some(&XPCObject::String("nonce-123".into())));
+        assert_eq!(
+            sm.get("nonce"),
+            Some(&XPCObject::String("nonce-123".into()))
+        );
         assert_eq!(sm.get("changeCount"), Some(&XPCObject::Int64(7)));
     }
 
@@ -1344,7 +1352,10 @@ mod tests {
         assert!(restore_rcpt.matched);
         assert!(!restore_rcpt.cleared_empty);
         assert_eq!(restore_rcpt.restored_items, 1);
-        assert_eq!(restore_rcpt.restored_utis, vec!["public.png", "public.html"]);
+        assert_eq!(
+            restore_rcpt.restored_utis,
+            vec!["public.png", "public.html"]
+        );
         assert_eq!(restore_rcpt.source_metadata.change_count, 2);
         assert!(restore_rcpt.source_metadata.local_only);
         assert_eq!(restore_rcpt.source_metadata.nonce, meta1.nonce);
@@ -1550,7 +1561,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_item_restore_verification_rejects_missing_duplicate_reordered_and_mutated_binary()
-    {
+     {
         let png_a = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x10, 0x20];
         let png_b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x30, 0x40];
         let rtf = br"{\rtf1\ansi Hello}".to_vec();
@@ -1713,7 +1724,9 @@ mod tests {
 
         // Extra custom/rich text UTI on item 0 must NOT skip restore.
         let mut extra_uti = exact.clone();
-        extra_uti.items[0].types.push("public.utf16-plain-text".into());
+        extra_uti.items[0]
+            .types
+            .push("public.utf16-plain-text".into());
         extra_uti.items[0]
             .data
             .push(("public.utf16-plain-text".into(), b"hello".to_vec()));
@@ -1781,8 +1794,7 @@ mod tests {
         assert!(empty_storage.lock().await.items.is_empty());
 
         // 2. A lingering 1-item empty-string `""` item MUST fail zero-item clear verification!
-        let leftover_empty_text =
-            snapshot_from_write_items(&[PasteboardWriteItem::from_text("")]);
+        let leftover_empty_text = snapshot_from_write_items(&[PasteboardWriteItem::from_text("")]);
         let pool_leftover = PasteboardPool::new(
             TamperedReadClipboard {
                 read_snapshot: Arc::new(Mutex::new(leftover_empty_text)),

@@ -20,19 +20,19 @@
 //! little-endian header, XML plist body, version 1, message type 8), so both
 //! sides agree byte for byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 
 use crate::engine::MuxEngine;
 use crate::error::MuxError;
 use crate::store::PairRecordStore;
-use crate::usb::list_apple_devices;
+use crate::usb::{AppleDeviceInfo, list_apple_devices};
 
 /// usbmuxd message type for plist payloads.
 const MUXD_PLIST_MESSAGE: u32 = 8;
@@ -80,12 +80,26 @@ struct DeviceSlot {
     engine: MuxEngine,
 }
 
+/// Live attach/detach notification broadcast to active `Listen` clients.
+#[derive(Debug, Clone)]
+enum DeviceEvent {
+    Attached {
+        device_id: u32,
+        plist: plist::Dictionary,
+    },
+    Detached {
+        device_id: u32,
+    },
+}
+
 impl Context {
     fn new(store: PairRecordStore) -> Self {
+        let (events, _) = broadcast::channel(64);
         Self {
             store,
             devices: Mutex::new(BTreeMap::new()),
             next_device_id: Mutex::new(1),
+            events,
         }
     }
 }
@@ -95,6 +109,7 @@ struct Context {
     store: PairRecordStore,
     devices: Mutex<BTreeMap<String, DeviceSlot>>,
     next_device_id: Mutex<u32>,
+    events: broadcast::Sender<DeviceEvent>,
 }
 
 /// Transport the server is listening on.
@@ -127,19 +142,45 @@ impl RunningServer {
         path: impl Into<PathBuf>,
         store: PairRecordStore,
     ) -> std::io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
         let path = path.into();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+                let parent_meta = std::fs::symlink_metadata(parent)?;
+                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "socket parent directory {} must be a real directory",
+                            parent.display()
+                        ),
+                    ));
+                }
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
-        if path.exists() {
-            // Safe to remove: only this server ever creates it, and a live
-            // listener would be caught by the bind below.
-            let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to unlink non-socket path {} before binding usbmuxd socket",
+                            path.display()
+                        ),
+                    ));
+                }
+                std::fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let listener = tokio::net::UnixListener::bind(&path)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
         }
         Ok(Self {
             listener: Listener::Unix(listener),
@@ -284,7 +325,7 @@ async fn spawn_engine(udid: &str) -> Result<MuxEngine, MuxError> {
     Err(last.unwrap_or_else(|| MuxError::Other("claim retries exhausted".into())))
 }
 
-/// Claims newly attached devices and forgets detached ones.
+/// Claims newly attached devices and forgets detached or dead ones.
 async fn refresh(ctx: &Arc<Context>) -> std::io::Result<ClaimReport> {
     let attached = match list_apple_devices().await {
         Ok(devices) => devices,
@@ -293,43 +334,100 @@ async fn refresh(ctx: &Arc<Context>) -> std::io::Result<ClaimReport> {
             return Ok(ClaimReport::default());
         }
     };
-    let visible: Vec<String> = attached.iter().map(|d| d.udid.clone()).collect();
+    Ok(refresh_with_spawner(
+        ctx,
+        attached,
+        |udid| async move { spawn_engine(&udid).await },
+    )
+    .await)
+}
 
-    let mut devices = ctx.devices.lock().await;
-    devices.retain(|udid, _| visible.contains(udid));
+/// Core refresh logic decoupled from live USB enumeration/spawning so dead
+/// engine eviction, non-blocking locking, and `Attached`/`Detached` broadcasts
+/// can be verified with unit tests.
+async fn refresh_with_spawner<F, Fut>(
+    ctx: &Arc<Context>,
+    attached: Vec<AppleDeviceInfo>,
+    mut spawner: F,
+) -> ClaimReport
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<MuxEngine, MuxError>>,
+{
+    let visible: HashSet<&str> = attached.iter().map(|d| d.udid.as_str()).collect();
 
-    let mut report = ClaimReport {
-        claimed: devices.len(),
-        busy: Vec::new(),
+    // Evict detached devices AND slots whose background engine task exited on
+    // USB error, then release `ctx.devices` BEFORE spawning any new engine so
+    // a wedged USB handshake never blocks `ListDevices`/`Listen`/`Connect`.
+    let (detached_ids, missing) = {
+        let mut devices = ctx.devices.lock().await;
+        let mut detached_ids = Vec::new();
+        devices.retain(|udid, slot| {
+            let keep = visible.contains(udid.as_str()) && slot.engine.is_alive();
+            if !keep {
+                if visible.contains(udid.as_str()) && !slot.engine.is_alive() {
+                    tracing::warn!(
+                        udid = %udid,
+                        device_id = slot.device_id,
+                        "evicting dead mux engine slot for re-claim"
+                    );
+                }
+                detached_ids.push(slot.device_id);
+            }
+            keep
+        });
+
+        let missing: Vec<AppleDeviceInfo> = attached
+            .iter()
+            .filter(|candidate| !devices.contains_key(&candidate.udid))
+            .cloned()
+            .collect();
+        (detached_ids, missing)
     };
 
-    for candidate in attached {
-        if devices.contains_key(&candidate.udid) {
-            continue;
-        }
-        match spawn_engine(&candidate.udid).await {
+    for device_id in detached_ids {
+        let _ = ctx.events.send(DeviceEvent::Detached { device_id });
+    }
+
+    let mut busy = Vec::new();
+    for candidate in missing {
+        match spawner(candidate.udid.clone()).await {
             Ok(engine) => {
-                let device_id = {
-                    let mut next_id = ctx.next_device_id.lock().await;
-                    let id = *next_id;
-                    *next_id += 1;
-                    id
+                let attached_event = {
+                    let mut devices = ctx.devices.lock().await;
+                    if devices.contains_key(&candidate.udid) {
+                        None
+                    } else {
+                        let device_id = {
+                            let mut next_id = ctx.next_device_id.lock().await;
+                            let id = *next_id;
+                            *next_id += 1;
+                            id
+                        };
+                        tracing::info!(udid = %candidate.udid, device_id, "claimed device");
+                        let slot = DeviceSlot { device_id, engine };
+                        let plist = device_dictionary(&slot);
+                        devices.insert(candidate.udid.clone(), slot);
+                        Some(DeviceEvent::Attached { device_id, plist })
+                    }
                 };
-                tracing::info!(udid = %candidate.udid, device_id, "claimed device");
-                devices.insert(candidate.udid.clone(), DeviceSlot { device_id, engine });
-                report.claimed += 1;
+                if let Some(event) = attached_event {
+                    let _ = ctx.events.send(event);
+                }
             }
             Err(MuxError::Usb(crate::usb::UsbError::ClaimFailed { ref udid, .. })) => {
                 tracing::info!(
                     udid = %udid,
                     "usb interface is held by another process; leaving it to them"
                 );
-                report.busy.push(udid.clone());
+                busy.push(udid.clone());
             }
             Err(e) => tracing::warn!(udid = %candidate.udid, %e, "could not claim device"),
         }
     }
-    Ok(report)
+
+    let claimed = ctx.devices.lock().await.len();
+    ClaimReport { claimed, busy }
 }
 
 async fn handle_client<S>(mut stream: S, ctx: Arc<Context>) -> std::io::Result<()>
@@ -359,21 +457,53 @@ where
                 send_plist(&mut stream, tag, response).await?;
             }
             "Listen" => {
+                // Subscribe before snapshotting `ctx.devices` so no attach or
+                // detach transition between the initial dump and the event loop
+                // can be missed.
+                let mut events = ctx.events.subscribe();
+                let mut seen_attached = HashSet::new();
+
                 send_result(&mut stream, tag, result::OK).await?;
-                // Stream Attached for whatever is currently visible, then keep
-                // the connection open so the client sees it as healthy.
-                let devices = ctx.devices.lock().await;
-                for slot in devices.values() {
-                    send_plist(&mut stream, tag, device_dictionary(slot)).await?;
+                let initial: Vec<(u32, plist::Dictionary)> = {
+                    let devices = ctx.devices.lock().await;
+                    devices
+                        .values()
+                        .map(|slot| (slot.device_id, device_dictionary(slot)))
+                        .collect()
+                };
+                for (device_id, dict) in initial {
+                    seen_attached.insert(device_id);
+                    send_plist(&mut stream, tag, dict).await?;
                 }
-                drop(devices);
-                // Wait for the client to hang up; usbmuxd also never closes a
-                // listener on its own.
+
+                // Stream live Attached/Detached notifications until the client
+                // hangs up; usbmuxd never closes a listener on its own.
                 let mut sink = [0u8; 64];
                 loop {
-                    match stream.read(&mut sink).await {
-                        Ok(0) | Err(_) => return Ok(()),
-                        Ok(_) => {}
+                    tokio::select! {
+                        read = stream.read(&mut sink) => {
+                            match read {
+                                Ok(0) | Err(_) => return Ok(()),
+                                Ok(_) => {}
+                            }
+                        }
+                        event = events.recv() => {
+                            match event {
+                                Ok(DeviceEvent::Attached { device_id, plist }) => {
+                                    if seen_attached.insert(device_id) {
+                                        send_plist(&mut stream, tag, plist).await?;
+                                    }
+                                }
+                                Ok(DeviceEvent::Detached { device_id }) => {
+                                    seen_attached.remove(&device_id);
+                                    send_plist(&mut stream, tag, detached_dictionary(device_id)).await?;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::debug!(skipped, "listen client lagged behind device events");
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                            }
+                        }
                     }
                 }
             }
@@ -503,8 +633,9 @@ async fn udid_for_device_id(ctx: &Arc<Context>, device_id: u64) -> Option<String
         .map(|(udid, _)| udid.clone())
 }
 
-/// Pumps bytes between the client socket and the device connection until either
-/// side closes.
+/// Pumps bytes between the client socket and the device connection, preserving
+/// half-closed write streams (`shutdown(SHUT_WR)`) while draining replies and
+/// unconditionally tearing down the mux connection on exit.
 async fn tunnel<S>(stream: S, channel: crate::engine::MuxChannel)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -512,11 +643,17 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (sender, mut receiver) = channel.into_parts();
 
-    let to_device = async move {
+    let to_device = async {
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    // Client half-closed its write side: send FIN|ACK to the
+                    // device instead of RST so remaining replies still arrive.
+                    sender.half_close().await;
+                    return true;
+                }
+                Err(_) => return false,
                 Ok(n) => {
                     tracing::trace!(
                         len = n,
@@ -529,27 +666,40 @@ where
                         "client -> device"
                     );
                     if sender.send(&buffer[..n]).await.is_err() {
-                        break;
+                        return false;
                     }
                 }
             }
         }
-        sender.close().await;
     };
 
-    let to_client = async move {
+    let to_client = async {
         while let Some(chunk) = receiver.recv().await {
             tracing::trace!(len = chunk.len(), "device -> client");
             if writer.write_all(&chunk).await.is_err() {
                 break;
             }
         }
+        let _ = writer.shutdown().await;
     };
 
+    tokio::pin!(to_device);
+    tokio::pin!(to_client);
     tokio::select! {
-        () = to_device => {},
-        () = to_client => {},
+        () = &mut to_client => {
+            // Device closed or client write failed; cancel `to_device` and fall
+            // through to unconditional `sender.close()`.
+        }
+        clean_eof = &mut to_device => {
+            if clean_eof {
+                // Client cleanly half-closed; drain the device's remaining
+                // response bytes before closing the mux connection.
+                to_client.await;
+            }
+        }
     }
+
+    sender.close().await;
 }
 
 /// Reads one usbmuxd frame, returning its tag and plist body.
@@ -594,6 +744,20 @@ where
     body.insert("MessageType".into(), plist::Value::String("Result".into()));
     body.insert("Number".into(), plist::Value::Integer((code as i64).into()));
     send_plist(stream, tag, body).await
+}
+
+/// Builds the `Detached` notification dictionary for one device.
+fn detached_dictionary(device_id: u32) -> plist::Dictionary {
+    let mut entry = plist::Dictionary::new();
+    entry.insert(
+        "DeviceID".into(),
+        plist::Value::Integer(i64::from(device_id).into()),
+    );
+    entry.insert(
+        "MessageType".into(),
+        plist::Value::String("Detached".into()),
+    );
+    entry
 }
 
 /// Builds the `Attached` dictionary for one device.
@@ -660,5 +824,227 @@ mod tests {
             busy: vec!["other".to_string()],
         };
         assert!(!report.blocked_by_other_process());
+    }
+
+    fn fake_device(udid: &str) -> AppleDeviceInfo {
+        AppleDeviceInfo {
+            udid: udid.to_string(),
+            serial: udid.replace('-', ""),
+            vendor_id: crate::frame::VID_APPLE,
+            product_id: 0x12a8,
+            bus: 1,
+            address: 2,
+            location_id: 0x0001_0002,
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_evicts_dead_engine_and_reclaims_without_holding_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(Context::new(PairRecordStore::new(dir.path())));
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let engine1 = MuxEngine::from_test_channel("udid-a".into(), 1, 0x12a8, tx1);
+        let report1 = refresh_with_spawner(&ctx, vec![fake_device("udid-a")], move |_| {
+            let engine = engine1.clone();
+            async move { Ok(engine) }
+        })
+        .await;
+        assert_eq!(report1.claimed, 1);
+
+        // Simulate engine task crash by dropping the command receiver.
+        drop(rx1);
+        assert!(!ctx.devices.lock().await["udid-a"].engine.is_alive());
+
+        // Re-claiming must evict the dead slot and not hold `ctx.devices` while
+        // spawning the replacement engine.
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        let engine2 = MuxEngine::from_test_channel("udid-a".into(), 1, 0x12a8, tx2);
+        let ctx_probe = Arc::clone(&ctx);
+        let report2 = refresh_with_spawner(&ctx, vec![fake_device("udid-a")], move |_| {
+            let engine = engine2.clone();
+            let ctx_probe = Arc::clone(&ctx_probe);
+            async move {
+                // `ctx.devices` MUST be unlocked during spawn so ListDevices/Connect
+                // on other devices never stall.
+                assert!(
+                    ctx_probe.devices.try_lock().is_ok(),
+                    "ctx.devices mutex must not be held while spawning engine"
+                );
+                Ok(engine)
+            }
+        })
+        .await;
+        assert_eq!(report2.claimed, 1);
+        assert!(ctx.devices.lock().await["udid-a"].engine.is_alive());
+    }
+
+    #[tokio::test]
+    async fn listen_streams_dynamic_attached_and_detached_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(Context::new(PairRecordStore::new(dir.path())));
+
+        let (mut client, server_stream) = tokio::io::duplex(16 * 1024);
+        let server_ctx = Arc::clone(&ctx);
+        let server_task =
+            tokio::spawn(async move { handle_client(server_stream, server_ctx).await });
+
+        // Send Listen request.
+        let mut req = plist::Dictionary::new();
+        req.insert("MessageType".into(), plist::Value::String("Listen".into()));
+        send_plist(&mut client, 7, req).await.unwrap();
+
+        // Expect Result(0).
+        let (tag, res) = read_request(&mut client).await.unwrap().unwrap();
+        assert_eq!(tag, 7);
+        assert_eq!(
+            res.get("MessageType").and_then(|v| v.as_string()),
+            Some("Result")
+        );
+        assert_eq!(
+            res.get("Number").and_then(|v| v.as_unsigned_integer()),
+            Some(result::OK)
+        );
+
+        // Attach a device dynamically and expect an Attached notification.
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let engine = MuxEngine::from_test_channel("udid-live".into(), 1, 0x12a8, tx);
+        let _ = refresh_with_spawner(&ctx, vec![fake_device("udid-live")], move |_| {
+            let e = engine.clone();
+            async move { Ok(e) }
+        })
+        .await;
+
+        let (_, attached_msg) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_request(&mut client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            attached_msg.get("MessageType").and_then(|v| v.as_string()),
+            Some("Attached")
+        );
+        let attached_id = attached_msg
+            .get("DeviceID")
+            .and_then(|v| v.as_unsigned_integer())
+            .unwrap();
+
+        // Detach the device and expect a Detached notification with the same DeviceID.
+        let _ = refresh_with_spawner(&ctx, Vec::new(), |_| async {
+            Err(MuxError::Other("unused".into()))
+        })
+        .await;
+
+        let (_, detached_msg) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_request(&mut client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            detached_msg.get("MessageType").and_then(|v| v.as_string()),
+            Some("Detached")
+        );
+        assert_eq!(
+            detached_msg
+                .get("DeviceID")
+                .and_then(|v| v.as_unsigned_integer()),
+            Some(attached_id)
+        );
+
+        drop(client);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_preserves_half_closed_response_and_triggers_close() {
+        let (mut client, server_stream) = tokio::io::duplex(8192);
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+        let channel = crate::engine::MuxChannel::from_test_parts(55, 62078, inbound_rx, cmd_tx);
+
+        let tunnel_task = tokio::spawn(async move {
+            tunnel(server_stream, channel).await;
+        });
+
+        // Client writes request and immediately half-closes its write side.
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        // Engine receives Send("ping"), then HalfClose, replies "pong", and closes inbound.
+        let mut saw_half_close = false;
+        let mut saw_close = false;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                crate::engine::Command::Send { data, reply, .. } => {
+                    assert_eq!(data, b"ping");
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                crate::engine::Command::HalfClose { source_port } => {
+                    assert_eq!(source_port, 55);
+                    saw_half_close = true;
+                    inbound_tx.send(b"pong".to_vec()).await.unwrap();
+                    drop(inbound_tx);
+                    break;
+                }
+                crate::engine::Command::Close { .. } => {
+                    saw_close = true;
+                    break;
+                }
+                crate::engine::Command::Connect { .. } => {}
+            }
+        }
+        assert!(
+            saw_half_close,
+            "half-close should be forwarded before closing"
+        );
+
+        // Client MUST receive the full response before EOF.
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"pong");
+
+        tunnel_task.await.unwrap();
+
+        // Engine MUST receive Command::Close cleanup unconditionally.
+        if !saw_close {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, crate::engine::Command::Close { source_port: 55 }) {
+                    saw_close = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_close, "tunnel exit must always emit Command::Close");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_refuses_to_unlink_regular_file_and_sets_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = PairRecordStore::new(dir.path().join("store"));
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"keep-me").unwrap();
+
+        let err = RunningServer::bind_unix(&regular, store.clone())
+            .await
+            .err()
+            .expect("bind_unix must refuse to unlink a regular file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep-me");
+
+        let sock_dir = dir.path().join("run");
+        let sock_path = sock_dir.join("usbmuxd.sock");
+        let _server = RunningServer::bind_unix(&sock_path, store).await.unwrap();
+
+        let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
     }
 }

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,9 @@ pub struct SecretCommandSpec {
     pub env: Vec<(String, String)>,
 }
 
+/// Default timeout for OS Keychain and CLI Vault subprocess invocations.
+pub const DEFAULT_SECRET_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Output returned by [`SecretCommandRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretCommandOutput {
@@ -259,6 +263,12 @@ pub struct SecretCommandOutput {
     pub status_code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+impl Drop for SecretCommandOutput {
+    fn drop(&mut self) {
+        self.stdout.zeroize();
+    }
 }
 
 /// Injectable subprocess runner for deterministic cross-OS unit testing and production execution.
@@ -275,14 +285,26 @@ pub struct TokioSecretCommandRunner;
 impl SecretCommandRunner for TokioSecretCommandRunner {
     async fn run(&self, spec: &SecretCommandSpec) -> Result<SecretCommandOutput, std::io::Error> {
         let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
+        cmd.kill_on_drop(true)
+            .args(&spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
-        let out = cmd.output().await?;
+        let out = tokio::time::timeout(DEFAULT_SECRET_COMMAND_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "Secret command {:?} timed out after {}s",
+                        spec.program,
+                        DEFAULT_SECRET_COMMAND_TIMEOUT.as_secs()
+                    ),
+                )
+            })??;
         Ok(SecretCommandOutput {
             success: out.status.success(),
             status_code: out.status.code(),
@@ -290,6 +312,29 @@ impl SecretCommandRunner for TokioSecretCommandRunner {
             stderr: out.stderr,
         })
     }
+}
+
+fn validate_secret_cli_arg(field: &str, value: &str) -> CoreResult<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::coded(
+            "INVALID_SECRET_HANDLE",
+            format!("Secret {field} must be non-empty."),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(CoreError::coded(
+            "INVALID_SECRET_HANDLE",
+            format!("Secret {field} must not start with '-' (flag injection rejected)."),
+        ));
+    }
+    if value.chars().any(|c| c.is_ascii_control()) {
+        return Err(CoreError::coded(
+            "INVALID_SECRET_HANDLE",
+            format!("Secret {field} must not contain ASCII control characters."),
+        ));
+    }
+    Ok(())
 }
 
 fn trim_trailing_newlines(mut raw: Vec<u8>) -> ZeroizingSecret {
@@ -350,7 +395,9 @@ impl CliVaultSecretProvider {
     pub fn build_command(&self, handle: &SecretHandle) -> CoreResult<SecretCommandSpec> {
         match handle.provider.as_str() {
             "op" => {
-                let reference = if handle.key.starts_with("op://") {
+                validate_secret_cli_arg("key", &handle.key)?;
+                let reference = if let Some(rest) = handle.key.strip_prefix("op://") {
+                    validate_secret_cli_arg("key", rest)?;
                     handle.key.clone()
                 } else {
                     format!("op://{}", handle.key)
@@ -362,14 +409,10 @@ impl CliVaultSecretProvider {
                 })
             }
             "bw" => {
+                validate_secret_cli_arg("key", &handle.key)?;
                 if let Some(item_id) = handle.key.strip_prefix("totp/") {
                     let id = item_id.trim();
-                    if id.is_empty() {
-                        return Err(CoreError::coded(
-                            "INVALID_SECRET_HANDLE",
-                            "Bitwarden TOTP handle 'bw://totp/<item_id>' requires a non-empty item_id.",
-                        ));
-                    }
+                    validate_secret_cli_arg("item_id", id)?;
                     Ok(SecretCommandSpec {
                         program: "bw".to_string(),
                         args: vec!["get".to_string(), "totp".to_string(), id.to_string()],
@@ -387,12 +430,16 @@ impl CliVaultSecretProvider {
                     })
                 }
             }
-            "bw-totp" => Ok(SecretCommandSpec {
-                program: "bw".to_string(),
-                args: vec!["get".to_string(), "totp".to_string(), handle.key.clone()],
-                env: Vec::new(),
-            }),
+            "bw-totp" => {
+                validate_secret_cli_arg("key", &handle.key)?;
+                Ok(SecretCommandSpec {
+                    program: "bw".to_string(),
+                    args: vec!["get".to_string(), "totp".to_string(), handle.key.clone()],
+                    env: Vec::new(),
+                })
+            }
             "vault" => {
+                validate_secret_cli_arg("key", &handle.key)?;
                 if let Some(ref bin) = self.binary {
                     let mut args = self.args_prefix.clone();
                     args.push(handle.key.clone());
@@ -407,7 +454,9 @@ impl CliVaultSecretProvider {
                     if !trimmed.is_empty() {
                         let args = match trimmed {
                             "op" => {
-                                let reference = if handle.key.starts_with("op://") {
+                                let reference = if let Some(rest) = handle.key.strip_prefix("op://")
+                                {
+                                    validate_secret_cli_arg("key", rest)?;
                                     handle.key.clone()
                                 } else {
                                     format!("op://{}", handle.key)
@@ -416,6 +465,8 @@ impl CliVaultSecretProvider {
                             }
                             "bw" => {
                                 if let Some(id) = handle.key.strip_prefix("totp/") {
+                                    let id = id.trim();
+                                    validate_secret_cli_arg("item_id", id)?;
                                     vec!["get".to_string(), "totp".to_string(), id.to_string()]
                                 } else {
                                     vec![
@@ -429,6 +480,7 @@ impl CliVaultSecretProvider {
                                 "kv".to_string(),
                                 "get".to_string(),
                                 "-field=value".to_string(),
+                                "--".to_string(),
                                 handle.key.clone(),
                             ],
                             _ => {
@@ -445,7 +497,8 @@ impl CliVaultSecretProvider {
                     }
                 }
                 if self.auto_detect_vault {
-                    if handle.key.starts_with("op://") {
+                    if let Some(rest) = handle.key.strip_prefix("op://") {
+                        validate_secret_cli_arg("key", rest)?;
                         return Ok(SecretCommandSpec {
                             program: "op".to_string(),
                             args: vec!["read".to_string(), handle.key.clone()],
@@ -453,6 +506,7 @@ impl CliVaultSecretProvider {
                         });
                     }
                     if let Some(rest) = handle.key.strip_prefix("op/") {
+                        validate_secret_cli_arg("key", rest)?;
                         return Ok(SecretCommandSpec {
                             program: "op".to_string(),
                             args: vec!["read".to_string(), format!("op://{rest}")],
@@ -460,20 +514,20 @@ impl CliVaultSecretProvider {
                         });
                     }
                     if let Some(rest) = handle.key.strip_prefix("bw/totp/") {
+                        let id = rest.trim();
+                        validate_secret_cli_arg("item_id", id)?;
                         return Ok(SecretCommandSpec {
                             program: "bw".to_string(),
-                            args: vec!["get".to_string(), "totp".to_string(), rest.to_string()],
+                            args: vec!["get".to_string(), "totp".to_string(), id.to_string()],
                             env: Vec::new(),
                         });
                     }
                     if let Some(rest) = handle.key.strip_prefix("bw/") {
+                        let id = rest.trim();
+                        validate_secret_cli_arg("item_id", id)?;
                         return Ok(SecretCommandSpec {
                             program: "bw".to_string(),
-                            args: vec![
-                                "get".to_string(),
-                                "password".to_string(),
-                                rest.to_string(),
-                            ],
+                            args: vec!["get".to_string(), "password".to_string(), id.to_string()],
                             env: Vec::new(),
                         });
                     }
@@ -483,6 +537,7 @@ impl CliVaultSecretProvider {
                             "kv".to_string(),
                             "get".to_string(),
                             "-field=value".to_string(),
+                            "--".to_string(),
                             handle.key.clone(),
                         ],
                         env: Vec::new(),
@@ -513,11 +568,11 @@ impl SecretProvider for CliVaultSecretProvider {
 
     async fn resolve(&self, handle: &SecretHandle) -> CoreResult<ZeroizingSecret> {
         let spec = self.build_command(handle)?;
-        let out = self.runner.run(&spec).await.map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "SECRET_VAULT_UNAVAILABLE"
-            } else {
-                "SECRET_VAULT_EXEC_FAILED"
+        let mut out = self.runner.run(&spec).await.map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::TimedOut => "SECRET_TIMEOUT",
+                std::io::ErrorKind::NotFound => "SECRET_VAULT_UNAVAILABLE",
+                _ => "SECRET_VAULT_EXEC_FAILED",
             };
             CoreError::coded(
                 code,
@@ -535,7 +590,18 @@ impl SecretProvider for CliVaultSecretProvider {
                 ),
             ));
         }
-        Ok(trim_trailing_newlines(out.stdout))
+        let secret = trim_trailing_newlines(std::mem::take(&mut out.stdout));
+        if secret.is_empty() || secret.as_bytes().iter().all(u8::is_ascii_whitespace) {
+            return Err(CoreError::coded(
+                "SECRET_EMPTY",
+                format!(
+                    "Vault CLI {:?} returned an empty secret for {}",
+                    spec.program,
+                    handle.redacted_tag()
+                ),
+            ));
+        }
+        Ok(secret)
     }
 }
 
@@ -624,6 +690,12 @@ impl KeychainSecretProvider {
     ///
     /// Accepts either `"service/account"` or `"account"` (using `self.service_namespace` or `"agent-iphone"`).
     pub fn parse_service_account(&self, key: &str) -> CoreResult<(String, String)> {
+        if key.chars().any(|c| c.is_ascii_control()) {
+            return Err(CoreError::coded(
+                "INVALID_SECRET_HANDLE",
+                "Keychain secret key must not contain ASCII control characters.",
+            ));
+        }
         let trimmed = key.trim();
         if trimmed.is_empty() {
             return Err(CoreError::coded(
@@ -640,6 +712,8 @@ impl KeychainSecretProvider {
                     "Keychain handle 'keychain://<service>/<account>' requires non-empty service and account.",
                 ));
             }
+            validate_secret_cli_arg("service", svc)?;
+            validate_secret_cli_arg("account", acct)?;
             Ok((svc.to_string(), acct.to_string()))
         } else {
             let default_svc = if self.service_namespace.trim().is_empty() {
@@ -647,12 +721,18 @@ impl KeychainSecretProvider {
             } else {
                 self.service_namespace.trim()
             };
+            validate_secret_cli_arg("service", default_svc)?;
+            validate_secret_cli_arg("account", trimmed)?;
             Ok((default_svc.to_string(), trimmed.to_string()))
         }
     }
 
     /// Construct the exact OS command specification for looking up `handle` on `os`.
-    pub fn build_command(&self, os: KeychainOs, handle: &SecretHandle) -> CoreResult<SecretCommandSpec> {
+    pub fn build_command(
+        &self,
+        os: KeychainOs,
+        handle: &SecretHandle,
+    ) -> CoreResult<SecretCommandSpec> {
         let (service, account) = self.parse_service_account(&handle.key)?;
         match os {
             KeychainOs::MacOs => Ok(SecretCommandSpec {
@@ -722,13 +802,15 @@ impl SecretProvider for KeychainSecretProvider {
             ));
         }
         let spec = self.build_command(self.target_os, handle)?;
-        let out = self.runner.run(&spec).await.map_err(|e| {
+        let mut out = self.runner.run(&spec).await.map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::TimedOut {
+                "SECRET_TIMEOUT"
+            } else {
+                "KEYCHAIN_BACKEND_UNAVAILABLE"
+            };
             CoreError::coded(
-                "KEYCHAIN_BACKEND_UNAVAILABLE",
-                format!(
-                    "OS Keychain backend {:?} is unavailable: {e}",
-                    spec.program
-                ),
+                code,
+                format!("OS Keychain backend {:?} failed: {e}", spec.program),
             )
         })?;
         if !out.success {
@@ -742,7 +824,18 @@ impl SecretProvider for KeychainSecretProvider {
                 ),
             ));
         }
-        Ok(trim_trailing_newlines(out.stdout))
+        let secret = trim_trailing_newlines(std::mem::take(&mut out.stdout));
+        if secret.is_empty() || secret.as_bytes().iter().all(u8::is_ascii_whitespace) {
+            return Err(CoreError::coded(
+                "SECRET_EMPTY",
+                format!(
+                    "Keychain backend {:?} returned an empty secret for {}",
+                    spec.program,
+                    handle.redacted_tag()
+                ),
+            ));
+        }
+        Ok(secret)
     }
 }
 
@@ -1031,7 +1124,14 @@ mod tests {
         assert_eq!(mac_spec.program, "security");
         assert_eq!(
             mac_spec.args,
-            vec!["find-generic-password", "-s", "corp-vpn", "-a", "alice", "-w"]
+            vec![
+                "find-generic-password",
+                "-s",
+                "corp-vpn",
+                "-a",
+                "alice",
+                "-w"
+            ]
         );
 
         // 2. Linux with default service_namespace
@@ -1048,7 +1148,13 @@ mod tests {
         assert_eq!(linux_spec.program, "secret-tool");
         assert_eq!(
             linux_spec.args,
-            vec!["lookup", "service", "agent-iphone", "account", "banking-pin"]
+            vec![
+                "lookup",
+                "service",
+                "agent-iphone",
+                "account",
+                "banking-pin"
+            ]
         );
 
         // 3. Windows passes service & account strictly via child env vars (no interpolation)
@@ -1069,10 +1175,7 @@ mod tests {
             win_spec.env,
             vec![
                 ("AGENT_IPHONE_KC_SVC".to_string(), "svc".to_string()),
-                (
-                    "AGENT_IPHONE_KC_ACC".to_string(),
-                    hostile_acct.to_string()
-                ),
+                ("AGENT_IPHONE_KC_ACC".to_string(), hostile_acct.to_string()),
             ]
         );
 
@@ -1177,5 +1280,117 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s_mem.as_str().unwrap(), "1357");
+    }
+
+    #[tokio::test]
+    async fn rejects_flag_injection_control_chars_empty_secrets_and_timeouts() {
+        let vault = CliVaultSecretProvider::auto_detect();
+        for bad in [
+            "bw://--session=abc",
+            "bw://totp/--raw",
+            "bw-totp://--session=abc",
+            "op://--account=evil",
+            "vault://-field=other",
+            "vault://bw/--session=abc",
+            "vault://op/--account=evil",
+        ] {
+            let handle = SecretHandle::parse_uri(bad).unwrap();
+            let err = vault.build_command(&handle).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "INVALID_SECRET_HANDLE",
+                "expected flag injection rejection for {bad}"
+            );
+        }
+
+        // Control character injection
+        let ctrl_handle = SecretHandle::new("bw", "item\n--raw");
+        assert_eq!(
+            vault.build_command(&ctrl_handle).unwrap_err().code(),
+            "INVALID_SECRET_HANDLE"
+        );
+
+        // Keychain flag & control char injection
+        let kc = KeychainSecretProvider::default();
+        for bad in [
+            "keychain://-s/acct",
+            "keychain://svc/-a",
+            "keychain://-acct",
+        ] {
+            let handle = SecretHandle::parse_uri(bad).unwrap();
+            assert_eq!(
+                kc.build_command(KeychainOs::MacOs, &handle)
+                    .unwrap_err()
+                    .code(),
+                "INVALID_SECRET_HANDLE",
+                "expected keychain flag injection rejection for {bad}"
+            );
+        }
+        assert_eq!(
+            kc.build_command(KeychainOs::Linux, &SecretHandle::keychain("svc/ac\x00ct"))
+                .unwrap_err()
+                .code(),
+            "INVALID_SECRET_HANDLE"
+        );
+
+        // Empty trimmed stdout -> SECRET_EMPTY
+        let empty_vault = CliVaultSecretProvider::auto_detect()
+            .with_runner(Arc::new(MockCommandRunner::ok(b"  \r\n")));
+        assert_eq!(
+            empty_vault
+                .resolve(&SecretHandle::parse("bw://item-1").unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            "SECRET_EMPTY"
+        );
+        let empty_kc = KeychainSecretProvider::default()
+            .with_target_os(KeychainOs::Linux)
+            .with_runner(Arc::new(MockCommandRunner::ok(b"\n")));
+        assert_eq!(
+            empty_kc
+                .resolve(&SecretHandle::parse("keychain://svc/acct").unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            "SECRET_EMPTY"
+        );
+
+        // TimedOut runner -> SECRET_TIMEOUT
+        let timeout_runner = Arc::new(MockCommandRunner {
+            recorded: Mutex::new(Vec::new()),
+            response: Mutex::new(Err(std::io::ErrorKind::TimedOut)),
+        });
+        let timeout_vault =
+            CliVaultSecretProvider::auto_detect().with_runner(timeout_runner.clone());
+        assert_eq!(
+            timeout_vault
+                .resolve(&SecretHandle::parse("bw://item-1").unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            "SECRET_TIMEOUT"
+        );
+        let timeout_kc = KeychainSecretProvider::default()
+            .with_target_os(KeychainOs::Linux)
+            .with_runner(timeout_runner);
+        assert_eq!(
+            timeout_kc
+                .resolve(&SecretHandle::parse("keychain://svc/acct").unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            "SECRET_TIMEOUT"
+        );
+
+        // HashiCorp vault command includes `--` separator before key
+        let spec = vault
+            .build_command(&SecretHandle::parse("vault://kv/apps/token").unwrap())
+            .unwrap();
+        assert_eq!(spec.program, "vault");
+        assert_eq!(
+            spec.args,
+            vec!["kv", "get", "-field=value", "--", "kv/apps/token"]
+        );
     }
 }

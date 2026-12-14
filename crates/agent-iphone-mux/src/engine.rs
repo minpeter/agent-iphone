@@ -16,6 +16,7 @@
 //!   plus a handle for outbound bytes.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -34,9 +35,13 @@ const RX_LOOPS: usize = 3;
 const CHUNK_QUEUE: usize = 16;
 /// Inbound segments buffered per connection towards a client.
 const CONN_QUEUE: usize = 128;
+/// Maximum consecutive recoverable frame decode errors before aborting the engine.
+const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
+/// Maximum time to wait for a device's initial handshake response.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Commands accepted by the engine task.
-enum Command {
+pub(crate) enum Command {
     /// Open a fake-TCP connection to a device port.
     Connect {
         /// Device port to reach.
@@ -52,6 +57,11 @@ enum Command {
         data: Vec<u8>,
         /// Fulfilled once the bytes are on the wire.
         reply: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    /// Half-close the host-to-device write side (`FIN|ACK`), keeping inbound open.
+    HalfClose {
+        /// Host-side port.
+        source_port: u16,
     },
     /// Tear a connection down.
     Close {
@@ -79,6 +89,322 @@ struct ConnView {
     dest_port: u16,
     tx_seq: u32,
     connecting: bool,
+}
+
+/// Side effects produced by [`TcpState::handle_inbound`] for the transport loop
+/// to perform without holding borrows across `.await`.
+struct InboundEffect {
+    outbound_header: Option<TcpHeader>,
+    connect_ready: Option<(oneshot::Sender<Result<MuxChannel, String>>, MuxChannel)>,
+}
+
+/// Pure fake-TCP connection table separated from USB I/O so flow control,
+/// `FIN` teardown, backpressure, and port-wrap allocation can be unit-tested.
+#[derive(Debug)]
+struct TcpState {
+    next_source_port: u16,
+    connections: BTreeMap<u16, Connection>,
+    conn_queue_cap: usize,
+}
+
+impl TcpState {
+    fn new(seed_port: u16) -> Self {
+        Self::with_queue_cap(seed_port, CONN_QUEUE)
+    }
+
+    fn with_queue_cap(seed_port: u16, conn_queue_cap: usize) -> Self {
+        Self {
+            next_source_port: seed_port.max(1),
+            connections: BTreeMap::new(),
+            conn_queue_cap: conn_queue_cap.max(1),
+        }
+    }
+
+    /// Allocates the next unused host-side port in `1..=u16::MAX`, skipping
+    /// any port still present in `self.connections` on wraparound.
+    fn allocate_source_port(&mut self) -> Option<u16> {
+        for _ in 0..u16::MAX {
+            let candidate = self.next_source_port.max(1);
+            self.next_source_port = candidate.wrapping_add(1).max(1);
+            if !self.connections.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Registers a new outbound `SYN` attempt and returns the `SYN` header.
+    fn start_connect(
+        &mut self,
+        dest_port: u16,
+        reply: oneshot::Sender<Result<MuxChannel, String>>,
+    ) -> Result<(u16, TcpHeader), oneshot::Sender<Result<MuxChannel, String>>> {
+        let Some(source_port) = self.allocate_source_port() else {
+            return Err(reply);
+        };
+        let mut connection = Connection::new(dest_port);
+        connection.pending_connect = Some(reply);
+        self.connections.insert(source_port, connection);
+
+        let syn = TcpHeader {
+            source_port,
+            dest_port,
+            seq: 0,
+            ack: 0,
+            flags: tcp_flags::SYN,
+            window: (TCP_WINDOW >> 8) as u16,
+            checksum: 0,
+            urgent: 0,
+        };
+        Ok((source_port, syn))
+    }
+
+    /// Looks up send parameters for `source_port`, rejecting a zero peer window.
+    fn plan_send(
+        &self,
+        source_port: u16,
+        data_len: usize,
+    ) -> Result<Option<(u16, u32, u32, usize)>, MuxError> {
+        let conn = self
+            .connections
+            .get(&source_port)
+            .ok_or(MuxError::UnknownConnection(source_port))?;
+        if data_len == 0 {
+            return Ok(None);
+        }
+        if conn.rx_window == 0 {
+            return Err(MuxError::Other(format!(
+                "peer receive window is zero on host port {source_port}"
+            )));
+        }
+        let window_cap = usize::try_from(conn.rx_window).unwrap_or(MAX_TCP_PAYLOAD_V2);
+        let chunk_size = MAX_TCP_PAYLOAD_V2.min(window_cap);
+        Ok(Some((conn.dest_port, conn.tx_seq, conn.rx_seq, chunk_size)))
+    }
+
+    fn advance_tx_seq(&mut self, source_port: u16, delta: u32) {
+        if let Some(entry) = self.connections.get_mut(&source_port) {
+            entry.tx_seq = entry.tx_seq.wrapping_add(delta);
+        }
+    }
+
+    /// Builds a `FIN|ACK` header to half-close the host->device direction while
+    /// preserving the connection entry so remaining device->host bytes still drain.
+    fn half_close(&mut self, source_port: u16) -> Option<TcpHeader> {
+        let entry = self.connections.get_mut(&source_port)?;
+        let header = TcpHeader {
+            source_port,
+            dest_port: entry.dest_port,
+            seq: entry.tx_seq,
+            ack: entry.rx_seq,
+            flags: tcp_flags::FIN | tcp_flags::ACK,
+            window: (TCP_WINDOW >> 8) as u16,
+            checksum: 0,
+            urgent: 0,
+        };
+        entry.tx_seq = entry.tx_seq.wrapping_add(1);
+        Some(header)
+    }
+
+    /// Removes `source_port` and builds a `RST` header for teardown.
+    fn close(&mut self, source_port: u16) -> Option<TcpHeader> {
+        let connection = self.connections.remove(&source_port)?;
+        Some(TcpHeader {
+            source_port,
+            dest_port: connection.dest_port,
+            seq: connection.tx_seq,
+            ack: connection.rx_seq,
+            flags: tcp_flags::RST,
+            window: (TCP_WINDOW >> 8) as u16,
+            checksum: 0,
+            urgent: 0,
+        })
+    }
+
+    /// Processes an inbound fake-TCP segment from the device.
+    fn handle_inbound(
+        &mut self,
+        header: TcpHeader,
+        data: &[u8],
+        commands_tx: &mpsc::Sender<Command>,
+    ) -> InboundEffect {
+        let source_port = header.dest_port;
+        let Some(view) = self.connections.get(&source_port).map(Connection::view) else {
+            return InboundEffect {
+                outbound_header: None,
+                connect_ready: None,
+            };
+        };
+        if view.dest_port != header.source_port {
+            return InboundEffect {
+                outbound_header: None,
+                connect_ready: None,
+            };
+        }
+
+        // Reset: fail a pending connect, or drop an established connection.
+        if header.has(tcp_flags::RST) {
+            if let Some(connection) = self.connections.remove(&source_port) {
+                if let Some(reply) = connection.pending_connect {
+                    let _ = reply.send(Err(format!(
+                        "device refused connection to port {}",
+                        connection.dest_port
+                    )));
+                }
+            }
+            return InboundEffect {
+                outbound_header: None,
+                connect_ready: None,
+            };
+        }
+
+        // SYN|ACK completes the three-way handshake.
+        if header.has(tcp_flags::SYN) && header.has(tcp_flags::ACK) {
+            let tx_seq = view.tx_seq.wrapping_add(1);
+            let rx_seq = header.seq.wrapping_add(1);
+            let peer_window = u32::from(header.window) << 8;
+            let (inbound_tx, inbound_rx) = mpsc::channel(self.conn_queue_cap);
+            let reply = match self.connections.get_mut(&source_port) {
+                Some(entry) => {
+                    entry.tx_seq = tx_seq;
+                    entry.rx_seq = rx_seq;
+                    entry.rx_window = peer_window;
+                    entry.inbound = Some(inbound_tx);
+                    entry.pending_connect.take()
+                }
+                None => None,
+            };
+
+            let ack = TcpHeader {
+                source_port,
+                dest_port: view.dest_port,
+                seq: tx_seq,
+                ack: rx_seq,
+                flags: tcp_flags::ACK,
+                window: (TCP_WINDOW >> 8) as u16,
+                checksum: 0,
+                urgent: 0,
+            };
+
+            let connect_ready = reply.map(|r| {
+                (
+                    r,
+                    MuxChannel {
+                        source_port,
+                        dest_port: view.dest_port,
+                        inbound: inbound_rx,
+                        commands: commands_tx.clone(),
+                    },
+                )
+            });
+
+            return InboundEffect {
+                outbound_header: Some(ack),
+                connect_ready,
+            };
+        }
+
+        if view.connecting {
+            return InboundEffect {
+                outbound_header: None,
+                connect_ready: None,
+            };
+        }
+
+        // Always track the peer's advertised receive window on established segments.
+        let peer_window = u32::from(header.window) << 8;
+        if let Some(entry) = self.connections.get_mut(&source_port) {
+            entry.rx_window = peer_window;
+        }
+
+        let is_fin = header.has(tcp_flags::FIN);
+        if data.is_empty() && !is_fin {
+            // Pure acknowledgement (window already updated above).
+            return InboundEffect {
+                outbound_header: None,
+                connect_ready: None,
+            };
+        }
+
+        // Deliver payload BEFORE advancing `rx_seq` or sending an `ACK`. If the
+        // client's inbound queue is full, we withhold the `ACK` rather than
+        // acknowledging dropped bytes and silently corrupting the stream.
+        if !data.is_empty() {
+            let inbound = self
+                .connections
+                .get(&source_port)
+                .and_then(|entry| entry.inbound.clone());
+            if let Some(inbound) = inbound {
+                match inbound.try_send(data.to_vec()) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            source_port,
+                            len = data.len(),
+                            "client inbound queue full; withholding ACK to prevent silent stream corruption"
+                        );
+                        return InboundEffect {
+                            outbound_header: None,
+                            connect_ready: None,
+                        };
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let rst = self.close(source_port);
+                        return InboundEffect {
+                            outbound_header: rst,
+                            connect_ready: None,
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut next_rx_seq = header.seq.wrapping_add(data.len() as u32);
+        if is_fin {
+            // FIN consumes one sequence number; send FIN|ACK and remove the entry
+            // so the dropped `inbound` sender delivers EOF to the client after any
+            // payload enqueued above.
+            next_rx_seq = next_rx_seq.wrapping_add(1);
+            let (tx_seq, dest_port) = match self.connections.remove(&source_port) {
+                Some(entry) => (entry.tx_seq, entry.dest_port),
+                None => (view.tx_seq, view.dest_port),
+            };
+            let fin_ack = TcpHeader {
+                source_port,
+                dest_port,
+                seq: tx_seq,
+                ack: next_rx_seq,
+                flags: tcp_flags::FIN | tcp_flags::ACK,
+                window: (TCP_WINDOW >> 8) as u16,
+                checksum: 0,
+                urgent: 0,
+            };
+            return InboundEffect {
+                outbound_header: Some(fin_ack),
+                connect_ready: None,
+            };
+        }
+
+        if let Some(entry) = self.connections.get_mut(&source_port) {
+            entry.rx_seq = next_rx_seq;
+        }
+
+        let ack = TcpHeader {
+            source_port,
+            dest_port: view.dest_port,
+            seq: view.tx_seq,
+            ack: next_rx_seq,
+            flags: tcp_flags::ACK,
+            window: (TCP_WINDOW >> 8) as u16,
+            checksum: 0,
+            urgent: 0,
+        };
+
+        InboundEffect {
+            outbound_header: Some(ack),
+            connect_ready: None,
+        }
+    }
 }
 
 impl Connection {
@@ -156,6 +482,27 @@ impl MuxEngine {
             product_id,
             commands,
         })
+    }
+
+    /// True while the background mux engine task is still running.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_channel(
+        udid: String,
+        location_id: u32,
+        product_id: u16,
+        commands: mpsc::Sender<Command>,
+    ) -> Self {
+        Self {
+            udid,
+            location_id,
+            product_id,
+            commands,
+        }
     }
 
     /// Device UDID.
@@ -258,6 +605,23 @@ impl MuxChannel {
     }
 }
 
+#[cfg(test)]
+impl MuxChannel {
+    pub(crate) fn from_test_parts(
+        source_port: u16,
+        dest_port: u16,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        commands: mpsc::Sender<Command>,
+    ) -> Self {
+        Self {
+            source_port,
+            dest_port,
+            inbound,
+            commands,
+        }
+    }
+}
+
 /// Outbound half of a [`MuxChannel`].
 pub struct MuxSender {
     source_port: u16,
@@ -292,6 +656,17 @@ impl MuxSender {
         reply_rx
             .await
             .map_err(|_| "mux engine dropped the send request".to_string())?
+    }
+
+    /// Sends a half-close (`FIN|ACK`) to the device without tearing down the
+    /// inbound receive queue, allowing in-flight device replies to drain.
+    pub async fn half_close(&self) {
+        let _ = self
+            .commands
+            .send(Command::HalfClose {
+                source_port: self.source_port,
+            })
+            .await;
     }
 
     /// Resets the connection on the device and forgets it.
@@ -367,17 +742,11 @@ pub(crate) async fn handshake(dev: &mut UsbMuxDevice) -> Result<Negotiated, MuxE
         .await?;
 
     let mut decoder = FrameDecoder::new();
-    let reply = loop {
-        if let Some(reply) = classify_reply(&mut decoder)? {
-            break reply;
-        }
-        let ep_in = dev
-            .ep_in
-            .as_mut()
-            .ok_or_else(|| MuxError::Other("inbound endpoint already taken".into()))?;
-        let chunk = read_chunk(ep_in).await?;
-        decoder.extend_from_slice(&chunk);
-    };
+    let ep_in = dev
+        .ep_in
+        .as_mut()
+        .ok_or_else(|| MuxError::Other("inbound endpoint already taken".into()))?;
+    let reply = read_handshake_reply(&mut decoder, HANDSHAKE_TIMEOUT, ep_in).await?;
 
     let (handshake, already_initialised) = match reply {
         Reply::Version(version) => {
@@ -417,6 +786,38 @@ pub(crate) async fn handshake(dev: &mut UsbMuxDevice) -> Result<Negotiated, MuxE
         decoder,
         already_initialised,
     })
+}
+
+trait HandshakeChunkSource {
+    async fn next_chunk(&mut self) -> Result<Vec<u8>, MuxError>;
+}
+
+impl HandshakeChunkSource for nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In> {
+    async fn next_chunk(&mut self) -> Result<Vec<u8>, MuxError> {
+        read_chunk(self).await
+    }
+}
+
+/// Reads chunks into `decoder` until [`classify_reply`] resolves or `timeout` elapses.
+async fn read_handshake_reply<S: HandshakeChunkSource>(
+    decoder: &mut FrameDecoder,
+    timeout: Duration,
+    source: &mut S,
+) -> Result<Reply, MuxError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(reply) = classify_reply(decoder)? {
+            return Ok(reply);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(MuxError::Timeout);
+        }
+        let chunk = tokio::time::timeout(remaining, source.next_chunk())
+            .await
+            .map_err(|_| MuxError::Timeout)??;
+        decoder.extend_from_slice(&chunk);
+    }
 }
 
 /// Decides what the device's first packet is, if enough bytes are buffered.
@@ -487,8 +888,7 @@ struct Engine {
     magic: u32,
     mux_tx_seq: u16,
     mux_rx_seq: u16,
-    next_source_port: u16,
-    connections: BTreeMap<u16, Connection>,
+    tcp: TcpState,
     commands_tx: mpsc::Sender<Command>,
     commands: mpsc::Receiver<Command>,
     chunks: mpsc::Receiver<Result<Vec<u8>, String>>,
@@ -533,8 +933,7 @@ impl Engine {
             // previous host may still deliver packets addressed to the ports
             // that host used, and reusing port 1 would hand that noise to a
             // brand-new connection.
-            next_source_port: seed_source_port(),
-            connections: BTreeMap::new(),
+            tcp: TcpState::new(seed_source_port()),
             commands_tx,
             commands,
             chunks,
@@ -543,9 +942,33 @@ impl Engine {
     }
 
     async fn run(mut self) -> Result<(), MuxError> {
+        let mut consecutive_frame_errors = 0usize;
         loop {
-            while let Some(packet) = self.decoder.next_packet()? {
-                self.handle_packet(packet).await?;
+            loop {
+                match self.decoder.next_packet() {
+                    Ok(Some(packet)) => {
+                        consecutive_frame_errors = 0;
+                        self.handle_packet(packet).await?;
+                    }
+                    Ok(None) => break,
+                    Err(e) if e.is_recoverable() => {
+                        consecutive_frame_errors += 1;
+                        tracing::warn!(
+                            error = %e,
+                            consecutive_frame_errors,
+                            buffered = self.decoder.buffered(),
+                            "dropped corrupt mux frame prefix; resynchronising engine"
+                        );
+                        if consecutive_frame_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
+                            self.reader.abort();
+                            return Err(MuxError::Frame(e));
+                        }
+                    }
+                    Err(e) => {
+                        self.reader.abort();
+                        return Err(MuxError::Frame(e));
+                    }
+                }
             }
 
             tokio::select! {
@@ -572,25 +995,14 @@ impl Engine {
 
     async fn handle_command(&mut self, command: Command) -> Result<(), MuxError> {
         match command {
-            Command::Connect { port, reply } => {
-                let source_port = self.next_source_port;
-                self.next_source_port = self.next_source_port.wrapping_add(1).max(1);
-                let mut connection = Connection::new(port);
-                connection.pending_connect = Some(reply);
-                self.connections.insert(source_port, connection);
-
-                let syn = TcpHeader {
-                    source_port,
-                    dest_port: port,
-                    seq: 0,
-                    ack: 0,
-                    flags: tcp_flags::SYN,
-                    window: (TCP_WINDOW >> 8) as u16,
-                    checksum: 0,
-                    urgent: 0,
-                };
-                self.write_tcp(&syn, &[]).await?;
-            }
+            Command::Connect { port, reply } => match self.tcp.start_connect(port, reply) {
+                Ok((_source_port, syn)) => {
+                    self.write_tcp(&syn, &[]).await?;
+                }
+                Err(reply) => {
+                    let _ = reply.send(Err("all host mux ports are in use".to_string()));
+                }
+            },
             Command::Send {
                 source_port,
                 data,
@@ -601,18 +1013,13 @@ impl Engine {
                     let _ = reply.send(result.map_err(|e| e.to_string()));
                 }
             }
+            Command::HalfClose { source_port } => {
+                if let Some(fin_ack) = self.tcp.half_close(source_port) {
+                    self.write_tcp(&fin_ack, &[]).await?;
+                }
+            }
             Command::Close { source_port } => {
-                if let Some(connection) = self.connections.remove(&source_port) {
-                    let rst = TcpHeader {
-                        source_port,
-                        dest_port: connection.dest_port,
-                        seq: connection.tx_seq,
-                        ack: connection.rx_seq,
-                        flags: tcp_flags::RST,
-                        window: (TCP_WINDOW >> 8) as u16,
-                        checksum: 0,
-                        urgent: 0,
-                    };
+                if let Some(rst) = self.tcp.close(source_port) {
                     self.write_tcp(&rst, &[]).await?;
                 }
             }
@@ -621,14 +1028,11 @@ impl Engine {
     }
 
     async fn send_data(&mut self, source_port: u16, data: &[u8]) -> Result<(), MuxError> {
-        let (dest_port, mut tx_seq, rx_seq, rx_window) = self
-            .connections
-            .get(&source_port)
-            .map(|c| (c.dest_port, c.tx_seq, c.rx_seq, c.rx_window))
-            .ok_or(MuxError::UnknownConnection(source_port))?;
-
-        let window_cap = usize::try_from(rx_window).unwrap_or(MAX_TCP_PAYLOAD_V2);
-        let chunk_size = MAX_TCP_PAYLOAD_V2.min(window_cap.max(1));
+        let Some((dest_port, mut tx_seq, rx_seq, chunk_size)) =
+            self.tcp.plan_send(source_port, data.len())?
+        else {
+            return Ok(());
+        };
 
         for chunk in data.chunks(chunk_size) {
             let header = TcpHeader {
@@ -642,10 +1046,9 @@ impl Engine {
                 urgent: 0,
             };
             self.write_tcp(&header, chunk).await?;
-            tx_seq = tx_seq.wrapping_add(chunk.len() as u32);
-            if let Some(entry) = self.connections.get_mut(&source_port) {
-                entry.tx_seq = tx_seq;
-            }
+            let delta = chunk.len() as u32;
+            tx_seq = tx_seq.wrapping_add(delta);
+            self.tcp.advance_tx_seq(source_port, delta);
         }
         Ok(())
     }
@@ -675,100 +1078,22 @@ impl Engine {
     }
 
     async fn handle_tcp(&mut self, header: TcpHeader, data: &[u8]) -> Result<(), MuxError> {
-        let source_port = header.dest_port;
-        let Some(view) = self.connections.get(&source_port).map(Connection::view) else {
-            return Ok(());
-        };
-        if view.dest_port != header.source_port {
-            return Ok(());
+        if !data.is_empty() {
+            tracing::trace!(
+                source_port = header.dest_port,
+                seq = header.seq,
+                len = data.len(),
+                head = %hex_prefix(data, 32),
+                "inbound tcp data"
+            );
         }
 
-        // Reset: fail a pending connect, or drop an established connection.
-        if header.has(tcp_flags::RST) {
-            if let Some(connection) = self.connections.remove(&source_port) {
-                if let Some(reply) = connection.pending_connect {
-                    let _ = reply.send(Err(format!(
-                        "device refused connection to port {}",
-                        connection.dest_port
-                    )));
-                }
-            }
-            return Ok(());
+        let effect = self.tcp.handle_inbound(header, data, &self.commands_tx);
+        if let Some(outbound) = effect.outbound_header {
+            self.write_tcp(&outbound, &[]).await?;
         }
-
-        // SYN|ACK completes the three-way handshake.
-        if header.has(tcp_flags::SYN) && header.has(tcp_flags::ACK) {
-            let tx_seq = view.tx_seq.wrapping_add(1);
-            let rx_seq = header.seq.wrapping_add(1);
-            let (inbound_tx, inbound_rx) = mpsc::channel(CONN_QUEUE);
-            let reply = match self.connections.get_mut(&source_port) {
-                Some(entry) => {
-                    entry.tx_seq = tx_seq;
-                    entry.rx_seq = rx_seq;
-                    entry.inbound = Some(inbound_tx);
-                    entry.pending_connect.take()
-                }
-                None => None,
-            };
-
-            let ack = TcpHeader {
-                source_port,
-                dest_port: view.dest_port,
-                seq: tx_seq,
-                ack: rx_seq,
-                flags: tcp_flags::ACK,
-                window: (TCP_WINDOW >> 8) as u16,
-                checksum: 0,
-                urgent: 0,
-            };
-            self.write_tcp(&ack, &[]).await?;
-
-            if let Some(reply) = reply {
-                let _ = reply.send(Ok(MuxChannel {
-                    source_port,
-                    dest_port: view.dest_port,
-                    inbound: inbound_rx,
-                    commands: self.commands_tx.clone(),
-                }));
-            }
-            return Ok(());
-        }
-
-        // Still handshaking, or nothing but a bare ACK: nothing to deliver.
-        if view.connecting || data.is_empty() {
-            return Ok(());
-        }
-
-        let next_rx_seq = header.seq.wrapping_add(data.len() as u32);
-        let inbound = self.connections.get_mut(&source_port).and_then(|entry| {
-            entry.rx_seq = next_rx_seq;
-            entry.inbound.clone()
-        });
-
-        let ack = TcpHeader {
-            source_port,
-            dest_port: view.dest_port,
-            seq: view.tx_seq,
-            ack: next_rx_seq,
-            flags: tcp_flags::ACK,
-            window: (TCP_WINDOW >> 8) as u16,
-            checksum: 0,
-            urgent: 0,
-        };
-        self.write_tcp(&ack, &[]).await?;
-
-        tracing::trace!(
-            source_port,
-            seq = header.seq,
-            len = data.len(),
-            head = %hex_prefix(data, 32),
-            "inbound tcp data"
-        );
-
-        if let Some(inbound) = inbound {
-            if inbound.try_send(data.to_vec()).is_err() {
-                tracing::debug!(source_port, "dropping inbound chunk: client queue full");
-            }
+        if let Some((reply, channel)) = effect.connect_ready {
+            let _ = reply.send(Ok(channel));
         }
         Ok(())
     }
@@ -820,4 +1145,197 @@ async fn read_chunk(
     let mut buffer = completion.buffer;
     buffer.set_requested_len(actual_len);
     Ok(buffer.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn establish_conn(
+        tcp: &mut TcpState,
+        dest_port: u16,
+        peer_window_scaled: u16,
+        cmd_tx: &mpsc::Sender<Command>,
+    ) -> (u16, MuxChannel) {
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (source_port, syn) = tcp.start_connect(dest_port, reply_tx).unwrap();
+        assert_eq!(syn.source_port, source_port);
+        assert!(syn.has(tcp_flags::SYN));
+
+        let syn_ack = TcpHeader {
+            source_port: dest_port,
+            dest_port: source_port,
+            seq: 100,
+            ack: 1,
+            flags: tcp_flags::SYN | tcp_flags::ACK,
+            window: peer_window_scaled,
+            ..TcpHeader::default()
+        };
+        let effect = tcp.handle_inbound(syn_ack, &[], cmd_tx);
+        let ack = effect.outbound_header.expect("SYN|ACK must produce ACK");
+        assert!(ack.has(tcp_flags::ACK));
+        assert_eq!(ack.ack, 101);
+        let (tx, chan) = effect.connect_ready.expect("connect reply must be ready");
+        tx.send(Ok(chan)).unwrap();
+        let channel = reply_rx.try_recv().unwrap().unwrap();
+        (source_port, channel)
+    }
+
+    #[test]
+    fn port_allocation_skips_occupied_ports_on_wraparound() {
+        let mut tcp = TcpState::new(u16::MAX);
+        let (r1, _rx1) = oneshot::channel();
+        let (p1, _) = tcp.start_connect(62078, r1).unwrap();
+        assert_eq!(p1, u16::MAX);
+
+        let (r2, _rx2) = oneshot::channel();
+        let (p2, _) = tcp.start_connect(62078, r2).unwrap();
+        assert_eq!(p2, 1);
+
+        // Wrap back to u16::MAX while port 1 is still active: must skip 1 and pick 2.
+        tcp.next_source_port = 1;
+        let (r3, _rx3) = oneshot::channel();
+        let (p3, _) = tcp.start_connect(62078, r3).unwrap();
+        assert_eq!(p3, 2);
+        assert!(tcp.connections.contains_key(&1));
+        assert!(tcp.connections.contains_key(&2));
+    }
+
+    #[tokio::test]
+    async fn fin_ack_delivers_payload_closes_inbound_and_removes_entry() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(10, 4);
+        let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+
+        // Send a FIN|ACK carrying trailing payload bytes.
+        let fin = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::FIN | tcp_flags::ACK,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let effect = tcp.handle_inbound(fin, b"goodbye", &cmd_tx);
+        let reply = effect.outbound_header.expect("FIN must be acknowledged");
+        assert!(reply.has(tcp_flags::FIN | tcp_flags::ACK));
+        // 101 + 7 payload bytes + 1 FIN sequence number = 109.
+        assert_eq!(reply.ack, 109);
+        assert!(!tcp.connections.contains_key(&source_port));
+
+        // Client receives payload then clean EOF (None).
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"goodbye"[..]));
+        assert_eq!(channel.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn empty_fin_ack_closes_connection_without_hanging() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(20, 4);
+        let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+
+        let fin = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::FIN | tcp_flags::ACK,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let effect = tcp.handle_inbound(fin, b"", &cmd_tx);
+        let reply = effect.outbound_header.expect("empty FIN must emit FIN|ACK");
+        assert!(reply.has(tcp_flags::FIN | tcp_flags::ACK));
+        assert_eq!(reply.ack, 102);
+        assert!(!tcp.connections.contains_key(&source_port));
+        assert_eq!(channel.recv().await, None);
+    }
+
+    #[test]
+    fn rx_window_updates_from_syn_ack_and_ack_and_blocks_zero_window() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(30, 4);
+        let (source_port, _channel) = establish_conn(&mut tcp, 62078, 0x0040, &cmd_tx);
+        assert_eq!(tcp.connections[&source_port].rx_window, 0x0040 << 8);
+
+        // Peer shrinks window to 0 via bare ACK.
+        let zero_win = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::ACK,
+            window: 0,
+            ..TcpHeader::default()
+        };
+        let effect = tcp.handle_inbound(zero_win, b"", &cmd_tx);
+        assert!(effect.outbound_header.is_none());
+        assert_eq!(tcp.connections[&source_port].rx_window, 0);
+        assert!(tcp.plan_send(source_port, 16).is_err());
+
+        // Peer re-opens window.
+        let open_win = TcpHeader {
+            window: 0x0010,
+            ..zero_win
+        };
+        let _ = tcp.handle_inbound(open_win, b"", &cmd_tx);
+        assert_eq!(tcp.connections[&source_port].rx_window, 0x0010 << 8);
+        let (_, _, _, chunk_size) = tcp.plan_send(source_port, 8192).unwrap().unwrap();
+        assert_eq!(chunk_size, 0x0010 << 8);
+    }
+
+    #[tokio::test]
+    async fn full_inbound_queue_withholds_ack_for_unaccepted_segment() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(40, 1);
+        let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+
+        // First segment fills the 1-slot queue and IS acknowledged.
+        let seg1 = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let eff1 = tcp.handle_inbound(seg1, b"first", &cmd_tx);
+        assert_eq!(eff1.outbound_header.unwrap().ack, 106);
+        assert_eq!(tcp.connections[&source_port].rx_seq, 106);
+
+        // Second segment overflows the queue: MUST NOT advance rx_seq or emit ACK.
+        let seg2 = TcpHeader { seq: 106, ..seg1 };
+        let eff2 = tcp.handle_inbound(seg2, b"dropped", &cmd_tx);
+        assert!(eff2.outbound_header.is_none());
+        assert_eq!(tcp.connections[&source_port].rx_seq, 106);
+
+        // Client still reads the first accepted segment intact.
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"first"[..]));
+    }
+
+    #[test]
+    fn mux_engine_is_alive_tracks_command_channel() {
+        let (tx, rx) = mpsc::channel(1);
+        let engine = MuxEngine::from_test_channel("udid-1".into(), 1, 0x12a8, tx);
+        assert!(engine.is_alive());
+        drop(rx);
+        assert!(!engine.is_alive());
+    }
+
+    #[tokio::test]
+    async fn handshake_times_out_when_device_stalls() {
+        struct StalledSource;
+        impl HandshakeChunkSource for StalledSource {
+            async fn next_chunk(&mut self) -> Result<Vec<u8>, MuxError> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(Vec::new())
+            }
+        }
+        let mut decoder = FrameDecoder::new();
+        let mut source = StalledSource;
+        let res = read_handshake_reply(&mut decoder, Duration::from_millis(40), &mut source).await;
+        assert!(matches!(res, Err(MuxError::Timeout)));
+    }
 }

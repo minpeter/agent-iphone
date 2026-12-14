@@ -19,12 +19,12 @@ use agent_iphone_protocol::{
     MAX_TRAFFIC_CAPTURE_PACKETS, MitmCertificateAuthority, MitmProxyConfig, MitmProxyHandle,
     MitmTrafficProxy, RowAnchorRef, SavedWifiEndpoint, SignIpaOptions, SigningIdentity,
     SliderConfig, SliderController, SliderOrientation, SliderStepAction, SyslogFilter,
-    TransportStrategy, classify_lock_from_ax, detect_allow_paste_popup,
+    TransportStrategy, classify_lock_from_ax,
     ddi::{
         discover_personalized_ddi_assets, ensure_auto_ddi_bundle_for_build,
         is_cryptex1_build_manifest,
     },
-    evaluate_value_change, find_mounted_ddi_cryptex,
+    detect_allow_paste_popup, evaluate_value_change, find_mounted_ddi_cryptex,
     inspect_remote_pairing_dirs, is_smart_insert_space_diff, list_saved_wifi_endpoints,
     normalize_formatted_value, pair_remote_over_usb, parse_ax_slider_ratio, primary_pairing_dir,
     remove_wifi_endpoint, resign_ipa_with_identity, resolve_row_anchor, resolve_url_target_app,
@@ -86,9 +86,7 @@ use crate::lifecycle::{
     DeviceLifecycleState, HardwareKillSwitch, IdleAction, IdleLifecycleConfig, ResumeToken,
     ResumeTokenStore, now_epoch_ms,
 };
-use crate::pilot::{
-    PilotConfig, PilotOutcome, PilotProvider, UreqPilotModelClient, VlmPilot,
-};
+use crate::pilot::{PilotConfig, PilotOutcome, PilotProvider, UreqPilotModelClient, VlmPilot};
 use crate::policy::{
     ControlPolicy, PAUSE_STATE_FILENAME, detect_hidden_secure_keypad, normalize_action_name,
     redact_json_for_logging,
@@ -96,13 +94,13 @@ use crate::policy::{
 use crate::push_approval::PushApprovalNotifier;
 use crate::quarantine::HIDInputQuarantine;
 use crate::secrets::{CompositeSecretProvider, FillSecretRequest, SecretProvider};
+use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value, resolve_one};
+use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
 use crate::unlock::{
     CONFIRM_TIMEOUT, DIGIT_INTERVAL, POLL_INTERVAL, PROMPT_TIMEOUT, UnlockRequest, WAKE_PRESS_MS,
     WAKE_SETTLE, frame_centre, passcode_digits, passcode_keypad, shows_lock_ui,
     use_passcode_button,
 };
-use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value, resolve_one};
-use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
 
 /// Marker file written in `<runtime_dir>/active_display_stream.json` (`0600`) whenever a real
 /// device backend holds an active `DisplayService` media stream / virtual HID gate, and removed
@@ -322,6 +320,8 @@ pub struct WaitOptions {
     pub identifier: Option<String>,
     pub gone_text: Option<String>,
     #[serde(default)]
+    pub gone_identifier: Option<String>,
+    #[serde(default)]
     pub screen_changed: bool,
     pub since_observation_id: Option<String>,
     pub timeout: Option<f64>,
@@ -419,7 +419,6 @@ struct ClientState {
     last_row_anchors: HashMap<String, RowAnchorRef>,
     observation_generation: u64,
     observation_valid: bool,
-    idempotency_cache: HashMap<String, Value>,
     keep_awake_task: Option<tokio::task::JoinHandle<()>>,
     last_activity_at: Option<Instant>,
     last_hid_stream_activity_at: Option<Instant>,
@@ -544,11 +543,7 @@ impl PhoneClient {
     }
 
     /// Construct a [`PhoneClient`] backed by the zero-Xcode iOS 17..=26 WebDriverAgent HTTP fallback.
-    pub fn wda(
-        wda_url: impl Into<String>,
-        allow_control: bool,
-        dry_run: bool,
-    ) -> CoreResult<Self> {
+    pub fn wda(wda_url: impl Into<String>, allow_control: bool, dry_run: bool) -> CoreResult<Self> {
         let backend = WdaHttpBackend::from_url(wda_url)?;
         Ok(Self::new(
             Arc::new(backend),
@@ -681,9 +676,7 @@ impl PhoneClient {
     /// Record or update the primary/default device UDID associated with this client
     /// so per-device `estop --device <primary-udid>` files are enforced fail-closed.
     pub fn set_primary_udid(&self, udid: Option<String>) {
-        let normalized = udid
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
+        let normalized = udid.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
         *self.primary_udid.write().unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
@@ -954,9 +947,7 @@ impl PhoneClient {
         let canonical_ancestor = std::fs::canonicalize(&cursor).map_err(|_| {
             CoreError::coded(
                 "PATH_NOT_ALLOWED",
-                format!(
-                    "Host path {path:?} has no resolvable ancestor inside runtime directory."
-                ),
+                format!("Host path {path:?} has no resolvable ancestor inside runtime directory."),
             )
         })?;
         if !canonical_ancestor.starts_with(&canonical_runtime) {
@@ -1000,6 +991,7 @@ impl PhoneClient {
             const RESERVED_ROOT_ENTRIES: &[&str] = &[
                 "pause_state.json",
                 "steering.jsonl",
+                "audit.jsonl",
                 "last_resume_token.txt",
                 "approvals.json",
                 "passkeys.json",
@@ -1024,6 +1016,7 @@ impl PhoneClient {
             if RESERVED_ROOT_ENTRIES.contains(&top.as_str())
                 || top.starts_with("pause_state.json.")
                 || top.starts_with("steering.jsonl.")
+                || top.starts_with("audit.jsonl.")
                 || top.starts_with("approvals.json.")
                 || top.starts_with("passkeys.json.")
                 || top.starts_with("active_agent_pids.json.")
@@ -1445,10 +1438,7 @@ impl PhoneClient {
         };
         CoreError::with_details(
             "APPROVAL_REQUIRED",
-            format!(
-                "{err} (pending human approval card_id={:?})",
-                card.card_id
-            ),
+            format!("{err} (pending human approval card_id={:?})", card.card_id),
             Some(format!(
                 "Approve out-of-band via `agent-iphone approve {} --decision allow_once` or the `serve-mirror` UI, then retry with `approval_card_id: {:?}`.",
                 card.card_id, card.card_id
@@ -1471,11 +1461,85 @@ impl PhoneClient {
         self.backend.crashes(udid.as_deref(), limit).await
     }
 
+    /// Retrieve device crash reports with process/retired filtering applied BEFORE `limit` truncation.
+    pub async fn crashes_filtered(
+        &self,
+        limit: usize,
+        process: Option<&str>,
+        include_retired: bool,
+    ) -> CoreResult<Value> {
+        let proc_filter = process.map(str::trim).filter(|s| !s.is_empty());
+        let needs_filter = proc_filter.is_some() || !include_retired;
+        let fetch_limit = if needs_filter {
+            limit.saturating_mul(10).clamp(200, 2000)
+        } else {
+            limit
+        };
+        let mut resp = self.crashes(fetch_limit).await?;
+        let proc_lower = proc_filter.map(str::to_ascii_lowercase);
+        if let Some(obj) = resp.as_object_mut() {
+            let array_key = if obj.get("reports").is_some_and(Value::is_array) {
+                Some("reports")
+            } else if obj.get("crashes").is_some_and(Value::is_array) {
+                Some("crashes")
+            } else {
+                None
+            };
+            if let Some(key) = array_key
+                && let Some(crashes_arr) = obj.get_mut(key).and_then(Value::as_array_mut)
+            {
+                crashes_arr.retain(|item| {
+                    if !include_retired {
+                        let retired =
+                            item.get("retired")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    item.get("path")
+                                        .or_else(|| item.get("filename"))
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|p| {
+                                            p.contains("/Retired/") || p.starts_with("Retired/")
+                                        })
+                                });
+                        if retired {
+                            return false;
+                        }
+                    }
+                    if let Some(ref needle) = proc_lower {
+                        let proc_name = item
+                            .get("process_name")
+                            .or_else(|| item.get("process"))
+                            .or_else(|| item.get("name"))
+                            .or_else(|| item.get("filename"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !proc_name.contains(needle) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if crashes_arr.len() > limit {
+                    crashes_arr.truncate(limit);
+                }
+                let final_len = crashes_arr.len();
+                obj.insert("count".into(), Value::Number(final_len.into()));
+            }
+            if let Some(p) = proc_filter {
+                obj.insert("process_filter".into(), Value::String(p.to_string()));
+            }
+            obj.insert("include_retired".into(), Value::Bool(include_retired));
+        }
+        Ok(resp)
+    }
+
     /// Zero-touch secret injection: resolves a `SecretHandle` via the configured
     /// `SecretProvider` into a `ZeroizingSecret` and types it directly without
     /// ever returning or logging the secret plaintext.
     pub async fn fill_secret(&self, req: &FillSecretRequest) -> CoreResult<Value> {
-        self.check_admitted_async(req.session_key.as_deref()).await?;
+        self.check_admitted_async(req.session_key.as_deref())
+            .await?;
 
         // 1. Hardware kill-switch fast-path check (<0.01ms).
         self.kill_switch.check_fast()?;
@@ -1566,8 +1630,10 @@ impl PhoneClient {
                 Ok(_) => human_approved = true,
                 Err(err) => {
                     if err.code() == "APPROVAL_TAKEOVER" {
-                        self.policy
-                            .set_paused(true, Some("operator selected TakeOver on approval card".into()));
+                        self.policy.set_paused(
+                            true,
+                            Some("operator selected TakeOver on approval card".into()),
+                        );
                         self.takeover_guard.on_takeover();
                     }
                     return Err(err);
@@ -1592,6 +1658,25 @@ impl PhoneClient {
                 base_err,
             ));
         }
+        let method = req
+            .type_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hid");
+        if !method.eq_ignore_ascii_case("hid") {
+            return Err(CoreError::with_details(
+                "POLICY_REFUSED",
+                format!(
+                    "fill_secret refuses type_method {method:?}: secrets must be injected via HID only (never clipboard/pasteboard)."
+                ),
+                Some("Omit `type_method` or set `type_method` to \"hid\".".into()),
+                serde_json::json!({ "action": "fill_secret", "type_method": method }),
+            ));
+        }
+        if !self.policy.dry_run {
+            self.ensure_input_unlocked("fill_secret", false).await?;
+        }
         let decision = self.policy.check_action(
             "fill_secret",
             &audit_params,
@@ -1601,19 +1686,19 @@ impl PhoneClient {
         )?;
         let secret = self.secret_provider.resolve(&req.handle).await?;
         let text = secret.as_str()?;
-        let method = req.type_method.as_deref().unwrap_or("hid");
         let mut clipboard_restore_warning: Option<String> = None;
         if !decision.dry_run {
             self.touch_hid_stream_activity().await;
             let res = self
                 .backend
-                .type_text_detailed(text, method, req.clear, req.submit)
+                .type_text_detailed(text, "hid", req.clear, req.submit)
                 .await;
             self.touch_hid_stream_activity().await;
             drop(secret);
             match res {
                 Ok((_, restore_warn)) => {
                     clipboard_restore_warning = restore_warn;
+                    self.invalidate_cached_observation().await;
                     self.journal.record(
                         "fill_secret",
                         None,
@@ -1638,8 +1723,14 @@ impl PhoneClient {
                         None,
                     );
                     if effect.is_unknown() {
-                        self.taint
-                            .mark_tainted(format!("fill_secret failed: {}", err.code()), Some(entry.id));
+                        self.taint.mark_tainted(
+                            format!("fill_secret failed: {}", err.code()),
+                            Some(entry.id),
+                        );
+                        let _ = self.quarantine.mark_quarantined(
+                            &udid,
+                            format!("fill_secret failed with uncertain HID key cleanup: {err}"),
+                        );
                     }
                     return Err(err);
                 }
@@ -1664,7 +1755,8 @@ impl PhoneClient {
     /// and confirm. A rejected passcode is reported and never retried, because repeated
     /// failures disable the iPhone.
     pub async fn unlock_with_passcode(&self, req: &UnlockRequest) -> CoreResult<Value> {
-        self.check_admitted_async(req.session_key.as_deref()).await?;
+        self.check_admitted_async(req.session_key.as_deref())
+            .await?;
         self.kill_switch.check_fast()?;
         let udid = self.resolve_device_udid().await;
         self.quarantine.check_quarantine(&udid)?;
@@ -1689,6 +1781,21 @@ impl PhoneClient {
                 "unlock has no approval card flow; run it without --require-human-approval.",
             ));
         }
+        if self.policy.dry_run {
+            self.journal.record(
+                "unlock",
+                None,
+                ActionEffect::Done,
+                format!("dry_run:{}", req.passcode.redacted_tag()),
+                None,
+                None,
+            );
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "unlock",
+                "dry_run": true,
+            }));
+        }
 
         let mut screen = self.read_unlock_screen().await?;
         if !shows_lock_ui(&screen) {
@@ -1702,7 +1809,10 @@ impl PhoneClient {
                 .await?;
             tokio::time::sleep(WAKE_SETTLE).await;
             self.backend
-                .press_button(HardwareButton::Home, HardwareButton::Home.default_press_ms())
+                .press_button(
+                    HardwareButton::Home,
+                    HardwareButton::Home.default_press_ms(),
+                )
                 .await?;
             screen = self
                 .wait_for_unlock_screen(PROMPT_TIMEOUT, |s| {
@@ -1767,11 +1877,16 @@ impl PhoneClient {
                 if effect.is_unknown() {
                     self.taint
                         .mark_tainted(format!("unlock failed: {}", err.code()), Some(entry.id));
+                    let _ = self.quarantine.mark_quarantined(
+                        &udid,
+                        format!("unlock failed with uncertain HID tap cleanup: {err}"),
+                    );
                 }
                 return Err(err);
             }
         }
         self.touch_hid_stream_activity().await;
+        self.invalidate_cached_observation().await;
         self.journal.record(
             "unlock",
             None,
@@ -1911,7 +2026,9 @@ impl PhoneClient {
         if !matches!(normalized.as_str(), "dom" | "console" | "network") {
             return Err(CoreError::coded(
                 "INVALID_PARAMS",
-                format!("unsupported webview inspect mode {mode:?}; expected dom, console, or network"),
+                format!(
+                    "unsupported webview inspect mode {mode:?}; expected dom, console, or network"
+                ),
             ));
         }
         let target_app = bundle_id.map(str::trim).filter(|s| !s.is_empty());
@@ -2165,8 +2282,7 @@ impl PhoneClient {
     ) -> CoreResult<ControlLockResponse> {
         let had_waiters = self.control_lock.has_waiters();
         let mut resp = self.control_lock.force_release()?;
-        let handoff_active =
-            had_waiters || self.control_lock.status(None).ok().flatten().is_some();
+        let handoff_active = had_waiters || self.control_lock.status(None).ok().flatten().is_some();
         if !handoff_active {
             let _ = self.reset_display_stream().await;
         }
@@ -2324,7 +2440,10 @@ impl PhoneClient {
         }
 
         let st = self.state.lock().await;
-        (st.last_foreground_bundle.clone(), st.last_ax_elements.clone())
+        (
+            st.last_foreground_bundle.clone(),
+            st.last_ax_elements.clone(),
+        )
     }
 
     async fn inspect_foreground_apps(&self) -> (Vec<Value>, Option<bool>, Option<String>) {
@@ -2735,7 +2854,8 @@ impl PhoneClient {
                                 }));
                             }
                             Err(err) if matches!(err.code(), "CONTROL_LOCKED" | "CONTROL_BUSY") => {
-                                last_lock = self.control_lock.status(opts.session_key.as_deref())?;
+                                last_lock =
+                                    self.control_lock.status(opts.session_key.as_deref())?;
                                 last_blocking = vec!["control_lock".into()];
                             }
                             Err(err) => return Err(err),
@@ -3189,8 +3309,9 @@ impl PhoneClient {
                 dead_pid = pid,
                 "Detected orphaned DisplayService stream marker from terminated process; resetting DisplayService to restore Camera/HID"
             );
-            let _ = tokio::time::timeout(Duration::from_secs(6), self.backend.reset_display_stream())
-                .await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(6), self.backend.reset_display_stream())
+                    .await;
             return true;
         }
         false
@@ -3574,7 +3695,8 @@ impl PhoneClient {
 
     /// Capture screenshot + OCR/Apple Vision/ONNX elements + Cobalt SoM + coordinate grid.
     pub async fn observe(&self, opts: &ObserveOptions) -> CoreResult<PhoneObservation> {
-        self.check_admitted_async(opts.session_key.as_deref()).await?;
+        self.check_admitted_async(opts.session_key.as_deref())
+            .await?;
         self.heal_orphaned_display_stream_if_needed().await;
 
         // Request on-device hardware JPEG (~150-250 KB vs ~5.1 MB PNG over Wi-Fi jktcp) unless
@@ -3599,12 +3721,39 @@ impl PhoneClient {
         // mutex inside `IosCoreDeviceBackend`, which would otherwise burn `read_ax`'s timeout
         // while waiting for `screenshot` to release the session lock).
         let raw_png = if opts.wait_stable {
-            let timeout = Duration::from_secs_f64(
-                opts.stable_timeout.unwrap_or(DEFAULT_WAIT_STABLE_TIMEOUT),
-            );
-            let settle = Duration::from_secs_f64(
-                opts.stable_settle.unwrap_or(DEFAULT_WAIT_STABLE_SETTLE),
-            );
+            let timeout = parse_validated_duration(
+                "stable_timeout",
+                opts.stable_timeout,
+                DEFAULT_WAIT_STABLE_TIMEOUT,
+                0.0,
+                600.0,
+            )?;
+            let settle = parse_validated_duration(
+                "stable_settle",
+                opts.stable_settle,
+                DEFAULT_WAIT_STABLE_SETTLE,
+                0.0,
+                60.0,
+            )?;
+            let poll = parse_validated_duration(
+                "stable_poll_interval",
+                opts.stable_poll_interval,
+                DEFAULT_WAIT_STABLE_POLL_INTERVAL,
+                0.01,
+                60.0,
+            )?;
+            let thresh = opts
+                .stable_threshold
+                .unwrap_or(DEFAULT_WAIT_STABLE_THRESHOLD);
+            if !thresh.is_finite() || !(0.0..=1.0).contains(&thresh) {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!(
+                        "stable_threshold must be a finite number in 0.0..=1.0 (got {thresh:?})."
+                    ),
+                ));
+            }
+            let deadline = Instant::now() + timeout;
             let live_motion_active = self
                 .backend
                 .live_stream_health()
@@ -3612,15 +3761,13 @@ impl PhoneClient {
                 .ok()
                 .flatten()
                 .is_some_and(|h| {
-                    h.last_motion.is_some()
-                        && (h.stream_alive || h.last_frame_unix_ms.is_none())
+                    h.last_motion.is_some() && (h.stream_alive || h.last_frame_unix_ms.is_none())
                 });
             let mut fast_path_bytes: Option<Vec<u8>> = None;
             if live_motion_active {
-                let start = Instant::now();
                 let mut settled_since: Option<Instant> = None;
                 let mut stream_died = false;
-                while start.elapsed() < timeout {
+                while Instant::now() < deadline {
                     let health_opt = self.backend.live_stream_health().await.ok().flatten();
                     let Some(h) = health_opt else {
                         stream_died = true;
@@ -3639,13 +3786,17 @@ impl PhoneClient {
                     let settled_now = h.motion_settled || idle_static_screen;
                     if settled_now {
                         let since = *settled_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= settle || idle_static_screen {
+                        if since.elapsed() >= settle {
                             break;
                         }
                     } else {
                         settled_since = None;
                     }
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40).min(rem)).await;
                 }
                 if !stream_died {
                     fast_path_bytes = Some(self.capture_fast_screenshot(prefer_jpeg).await?);
@@ -3654,19 +3805,15 @@ impl PhoneClient {
             if let Some(b) = fast_path_bytes {
                 b
             } else {
-                let poll = Duration::from_secs_f64(
-                    opts.stable_poll_interval
-                        .unwrap_or(DEFAULT_WAIT_STABLE_POLL_INTERVAL),
-                );
-                let thresh = opts
-                    .stable_threshold
-                    .unwrap_or(DEFAULT_WAIT_STABLE_THRESHOLD);
-                let start = Instant::now();
                 let mut cur_bytes = self.capture_fast_screenshot(prefer_jpeg).await?;
                 let mut prev_rgb = decode_rgb(&cur_bytes)?;
                 let mut stable_since: Option<Instant> = None;
-                while start.elapsed() < timeout {
-                    tokio::time::sleep(poll).await;
+                while Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(poll.min(rem)).await;
                     let next_bytes = self.capture_fast_screenshot(prefer_jpeg).await?;
                     let next_rgb = decode_rgb(&next_bytes)?;
                     let diff = compute_visual_diff(
@@ -3711,9 +3858,10 @@ impl PhoneClient {
                         let mut x = 0;
                         while x < full_w {
                             let p = rgb.get_pixel(x, y).0;
-                            let luma =
-                                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29)
-                                    >> 8) as u8;
+                            let luma = ((u16::from(p[0]) * 77
+                                + u16::from(p[1]) * 150
+                                + u16::from(p[2]) * 29)
+                                >> 8) as u8;
                             min_luma = min_luma.min(luma);
                             max_luma = max_luma.max(luma);
                             x += step_x;
@@ -3735,11 +3883,21 @@ impl PhoneClient {
                 } else {
                     (raw_png, 0, 0)
                 };
-                Ok((full_w, full_h, work_png, offset_x, offset_y, is_blank_real_frame))
+                Ok((
+                    full_w,
+                    full_h,
+                    work_png,
+                    offset_x,
+                    offset_y,
+                    is_blank_real_frame,
+                ))
             },
         );
         let ax_fut = async {
-            if mode == ElementsMode::None {
+            if matches!(
+                mode,
+                ElementsMode::None | ElementsMode::Vision | ElementsMode::Ocr
+            ) {
                 return None;
             }
             match tokio::time::timeout(
@@ -3758,7 +3916,9 @@ impl PhoneClient {
         };
         let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
         let (full_w, full_h, work_png, offset_x, offset_y, is_blank_real_frame) = decode_res
-            .map_err(|e| CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}")))??;
+            .map_err(|e| {
+                CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
+            })??;
 
         let mut warnings = Vec::new();
         let ax_screenshot_skew_ms = ax_pair_opt.as_ref().map(|(_, ms)| *ms);
@@ -3784,26 +3944,51 @@ impl PhoneClient {
                     .map(ToString::to_string)
             });
             fg_bundle_for_history = fg_bundle.clone();
+            let mut scrubbed_ax_elements = ax_screen.elements.clone();
+            scrub_otp_in_ax_elements(&mut scrubbed_ax_elements);
             {
                 let mut st = self.state.lock().await;
-                st.last_ax_elements = ax_screen.elements.clone();
+                st.last_ax_elements = scrubbed_ax_elements;
                 if fg_bundle.is_some() {
                     st.last_foreground_bundle = fg_bundle;
                 }
             }
             ax_ui_elements = ax_screen_to_ui_elements(ax_screen, full_w, full_h);
+            if let Some(reg) = region_opt {
+                let rx1 = reg.x as i32;
+                let ry1 = reg.y as i32;
+                let rx2 = reg.x.saturating_add(reg.width) as i32;
+                let ry2 = reg.y.saturating_add(reg.height) as i32;
+                ax_ui_elements.retain(|el| {
+                    el.center.x >= rx1
+                        && el.center.x <= rx2
+                        && el.center.y >= ry1
+                        && el.center.y <= ry2
+                });
+                for (i, el) in ax_ui_elements.iter_mut().enumerate() {
+                    el.ref_id = format!("@e{}", i + 1);
+                }
+            }
         }
 
         // Phase 2: Sub-second `observe(auto)` fast path (`C2.6`):
         // - `None` / `Ax`: skip CPU Vision/OCR completely.
-        // - `Auto`: if full-screen (`region_opt.is_none()`) AND (`>= 3` labeled AX elements OR
+        // - `Auto`: if full-screen (`region_opt.is_none()`) AND (`>= 3` body labeled AX elements OR
         //   the screenshot is a solid blank/sleeping/DRM frame where CPU OCR would waste 2–30s
         //   scanning solid black pixels), skip full-screen CPU `extract_elements` completely.
         // - `Hybrid` / `Vision` / `Ocr` (or `Auto` with sparse AX `< 3` on a non-blank frame):
-        //   run `extract_elements` and fuse with AX.
+        //   run `extract_elements` (and fuse with AX only for `Auto`/`Hybrid`).
+        let status_bar_cutoff = if region_opt.is_none() {
+            (f64::from(full_h) * 0.045) as i32
+        } else {
+            0
+        };
         let labeled_ax_count = ax_ui_elements
             .iter()
-            .filter(|e| !e.label.trim().is_empty())
+            .filter(|e| {
+                !e.label.trim().is_empty()
+                    && (status_bar_cutoff == 0 || e.bounds.y + e.bounds.height > status_bar_cutoff)
+            })
             .count();
         let use_ax_fast_path =
             mode == ElementsMode::Auto && region_opt.is_none() && labeled_ax_count >= 3;
@@ -3827,12 +4012,14 @@ impl PhoneClient {
             #[cfg(feature = "onnx")]
             maybe_prefetch_onnx_ocr_models_nonblocking(mode);
 
+            let prefer_semantic_roles = mode == ElementsMode::Vision || labeled_ax_count < 3;
             let (work_png, mut ocr_elements, ocr_engine, ocr_warnings, needs_bg_prefetch) =
                 tokio::task::spawn_blocking(move || -> CoreResult<_> {
                     let ocr_opts = OcrOptions {
                         lang: ocr_lang,
                         offset_x,
                         offset_y,
+                        prefer_semantic_roles,
                         ..Default::default()
                     };
                     let (els, eng, needs_prefetch) =
@@ -3866,15 +4053,17 @@ impl PhoneClient {
 
             if let Some(ax_screen) = ax_screen_opt.as_ref() {
                 if !ax_ui_elements.is_empty() && !ocr_elements.is_empty() {
-                    let wf_fused = fuse_ax_and_ocr(
-                        &ax_ui_elements,
-                        &ocr_elements,
-                        &FusionOptions {
-                            containment_threshold: Some(0.75),
-                            ..FusionOptions::default()
-                        },
-                    );
-                    ax_ui_elements = wf_fused.into_ui_elements();
+                    if is_blank_real_frame {
+                        let wf_fused = fuse_ax_and_ocr(
+                            &ax_ui_elements,
+                            &ocr_elements,
+                            &FusionOptions {
+                                containment_threshold: Some(0.75),
+                                ..FusionOptions::default()
+                            },
+                        );
+                        ax_ui_elements = wf_fused.into_ui_elements();
+                    }
                     enrich_vision_elements_with_ax(
                         &mut ocr_elements,
                         ax_screen,
@@ -3911,10 +4100,7 @@ impl PhoneClient {
         // so SoM badges and element-level +/-/~ diffs keep consistent identities.
         {
             let mut st = self.state.lock().await;
-            let prev_els = st
-                .last_observation
-                .as_ref()
-                .map(|o| o.elements.clone());
+            let prev_els = st.last_observation.as_ref().map(|o| o.elements.clone());
             stabilize_element_refs(prev_els.as_deref(), &mut elements, &mut st.next_ref_seq);
         }
 
@@ -4018,9 +4204,7 @@ impl PhoneClient {
             ));
         }
         if wireframe_synthesized {
-            warnings.push(
-                "Synthesized AX wireframe overlay on DRM/blank screen.".to_string(),
-            );
+            warnings.push("Synthesized AX wireframe overlay on DRM/blank screen.".to_string());
         }
 
         // Save screenshot inside private runtime dir with matching extension (`.jpg` vs `.png`)
@@ -4037,7 +4221,7 @@ impl PhoneClient {
         if let Some(warn_msg) = strip_warning {
             warnings.push(warn_msg);
         }
-        std::fs::write(&screenshot_path, &rendered_png)?;
+        write_0600_bytes(&screenshot_path, &rendered_png)?;
 
         let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
             f64::from(full_w) / ax_scr.width
@@ -4173,16 +4357,8 @@ impl PhoneClient {
     /// Execute a single input or lifecycle action with full policy, stale-screen,
     /// banner/call guards, target resolution, and optional `observe_after`.
     pub async fn act(&self, req: &PhoneAction) -> CoreResult<Value> {
-        self.check_admitted_async(req.session_key.as_deref()).await?;
-
-        if let Some(ref rid) = req.request_id {
-            if let Some(cached) = self.policy.lookup_idempotent(rid) {
-                return Ok(cached);
-            }
-            if let Some(cached) = self.state.lock().await.idempotency_cache.get(rid).cloned() {
-                return Ok(cached);
-            }
-        }
+        self.check_admitted_async(req.session_key.as_deref())
+            .await?;
 
         let raw_action = req
             .action
@@ -4215,6 +4391,66 @@ impl PhoneClient {
             return Err(err);
         }
 
+        // 5. Enforce pause and read-only mode BEFORE idempotency replay so paused/read-only
+        //    or different-session callers can never replay cached mutating responses.
+        let (paused, pause_reason) = self.policy.is_paused();
+        if paused && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+            let suffix = pause_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            return Err(CoreError::with_details(
+                "PAUSED_BY_HUMAN",
+                format!(
+                    "Agent control is paused for human takeover{suffix}. Only a local human operator CLI can resume control."
+                ),
+                Some("Run `agent-iphone resume` from a local human operator terminal (or supply a human-issued one-time resume token).".into()),
+                serde_json::json!({ "action": action, "pause_reason": pause_reason }),
+            ));
+        }
+        if !self.policy.allow_control && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+            return Err(CoreError::with_details(
+                "CONTROL_DISABLED",
+                format!(
+                    "Action {action:?} blocked: running in read-only mode. Pass --allow-control or set {}=1.",
+                    crate::policy::CONTROL_ENV_VAR
+                ),
+                None,
+                serde_json::json!({ "action": action, "env_var": crate::policy::CONTROL_ENV_VAR }),
+            ));
+        }
+
+        let session_id = req
+            .session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let scoped_request_id = req
+            .request_id
+            .as_deref()
+            .map(|rid| format!("{session_id}:{rid}"));
+        if let Some(ref scoped_rid) = scoped_request_id
+            && let Some(cached) = self.policy.lookup_idempotent(scoped_rid)
+        {
+            return Ok(cached);
+        }
+
+        // Validate `observe_delay` upfront so non-finite / negative values fail closed with
+        // `INVALID_PARAMS` before consuming any approval cards or dispatching input.
+        let validated_observe_delay = if req.observe_delay.is_some() || req.observe_after {
+            Some(parse_validated_duration(
+                "observe_delay",
+                req.observe_delay,
+                0.4,
+                0.0,
+                60.0,
+            )?)
+        } else {
+            None
+        };
+
         // Stale-screen guard
         if let Some(ref want_obs) = req.observation_id {
             let latest = self
@@ -4242,43 +4478,12 @@ impl PhoneClient {
         let req_val = serde_json::to_value(req)?;
         let approval_args = Self::strip_transient_approval_fields(&req_val);
         let require_human = self.policy.require_human_approval || req.require_human_approval;
-        let session_id = req.session_key.as_deref().unwrap_or("default").to_string();
         let lease_id = self.current_lease_binding_id(req.session_key.as_deref());
 
-        // 5. Resolve actual foreground bundle ID and cached AX elements + run non-approval pre-flight
-        //    guards BEFORE consuming any single-use `approval_card_id` so pre-flight rejections
-        //    (paused, read-only, hidden secure keypad) never burn an operator's `AllowOnce` approval card.
-        let (paused, pause_reason) = self.policy.is_paused();
-        if paused && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
-            let suffix = pause_reason
-                .as_deref()
-                .map(|r| format!(" ({r})"))
-                .unwrap_or_default();
-            return Err(CoreError::with_details(
-                "PAUSED_BY_HUMAN",
-                format!(
-                    "Agent control is paused for human takeover{suffix}. Only a local human operator CLI can resume control."
-                ),
-                Some("Run `agent-iphone resume` from a local human operator terminal (or supply a human-issued one-time resume token).".into()),
-                serde_json::json!({ "action": action, "pause_reason": pause_reason }),
-            ));
-        }
-        if !self.policy.allow_control && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
-            return Err(CoreError::with_details(
-                "CONTROL_DISABLED",
-                format!(
-                    "Action {action:?} blocked: running in read-only mode. Pass --allow-control or set {}=1.",
-                    crate::policy::CONTROL_ENV_VAR
-                ),
-                None,
-                serde_json::json!({ "action": action, "env_var": crate::policy::CONTROL_ENV_VAR }),
-            ));
-        }
         let (foreground_bundle, cached_ax_elements) = self.resolve_foreground_context().await;
 
         // 6. Hidden secure keypad guard (blocks automation when >= 9 capture-proof digit keys are present).
-        if !cached_ax_elements.is_empty()
-            && !ControlPolicy::is_nav_escape_action(action, &req_val)
+        if !cached_ax_elements.is_empty() && !ControlPolicy::is_nav_escape_action(action, &req_val)
         {
             detect_hidden_secure_keypad(&cached_ax_elements)?;
         }
@@ -4301,9 +4506,9 @@ impl PhoneClient {
             }
         }
 
-        // 8. Consume / verify human approval card only after non-approval pre-flight checks
-        //    (including rate-limit, regex rules, and parameter validation) succeed so transient
-        //    RATE_LIMITED / INVALID_PARAMS rejections never burn a single-use AllowOnce card.
+        // 8. Non-approval pre-flight checks BEFORE consuming any single-use `AllowOnce` card:
+        //    rate-limit/rules, lock-screen guard, incoming-call guard, and parameter/target
+        //    validation must not burn an operator's approval card on pre-flight rejection.
         let has_card = req
             .approval_card_id
             .as_deref()
@@ -4318,6 +4523,44 @@ impl PhoneClient {
                 false,
             )?;
         }
+
+        if !self.policy.dry_run && is_hid_touch_or_key_action(action) {
+            if let Err(err) = self
+                .ensure_input_unlocked(action, req.allow_while_locked)
+                .await
+            {
+                let effect = classify_error_effect(&err, false);
+                self.journal.record(
+                    action,
+                    req.request_id.clone(),
+                    effect,
+                    err.to_string(),
+                    Some(err.code().to_string()),
+                    None,
+                );
+                return Err(err);
+            }
+        }
+
+        // Optional call guard before mutating gestures (and before consuming approval cards)
+        if req.call_guard && !self.policy.dry_run {
+            let png = self.capture_fast_screenshot(true).await?;
+            let call = detect_incoming_call(&decode_rgb(&png)?);
+            if call.detected {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "action": action,
+                    "blocked_reason": "incoming_call_detected",
+                    "call_detection": call,
+                }));
+            }
+        }
+
+        if has_card && !self.policy.dry_run {
+            self.preflight_validate_action_before_card_consume(action, req)
+                .await?;
+        }
+
         let mut human_approved = self
             .approval_broker
             .check_preapproved(&session_id, &udid, action)
@@ -4339,8 +4582,10 @@ impl PhoneClient {
                 Ok(_) => human_approved = true,
                 Err(err) => {
                     if err.code() == "APPROVAL_TAKEOVER" {
-                        self.policy
-                            .set_paused(true, Some("operator selected TakeOver on approval card".into()));
+                        self.policy.set_paused(
+                            true,
+                            Some("operator selected TakeOver on approval card".into()),
+                        );
                         self.takeover_guard.on_takeover();
                     }
                     return Err(err);
@@ -4393,58 +4638,8 @@ impl PhoneClient {
                 })?;
         }
 
-        // Optional call guard before mutating gestures
-        if req.call_guard && !decision.dry_run {
-            let png = self.capture_fast_screenshot(true).await?;
-            let call = detect_incoming_call(&decode_rgb(&png)?);
-            if call.detected {
-                return Ok(serde_json::json!({
-                    "ok": false,
-                    "action": action,
-                    "blocked_reason": "incoming_call_detected",
-                    "call_detection": call,
-                }));
-            }
-        }
-
         let mut extra = Map::new();
         if !decision.dry_run {
-            // HID input goes to whatever is on screen, and on the lock screen
-            // that is the passcode keypad. Read-only actions and hardware
-            // buttons stay allowed; deliberate input on the lock screen needs
-            // `allow_while_locked`. Evaluate before `dispatch_res` so pre-flight
-            // refusals record `ActionEffect::NotSent` and never trip the
-            // mid-session hardware kill-switch.
-            if matches!(
-                action,
-                "tap"
-                    | "double_tap"
-                    | "long_press"
-                    | "swipe"
-                    | "drag"
-                    | "scroll"
-                    | "pinch"
-                    | "ax_press"
-                    | "type_text"
-                    | "fill"
-                    | "press_key"
-            ) {
-                if let Err(err) = self
-                    .ensure_input_unlocked(action, req.allow_while_locked)
-                    .await
-                {
-                    let effect = classify_error_effect(&err, false);
-                    self.journal.record(
-                        action,
-                        req.request_id.clone(),
-                        effect,
-                        err.to_string(),
-                        Some(err.code().to_string()),
-                        None,
-                    );
-                    return Err(err);
-                }
-            }
             if is_hid_touch_or_key_action(action) {
                 self.touch_hid_stream_activity().await;
             }
@@ -4779,9 +4974,17 @@ impl PhoneClient {
                             req.submit && !verify_before_submit,
                         )
                         .await?;
+                    let allowed = if method == "pasteboard" {
+                        self.settle_paste_permission().await?
+                    } else {
+                        false
+                    };
                     extra.insert("type_method_used".into(), Value::String(method));
                     if let Some(warn) = restore_warn {
                         extra.insert("clipboard_restore_warning".into(), Value::String(warn));
+                    }
+                    if allowed {
+                        extra.insert("paste_permission_allowed".into(), Value::Bool(true));
                     }
 
                     // Post-fill bounded AX readback (`PUB-UX-08` tri-state value_changed & submit deferral).
@@ -5391,9 +5594,8 @@ impl PhoneClient {
                 // Latch the hardware kill switch and classify as `ActionEffect::Unknown`
                 // so the session is tainted (and HID quarantined for touch/key actions).
                 if err.code() == "DEVICE_LOCKED" {
-                    self.kill_switch.trip(format!(
-                        "device locked mid-session during {action}: {err}"
-                    ));
+                    self.kill_switch
+                        .trip(format!("device locked mid-session during {action}: {err}"));
                 }
                 let effect = classify_error_effect(&err, true);
                 let entry = self.journal.record(
@@ -5421,12 +5623,16 @@ impl PhoneClient {
             if is_hid_touch_or_key_action(action) {
                 self.touch_hid_stream_activity().await;
             }
+            let action_succeeded = extra.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            if action_succeeded && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+                self.invalidate_cached_observation().await;
+            }
         }
 
         let observation = if req.observe_after {
-            let delay = req.observe_delay.unwrap_or(0.4);
-            if delay > 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            let delay = validated_observe_delay.unwrap_or_else(|| Duration::from_secs_f64(0.4));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             let obs_opts = ObserveOptions {
                 output_path: req.observe_output_path.clone(),
@@ -5462,23 +5668,38 @@ impl PhoneClient {
         if let Some(obs) = observation {
             resp.insert("observation".into(), serde_json::to_value(obs)?);
         }
+        let response_ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        let response_err_code = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let mut result = Value::Object(resp);
         self.steering.attach_to_response(&mut result);
-        self.journal.record(
-            action,
-            req.request_id.clone(),
-            ActionEffect::Done,
-            if decision.dry_run { "dry_run" } else { "ok" },
-            None,
-            None,
-        );
-        if let Some(ref rid) = req.request_id {
-            self.policy.record_idempotent(rid.clone(), result.clone());
-            self.state
-                .lock()
-                .await
-                .idempotency_cache
-                .insert(rid.clone(), result.clone());
+        if response_ok {
+            self.journal.record(
+                action,
+                req.request_id.clone(),
+                ActionEffect::Done,
+                if decision.dry_run { "dry_run" } else { "ok" },
+                None,
+                None,
+            );
+            if let Some(scoped_rid) = scoped_request_id {
+                self.policy.record_idempotent(scoped_rid, result.clone());
+            }
+        } else {
+            let err_summary = response_err_code
+                .as_deref()
+                .unwrap_or("no_effect")
+                .to_string();
+            self.journal.record(
+                action,
+                req.request_id.clone(),
+                ActionEffect::NotSent,
+                err_summary,
+                response_err_code,
+                None,
+            );
         }
         Ok(result)
     }
@@ -5523,16 +5744,10 @@ impl PhoneClient {
         args: Option<&Map<String, Value>>,
         opts: &BatchOptions,
     ) -> CoreResult<Value> {
-        self.check_admitted_async(opts.session_key.as_deref()).await?;
-        let (results, mut all_ok, _aborted_on_schema_error, _vars) = Box::pin(self.run_flow_steps(
-            steps,
-            args,
-            opts,
-            0,
-            Map::new(),
-            0,
-        ))
-        .await;
+        self.check_admitted_async(opts.session_key.as_deref())
+            .await?;
+        let (results, mut all_ok, _aborted_on_schema_error, _vars) =
+            Box::pin(self.run_flow_steps(steps, args, opts, 0, Map::new(), 0)).await;
 
         let (final_obs, observe_after_error) = if opts.observe_after {
             match Box::pin(self.observe(&ObserveOptions {
@@ -5667,7 +5882,10 @@ impl PhoneClient {
                                 }
                                 Err(err) => {
                                     self.invalidate_cached_observation().await;
-                                    vars.insert("__refs_invalidated".to_string(), Value::Bool(true));
+                                    vars.insert(
+                                        "__refs_invalidated".to_string(),
+                                        Value::Bool(true),
+                                    );
                                     Err(err)
                                 }
                             }
@@ -5761,7 +5979,8 @@ impl PhoneClient {
                         let ax_refs_scoped =
                             vars.get("__ax_refs_scoped") == Some(&Value::Bool(true));
                         let obs_gen_stale = if still_uses_obs_ref
-                            && let Some(expected_gen) = vars.get("__obs_gen").and_then(Value::as_u64)
+                            && let Some(expected_gen) =
+                                vars.get("__obs_gen").and_then(Value::as_u64)
                         {
                             let st = self.state.lock().await;
                             !st.observation_valid || st.observation_generation != expected_gen
@@ -5780,14 +5999,11 @@ impl PhoneClient {
                             ))
                         } else {
                             let parsed: CoreResult<PhoneAction> =
-                                serde_json::from_value(resolved_step).map_err(|e| {
-                                    CoreError::coded("INVALID_PARAMS", e.to_string())
-                                });
+                                serde_json::from_value(resolved_step)
+                                    .map_err(|e| CoreError::coded("INVALID_PARAMS", e.to_string()));
                             match parsed {
                                 Ok(mut act) => {
-                                    if act.session_key.is_none() {
-                                        act.session_key = opts.session_key.clone();
-                                    }
+                                    act.session_key = opts.session_key.clone();
                                     if opts.require_human_approval {
                                         act.require_human_approval = true;
                                     }
@@ -5977,7 +6193,10 @@ impl PhoneClient {
                 ));
             }
         }
-        let cond_val = step.get("condition").cloned().unwrap_or_else(|| step.clone());
+        let cond_val = step
+            .get("condition")
+            .cloned()
+            .unwrap_or_else(|| step.clone());
         let cond = FlowCondition::from_value(&cond_val)?;
         let timeout = parse_flow_optional_nonneg_f64(step, "timeout")?
             .unwrap_or(0.0)
@@ -6080,11 +6299,13 @@ impl PhoneClient {
         }
     }
 
-    /// Poll observations until a postcondition matches (`text`, `label`, `identifier`, `gone_text`, `screen_changed`).
+    /// Poll observations until all specified postconditions match
+    /// (`text`, `label`, `identifier`, `gone_text`, `gone_identifier`, `screen_changed`).
     pub async fn wait(&self, opts: &WaitOptions) -> CoreResult<Value> {
-        let timeout = Duration::from_secs_f64(opts.timeout.unwrap_or(15.0));
-        let interval = Duration::from_secs_f64(opts.interval.unwrap_or(0.6).max(0.1));
-        let baseline_sha = if let Some(ref obs_id) = opts.since_observation_id {
+        let timeout = parse_validated_duration("timeout", opts.timeout, 15.0, 0.0, 3600.0)?;
+        let raw_interval = parse_validated_duration("interval", opts.interval, 0.6, 0.0, 300.0)?;
+        let interval = raw_interval.max(Duration::from_millis(100));
+        let mut baseline_sha = if let Some(ref obs_id) = opts.since_observation_id {
             let st = self.state.lock().await;
             if st
                 .last_observation
@@ -6121,44 +6342,69 @@ impl PhoneClient {
                 })
                 .await?;
 
-            let mut matched = false;
+            // Evaluate ALL specified predicates with logical AND.
+            let mut matched = true;
             if opts.screen_changed {
-                if baseline_sha
-                    .as_deref()
-                    .is_some_and(|b| b != obs.screenshot_sha256)
-                {
-                    matched = true;
+                if let Some(ref base) = baseline_sha {
+                    if *base == obs.screenshot_sha256 {
+                        matched = false;
+                    }
+                } else {
+                    baseline_sha = Some(obs.screenshot_sha256.clone());
+                    matched = false;
                 }
-            } else if let Some(needle) = opts.text.as_ref().or(opts.label.as_ref()) {
+            }
+            if matched && let Some(needle) = opts.text.as_ref().or(opts.label.as_ref()) {
                 let low = needle.to_lowercase();
-                if obs
-                    .elements
-                    .iter()
-                    .any(|e| e.label.to_lowercase().contains(&low))
-                {
-                    matched = true;
-                }
-            } else if let Some(ref gone) = opts.gone_text {
-                let low = gone.to_lowercase();
                 if !obs
                     .elements
                     .iter()
                     .any(|e| e.label.to_lowercase().contains(&low))
                 {
-                    matched = true;
+                    matched = false;
                 }
-            } else if let Some(ref ident) = opts.identifier {
-                if let Ok((_, screen)) = self.backend.read_ax(None, true, false, false).await {
-                    if screen
+            }
+            if matched && let Some(ref gone) = opts.gone_text {
+                let low = gone.to_lowercase();
+                if obs
+                    .elements
+                    .iter()
+                    .any(|e| e.label.to_lowercase().contains(&low))
+                {
+                    matched = false;
+                }
+            }
+            if matched && (opts.identifier.is_some() || opts.gone_identifier.is_some()) {
+                let ax_elements_opt = match self.backend.read_ax(None, true, false, false).await {
+                    Ok((_, screen)) => Some(screen.elements),
+                    Err(_) => None,
+                };
+                if let Some(ref ident) = opts.identifier {
+                    let found_in_ax = ax_elements_opt.as_ref().is_some_and(|els| {
+                        els.iter()
+                            .any(|e| e.identifier.as_deref() == Some(ident.as_str()))
+                    });
+                    let found_in_obs = obs
                         .elements
                         .iter()
-                        .any(|e| e.identifier.as_deref() == Some(ident.as_str()))
-                    {
-                        matched = true;
+                        .any(|e| e.identifier.as_deref() == Some(ident.as_str()));
+                    if !found_in_ax && !found_in_obs {
+                        matched = false;
                     }
                 }
-            } else {
-                matched = true;
+                if matched && let Some(ref gone_ident) = opts.gone_identifier {
+                    let present_in_ax = ax_elements_opt.as_ref().is_some_and(|els| {
+                        els.iter()
+                            .any(|e| e.identifier.as_deref() == Some(gone_ident.as_str()))
+                    });
+                    let present_in_obs = obs
+                        .elements
+                        .iter()
+                        .any(|e| e.identifier.as_deref() == Some(gone_ident.as_str()));
+                    if present_in_ax || present_in_obs {
+                        matched = false;
+                    }
+                }
             }
 
             let last_obs = Some(obs);
@@ -6183,33 +6429,66 @@ impl PhoneClient {
                 push_rx = self.backend.subscribe_push_events().await;
             }
             let rem = timeout.saturating_sub(start.elapsed());
-            Self::sleep_or_push_wakeup(interval.min(rem).max(Duration::from_millis(5)), &mut push_rx)
-                .await;
+            Self::sleep_or_push_wakeup(
+                interval.min(rem).max(Duration::from_millis(5)),
+                &mut push_rx,
+            )
+            .await;
         }
     }
 
     /// Release virtual HID keyboard and wait for human Face ID / PIN / manual auth completion.
     pub async fn wait_auth(&self, opts: &WaitAuthOptions) -> CoreResult<Value> {
-        // Immediately restore the iOS software keyboard so the human can type a PIN/password
-        self.sleep_hid_and_display_and_mark().await;
+        self.check_admitted_async(opts.session_key.as_deref())
+            .await?;
 
-        let timeout = Duration::from_secs_f64(opts.timeout.unwrap_or(120.0));
-        let interval = Duration::from_secs_f64(opts.interval.unwrap_or(0.5).max(0.1));
+        let timeout = parse_validated_duration("timeout", opts.timeout, 120.0, 0.0, 3600.0)?;
+        let raw_interval = parse_validated_duration("interval", opts.interval, 0.5, 0.0, 300.0)?;
+        let interval = raw_interval.max(Duration::from_millis(100));
         let threshold = opts.threshold.unwrap_or(DEFAULT_WAIT_AUTH_THRESHOLD);
-        let settle = Duration::from_secs_f64(opts.settle.unwrap_or(DEFAULT_WAIT_AUTH_SETTLE));
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("threshold must be a finite number in 0.0..=1.0 (got {threshold:?})."),
+            ));
+        }
+        let settle =
+            parse_validated_duration("settle", opts.settle, DEFAULT_WAIT_AUTH_SETTLE, 0.0, 300.0)?;
+        let settle_delay = match opts.settle_delay {
+            Some(d) => Some(parse_validated_duration(
+                "settle_delay",
+                Some(d),
+                d,
+                0.0,
+                300.0,
+            )?),
+            None => None,
+        };
         let ignore_top = opts
             .ignore_top_ratio
             .unwrap_or(DEFAULT_WAIT_AUTH_IGNORE_TOP_RATIO);
+        if !ignore_top.is_finite() || !(0.0..=1.0).contains(&ignore_top) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "ignore_top_ratio must be a finite number in 0.0..=1.0 (got {ignore_top:?})."
+                ),
+            ));
+        }
         let pixel_delta = opts.pixel_delta.unwrap_or(16);
 
+        // Immediately restore the iOS software keyboard so the human can type a PIN/password
+        self.sleep_hid_and_display_and_mark().await;
+
+        let udid = self.resolve_device_udid().await;
         let start = Instant::now();
         let mut push_rx: Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> = None;
         if opts.until_unlocked {
             while start.elapsed() < timeout {
                 if let Ok(info) = self.backend.status().await {
                     if info.locked == Some(false) {
-                        if let Some(d) = opts.settle_delay {
-                            tokio::time::sleep(Duration::from_secs_f64(d)).await;
+                        if let Some(d) = settle_delay {
+                            tokio::time::sleep(d).await;
                         }
                         let obs = self
                             .observe(&ObserveOptions {
@@ -6223,7 +6502,7 @@ impl PhoneClient {
                                 ..Default::default()
                             })
                             .await?;
-                        let resume_tok = self.issue_resume_token("default", "wait_auth_unlocked", 300);
+                        let resume_tok = self.issue_resume_token(&udid, "wait_auth_unlocked", 300);
                         self.write_operator_resume_token(&resume_tok.token);
                         return Ok(serde_json::json!({
                             "ok": true,
@@ -6238,8 +6517,11 @@ impl PhoneClient {
                     push_rx = self.backend.subscribe_push_events().await;
                 }
                 let rem = timeout.saturating_sub(start.elapsed());
-                Self::sleep_or_push_wakeup(interval.min(rem).max(Duration::from_millis(5)), &mut push_rx)
-                    .await;
+                Self::sleep_or_push_wakeup(
+                    interval.min(rem).max(Duration::from_millis(5)),
+                    &mut push_rx,
+                )
+                .await;
             }
             return Ok(serde_json::json!({
                 "ok": false,
@@ -6260,8 +6542,11 @@ impl PhoneClient {
                 push_rx = self.backend.subscribe_push_events().await;
             }
             let rem = timeout.saturating_sub(start.elapsed());
-            Self::sleep_or_push_wakeup(interval.min(rem).max(Duration::from_millis(5)), &mut push_rx)
-                .await;
+            Self::sleep_or_push_wakeup(
+                interval.min(rem).max(Duration::from_millis(5)),
+                &mut push_rx,
+            )
+            .await;
             let cur_png = self.capture_fast_screenshot(true).await?;
             let cur_rgb = decode_rgb(&cur_png)?;
             let diff_base = compute_visual_diff(&baseline_rgb, &cur_rgb, ignore_top, pixel_delta)?;
@@ -6285,7 +6570,8 @@ impl PhoneClient {
                                 ..Default::default()
                             })
                             .await?;
-                        let resume_tok = self.issue_resume_token("default", "wait_auth_visual_settled", 300);
+                        let resume_tok =
+                            self.issue_resume_token(&udid, "wait_auth_visual_settled", 300);
                         self.write_operator_resume_token(&resume_tok.token);
                         return Ok(serde_json::json!({
                             "ok": true,
@@ -6633,11 +6919,16 @@ impl PhoneClient {
                 let actual_addr = handle.listen_addr();
                 let auth_token = handle.proxy_auth_token().map(ToOwned::to_owned);
                 let fingerprint = handle.ca().ca_fingerprint_sha256();
-                let exported = if let Some(raw_exp) = export_dir.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(self.export_mitm_ca_artifacts(handle.ca(), raw_exp, Some(&actual_addr.to_string()))?)
-                } else {
-                    None
-                };
+                let exported =
+                    if let Some(raw_exp) = export_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(self.export_mitm_ca_artifacts(
+                            handle.ca(),
+                            raw_exp,
+                            Some(&actual_addr.to_string()),
+                        )?)
+                    } else {
+                        None
+                    };
                 {
                     let mut st = self.state.lock().await;
                     if let Some(prev) = st.active_mitm_proxy.take() {
@@ -6974,18 +7265,16 @@ impl PhoneClient {
                     "ddi_dir": bundle.dir.display().to_string(),
                 }))
             }
-            DdiMountMechanism::LegacyDeveloperDiskImage => {
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "installed": false,
-                    "bundle_ready": true,
-                    "auto_fetched": true,
-                    "from_cache": bundle.from_cache,
-                    "source_url": bundle.source_url,
-                    "mechanism": bundle.mechanism.as_str(),
-                    "ddi_dir": bundle.dir.display().to_string(),
-                }))
-            }
+            DdiMountMechanism::LegacyDeveloperDiskImage => Ok(serde_json::json!({
+                "ok": true,
+                "installed": false,
+                "bundle_ready": true,
+                "auto_fetched": true,
+                "from_cache": bundle.from_cache,
+                "source_url": bundle.source_url,
+                "mechanism": bundle.mechanism.as_str(),
+                "ddi_dir": bundle.dir.display().to_string(),
+            })),
         }
     }
 
@@ -7057,7 +7346,10 @@ impl PhoneClient {
     }
 
     /// Personalize and mount a Cryptex1 DeveloperDiskImage bundle from `restore_dir`.
-    pub async fn install_cryptex_ddi_dir(&self, restore_dir: &Path) -> CoreResult<(String, String)> {
+    pub async fn install_cryptex_ddi_dir(
+        &self,
+        restore_dir: &Path,
+    ) -> CoreResult<(String, String)> {
         let (paused, pause_reason) = self.policy.is_paused();
         if paused {
             return Err(CoreError::with_details(
@@ -7109,7 +7401,10 @@ impl PhoneClient {
             false,
         )?;
         let target_focus = focus.unwrap_or("Do Not Disturb").to_string();
-        if matches!(op.as_str(), "on" | "off" | "toggle" | "enable" | "disable" | "set") {
+        if matches!(
+            op.as_str(),
+            "on" | "off" | "toggle" | "enable" | "disable" | "set"
+        ) {
             return Err(CoreError::with_details(
                 "DND_DEVICE_UNSUPPORTED",
                 format!(
@@ -7149,7 +7444,7 @@ impl PhoneClient {
                 // empty buffer and would otherwise report a healthy zero.
                 let hint = if entries.is_empty() && !status.running {
                     Some(
-                        "No syslog capture is running in this process. `syslog start` only lives as long as the process that issued it, so run `agent-iphone daemon start --detach` and issue both commands against that daemon, or use `syslog` from `repl`."
+                        "No syslog capture is running in this process. `syslog start` only lives as long as the process that issued it, so run `agent-iphone daemon start --detach` and issue both commands against that daemon, or use `syslog` from `repl`.",
                     )
                 } else {
                     None
@@ -7382,11 +7677,15 @@ impl PhoneClient {
         let mut doctor_warnings: Vec<String> = Vec::new();
         let mut ocr_obj = serde_json::json!({
             "active_engine": active_engine,
+            "ocr_engine": vision.ocr_engine,
             "degraded": degraded_warning.is_some(),
             "apple_vision": AppleVisionEngine::new().is_available(),
             "onnx_feature_enabled": vision.onnx_feature_enabled,
             "onnx_models_cached": vision.models_cached,
             "onnx_available": vision.onnx_feature_enabled && vision.models_cached,
+            "icon_detector": vision.icon_detector,
+            "icon_detector_available": vision.icon_detector_available,
+            "cache_dir": vision.cache_dir,
             "tesseract": tess.available,
             "tesseract_languages": tess.languages,
         });
@@ -7403,6 +7702,44 @@ impl PhoneClient {
             m.insert("warning".into(), Value::String(warn));
         }
         checks.insert("ocr".to_string(), ocr_obj);
+
+        let aether_slots = agent_iphone_vision::inspect_aether_slots(None, false);
+        let primary_cached = aether_slots
+            .iter()
+            .any(|s| s.slot == "primary" && s.present && s.size_bytes.unwrap_or(0) > 0);
+        let omega_cached = aether_slots
+            .iter()
+            .any(|s| s.slot == "omega" && s.present && s.size_bytes.unwrap_or(0) > 0);
+        let aether_auto_routing_ready = primary_cached && omega_cached;
+        let active_detector_file = if primary_cached {
+            Some(agent_iphone_vision::AETHER_UI_DETECT_FILENAME)
+        } else if omega_cached {
+            Some(agent_iphone_vision::AETHER_UI_OMEGA_FILENAME)
+        } else if vision.icon_detector_available {
+            vision.icon_detector.as_deref()
+        } else {
+            None
+        };
+        let mut detector_obj = serde_json::json!({
+            "active_detector": vision.icon_detector,
+            "active_detector_file": active_detector_file,
+            "icon_detector_available": vision.icon_detector_available,
+            "primary_cached": primary_cached,
+            "omega_cached": omega_cached,
+            "aether_auto_routing_ready": aether_auto_routing_ready,
+            "cache_dir": vision.cache_dir,
+            "slots": aether_slots,
+        });
+        if !aether_auto_routing_ready {
+            let hint =
+                "Run `agent-iphone models download-aether` to enable dual-slot AetherUI detection."
+                    .to_string();
+            doctor_warnings.push(hint.clone());
+            if let Some(m) = detector_obj.as_object_mut() {
+                m.insert("hint".into(), Value::String(hint));
+            }
+        }
+        checks.insert("vision_detector".to_string(), detector_obj);
 
         let pairing_dirs = inspect_remote_pairing_dirs();
         let pairing_warnings: Vec<String> = pairing_dirs
@@ -7533,20 +7870,179 @@ impl PhoneClient {
         let path = match output_path {
             Some(raw) => self.confine_host_path_in_runtime_dir(Path::new(raw), false)?,
             None => {
-                let default_path = self.runtime_dir.join("diagnostics").join("diagnose-report.json");
+                let default_path = self
+                    .runtime_dir
+                    .join("diagnostics")
+                    .join("diagnose-report.json");
                 self.confine_host_path_in_runtime_dir(&default_path, false)?
             }
         };
-        let report = Box::pin(self.doctor(false, true)).await?;
+        let raw_report = Box::pin(self.doctor(false, true)).await?;
+        let report = redact_diagnose_value(&raw_report);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
+        let serialized = serde_json::to_string_pretty(&report)?;
+        write_0600_bytes(&path, serialized.as_bytes())?;
         Ok(serde_json::json!({
             "ok": true,
             "report_path": path,
             "report": report,
+            "journal_entries": self.journal.recent(200),
         }))
+    }
+
+    async fn preflight_validate_action_before_card_consume(
+        &self,
+        action: &str,
+        req: &PhoneAction,
+    ) -> CoreResult<()> {
+        match action {
+            "open_url" => {
+                let url = req
+                    .uri
+                    .as_deref()
+                    .or(req.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "open_url requires a non-empty `uri` (or `text`) URL.",
+                        )
+                    })?;
+                let _ = validate_url(url)?;
+            }
+            "install_app" => {
+                let _ = req
+                    .local_path
+                    .as_deref()
+                    .or(req.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "install_app requires a non-empty `local_path` (or `text`).",
+                        )
+                    })?;
+            }
+            "uninstall_app" => {
+                let _ = req
+                    .bundle_id
+                    .as_deref()
+                    .or(req.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "uninstall_app requires a non-empty `bundle_id`.",
+                        )
+                    })?;
+            }
+            "slider" => {
+                let ratio = req
+                    .target_ratio
+                    .or_else(|| req.text.as_deref().and_then(parse_ax_slider_ratio))
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "slider requires `target_ratio` in 0.0..=1.0 (or `text` such as \"75%\")",
+                        )
+                    })?;
+                if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("slider target_ratio must be finite in 0.0..=1.0 (got {ratio:?})."),
+                    ));
+                }
+            }
+            "set_location" => {
+                let (Some(lat), Some(lon)) = (req.latitude, req.longitude) else {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "set_location requires both `latitude` and `longitude`.",
+                    ));
+                };
+                crate::backend::validate_coordinates(lat, lon)?;
+            }
+            "set_appearance" => {
+                let _ = req
+                    .appearance
+                    .as_deref()
+                    .or(req.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "set_appearance requires `appearance` ('light' or 'dark').",
+                        )
+                    })?;
+            }
+            "tap" | "double_tap" | "long_press" => {
+                if req.x.is_some() && req.y.is_some() {
+                    return Ok(());
+                }
+                if req.selector.is_none()
+                    && req.element_ref.is_none()
+                    && req.label.is_none()
+                    && req.identifier.is_none()
+                {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Specify (x, y), selector, ref (@eN), label, or identifier.",
+                    ));
+                }
+                if let Some(ref sel_val) = req.selector {
+                    let sel = parse_selector_value(sel_val)?;
+                    let (_, screen) = self
+                        .backend
+                        .read_ax(None, sel.needs_identifier(), false, false)
+                        .await?;
+                    if sel.find_in_screen(&screen).is_empty() {
+                        return Err(CoreError::coded(
+                            "NOT_FOUND",
+                            "Target selector did not match any visible element on screen.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                if let Some(obs) = self.state.lock().await.last_observation.clone()
+                    && Self::target_from_elements(&obs.elements, &obs.geometry, req)?.is_some()
+                {
+                    return Ok(());
+                }
+                if req.element_ref.is_none() {
+                    let fallback_sel = if let Some(id) = req.identifier.as_deref() {
+                        Some(Selector {
+                            id: Some(TextMatch::exact(id)),
+                            role: req.role.clone(),
+                            ..Selector::default()
+                        })
+                    } else if let Some(lbl) = req.label.as_deref() {
+                        Some(parse_selector(lbl)?)
+                    } else {
+                        None
+                    };
+                    if let Some(sel) = fallback_sel {
+                        let (_, screen) = self
+                            .backend
+                            .read_ax(None, sel.needs_identifier(), false, false)
+                            .await?;
+                        if sel.find_in_screen(&screen).is_empty() {
+                            return Err(CoreError::coded(
+                                "NOT_FOUND",
+                                "Could not resolve target label/identifier from latest observation or AX tree.",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) async fn ensure_geometry(&self) -> CoreResult<ScreenGeometry> {
@@ -7776,7 +8272,12 @@ impl PhoneClient {
         } else {
             2.0
         };
-        let geom = ScreenGeometry::new(geometry.width, geometry.height, &geometry.orientation, scale)?;
+        let geom = ScreenGeometry::new(
+            geometry.width,
+            geometry.height,
+            &geometry.orientation,
+            scale,
+        )?;
         let (hx, hy) = to_hid_point(
             f64::from(el.center.x),
             f64::from(el.center.y),
@@ -8636,15 +9137,12 @@ fn resolve_runtime_output_path(
         let mut comps = Path::new(candidate).components();
         matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
     };
-    let final_name = if !candidate.is_empty()
-        && candidate != "."
-        && candidate != ".."
-        && is_single_normal
-    {
-        candidate
-    } else {
-        fallback_name
-    };
+    let final_name =
+        if !candidate.is_empty() && candidate != "." && candidate != ".." && is_single_normal {
+            candidate
+        } else {
+            fallback_name
+        };
     let final_path = target_dir.join(final_name);
 
     let had_dir_component = raw.contains('/') || raw.contains('\\') || has_drive_prefix;
@@ -9282,11 +9780,9 @@ fn interpolate_flow_vars(val: &Value, vars: &Map<String, Value>) -> Value {
             out.push_str(rest);
             Value::String(out)
         }
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|i| interpolate_flow_vars(i, vars))
-                .collect(),
-        ),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|i| interpolate_flow_vars(i, vars)).collect())
+        }
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
@@ -9397,17 +9893,19 @@ impl PhoneClient {
                         Box::pin(self.wait_control_lock(&opts)).await?,
                     )?)
                 } else {
-                    let resp = Box::pin(self.control_lock(
-                        &raw_op,
-                        params.get("session_key").and_then(Value::as_str),
-                        params.get("owner").and_then(Value::as_str),
-                        params.get("reason").and_then(Value::as_str),
-                        params.get("ttl").and_then(Value::as_u64),
-                        params
-                            .get("end_keep_awake")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    ))
+                    let resp = Box::pin(
+                        self.control_lock(
+                            &raw_op,
+                            params.get("session_key").and_then(Value::as_str),
+                            params.get("owner").and_then(Value::as_str),
+                            params.get("reason").and_then(Value::as_str),
+                            params.get("ttl").and_then(Value::as_u64),
+                            params
+                                .get("end_keep_awake")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        ),
+                    )
                     .await?;
                     Ok(serde_json::to_value(resp)?)
                 }
@@ -9490,13 +9988,16 @@ impl PhoneClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let device_id = params
+                    let explicit_device_id = params
                         .get("device_id")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("default");
-                    self.resume_with_token(token, device_id).await
+                        .filter(|s| !s.is_empty());
+                    let resolved_udid = match explicit_device_id {
+                        Some(id) => id.to_string(),
+                        None => self.resolve_device_udid().await,
+                    };
+                    self.resume_with_token(token, &resolved_udid).await
                 } else {
                     Err(CoreError::with_details(
                         "RESUME_TOKEN_REQUIRED",
@@ -9512,7 +10013,12 @@ impl PhoneClient {
                     .and_then(Value::as_u64)
                     .map(|v| v as usize)
                     .unwrap_or(20);
-                self.crashes(limit).await
+                let process = params.get("process").and_then(Value::as_str);
+                let include_retired = params
+                    .get("include_retired")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.crashes_filtered(limit, process, include_retired).await
             }
             "estop" | "phone_estop" => {
                 let action = params
@@ -9541,16 +10047,18 @@ impl PhoneClient {
                 Ok(serde_json::to_value(state)?)
             }
             "doctor" | "phone_doctor" => {
-                Box::pin(self.doctor(
-                    params
-                        .get("reset_stream")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    params
-                        .get("device_checks")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                ))
+                Box::pin(
+                    self.doctor(
+                        params
+                            .get("reset_stream")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        params
+                            .get("device_checks")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                )
                 .await
             }
             "record" | "phone_record" => {
@@ -9891,8 +10399,15 @@ impl PhoneClient {
                     }))
                     .await
                 } else {
-                    Box::pin(self.webview(action, app_id, page_id, expr, await_promise, session_key))
-                        .await
+                    Box::pin(self.webview(
+                        action,
+                        app_id,
+                        page_id,
+                        expr,
+                        await_promise,
+                        session_key,
+                    ))
+                    .await
                 }
             }
             "open_url" | "phone_open_url" => {
@@ -9900,7 +10415,9 @@ impl PhoneClient {
                     .get("url")
                     .or_else(|| params.get("uri"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| CoreError::coded("INVALID_PARAMS", "url (or uri) is required"))?;
+                    .ok_or_else(|| {
+                        CoreError::coded("INVALID_PARAMS", "url (or uri) is required")
+                    })?;
                 let bundle_id = params.get("bundle_id").and_then(Value::as_str);
                 let confirm_risky = params
                     .get("confirm_risky")
@@ -10017,7 +10534,9 @@ impl PhoneClient {
                     "scenarios" | "list" => self.list_location_scenarios().await,
                     other => Err(CoreError::coded(
                         "INVALID_PARAMS",
-                        format!("unsupported location action {other:?}; expected set, clear, or scenarios"),
+                        format!(
+                            "unsupported location action {other:?}; expected set, clear, or scenarios"
+                        ),
                     )),
                 }
             }
@@ -10215,8 +10734,14 @@ impl PhoneClient {
                 let handle = crate::secrets::SecretHandle::parse_uri(handle_raw)?;
                 let req = FillSecretRequest {
                     handle,
-                    clear: params.get("clear").and_then(Value::as_bool).unwrap_or(false),
-                    submit: params.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                    clear: params
+                        .get("clear")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    submit: params
+                        .get("submit")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     type_method: params
                         .get("type_method")
                         .and_then(Value::as_str)
@@ -10248,7 +10773,10 @@ impl PhoneClient {
                     .or_else(|| params.get("mitm_listen"))
                     .and_then(Value::as_str);
                 let export_dir = params.get("export_dir").and_then(Value::as_str);
-                let clear = params.get("clear").and_then(Value::as_bool).unwrap_or(false);
+                let clear = params
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 Box::pin(self.mitm_proxy(action, listen_addr, export_dir, clear)).await
             }
             "pilot" | "run_pilot" | "phone_pilot" => {
@@ -10411,7 +10939,9 @@ impl RpcDispatcher for PhoneClient {
             && params
                 .get("action")
                 .and_then(Value::as_str)
-                .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "reset" | "clear"))
+                .is_some_and(|a| {
+                    matches!(a.trim().to_ascii_lowercase().as_str(), "reset" | "clear")
+                })
         {
             self.verify_ipc_peer_is_operator(peer)?;
             self.kill_switch.reset();
@@ -10528,10 +11058,125 @@ fn write_0600_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+fn parse_validated_duration(
+    field: &str,
+    opt: Option<f64>,
+    default_s: f64,
+    min_s: f64,
+    max_s: f64,
+) -> CoreResult<Duration> {
+    let val = opt.unwrap_or(default_s);
+    if !val.is_finite() || val < min_s || val > max_s {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("{field} must be a finite number in {min_s}..={max_s} seconds (got {val:?})."),
+        ));
+    }
+    Ok(Duration::from_secs_f64(val))
+}
+
+fn redact_diagnose_string(input: &str) -> String {
+    static LAN_IPV4_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static APPLE_UDID_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EMAIL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let lan_re = LAN_IPV4_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b",
+        )
+        .expect("valid LAN IPv4 regex")
+    });
+    let udid_re = APPLE_UDID_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{40})\b")
+            .expect("valid Apple UDID regex")
+    });
+    let email_re = EMAIL_RE.get_or_init(|| {
+        regex::Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+            .expect("valid email regex")
+    });
+
+    let step1 = lan_re.replace_all(input, "[REDACTED_IP]");
+    let step2 = udid_re.replace_all(&step1, "[REDACTED_UDID]");
+    email_re
+        .replace_all(&step2, "[REDACTED_EMAIL]")
+        .into_owned()
+}
+
+fn redact_diagnose_value_inner(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = redact_diagnose_string(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_diagnose_value_inner(item);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let low = k.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "udid" | "device_udid" | "serial" | "serial_number"
+                ) {
+                    if let Value::String(s) = v
+                        && !s.is_empty()
+                        && !s.eq_ignore_ascii_case("mock")
+                    {
+                        *s = "[REDACTED_UDID]".to_string();
+                        continue;
+                    }
+                }
+                if matches!(low.as_str(), "ip" | "lan_ip" | "host_ip" | "address") {
+                    if let Value::String(s) = v
+                        && !s.is_empty()
+                        && s != "127.0.0.1"
+                        && s != "::1"
+                        && !s.eq_ignore_ascii_case("localhost")
+                    {
+                        *s = "[REDACTED_IP]".to_string();
+                        continue;
+                    }
+                }
+                redact_diagnose_value_inner(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_diagnose_value(val: &Value) -> Value {
+    let mut scrubbed = redact_json_for_logging(val);
+    redact_diagnose_value_inner(&mut scrubbed);
+    scrubbed
+}
+
 fn is_interactive_role(role: &str) -> bool {
+    let norm: String = role
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     matches!(
-        role,
-        "button" | "tab" | "switch" | "link" | "textField" | "searchField" | "slider"
+        norm.as_str(),
+        "button"
+            | "iconbutton"
+            | "tab"
+            | "switch"
+            | "toggle"
+            | "checkbox"
+            | "radiobutton"
+            | "link"
+            | "chiporlink"
+            | "navbackclose"
+            | "keyboardkey"
+            | "mediamapcontrol"
+            | "textfield"
+            | "searchfield"
+            | "securetextfield"
+            | "slider"
+            | "stepper"
+            | "segmentedcontrol"
     )
 }
 
@@ -10690,12 +11335,7 @@ fn ax_screen_to_ui_elements(ax_screen: &AxScreen, full_w: u32, full_h: u32) -> V
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                ax.value
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| ax.value.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .or_else(|| {
                 ax.identifier
                     .as_deref()
@@ -10820,8 +11460,8 @@ fn scrub_otp_in_ax_elements(elements: &mut [AxElement]) {
     }
 
     for (idx, el) in elements.iter_mut().enumerate() {
-        let el_matched = matched_indices.contains(&idx)
-            || el.hint.as_deref().is_some_and(contains_otp_keyword);
+        let el_matched =
+            matched_indices.contains(&idx) || el.hint.as_deref().is_some_and(contains_otp_keyword);
         if el_matched {
             if let Some(label) = el.label.as_mut() {
                 *label = scrub_otp_text(label);
@@ -10878,6 +11518,7 @@ pub fn enrich_vision_elements_with_ax(
         y2: f64,
         area: f64,
         label: &'a str,
+        value: Option<&'a str>,
         identifier: Option<&'a str>,
         role: &'a str,
         interactive: bool,
@@ -10893,7 +11534,7 @@ pub fn enrich_vision_elements_with_ax(
             role: cand.role.to_string(),
             identifier: cand.identifier.map(str::to_string),
             label: cand.label.to_string(),
-            value: None,
+            value: cand.value.map(str::to_string),
             bounds: agent_iphone_vision::Bounds {
                 x: bx,
                 y: by,
@@ -10904,7 +11545,7 @@ pub fn enrich_vision_elements_with_ax(
                 x: bx + bw / 2,
                 y: by + bh / 2,
             },
-            confidence: Some(100.0),
+            confidence: Some(1.0),
             source: "ax".to_string(),
             coord_source: Some("tree".to_string()),
         }
@@ -10981,6 +11622,7 @@ pub fn enrich_vision_elements_with_ax(
                 y2,
                 area,
                 label,
+                value: ax.value.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 identifier: ax
                     .identifier
                     .as_deref()
@@ -11083,6 +11725,9 @@ pub fn enrich_vision_elements_with_ax(
                 if el.identifier.is_none() {
                     el.identifier = cand.identifier.map(str::to_string);
                 }
+                if el.value.is_none() {
+                    el.value = cand.value.map(str::to_string);
+                }
                 if cand.interactive {
                     el.role = cand.role.to_string();
                 }
@@ -11093,6 +11738,9 @@ pub fn enrich_vision_elements_with_ax(
             let exact_label_match = el.label.trim().eq_ignore_ascii_case(cand.label.trim());
             if !cand.interactive || iou >= 0.45 || exact_label_match {
                 matched_ax_boxes.entry(cand.id).or_default().push(el_box);
+            }
+            if el.value.is_none() && (iou >= 0.25 || exact_label_match) {
+                el.value = cand.value.map(str::to_string);
             }
             if iou >= 0.45
                 && el.identifier.is_none()
@@ -11152,9 +11800,12 @@ pub fn enrich_vision_elements_with_ax(
                 let prev_box = [prev.x1, prev.y1, prev.x2, prev.y2];
                 let px = (prev.x1 + prev.x2) * 0.5;
                 let py = (prev.y1 + prev.y2) * 0.5;
-                let center_in_prev = cx >= prev.x1 && cx <= prev.x2 && cy >= prev.y1 && cy <= prev.y2;
+                let center_in_prev =
+                    cx >= prev.x1 && cx <= prev.x2 && cy >= prev.y1 && cy <= prev.y2;
                 let prev_in_cand = px >= cand.x1 && px <= cand.x2 && py >= cand.y1 && py <= cand.y2;
-                center_in_prev || prev_in_cand || boxes_overlap_or_contained(prev_box, cand_box, 0.25)
+                center_in_prev
+                    || prev_in_cand
+                    || boxes_overlap_or_contained(prev_box, cand_box, 0.25)
             });
             if !overlaps_prev {
                 distinct.push(cand);
@@ -11291,6 +11942,9 @@ pub fn enrich_vision_elements_with_ax(
             if el.identifier.is_none() {
                 el.identifier = promoted.identifier;
             }
+            if el.value.is_none() {
+                el.value = promoted.value;
+            }
             if !el.source.ends_with("+ax") {
                 el.source = format!("{}+ax", el.source);
             }
@@ -11344,10 +11998,8 @@ mod button_hold_tests {
         let tmp = tempfile::tempdir().unwrap();
         let backend = Arc::new(MockPhoneBackend::default());
         // The flashlight/camera pair is what a real lock screen exposes.
-        backend.ax_screen.lock().await.elements = vec![
-            lock_screen_element("손전등"),
-            lock_screen_element("카메라"),
-        ];
+        backend.ax_screen.lock().await.elements =
+            vec![lock_screen_element("손전등"), lock_screen_element("카메라")];
         let client = Arc::new(
             PhoneClient::new(
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
@@ -11672,7 +12324,10 @@ mod wait_ready_tests {
         assert_eq!(res["ok"], false);
         assert_eq!(res["timed_out"], true);
         assert_eq!(res["error"], "WAIT_READY_TIMEOUT");
-        assert_eq!(res["matched_gone_app"]["bundle_id"], "com.kbcard.cxh.appcard");
+        assert_eq!(
+            res["matched_gone_app"]["bundle_id"],
+            "com.kbcard.cxh.appcard"
+        );
         assert_eq!(res["matched_gone_app"]["matched_bundle_id"], "com.kbcard");
         assert_eq!(backend.screenshot_count.load(Ordering::Relaxed), 0);
     }
@@ -12629,7 +13284,9 @@ mod wait_ready_tests {
             .with_secret_provider(mem_secrets);
 
         // 1. ExecutionJournal + TaintTracker flow
-        client.taint_tracker().mark_tainted("simulated drop", Some(1));
+        client
+            .taint_tracker()
+            .mark_tainted("simulated drop", Some(1));
         assert_eq!(
             client
                 .act(&PhoneAction {
@@ -12641,7 +13298,10 @@ mod wait_ready_tests {
                 .code(),
             "SESSION_TAINTED"
         );
-        assert_eq!(client.clear_taint(false).unwrap_err().code(), "TAINT_REQUIRES_OBSERVE");
+        assert_eq!(
+            client.clear_taint(false).unwrap_err().code(),
+            "TAINT_REQUIRES_OBSERVE"
+        );
 
         // Fresh observe unlocks clear_taint
         let _obs = client
@@ -12652,14 +13312,16 @@ mod wait_ready_tests {
             .await
             .unwrap();
         assert!(!client.clear_taint(false).unwrap().tainted);
-        assert!(client
-            .act(&PhoneAction {
-                action: Some("home".into()),
-                request_id: Some("idem-1".into()),
-                ..Default::default()
-            })
-            .await
-            .is_ok());
+        assert!(
+            client
+                .act(&PhoneAction {
+                    action: Some("home".into()),
+                    request_id: Some("idem-1".into()),
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
         assert!(client.journal().last().unwrap().effect.is_done());
 
         // 2. Zero-touch fill_secret
@@ -12878,12 +13540,7 @@ mod wait_ready_tests {
         }
     }
 
-    fn make_test_ui_element(
-        ref_id: &str,
-        label: &str,
-        role: &str,
-        bounds: [i32; 4],
-    ) -> UiElement {
+    fn make_test_ui_element(ref_id: &str, label: &str, role: &str, bounds: [i32; 4]) -> UiElement {
         let [x, y, width, height] = bounds;
         UiElement {
             ref_id: ref_id.into(),
@@ -12937,7 +13594,11 @@ mod wait_ready_tests {
         enrich_vision_elements_with_ax(&mut elements, &ax, 393, 852, None);
 
         assert_eq!(elements.len(), 2);
-        assert!(elements.iter().any(|e| e.label == "Daily Standup at 10:00 AM"));
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.label == "Daily Standup at 10:00 AM")
+        );
         let join = elements
             .iter()
             .find(|e| e.label == "Join")
@@ -12955,8 +13616,20 @@ mod wait_ready_tests {
             height: 852.0,
             apps: vec![],
             elements: vec![
-                make_test_ax_element("ax_cancel", "button", "Cancel", [40.0, 400.0, 120.0, 44.0], vec![]),
-                make_test_ax_element("ax_confirm", "button", "Confirm", [220.0, 400.0, 120.0, 44.0], vec![]),
+                make_test_ax_element(
+                    "ax_cancel",
+                    "button",
+                    "Cancel",
+                    [40.0, 400.0, 120.0, 44.0],
+                    vec![],
+                ),
+                make_test_ax_element(
+                    "ax_confirm",
+                    "button",
+                    "Confirm",
+                    [220.0, 400.0, 120.0, 44.0],
+                    vec![],
+                ),
             ],
             element_count: 2,
         };
@@ -12990,7 +13663,13 @@ mod wait_ready_tests {
             apps: vec![],
             elements: vec![
                 // Shared container wrapping two distinct non-overlapping icons
-                make_test_ax_element("ax_bar", "group", "Action Bar", [20.0, 700.0, 350.0, 60.0], vec![]),
+                make_test_ax_element(
+                    "ax_bar",
+                    "group",
+                    "Action Bar",
+                    [20.0, 700.0, 350.0, 60.0],
+                    vec![],
+                ),
             ],
             element_count: 1,
         };
@@ -13078,10 +13757,9 @@ mod wait_ready_tests {
         assert_eq!(share.role, "button");
         assert_eq!(share.source, "ax");
 
-        let bookmark = elements
-            .iter()
-            .find(|e| e.label == "Bookmark")
-            .expect("interactive AX button must beat smaller non-interactive text in best_contain_match");
+        let bookmark = elements.iter().find(|e| e.label == "Bookmark").expect(
+            "interactive AX button must beat smaller non-interactive text in best_contain_match",
+        );
         assert_eq!(bookmark.role, "button");
         assert_eq!(bookmark.source, "onnx-vision+ax");
 
@@ -13133,7 +13811,8 @@ mod wait_ready_tests {
     }
 
     #[tokio::test]
-    async fn act_enforces_kill_switch_quarantine_takeover_foreground_bundle_tap_guard_and_hidden_keypad() {
+    async fn act_enforces_kill_switch_quarantine_takeover_foreground_bundle_tap_guard_and_hidden_keypad()
+     {
         use agent_iphone_protocol::AxRect;
         let tmp = tempfile::tempdir().unwrap();
         let backend = Arc::new(MockPhoneBackend::default());
@@ -13509,11 +14188,18 @@ mod wait_ready_tests {
         assert_eq!(err.code(), "TIMEOUT");
 
         // Must record ActionEffect::Unknown in ExecutionJournal, taint session, and quarantine HID
-        let last = client.journal().last_unknown().expect("unknown journal entry");
+        let last = client
+            .journal()
+            .last_unknown()
+            .expect("unknown journal entry");
         assert_eq!(last.action, "tap");
         assert!(last.effect.is_unknown());
         assert!(client.is_tainted());
-        assert!(client.quarantine().is_quarantined("MOCK-00008140-0000000000000001"));
+        assert!(
+            client
+                .quarantine()
+                .is_quarantined("MOCK-00008140-0000000000000001")
+        );
 
         // Next action is blocked by quarantine first, then by taint after quarantine clear
         let err2 = client
@@ -13612,7 +14298,12 @@ mod wait_ready_tests {
                 value: None,
                 identifier: None,
                 hint: None,
-                frame: Some(AxRect { x: 20.0, y: 120.0, w: 160.0, h: 48.0 }),
+                frame: Some(AxRect {
+                    x: 20.0,
+                    y: 120.0,
+                    w: 160.0,
+                    h: 48.0,
+                }),
                 traits: vec![],
                 enabled: true,
                 selected: false,
@@ -13631,7 +14322,12 @@ mod wait_ready_tests {
                 value: None,
                 identifier: None,
                 hint: None,
-                frame: Some(AxRect { x: 20.0, y: 200.0, w: 240.0, h: 48.0 }),
+                frame: Some(AxRect {
+                    x: 20.0,
+                    y: 200.0,
+                    w: 240.0,
+                    h: 48.0,
+                }),
                 traits: vec![],
                 enabled: true,
                 selected: false,
@@ -13650,7 +14346,12 @@ mod wait_ready_tests {
                 value: None,
                 identifier: None,
                 hint: None,
-                frame: Some(AxRect { x: 20.0, y: 280.0, w: 160.0, h: 48.0 }),
+                frame: Some(AxRect {
+                    x: 20.0,
+                    y: 280.0,
+                    w: 160.0,
+                    h: 48.0,
+                }),
                 traits: vec![],
                 enabled: true,
                 selected: false,
@@ -13782,8 +14483,16 @@ mod wait_ready_tests {
         let token = token.trim();
         assert!(!token.is_empty());
 
-        // Token written for local operator is still valid in internal ResumeTokenStore
-        let resumed = client.resume_with_token(token, "default").await.unwrap();
+        // Token written for local operator is bound to the resolved device UDID
+        let udid = client.resolve_device_udid().await;
+        assert!(
+            client
+                .resume_with_token(token, "wrong-device")
+                .await
+                .is_err(),
+            "resume token must be bound to resolved device UDID"
+        );
+        let resumed = client.resume_with_token(token, &udid).await.unwrap();
         assert_eq!(resumed["ok"], true);
         assert_eq!(resumed["paused"], false);
     }
@@ -14114,19 +14823,38 @@ mod wait_ready_tests {
 
         let read_json = client.read(false, false, true, true, None).await.unwrap();
         let read_str = serde_json::to_string(&read_json).unwrap();
-        assert!(!read_str.contains("482913"), "read() leaked OTP in label/value: {read_str}");
-        assert!(!read_str.contains("918273"), "read() leaked OTP in hint: {read_str}");
-        assert!(!read_str.contains("736251"), "read() leaked OTP in raw: {read_str}");
+        assert!(
+            !read_str.contains("482913"),
+            "read() leaked OTP in label/value: {read_str}"
+        );
+        assert!(
+            !read_str.contains("918273"),
+            "read() leaked OTP in hint: {read_str}"
+        );
+        assert!(
+            !read_str.contains("736251"),
+            "read() leaked OTP in raw: {read_str}"
+        );
         assert!(read_str.contains("[REDACTED_OTP]"));
 
         let find_json = client
-            .find(&serde_json::json!({ "label_contains": "Verification code" }), false, None)
+            .find(
+                &serde_json::json!({ "label_contains": "Verification code" }),
+                false,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(find_json["count"], 1);
         let find_str = serde_json::to_string(&find_json).unwrap();
-        assert!(!find_str.contains("482913"), "find() leaked OTP: {find_str}");
-        assert!(!find_str.contains("918273"), "find() leaked OTP hint: {find_str}");
+        assert!(
+            !find_str.contains("482913"),
+            "find() leaked OTP: {find_str}"
+        );
+        assert!(
+            !find_str.contains("918273"),
+            "find() leaked OTP hint: {find_str}"
+        );
         assert!(find_str.contains("[REDACTED_OTP]"));
 
         let ax_json = client.ax_walk(Some(10)).await.unwrap();
@@ -14229,36 +14957,66 @@ mod wait_ready_tests {
 
         let read_json = client.read(false, false, true, true, None).await.unwrap();
         let read_str = serde_json::to_string(&read_json).unwrap();
-        assert!(read_str.contains("2026"), "benign year scrubbed in read(): {read_str}");
-        assert!(read_str.contains("15000"), "benign price scrubbed in read(): {read_str}");
-        assert!(read_str.contains("49152"), "benign port scrubbed in read(): {read_str}");
-        assert!(read_str.contains("06234"), "benign postal code scrubbed in read(): {read_str}");
-        assert!(!read_str.contains("592041"), "OTP leaked in read(): {read_str}");
-        assert!(!read_str.contains("847291"), "OTP raw leaked in read(): {read_str}");
+        assert!(
+            read_str.contains("2026"),
+            "benign year scrubbed in read(): {read_str}"
+        );
+        assert!(
+            read_str.contains("15000"),
+            "benign price scrubbed in read(): {read_str}"
+        );
+        assert!(
+            read_str.contains("49152"),
+            "benign port scrubbed in read(): {read_str}"
+        );
+        assert!(
+            read_str.contains("06234"),
+            "benign postal code scrubbed in read(): {read_str}"
+        );
+        assert!(
+            !read_str.contains("592041"),
+            "OTP leaked in read(): {read_str}"
+        );
+        assert!(
+            !read_str.contains("847291"),
+            "OTP raw leaked in read(): {read_str}"
+        );
 
         let find_year = client
             .find(&serde_json::json!(r#"label~="2026""#), false, None)
             .await
             .unwrap();
-        assert_eq!(find_year["count"], 1, "find('label~=\"2026\"') must locate benign element");
+        assert_eq!(
+            find_year["count"], 1,
+            "find('label~=\"2026\"') must locate benign element"
+        );
 
         let find_year_val = client
             .find(&serde_json::json!(r#"value="2026""#), false, None)
             .await
             .unwrap();
-        assert_eq!(find_year_val["count"], 1, "find('value=\"2026\"') must locate benign element");
+        assert_eq!(
+            find_year_val["count"], 1,
+            "find('value=\"2026\"') must locate benign element"
+        );
 
         let find_port = client
             .find(&serde_json::json!(r#"label~="49152""#), false, None)
             .await
             .unwrap();
-        assert_eq!(find_port["count"], 1, "find('label~=\"49152\"') must locate benign element");
+        assert_eq!(
+            find_port["count"], 1,
+            "find('label~=\"49152\"') must locate benign element"
+        );
 
         let find_otp = client
             .find(&serde_json::json!(r#"label~="592041""#), false, None)
             .await
             .unwrap();
-        assert_eq!(find_otp["count"], 0, "find('label~=\"592041\"') must not match redacted OTP");
+        assert_eq!(
+            find_otp["count"], 0,
+            "find('label~=\"592041\"') must not match redacted OTP"
+        );
     }
 
     #[tokio::test]
@@ -14602,10 +15360,7 @@ mod wait_ready_tests {
                     let mut parts = first_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let path = parts.next().unwrap_or("/");
-                    hit_inner
-                        .lock()
-                        .unwrap()
-                        .push(format!("{method} {path}"));
+                    hit_inner.lock().unwrap().push(format!("{method} {path}"));
 
                     let body_json = match (method, path) {
                         ("GET", "/status") => serde_json::json!({
@@ -14977,8 +15732,8 @@ mod wait_ready_tests {
         policy.min_action_interval_ms = 0.0;
         policy.require_human_approval = true;
         let policy_b = policy.clone_with_require_human_approval(true);
-        let client_a = PhoneClient::new(mock.clone(), policy)
-            .with_runtime_dir(tmp.path().to_path_buf());
+        let client_a =
+            PhoneClient::new(mock.clone(), policy).with_runtime_dir(tmp.path().to_path_buf());
 
         // 1. All reserved runtime control subdirectories, hidden lock/gate files, sockets, and
         //    `.rtp.raw` dumps MUST be rejected by `confine_host_path_in_runtime_dir`.
@@ -15034,8 +15789,8 @@ mod wait_ready_tests {
         assert!(client_a.kill_switch().is_tripped());
 
         *mock.locked.lock().await = Some(false);
-        let client_b = PhoneClient::new(mock.clone(), policy_b)
-            .with_runtime_dir(tmp.path().to_path_buf());
+        let client_b =
+            PhoneClient::new(mock.clone(), policy_b).with_runtime_dir(tmp.path().to_path_buf());
         assert!(
             client_b.kill_switch().is_tripped(),
             "fresh PhoneClient instance sharing runtime_dir must observe persisted HardwareKillSwitch trip"
@@ -15075,7 +15830,10 @@ mod wait_ready_tests {
             .decide_approval_operator(&card_id, ApprovalDecisionKind::AllowOnce, "human-op", None)
             .unwrap();
 
-        client_b.pause(Some("human pause before retry".into())).await.unwrap();
+        client_b
+            .pause(Some("human pause before retry".into()))
+            .await
+            .unwrap();
         let mut retry_with_card = risky.clone();
         retry_with_card.approval_card_id = Some(card_id.clone());
         let paused_err = client_b.act(&retry_with_card).await.unwrap_err();
@@ -15099,7 +15857,8 @@ mod wait_ready_tests {
         // 5. `webview_eval` returns `WEBVIEW_TARGET_NOT_FOUND` for unmatched explicit `app_id`.
         let mut wv_policy = ControlPolicy::new(true, false);
         wv_policy.min_action_interval_ms = 0.0;
-        let wv_client = PhoneClient::new(mock, wv_policy).with_runtime_dir(tmp.path().to_path_buf());
+        let wv_client =
+            PhoneClient::new(mock, wv_policy).with_runtime_dir(tmp.path().to_path_buf());
         let missing_wv_err = wv_client
             .act(&PhoneAction {
                 action: Some("webview_eval".into()),
@@ -15117,8 +15876,13 @@ mod wait_ready_tests {
         use agent_iphone_protocol::AxScreen;
 
         let target = make_test_ax_element("row", "cell", "Item", [0.0, 300.0, 393.0, 60.0], vec![]);
-        let overlay =
-            make_test_ax_element("badge", "button", "Dismiss", [170.0, 310.0, 50.0, 40.0], vec![]);
+        let overlay = make_test_ax_element(
+            "badge",
+            "button",
+            "Dismiss",
+            [170.0, 310.0, 50.0, 40.0],
+            vec![],
+        );
         let screen = AxScreen {
             width: 393.0,
             height: 852.0,
@@ -15127,7 +15891,10 @@ mod wait_ready_tests {
             element_count: 2,
         };
         let (tx, ty) = select_safe_tap_point(&target, &screen);
-        assert!((tx - 98.25).abs() < 1.0, "expected shifted x ~98.25, got {tx}");
+        assert!(
+            (tx - 98.25).abs() < 1.0,
+            "expected shifted x ~98.25, got {tx}"
+        );
         assert!((ty - 330.0).abs() < 1.0);
     }
 
@@ -15266,9 +16033,7 @@ mod wait_ready_tests {
         let actions = backend.actions.lock().await.clone();
         assert!(
             actions.iter().any(|a| {
-                a.kind == "press_key"
-                    && a.detail["key"] == "backspace"
-                    && a.detail["count"] == 1
+                a.kind == "press_key" && a.detail["key"] == "backspace" && a.detail["count"] == 1
             }),
             "fill MUST physically send press_key(\"backspace\", 1) on trailing Smart-Insert Space; got {actions:?}"
         );
@@ -15430,15 +16195,25 @@ mod wait_ready_tests {
 
         // 5. location + appearance + list_files + capture_traffic + rich webview.
         assert_eq!(
-            client.set_location(95.0, 0.0, None).await.unwrap_err().code(),
+            client
+                .set_location(95.0, 0.0, None)
+                .await
+                .unwrap_err()
+                .code(),
             "INVALID_PARAMS"
         );
         client.set_location(37.5665, 126.9780, None).await.unwrap();
-        assert_eq!(*backend.mock_location.lock().await, Some((37.5665, 126.9780)));
+        assert_eq!(
+            *backend.mock_location.lock().await,
+            Some((37.5665, 126.9780))
+        );
         client.clear_location(None).await.unwrap();
         assert_eq!(*backend.mock_location.lock().await, None);
 
-        assert_eq!(client.get_appearance().await.unwrap()["appearance"], "light");
+        assert_eq!(
+            client.get_appearance().await.unwrap()["appearance"],
+            "light"
+        );
         assert_eq!(
             client.set_appearance("dark", None).await.unwrap()["appearance"],
             "dark"
@@ -15468,7 +16243,14 @@ mod wait_ready_tests {
         assert!(tmp.path().join("captures/test.pcap").exists());
 
         let dom = client
-            .webview("dom", Some("com.apple.mobilesafari"), None, Some("main"), true, None)
+            .webview(
+                "dom",
+                Some("com.apple.mobilesafari"),
+                None,
+                Some("main"),
+                true,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(dom["ok"], true);
@@ -15511,7 +16293,10 @@ mod wait_ready_tests {
 
         // Run history, location, flow, explore RPCs through fleet router!
         let hist = router
-            .dispatch("phone_history", serde_json::json!({ "udid": "00008140-BBBB" }))
+            .dispatch(
+                "phone_history",
+                serde_json::json!({ "udid": "00008140-BBBB" }),
+            )
             .await
             .unwrap();
         assert_eq!(hist["ok"], true);
@@ -15561,20 +16346,35 @@ mod wait_ready_tests {
 
         // 1. Global estop blocks secondary fleet devices DEV-A and DEV-B.
         parent.trigger_estop("fleet-wide emergency").unwrap();
-        assert_eq!(dev_a.act(&safe_tap).await.unwrap_err().code(), "DEVICE_ESTOPPED");
-        assert_eq!(dev_b.act(&safe_tap).await.unwrap_err().code(), "DEVICE_ESTOPPED");
+        assert_eq!(
+            dev_a.act(&safe_tap).await.unwrap_err().code(),
+            "DEVICE_ESTOPPED"
+        );
+        assert_eq!(
+            dev_b.act(&safe_tap).await.unwrap_err().code(),
+            "DEVICE_ESTOPPED"
+        );
         parent.clear_estop().unwrap();
 
         // 2. Global kill_switch.trip blocks secondary fleet devices.
         parent.kill_switch().trip("hardware panic");
-        assert_eq!(dev_a.act(&safe_tap).await.unwrap_err().code(), "HARDWARE_KILL_SWITCH_TRIPPED");
-        assert_eq!(dev_b.act(&safe_tap).await.unwrap_err().code(), "HARDWARE_KILL_SWITCH_TRIPPED");
+        assert_eq!(
+            dev_a.act(&safe_tap).await.unwrap_err().code(),
+            "HARDWARE_KILL_SWITCH_TRIPPED"
+        );
+        assert_eq!(
+            dev_b.act(&safe_tap).await.unwrap_err().code(),
+            "HARDWARE_KILL_SWITCH_TRIPPED"
+        );
         parent.kill_switch().reset();
 
         // 3. Per-device estop written on disk for DEV-A blocks DEV-A across processes while leaving DEV-B operational!
         let disk_lock_a = ControlLock::for_runtime_dir(true, &dir_a);
         disk_lock_a.trigger_estop("device A only").unwrap();
-        assert_eq!(dev_a.act(&safe_tap).await.unwrap_err().code(), "DEVICE_ESTOPPED");
+        assert_eq!(
+            dev_a.act(&safe_tap).await.unwrap_err().code(),
+            "DEVICE_ESTOPPED"
+        );
         assert_eq!(dev_b.act(&safe_tap).await.unwrap()["ok"], true);
         disk_lock_a.clear_estop().unwrap();
         assert_eq!(dev_a.act(&safe_tap).await.unwrap()["ok"], true);
@@ -15626,7 +16426,12 @@ mod wait_ready_tests {
         assert!(!tmp.path().join(ACTIVE_AGENT_PIDS_FILENAME).exists());
         assert_eq!(
             client
-                .decide_approval_operator(&card.card_id, ApprovalDecisionKind::AllowOnce, "self", None)
+                .decide_approval_operator(
+                    &card.card_id,
+                    ApprovalDecisionKind::AllowOnce,
+                    "self",
+                    None
+                )
                 .unwrap_err()
                 .code(),
             "SELF_APPROVAL_BLOCKED"
@@ -15634,13 +16439,20 @@ mod wait_ready_tests {
 
         // 2. When card originated from an external PID, deleting active_agent_pids.json while a
         //    lease.json exists fails closed with SELF_APPROVAL_STORE_MISSING when passkey is absent!
-        client
-            .approval_broker()
-            .set_card_creator_for_test(&card.card_id, Some(999_995), Vec::new());
+        client.approval_broker().set_card_creator_for_test(
+            &card.card_id,
+            Some(999_995),
+            Vec::new(),
+        );
         std::fs::write(tmp.path().join("lease.json"), b"{}").unwrap();
         assert_eq!(
             client
-                .decide_approval_operator(&card.card_id, ApprovalDecisionKind::AllowOnce, "op", None)
+                .decide_approval_operator(
+                    &card.card_id,
+                    ApprovalDecisionKind::AllowOnce,
+                    "op",
+                    None
+                )
                 .unwrap_err()
                 .code(),
             "SELF_APPROVAL_STORE_MISSING"
@@ -15803,9 +16615,13 @@ mod wait_ready_tests {
             .unwrap();
         assert_eq!(started["ok"], true);
         assert_eq!(started["running"], true);
-        let status = client.mitm_proxy("status", None, None, false).await.unwrap();
+        let status = client
+            .mitm_proxy("status", None, None, false)
+            .await
+            .unwrap();
         assert_eq!(status["running"], true);
-        let forbidden = client.confine_host_path_in_runtime_dir(Path::new("mitm-ca/ca_key.pem"), false);
+        let forbidden =
+            client.confine_host_path_in_runtime_dir(Path::new("mitm-ca/ca_key.pem"), false);
         assert!(forbidden.is_err());
         let stopped = client.mitm_proxy("stop", None, None, false).await.unwrap();
         assert_eq!(stopped["running"], false);
@@ -15910,7 +16726,9 @@ mod wait_ready_tests {
     fn c26_onnx_ocr_auto_fetch_only_runs_when_onnx_is_actually_used() {
         // Non-ONNX modes never fetch.
         for mode in [ElementsMode::None, ElementsMode::Ax, ElementsMode::Ocr] {
-            assert!(!should_auto_fetch_onnx_ocr_models(mode, false, false, false));
+            assert!(!should_auto_fetch_onnx_ocr_models(
+                mode, false, false, false
+            ));
             assert!(!should_auto_fetch_onnx_ocr_models(mode, true, false, false));
         }
         // macOS (Apple Vision available): Auto & Hybrid do NOT trigger ONNX fetch; explicit Vision does.
@@ -15933,7 +16751,11 @@ mod wait_ready_tests {
             false
         ));
         // Non-macOS (Apple Vision unavailable): Auto, Hybrid, Vision fetch unless offline/no-auto-fetch.
-        for mode in [ElementsMode::Auto, ElementsMode::Hybrid, ElementsMode::Vision] {
+        for mode in [
+            ElementsMode::Auto,
+            ElementsMode::Hybrid,
+            ElementsMode::Vision,
+        ] {
             assert!(should_auto_fetch_onnx_ocr_models(mode, false, false, false));
             assert!(!should_auto_fetch_onnx_ocr_models(mode, false, true, false));
             assert!(!should_auto_fetch_onnx_ocr_models(mode, false, false, true));
@@ -15981,7 +16803,8 @@ mod wait_ready_tests {
     }
 
     #[tokio::test]
-    async fn c44_flow_observe_clears_ax_refs_prefers_identifier_aborts_bad_schema_and_preserves_observe_after_error() {
+    async fn c44_flow_observe_clears_ax_refs_prefers_identifier_aborts_bad_schema_and_preserves_observe_after_error()
+     {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         // 1. resolve_flow_ax_ref prefers stable `identifier` over possibly-duplicated `label`.
@@ -16261,8 +17084,8 @@ mod wait_ready_tests {
         let tmp2 = tempfile::tempdir().unwrap();
         let mut policy2 = ControlPolicy::new(true, false);
         policy2.min_action_interval_ms = 0.0;
-        let client2 = PhoneClient::new(failing_backend, policy2)
-            .with_runtime_dir(tmp2.path().to_path_buf());
+        let client2 =
+            PhoneClient::new(failing_backend, policy2).with_runtime_dir(tmp2.path().to_path_buf());
         let batch_obs_err = client2
             .batch_with_options(
                 &[serde_json::json!({ "action": "home" })],
@@ -16337,8 +17160,15 @@ mod wait_ready_tests {
         assert_eq!(err_pre.code(), "DEVICE_LOCKED");
         assert!(!client.kill_switch().is_tripped());
         assert!(!client.taint_tracker().is_tainted());
-        assert!(!client.quarantine().is_quarantined("MOCK-00008140-0000000000000001"));
-        assert_eq!(client.journal().last().unwrap().effect, ActionEffect::NotSent);
+        assert!(
+            !client
+                .quarantine()
+                .is_quarantined("MOCK-00008140-0000000000000001")
+        );
+        assert_eq!(
+            client.journal().last().unwrap().effect,
+            ActionEffect::NotSent
+        );
 
         // B. Post-dispatch DEVICE_LOCKED (e.g. tap/launch timed out mid-flight after dispatch) ->
         //    LATCHES kill switch, records ActionEffect::Unknown, taints session, and quarantines HID!
@@ -16356,8 +17186,15 @@ mod wait_ready_tests {
         assert_eq!(err_post.code(), "DEVICE_LOCKED");
         assert!(client.kill_switch().is_tripped());
         assert!(client.taint_tracker().is_tainted());
-        assert!(client.quarantine().is_quarantined("MOCK-00008140-0000000000000001"));
-        assert_eq!(client.journal().last().unwrap().effect, ActionEffect::Unknown);
+        assert!(
+            client
+                .quarantine()
+                .is_quarantined("MOCK-00008140-0000000000000001")
+        );
+        assert_eq!(
+            client.journal().last().unwrap().effect,
+            ActionEffect::Unknown
+        );
     }
 
     #[tokio::test]
@@ -16576,12 +17413,28 @@ mod wait_ready_tests {
             "clipboard restore mismatched after paste"
         );
 
-        let sec_res = client
+        // `fill_secret` refuses clipboard/pasteboard injection to prevent secret leakage,
+        // while HID injection still surfaces any backend clipboard_restore_warning.
+        let pb_sec_err = client
             .fill_secret(&crate::secrets::FillSecretRequest {
                 handle: crate::secrets::SecretHandle::new("memory", "tok"),
                 clear: false,
                 submit: false,
                 type_method: Some("pasteboard".into()),
+                session_key: None,
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(pb_sec_err.code(), "POLICY_REFUSED");
+
+        let sec_res = client
+            .fill_secret(&crate::secrets::FillSecretRequest {
+                handle: crate::secrets::SecretHandle::new("memory", "tok"),
+                clear: false,
+                submit: false,
+                type_method: Some("hid".into()),
                 session_key: None,
                 approval_card_id: None,
                 require_human_approval: false,
@@ -16855,7 +17708,7 @@ mod wait_ready_tests {
                 wait_stable: true,
                 stable_settle: Some(0.02),
                 stable_poll_interval: Some(0.01),
-                stable_timeout: Some(0.5),
+                stable_timeout: Some(5.0),
                 elements_mode: Some("none".into()),
                 ..Default::default()
             })
@@ -16967,7 +17820,7 @@ mod wait_ready_tests {
 
     #[tokio::test]
     async fn read_only_rpcs_do_not_reset_hid_stream_idle_timer_while_preserving_daemon_idle_seconds()
-    {
+     {
         let tmp = tempfile::tempdir().unwrap();
         let backend = Arc::new(MockPhoneBackend::default());
         let mut policy = ControlPolicy::new(true, false);
@@ -17014,7 +17867,10 @@ mod wait_ready_tests {
             .await
             .unwrap();
         client
-            .dispatch_ipc_method("find", serde_json::json!({ "selector": { "label": "Settings" } }))
+            .dispatch_ipc_method(
+                "find",
+                serde_json::json!({ "selector": { "label": "Settings" } }),
+            )
             .await
             .unwrap();
         client
@@ -17111,10 +17967,26 @@ mod wait_ready_tests {
             async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
                 self.inner.long_press(hx, hy, h).await
             }
-            async fn drag(&self, x1: u16, y1: u16, x2: u16, y2: u16, d: f64, s: usize) -> CoreResult<()> {
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
                 self.inner.drag(x1, y1, x2, y2, d, s).await
             }
-            async fn pinch(&self, cx: u16, cy: u16, sc: f64, r: f64, d: f64, s: usize) -> CoreResult<()> {
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
                 self.inner.pinch(cx, cy, sc, r, d, s).await
             }
             async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
@@ -17306,13 +18178,21 @@ mod wait_ready_tests {
             pid: Some(std::process::id()),
         };
         let req_obs = mcp_or_daemon
-            .dispatch_with_peer("clear_taint", serde_json::json!({ "force": false }), Some(peer))
+            .dispatch_with_peer(
+                "clear_taint",
+                serde_json::json!({ "force": false }),
+                Some(peer),
+            )
             .await
             .unwrap_err();
         assert_eq!(req_obs.code(), "TAINT_REQUIRES_OBSERVE");
 
         let rpc_cleared = mcp_or_daemon
-            .dispatch_with_peer("clear_taint", serde_json::json!({ "force": true }), Some(peer))
+            .dispatch_with_peer(
+                "clear_taint",
+                serde_json::json!({ "force": true }),
+                Some(peer),
+            )
             .await
             .unwrap();
         assert_eq!(rpc_cleared["ok"], true);
@@ -17394,10 +18274,26 @@ mod wait_ready_tests {
             async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
                 self.inner.long_press(hx, hy, h).await
             }
-            async fn drag(&self, x1: u16, y1: u16, x2: u16, y2: u16, d: f64, s: usize) -> CoreResult<()> {
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
                 self.inner.drag(x1, y1, x2, y2, d, s).await
             }
-            async fn pinch(&self, cx: u16, cy: u16, sc: f64, r: f64, d: f64, s: usize) -> CoreResult<()> {
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
                 self.inner.pinch(cx, cy, sc, r, d, s).await
             }
             async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
@@ -17430,7 +18326,13 @@ mod wait_ready_tests {
             ) -> CoreResult<u64> {
                 self.inner.pull_file(r, l, o, d, i, t).await
             }
-            async fn read_ax(&self, _m: Option<Duration>, _f: bool, _o: bool, _r: bool) -> CoreResult<(u64, AxScreen)> {
+            async fn read_ax(
+                &self,
+                _m: Option<Duration>,
+                _f: bool,
+                _o: bool,
+                _r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
                 let idx = self.read_count.fetch_add(1, Ordering::SeqCst);
                 let mut scr = self.inner.ax_screen.lock().await.clone();
                 // Rotate unrelated top banner text on every AX read (simulating an auto-advancing carousel).
@@ -17814,5 +18716,630 @@ mod wait_ready_tests {
         assert!(forced.control_lock.is_none());
         assert_eq!(forced.keep_awake_active, Some(false));
         assert_eq!(backend.reset_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn enrich_vision_elements_preserves_ax_values_and_recognizes_omega_roles() {
+        let ax_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            element_count: 3,
+            elements: vec![
+                AxElement {
+                    id: "sw1".into(),
+                    role: "switch".into(),
+                    label: Some("Wi-Fi".into()),
+                    value: Some("1".into()),
+                    identifier: Some("WIFI_SW".into()),
+                    hint: None,
+                    frame: Some(agent_iphone_protocol::AxRect {
+                        x: 20.0,
+                        y: 120.0,
+                        w: 353.0,
+                        h: 44.0,
+                    }),
+                    traits: vec!["button".into()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 1,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "sw2".into(),
+                    role: "switch".into(),
+                    label: Some("Bluetooth".into()),
+                    value: Some("0".into()),
+                    identifier: Some("BT_SW".into()),
+                    hint: None,
+                    frame: Some(agent_iphone_protocol::AxRect {
+                        x: 20.0,
+                        y: 180.0,
+                        w: 353.0,
+                        h: 44.0,
+                    }),
+                    traits: vec!["button".into()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 1,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "sf1".into(),
+                    role: "searchField".into(),
+                    label: Some("Search".into()),
+                    value: Some("hello".into()),
+                    identifier: Some("SEARCH_BAR".into()),
+                    hint: None,
+                    frame: Some(agent_iphone_protocol::AxRect {
+                        x: 20.0,
+                        y: 60.0,
+                        w: 353.0,
+                        h: 36.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 1,
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ],
+        };
+
+        assert!(is_interactive_role("search_field"));
+        assert!(is_interactive_role("nav_back_close"));
+        assert!(is_interactive_role("chip_or_link"));
+        assert!(is_interactive_role("keyboard_key"));
+        assert!(is_interactive_role("media_map_control"));
+        assert!(is_interactive_role("icon_button"));
+        assert!(is_interactive_role("secure_text_field"));
+
+        let mut elements = vec![
+            UiElement::new(
+                "@e1",
+                "Wi-Fi",
+                Bounds {
+                    x: 60,
+                    y: 360,
+                    width: 1059,
+                    height: 132,
+                },
+                "text",
+                Some(0.95),
+                "ocr",
+            ),
+            UiElement::new(
+                "@e2",
+                "Search",
+                Bounds {
+                    x: 60,
+                    y: 180,
+                    width: 1059,
+                    height: 108,
+                },
+                "search_field",
+                Some(0.92),
+                "aether_omega",
+            ),
+        ];
+
+        enrich_vision_elements_with_ax(&mut elements, &ax_screen, 1179, 2556, None);
+
+        let wifi = elements.iter().find(|e| e.label == "Wi-Fi").expect("Wi-Fi");
+        assert_eq!(wifi.value.as_deref(), Some("1"));
+
+        let bt = elements
+            .iter()
+            .find(|e| e.label == "Bluetooth")
+            .expect("missed AX Bluetooth switch");
+        assert_eq!(bt.value.as_deref(), Some("0"));
+        assert_eq!(bt.confidence, Some(1.0));
+
+        // Omega `search_field` must NOT get a duplicate AX `searchField` appended over it
+        let search_matches: Vec<_> = elements.iter().filter(|e| e.label == "Search").collect();
+        assert_eq!(search_matches.len(), 1);
+        assert_eq!(search_matches[0].value.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn observe_roi_filters_ax_scrubs_cached_otp_and_rejects_invalid_wait_stable_durations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        backend.ax_screen.lock().await.elements = vec![
+            AxElement {
+                id: "otp1".into(),
+                role: "staticText".into(),
+                label: Some("Your verification code is 839201".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 20.0,
+                    y: 100.0,
+                    w: 300.0,
+                    h: 40.0,
+                }),
+                traits: vec![],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            },
+            AxElement {
+                id: "lower1".into(),
+                role: "button".into(),
+                label: Some("Continue".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 20.0,
+                    y: 700.0,
+                    w: 300.0,
+                    h: 44.0,
+                }),
+                traits: vec!["button".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            },
+        ];
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Negative / NaN wait_stable timeout returns INVALID_PARAMS without panicking
+        let bad = client
+            .observe(&ObserveOptions {
+                wait_stable: true,
+                stable_timeout: Some(-1.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), "INVALID_PARAMS");
+
+        // 2. ROI-scoped AX mode only returns elements inside the region (mock PNG is 393x852)
+        let obs_ax = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("ax".into()),
+                region: Some(RegionCrop {
+                    x: 0,
+                    y: 600,
+                    width: 393,
+                    height: 252,
+                }),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs_ax.elements.len(), 1);
+        assert_eq!(obs_ax.elements[0].label, "Continue");
+
+        // 3. Cached `last_ax_elements` has OTP digits scrubbed
+        let cached_ax = client.state.lock().await.last_ax_elements.clone();
+        assert!(
+            !cached_ax
+                .iter()
+                .filter_map(|e| e.label.as_deref())
+                .any(|s| s.contains("839201")),
+            "raw OTP code must be scrubbed before caching last_ax_elements"
+        );
+
+        // 4. Screenshot saved on disk is 0600 on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&obs_ax.screenshot_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn core_safety_guards_slider_lock_fill_secret_unlock_dry_run_diagnose_and_idempotency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        backend.ax_screen.lock().await.elements = vec![AxElement {
+            id: "lock_hint".into(),
+            role: "staticText".into(),
+            label: Some("Press home to unlock".into()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(agent_iphone_protocol::AxRect {
+                x: 80.0,
+                y: 780.0,
+                w: 220.0,
+                h: 24.0,
+            }),
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 1,
+            on_screen: true,
+            raw: None,
+            key: None,
+        }];
+
+        // 1. `slider` and `fill_secret` both fail closed with DEVICE_LOCKED on lock screen
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let secret_provider = Arc::new(crate::InMemorySecretProvider::new());
+        secret_provider.insert("pin", b"123456".to_vec());
+        let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_secret_provider(secret_provider.clone());
+
+        let slider_err = client
+            .act(&PhoneAction {
+                action: Some("slider".into()),
+                target_ratio: Some(0.5),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(slider_err.code(), "DEVICE_LOCKED");
+
+        let secret_locked_err = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::SecretHandle::new("memory", "pin"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: None,
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(secret_locked_err.code(), "DEVICE_LOCKED");
+
+        // 2. `fill_secret` rejects pasteboard/clipboard type_method
+        let pb_err = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::SecretHandle::new("memory", "pin"),
+                clear: false,
+                submit: false,
+                type_method: Some("pasteboard".into()),
+                session_key: None,
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(pb_err.code(), "POLICY_REFUSED");
+
+        // 3. `unlock_with_passcode` honors dry_run without touching the device
+        let dry_client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, true),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf())
+        .with_secret_provider(secret_provider);
+        let dry_res = dry_client
+            .unlock_with_passcode(&UnlockRequest {
+                passcode: crate::SecretHandle::new("memory", "pin"),
+                session_key: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dry_res["ok"], true);
+        assert_eq!(dry_res["dry_run"], true);
+
+        // 4. `diagnose()` redacts LAN IPs / UDIDs / emails and writes 0600 file
+        let diag = client.diagnose(None).await.unwrap();
+        let report_path = PathBuf::from(diag["report_path"].as_str().unwrap());
+        assert!(report_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&report_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let sample = serde_json::json!({
+            "udid": "00008140-001234567890ABCD",
+            "ip": "192.168.1.42",
+            "msg": "contact alice@example.com at 10.0.0.5"
+        });
+        let scrubbed = redact_diagnose_value(&sample);
+        assert_eq!(scrubbed["udid"], "[REDACTED_UDID]");
+        assert_eq!(scrubbed["ip"], "[REDACTED_IP]");
+        let scrubbed_msg = scrubbed["msg"].as_str().unwrap();
+        assert!(!scrubbed_msg.contains("alice@example.com"));
+        assert!(!scrubbed_msg.contains("10.0.0.5"));
+        assert!(
+            scrubbed_msg.contains("<redacted:email>") || scrubbed_msg.contains("[REDACTED_EMAIL]"),
+            "email must be redacted in diagnose payload: {scrubbed_msg}"
+        );
+        assert!(scrubbed_msg.contains("[REDACTED_IP]"));
+
+        // 5. `audit.jsonl` is blocked by confine_host_path_in_runtime_dir
+        assert!(
+            client
+                .confine_host_path_in_runtime_dir(&tmp.path().join("audit.jsonl"), false)
+                .is_err()
+        );
+
+        // 6. Unlocked screen: test observation invalidation, infinite observe_delay, idempotency pause guard
+        backend.ax_screen.lock().await.elements.clear();
+        let obs1 = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("none".into()),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Infinite observe_delay returns INVALID_PARAMS
+        let inf_err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(0.5),
+                y: Some(0.5),
+                coord_space: Some("normalized".into()),
+                observe_delay: Some(f64::INFINITY),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(inf_err.code(), "INVALID_PARAMS");
+
+        // Mutating act with observe_after=false invalidates observation_id for subsequent acts
+        let act1 = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(0.5),
+                y: Some(0.5),
+                coord_space: Some("normalized".into()),
+                observation_id: Some(obs1.observation_id.clone()),
+                request_id: Some("req-idem-1".into()),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(act1["ok"], true);
+
+        let stale_err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(0.5),
+                y: Some(0.5),
+                coord_space: Some("normalized".into()),
+                observation_id: Some(obs1.observation_id.clone()),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale_err.code(), "STALE_OBSERVATION");
+
+        // Pausing blocks replaying the cached request_id
+        client.pause(Some("human check".into())).await.unwrap();
+        let paused_replay = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(0.5),
+                y: Some(0.5),
+                coord_space: Some("normalized".into()),
+                request_id: Some("req-idem-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            paused_replay.code(),
+            "PAUSED_BY_HUMAN" | "TAKEOVER_ACTIVE"
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_evaluates_all_predicates_with_and_and_wait_auth_checks_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        backend.ax_screen.lock().await.elements = vec![
+            AxElement {
+                id: "done1".into(),
+                role: "staticText".into(),
+                label: Some("Done".into()),
+                value: None,
+                identifier: Some("DONE_ID".into()),
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 20.0,
+                    y: 200.0,
+                    w: 200.0,
+                    h: 40.0,
+                }),
+                traits: vec![],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            },
+            AxElement {
+                id: "spin1".into(),
+                role: "staticText".into(),
+                label: Some("Loading".into()),
+                value: None,
+                identifier: Some("SPINNER_ID".into()),
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 20.0,
+                    y: 260.0,
+                    w: 200.0,
+                    h: 40.0,
+                }),
+                traits: vec![],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            },
+            AxElement {
+                id: "extra1".into(),
+                role: "button".into(),
+                label: Some("OK".into()),
+                value: None,
+                identifier: Some("OK_ID".into()),
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 20.0,
+                    y: 320.0,
+                    w: 200.0,
+                    h: 40.0,
+                }),
+                traits: vec!["button".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1,
+                on_screen: true,
+                raw: None,
+                key: None,
+            },
+        ];
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Combined `text: "Done"` + `gone_text: "Loading"` must NOT match while "Loading" is present
+        let res_blocked = client
+            .wait(&WaitOptions {
+                text: Some("Done".into()),
+                gone_text: Some("Loading".into()),
+                timeout: Some(0.2),
+                interval: Some(0.1),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_blocked["matched"], false);
+
+        // 2. `gone_identifier: "SPINNER_ID"` must NOT match while SPINNER_ID exists
+        let res_id_blocked = client
+            .wait(&WaitOptions {
+                text: Some("Done".into()),
+                gone_identifier: Some("SPINNER_ID".into()),
+                timeout: Some(0.2),
+                interval: Some(0.1),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_id_blocked["matched"], false);
+
+        // 3. Remove spinner -> combined predicates now match!
+        backend
+            .ax_screen
+            .lock()
+            .await
+            .elements
+            .retain(|e| e.identifier.as_deref() != Some("SPINNER_ID"));
+        let res_ok = client
+            .wait(&WaitOptions {
+                text: Some("Done".into()),
+                gone_text: Some("Loading".into()),
+                gone_identifier: Some("SPINNER_ID".into()),
+                timeout: Some(1.0),
+                interval: Some(0.1),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_ok["matched"], true);
+
+        // 4. `wait_auth` enforces control lock admission before sleeping HID
+        client
+            .control_lock(
+                "acquire",
+                Some("owner-a"),
+                Some("A"),
+                Some("work"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+        let locked_err = client
+            .wait_auth(&WaitAuthOptions {
+                session_key: Some("owner-b".into()),
+                until_unlocked: true,
+                timeout: Some(1.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(locked_err.code(), "CONTROL_LOCKED");
+
+        // 5. `wait_auth` rejects negative timeout without panicking
+        let bad_wa = client
+            .wait_auth(&WaitAuthOptions {
+                session_key: Some("owner-a".into()),
+                until_unlocked: true,
+                timeout: Some(-5.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_wa.code(), "INVALID_PARAMS");
     }
 }

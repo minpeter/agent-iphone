@@ -13,8 +13,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::service::PhoneClient;
 
 /// Factory callback producing an isolated [`PhoneClient`] for a validated UDID.
-pub type FleetClientFactory =
-    Arc<dyn Fn(&str) -> CoreResult<Arc<PhoneClient>> + Send + Sync>;
+pub type FleetClientFactory = Arc<dyn Fn(&str) -> CoreResult<Arc<PhoneClient>> + Send + Sync>;
 
 /// Validate and normalize a device UDID / serial identifier.
 ///
@@ -292,7 +291,10 @@ impl DeviceFleetRouter {
         let mut out = vec![Arc::clone(&self.default_client)];
         let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
         for entry in guard.values() {
-            if !out.iter().any(|existing| Arc::ptr_eq(existing, &entry.client)) {
+            if !out
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &entry.client))
+            {
                 out.push(Arc::clone(&entry.client));
             }
         }
@@ -428,10 +430,7 @@ mod tests {
         );
 
         // Default resolution returns exact default_client without allocation.
-        assert!(Arc::ptr_eq(
-            &router.resolve(None).unwrap(),
-            &default_client
-        ));
+        assert!(Arc::ptr_eq(&router.resolve(None).unwrap(), &default_client));
         assert!(Arc::ptr_eq(
             &router.resolve(Some("")).unwrap(),
             &default_client
@@ -475,8 +474,22 @@ mod tests {
 
         // Acquire independent control locks concurrently on both devices.
         let (lock_a, lock_b) = tokio::join!(
-            client_a.control_lock("acquire", Some("sess-a"), Some("worker-a"), Some("task-a"), Some(60), false),
-            client_b.control_lock("acquire", Some("sess-b"), Some("worker-b"), Some("task-b"), Some(60), false),
+            client_a.control_lock(
+                "acquire",
+                Some("sess-a"),
+                Some("worker-a"),
+                Some("task-a"),
+                Some(60),
+                false
+            ),
+            client_b.control_lock(
+                "acquire",
+                Some("sess-b"),
+                Some("worker-b"),
+                Some("task-b"),
+                Some(60),
+                false
+            ),
         );
         assert!(lock_a.unwrap().ok);
         assert!(lock_b.unwrap().ok);
@@ -645,14 +658,24 @@ mod tests {
         let upper_dir = device_runtime_dir_for(&base_dir, upper_udid).unwrap();
         assert_eq!(upper_dir, base_dir.join("devices").join(upper_udid));
         let upper_lock = ControlLock::for_runtime_dir(true, &upper_dir);
-        assert!(upper_lock.trigger_estop("case-insensitive halt").unwrap().active);
+        assert!(
+            upper_lock
+                .trigger_estop("case-insensitive halt")
+                .unwrap()
+                .active
+        );
 
         // Also test primary per-device E-STOP case-insensitivity (mock=false matches CLI `agent-iphone estop --device`).
         let primary_upper = "00008140-000F9999AAAA";
         let primary_lower = "00008140-000f9999aaaa";
         let primary_lower_dir = device_runtime_dir_for(&base_dir, primary_lower).unwrap();
         let primary_lock = ControlLock::for_runtime_dir(false, &primary_lower_dir);
-        assert!(primary_lock.trigger_estop("primary lowercase halt").unwrap().active);
+        assert!(
+            primary_lock
+                .trigger_estop("primary lowercase halt")
+                .unwrap()
+                .active
+        );
         assert_eq!(
             device_runtime_dir_for(&base_dir, primary_upper).unwrap(),
             primary_lower_dir
@@ -666,17 +689,15 @@ mod tests {
         let default_client = make_mock_client(base_dir.clone());
         let factory_parent = Arc::clone(&default_client);
         let factory_base = base_dir.clone();
-        let router = DeviceFleetRouter::new(
-            Arc::clone(&default_client),
-            Some(primary_upper.into()),
-        )
-        .with_factory(Arc::new(move |udid: &str| {
-            let dev_dir = device_runtime_dir_for(&factory_base, udid)?;
-            Ok(Arc::new(factory_parent.for_fleet_device(
-                Arc::new(MockPhoneBackend::default()),
-                dev_dir,
-            )))
-        }));
+        let router =
+            DeviceFleetRouter::new(Arc::clone(&default_client), Some(primary_upper.into()))
+                .with_factory(Arc::new(move |udid: &str| {
+                    let dev_dir = device_runtime_dir_for(&factory_base, udid)?;
+                    Ok(Arc::new(factory_parent.for_fleet_device(
+                        Arc::new(MockPhoneBackend::default()),
+                        dev_dir,
+                    )))
+                }));
 
         // Default UDID matches case-insensitively and sees the lowercase-created per-device E-STOP!
         let primary_resolved = router.resolve(Some(primary_lower)).unwrap();

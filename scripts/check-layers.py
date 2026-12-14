@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Architecture layer-boundary CI gate & unsafe block auditor for agent-iphone.
 
-Enforces the strict 5-layer workspace DAG:
-  Layer 0: agent-iphone-protocol  (crates/agent-iphone-protocol)
-  Layer 1: agent-iphone-vision    (crates/agent-iphone-vision)
-  Layer 2: agent-iphone-core      (crates/agent-iphone-core)
-  Layer 3: agent-iphone-mcp       (crates/agent-iphone-mcp)
-  Layer 4: agent-iphone           (crates/agent-iphone-cli)
+Enforces the strict 6-layer workspace DAG:
+  Layer 0: agent-iphone-mux       (crates/agent-iphone-mux)
+  Layer 1: agent-iphone-protocol  (crates/agent-iphone-protocol)
+  Layer 2: agent-iphone-vision    (crates/agent-iphone-vision)
+  Layer 3: agent-iphone-core      (crates/agent-iphone-core)
+  Layer 4: agent-iphone-mcp       (crates/agent-iphone-mcp)
+  Layer 5: agent-iphone           (crates/agent-iphone-cli)
 
 Rules enforced:
   1. Every crate under crates/*/Cargo.toml must belong to the 6-layer model.
@@ -67,7 +68,7 @@ UNSAFE_ALLOWLIST: dict[str, dict[str, Any]] = {
 }
 
 UNSAFE_TOKEN_RE = re.compile(
-    r"\bunsafe\b(?=\s*(?:\{|fn\b|impl\b|trait\b|extern\b))"
+    r"\bunsafe\b(?=\s*(?:\{|\(|fn\b|impl\b|trait\b|extern\b))"
 )
 
 PUB_MOD_DECL_RE = re.compile(r"(?m)^\s*pub\s+mod\s+([A-Za-z0-9_]+)\s*;")
@@ -131,13 +132,65 @@ PRODUCTION_STUB_RULES: list[dict[str, Any]] = [
 ]
 
 
-def strip_rust_comments_keep_strings(source: str) -> str:
-    """Strip Rust // and nested /* */ comments while preserving string literals and line count."""
+_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_CHAR_LITERAL_RE = re.compile(
+    r"""'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]{1,6}\}|[^\n])|[^'\\\n])'"""
+)
+
+
+def _match_raw_string_start(source: str, pos: int) -> tuple[int, int] | None:
+    """If a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) starts at `pos`,
+    return `(prefix_len, hash_count)` where `prefix_len` includes the opening quote."""
+    n = len(source)
+    if pos > 0 and _IDENT_CHAR_RE.match(source[pos - 1]):
+        return None
+    j = pos
+    if source[j] in ("b", "c"):
+        if j + 1 >= n or source[j + 1] != "r":
+            return None
+        j += 2
+    elif source[j] == "r":
+        j += 1
+    else:
+        return None
+    hashes = 0
+    while j < n and source[j] == "#":
+        hashes += 1
+        j += 1
+    if j < n and source[j] == '"':
+        return (j - pos + 1, hashes)
+    return None
+
+
+def _match_char_literal(source: str, pos: int) -> int | None:
+    """If a Rust char or byte-char literal (`'a'`, `'\"'`, `b'\\''`, etc.) starts at `pos`,
+    return its total length. Lifetimes like `'a` or `'static` return `None`."""
+    n = len(source)
+    if source[pos] == "b":
+        if pos > 0 and _IDENT_CHAR_RE.match(source[pos - 1]):
+            return None
+        if pos + 1 >= n or source[pos + 1] != "'":
+            return None
+        m = _CHAR_LITERAL_RE.match(source, pos + 1)
+        return (m.end() - pos) if m is not None else None
+    if source[pos] == "'":
+        m = _CHAR_LITERAL_RE.match(source, pos)
+        return (m.end() - pos) if m is not None else None
+    return None
+
+
+def _blank_preserving_newlines(segment: str) -> str:
+    return "".join("\n" if c == "\n" else " " for c in segment)
+
+
+def _strip_rust_source(source: str, *, keep_strings: bool) -> str:
+    """Strip Rust `//` and nested `/* */` comments (and optionally string/char literals)
+    while accurately lexing char/byte literals (`'"'`, `b'"'`, `'\\''`) and raw strings
+    (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) and preserving exact line count."""
     out: list[str] = []
     i = 0
     n = len(source)
     block_depth = 0
-    in_string = False
 
     while i < n:
         ch = source[i]
@@ -160,42 +213,70 @@ def strip_rust_comments_keep_strings(source: str) -> str:
                 i += 1
             continue
 
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append(ch)
-                out.append(nxt)
-                i += 2
-            elif ch == '"':
-                in_string = False
-                out.append(ch)
-                i += 1
-            else:
-                out.append(ch)
-                i += 1
-            continue
-
+        # Line comment: // ...
         if ch == "/" and nxt == "/":
+            start = i
             while i < n and source[i] != "\n":
-                out.append(" ")
                 i += 1
+            out.append(" " * (i - start))
             continue
 
+        # Nested block comment: /* ... */
         if ch == "/" and nxt == "*":
             block_depth = 1
             out.append("  ")
             i += 2
             continue
 
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
+        # Raw string / raw byte string / raw C-string: r#"..."#, br#"..."#, cr#"..."#
+        raw_start = _match_raw_string_start(source, i)
+        if raw_start is not None:
+            prefix_len, hashes = raw_start
+            end_marker = '"' + ("#" * hashes)
+            end_idx = source.find(end_marker, i + prefix_len)
+            end_pos = (end_idx + len(end_marker)) if end_idx != -1 else n
+            segment = source[i:end_pos]
+            out.append(segment if keep_strings else _blank_preserving_newlines(segment))
+            i = end_pos
+            continue
+
+        # Char or byte-char literal (distinguished from lifetimes `'a` / `'static`)
+        char_len = _match_char_literal(source, i)
+        if char_len is not None:
+            segment = source[i : i + char_len]
+            out.append(segment if keep_strings else _blank_preserving_newlines(segment))
+            i += char_len
+            continue
+
+        # Normal, byte, or C-string literal: "...", b"...", c"..."
+        if ch == '"' or (
+            ch in ("b", "c")
+            and nxt == '"'
+            and (i == 0 or not _IDENT_CHAR_RE.match(source[i - 1]))
+        ):
+            start = i
+            i += 2 if ch in ("b", "c") else 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            segment = source[start:i]
+            out.append(segment if keep_strings else _blank_preserving_newlines(segment))
             continue
 
         out.append(ch)
         i += 1
 
     return "".join(out)
+
+
+def strip_rust_comments_keep_strings(source: str) -> str:
+    """Strip Rust // and nested /* */ comments while preserving string/char literals and line count."""
+    return _strip_rust_source(source, keep_strings=True)
 
 
 def strip_non_test_production_rust_with_strings(raw_text: str) -> str:
@@ -393,73 +474,10 @@ def detect_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
 
 
 def strip_rust_comments_and_strings(source: str) -> list[str]:
-    """Strip Rust // comments, nested /* */ comments, and double-quoted strings,
-    preserving line count so reported line numbers stay exact."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    block_depth = 0
-    in_string = False
-
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-
-        if block_depth > 0:
-            if ch == "/" and nxt == "*":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
-            else:
-                out.append(" ")
-                i += 1
-            continue
-
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append("\n" if nxt == "\n" else "  ")
-                i += 2
-            elif ch == '"':
-                in_string = False
-                out.append(" ")
-                i += 1
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
-            else:
-                out.append(" ")
-                i += 1
-            continue
-
-        if ch == "/" and nxt == "/":
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-
-        if ch == "/" and nxt == "*":
-            block_depth = 1
-            out.append("  ")
-            i += 2
-            continue
-
-        if ch == '"':
-            in_string = True
-            out.append(" ")
-            i += 1
-            continue
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out).splitlines()
+    """Strip Rust // comments, nested /* */ comments, string literals (including raw
+    strings), and char/byte literals while preserving line count so reported line
+    numbers stay exact."""
+    return _strip_rust_source(source, keep_strings=False).splitlines()
 
 
 def audit_unsafe(repo_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
@@ -532,7 +550,7 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
         rank = LAYER_RANK.get(name)
         if rank is None:
             violations.append(
-                f"Unregistered workspace crate `{name}` ({rel_dir}) is not assigned to the 5-layer DAG"
+                f"Unregistered workspace crate `{name}` ({rel_dir}) is not assigned to the 6-layer DAG"
             )
         crate_nodes[name] = {
             "name": name,
@@ -544,7 +562,7 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
         }
         graph[name] = set()
 
-    # Check that all expected 5 layers exist
+    # Check that all expected 6 layers exist
     for expected_crate in LAYER_RANK:
         if expected_crate not in crate_nodes:
             violations.append(f"Expected layer crate `{expected_crate}` is missing from crates/")
@@ -573,7 +591,7 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
                     f"Layer boundary violation ({section}): `{crate_name}` "
                     f"({LAYER_LABEL[src_rank]}) MUST NOT depend on `{dep_name}` "
                     f"({LAYER_LABEL[dst_rank]}); dependencies must flow strictly downward "
-                    f"(protocol -> vision -> core -> mcp -> cli)"
+                    f"(mux -> protocol -> vision -> core -> mcp -> cli)"
                 )
         info["internal_deps"] = sorted(internal_seen)
         del info["deps_raw"]
@@ -618,7 +636,7 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Enforce 5-layer Rust crate DAG and audit unsafe blocks."
+        description="Enforce 6-layer Rust crate DAG and audit unsafe blocks."
     )
     parser.add_argument(
         "--repo-root",

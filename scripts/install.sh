@@ -8,6 +8,7 @@ REPO="${AGENT_IPHONE_REPO:-minpeter/agent-iphone}"
 VERSION="${AGENT_IPHONE_VERSION:-latest}"
 INSTALL_DIR="${AGENT_IPHONE_INSTALL_DIR:-${HOME}/.local/bin}"
 DRY_RUN=0
+WITH_AETHER=0
 
 usage() {
   cat <<'EOF'
@@ -17,9 +18,10 @@ Downloads and installs prebuilt `agent-iphone` and `agent-iphone-mcp` binaries
 from GitHub Releases with fail-closed SHA256SUMS verification.
 
 Options:
-  --version <TAG>       Release tag to install (e.g. v0.3.0) or "latest" [default: latest]
+  --version <TAG>       Release tag to install (e.g. v0.4.0) or "latest" [default: latest]
   --install-dir <DIR>   Destination directory for binaries [default: ~/.local/bin]
   --repo <OWNER/REPO>   GitHub repository [default: minpeter/agent-iphone]
+  --with-aether         Also download local AetherUI vision weights after install
   --dry-run             Resolve target and print download URLs without installing
   -h, --help            Show this help
 
@@ -54,6 +56,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { err "--repo requires an argument"; exit 2; }
       REPO="$2"
       shift 2
+      ;;
+    --with-aether)
+      WITH_AETHER=1
+      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -110,6 +116,14 @@ detect_target() {
       ;;
   esac
 
+  # Detect macOS Apple Silicon running under Rosetta 2 (x86_64 shell).
+  if [ "${os}" = "darwin" ] && [ "${arch}" = "x86_64" ]; then
+    if command -v sysctl >/dev/null 2>&1 \
+      && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
+      arch="arm64"
+    fi
+  fi
+
   TARGET="${os}-${arch}"
   ARCHIVE_EXT="${ext}"
   BIN_EXT="${bin_ext}"
@@ -130,7 +144,7 @@ http_get() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --tlsv1.2 -o "${dest}" "${url}"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "${dest}" "${url}"
+    wget --https-only --secure-protocol=TLSv1_2 -qO "${dest}" "${url}"
   else
     err "Neither curl nor wget is installed; cannot download release artifacts."
     exit 1
@@ -142,7 +156,7 @@ http_get_stdout() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --tlsv1.2 "${url}"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- "${url}"
+    wget --https-only --secure-protocol=TLSv1_2 -qO- "${url}"
   else
     err "Neither curl nor wget is installed; cannot query GitHub Releases."
     exit 1
@@ -191,8 +205,10 @@ verify_checksum_fail_closed() {
 
   expected="$(awk -v target="${archive_name}" '
     {
+      sub(/\r$/, "")
       fname = $2
       sub(/^\*/, "", fname)
+      sub(/^\.\//, "", fname)
       if (fname == target) {
         print tolower($1)
         exit 0
@@ -294,12 +310,14 @@ for bin in "agent-iphone${BIN_EXT}" "agent-iphone-mcp${BIN_EXT}"; do
     err "Expected binary ${bin} missing from archive ${ARCHIVE_NAME}."
     exit 1
   fi
+  tmp_bin="${INSTALL_DIR}/.${bin}.tmp.$$"
   if command -v install >/dev/null 2>&1; then
-    install -m 0755 "${src_bin}" "${dst_bin}"
+    install -m 0755 "${src_bin}" "${tmp_bin}"
   else
-    cp "${src_bin}" "${dst_bin}"
-    chmod 0755 "${dst_bin}"
+    cp "${src_bin}" "${tmp_bin}"
+    chmod 0755 "${tmp_bin}"
   fi
+  mv -f "${tmp_bin}" "${dst_bin}"
   log "Installed ${dst_bin}"
 done
 
@@ -314,6 +332,12 @@ esac
 
 if [ -x "${INSTALL_DIR}/agent-iphone${BIN_EXT}" ]; then
   "${INSTALL_DIR}/agent-iphone${BIN_EXT}" --version || true
+  if [ "${WITH_AETHER}" -eq 1 ]; then
+    log "Downloading local AetherUI vision weights..."
+    "${INSTALL_DIR}/agent-iphone${BIN_EXT}" models download-aether
+  else
+    log "Optional: download local AetherUI vision weights with: agent-iphone models download-aether"
+  fi
 fi
 
 log "Installation complete."

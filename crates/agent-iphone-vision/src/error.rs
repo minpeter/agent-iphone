@@ -16,6 +16,9 @@ pub enum VisionError {
 
     #[error("ocr execution failed: {0}")]
     Execution(String),
+
+    #[error("screenshot budget exceeded: {0}")]
+    BudgetExceeded(String),
 }
 
 pub type VisionResult<T> = Result<T, VisionError>;

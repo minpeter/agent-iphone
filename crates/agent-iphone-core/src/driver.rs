@@ -292,6 +292,7 @@ pub struct TokioSubprocessRunner;
 impl SubprocessRunner for TokioSubprocessRunner {
     async fn run(&self, program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
         let out = tokio::process::Command::new(program)
+            .kill_on_drop(true)
             .args(args)
             .output()
             .await
@@ -323,6 +324,7 @@ impl SubprocessRunner for TokioSubprocessRunner {
         use tokio::io::AsyncWriteExt;
 
         let mut child = tokio::process::Command::new(program)
+            .kill_on_drop(true)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -339,11 +341,25 @@ impl SubprocessRunner for TokioSubprocessRunner {
                     CoreError::Io(err)
                 }
             })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_bytes).await?;
-            stdin.shutdown().await?;
+        let stdin_opt = child.stdin.take();
+        let write_fut = async move {
+            if let Some(mut stdin) = stdin_opt {
+                let res = stdin.write_all(stdin_bytes).await;
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+                res
+            } else {
+                Ok(())
+            }
+        };
+        let wait_fut = child.wait_with_output();
+        let (write_res, wait_res) = tokio::join!(write_fut, wait_fut);
+        let out = wait_res?;
+        if let Err(err) = write_res
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(CoreError::Io(err));
         }
-        let out = child.wait_with_output().await?;
         Ok(SubprocessOutput {
             status_code: out.status.code().unwrap_or(-1),
             stdout: out.stdout,
@@ -1169,10 +1185,7 @@ pub fn parse_simulator_jxa_ax_json(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let enabled = item
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let focused = item
                 .get("focused")
                 .and_then(Value::as_bool)
@@ -1352,7 +1365,10 @@ impl IosSimulatorDriver {
                     out.status_code,
                     out.stderr_string().trim()
                 ),
-                Some("Ensure Xcode Command Line Tools are installed and the simulator is booted.".into()),
+                Some(
+                    "Ensure Xcode Command Line Tools are installed and the simulator is booted."
+                        .into(),
+                ),
                 serde_json::json!({
                     "udid": self.udid,
                     "args": full,
@@ -1364,7 +1380,11 @@ impl IosSimulatorDriver {
         Ok(out)
     }
 
-    async fn simctl_with_stdin(&self, args: &[&str], stdin_bytes: &[u8]) -> CoreResult<SubprocessOutput> {
+    async fn simctl_with_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> CoreResult<SubprocessOutput> {
         let mut full = Vec::with_capacity(args.len() + 1);
         full.push("simctl".to_string());
         for a in args {
@@ -1383,7 +1403,10 @@ impl IosSimulatorDriver {
                     out.status_code,
                     out.stderr_string().trim()
                 ),
-                Some("Ensure Xcode Command Line Tools are installed and the simulator is booted.".into()),
+                Some(
+                    "Ensure Xcode Command Line Tools are installed and the simulator is booted."
+                        .into(),
+                ),
                 serde_json::json!({
                     "udid": self.udid,
                     "args": full,
@@ -1481,14 +1504,7 @@ impl IosSimulatorDriver {
         };
         let out = self
             .simctl(&[
-                "spawn",
-                &self.udid,
-                "log",
-                "show",
-                "--last",
-                window,
-                "--style",
-                "compact",
+                "spawn", &self.udid, "log", "show", "--last", window, "--style", "compact",
             ])
             .await?;
         Ok(parse_simctl_compact_logs(&out.stdout_string()))
@@ -1642,7 +1658,9 @@ fn parse_android_resolve_activity_package(stdout: &str) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("priority=")
-            || trimmed.to_ascii_lowercase().starts_with("no activity found")
+            || trimmed
+                .to_ascii_lowercase()
+                .starts_with("no activity found")
         {
             continue;
         }
@@ -2180,7 +2198,9 @@ impl PhoneBackend for IosSimulatorDriver {
             HardwareButton::Lock => serde_json::json!({ "keycode": 37, "cmd": true }),
             HardwareButton::VolumeUp => serde_json::json!({ "keycode": 126, "cmd": true }),
             HardwareButton::VolumeDown => serde_json::json!({ "keycode": 125, "cmd": true }),
-            HardwareButton::Mute => serde_json::json!({ "keycode": 46, "cmd": true, "shift": true }),
+            HardwareButton::Mute => {
+                serde_json::json!({ "keycode": 46, "cmd": true, "shift": true })
+            }
             HardwareButton::Siri => serde_json::json!({ "keycode": 1, "cmd": true, "shift": true }),
             HardwareButton::Action => {
                 serde_json::json!({ "keycode": 0, "cmd": true, "shift": true })
@@ -2446,10 +2466,8 @@ impl PhoneBackend for IosSimulatorDriver {
         #[cfg(unix)]
         if sess.output_path.is_file() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &sess.output_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ =
+                std::fs::set_permissions(&sess.output_path, std::fs::Permissions::from_mode(0o600));
         }
         let bytes_written = std::fs::metadata(&sess.output_path)
             .map(|m| m.len())
@@ -2505,9 +2523,7 @@ impl PhoneBackend for IosSimulatorDriver {
         explicit_bundle_id: Option<&str>,
     ) -> CoreResult<Option<String>> {
         agent_iphone_protocol::validate_url(url)?;
-        let explicit = explicit_bundle_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let explicit = explicit_bundle_id.map(str::trim).filter(|s| !s.is_empty());
         let scheme = url
             .split_once(':')
             .map(|(s, _)| s.trim().to_ascii_lowercase())
@@ -2520,9 +2536,11 @@ impl PhoneBackend for IosSimulatorDriver {
             if let Some(exp) = explicit {
                 return Ok(Some(exp.to_string()));
             }
-            return Ok(agent_iphone_protocol::resolve_url_target_app(url, None, None)
-                .ok()
-                .map(|t| t.bundle_id));
+            return Ok(
+                agent_iphone_protocol::resolve_url_target_app(url, None, None)
+                    .ok()
+                    .map(|t| t.bundle_id),
+            );
         }
         // N1: For ANY custom third-party URL scheme, ALWAYS verify ownership via `simctl listapps`
         // EVEN WHEN `explicit_bundle_id` was supplied so spoofed bundle IDs (e.g. passing
@@ -2535,7 +2553,10 @@ impl PhoneBackend for IosSimulatorDriver {
                 format!(
                     "Refusing to open custom URL scheme {scheme:?} on iOS Simulator: no installed app declares CFBundleURLSchemes matching {scheme:?}."
                 ),
-                Some("Install the target app on the simulator or verify its CFBundleURLSchemes.".into()),
+                Some(
+                    "Install the target app on the simulator or verify its CFBundleURLSchemes."
+                        .into(),
+                ),
                 serde_json::json!({ "scheme": scheme, "url": url }),
             ));
         }
@@ -2955,7 +2976,10 @@ pub fn build_android_multitouch_pinch_shell_cmd(
     };
     let clamped_steps = steps.clamp(4, 30);
     let total_ms = (duration_secs.clamp(0.05, 10.0) * 1000.0).round() as u64;
-    let step_s = format!("{:.3}", ((total_ms / clamped_steps as u64).max(10)) as f64 / 1000.0);
+    let step_s = format!(
+        "{:.3}",
+        ((total_ms / clamped_steps as u64).max(10)) as f64 / 1000.0
+    );
     let rot_rad = rotate_deg.to_radians();
 
     let clamp_pt = |x: f64, y: f64| -> (i64, i64) {
@@ -3048,6 +3072,8 @@ fn needs_android_clipboard_paste(text: &str, type_method: &str) -> bool {
         || type_method.eq_ignore_ascii_case("pasteboard")
         || !text.is_ascii()
         || text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+        || text.contains("%s")
+        || text.starts_with('-')
 }
 
 fn cmd_clipboard_output_indicates_unsupported(out: &SubprocessOutput) -> bool {
@@ -3154,7 +3180,10 @@ impl AndroidAdbDriver {
                     out.status_code,
                     out.stderr_string().trim()
                 ),
-                Some("Verify `adb devices` shows the Android device authorized and connected.".into()),
+                Some(
+                    "Verify `adb devices` shows the Android device authorized and connected."
+                        .into(),
+                ),
                 serde_json::json!({
                     "serial": self.serial,
                     "args": full,
@@ -3177,8 +3206,13 @@ impl AndroidAdbDriver {
         redacted_args: &[&str],
         sensitive_text: &str,
     ) -> CoreResult<SubprocessOutput> {
-        self.adb_with_options(args, Some(stdin_bytes), Some(redacted_args), Some(sensitive_text))
-            .await
+        self.adb_with_options(
+            args,
+            Some(stdin_bytes),
+            Some(redacted_args),
+            Some(sensitive_text),
+        )
+        .await
     }
 
     async fn adb_with_options(
@@ -3197,7 +3231,11 @@ impl AndroidAdbDriver {
             full.push((*a).to_string());
         }
         let out = match stdin_bytes {
-            Some(bytes) => self.runner.run_with_stdin(&self.adb_bin, &full, bytes).await?,
+            Some(bytes) => {
+                self.runner
+                    .run_with_stdin(&self.adb_bin, &full, bytes)
+                    .await?
+            }
             None => self.runner.run(&self.adb_bin, &full).await?,
         };
         if !out.success() {
@@ -3236,7 +3274,10 @@ impl AndroidAdbDriver {
                     out.status_code,
                     safe_stderr.trim()
                 ),
-                Some("Verify `adb devices` shows the Android device authorized and connected.".into()),
+                Some(
+                    "Verify `adb devices` shows the Android device authorized and connected."
+                        .into(),
+                ),
                 serde_json::json!({
                     "serial": self.serial,
                     "args": safe_args,
@@ -3265,9 +3306,7 @@ pub fn parse_adb_devices_output(raw: &str) -> Vec<DiscoveredDevice> {
     let mut devices = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("List of devices")
-            || trimmed.starts_with('*')
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
         {
             continue;
         }
@@ -3351,8 +3390,8 @@ pub fn escape_adb_input_text(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             ' ' => out.push_str("%s"),
-            '\\' | '"' | '\'' | '(' | ')' | '<' | '>' | '|' | ';' | '&' | '*' | '~' | '$'
-            | '`' | '!' | '?' | '[' | ']' | '{' | '}' | '#' => {
+            '\\' | '"' | '\'' | '(' | ')' | '<' | '>' | '|' | ';' | '&' | '*' | '~' | '$' | '`'
+            | '!' | '?' | '[' | ']' | '{' | '}' | '#' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -4166,9 +4205,19 @@ impl PhoneBackend for AndroidAdbDriver {
             }
             "adb_input"
         } else if needs_android_clipboard_paste(text, type_method) {
-            // Serialize Android clipboard set -> readback -> clear -> paste so concurrent
-            // requests cannot overwrite the device clipboard mid-sequence.
+            // Serialize Android clipboard snapshot -> set -> readback -> clear -> paste -> restore/clear
+            // so concurrent requests cannot overwrite the device clipboard mid-sequence and no typed
+            // secret remains in the Android clipboard after pasting.
             let _clip_guard = self.clipboard_lock.lock().await;
+            let prior_clipboard: Option<String> = self
+                .adb_with_options(&["shell", "cmd", "clipboard", "get-text"], None, None, None)
+                .await
+                .ok()
+                .filter(|o| !cmd_clipboard_output_indicates_unsupported(o))
+                .map(|o| {
+                    let s = o.stdout_string();
+                    s.strip_suffix('\n').unwrap_or(&s).to_string()
+                });
             // Pass clipboard text via stdin to `adb shell sh -s` (base64-decoded remotely)
             // so secrets NEVER appear in host `adb` argv (`ps`), and do NOT pass `--` to
             // `cmd clipboard set-text` (which Android's `getNextArgRequired()` can treat as
@@ -4195,9 +4244,8 @@ impl PhoneBackend for AndroidAdbDriver {
                         out.stdout_string().trim(),
                         out.stderr_string().trim()
                     );
-                    let safe_detail = crate::policy::redact_for_logging(
-                        &raw_detail.replace(text, "<redacted>"),
-                    );
+                    let safe_detail =
+                        crate::policy::redact_for_logging(&raw_detail.replace(text, "<redacted>"));
                     return Err(CoreError::with_hint(
                         "ANDROID_UNICODE_INPUT_UNSUPPORTED",
                         format!(
@@ -4217,39 +4265,68 @@ impl PhoneBackend for AndroidAdbDriver {
                     ));
                 }
             }
-            // Positive clipboard readback verification BEFORE clearing the field or pasting!
-            // Redact any secret text from ADB stderr on error, and check exact readback match
-            // first so valid user text containing "error:" or "exception" is not falsely rejected.
-            let readback_out = self
-                .adb_with_options(&["shell", "cmd", "clipboard", "get-text"], None, None, Some(text))
-                .await
-                .map_err(|err| {
-                    CoreError::with_hint(
-                        "ANDROID_UNICODE_INPUT_UNSUPPORTED",
-                        format!("Android `cmd clipboard get-text` readback failed: {err}"),
-                        "Ensure Android 10+ `cmd clipboard get-text` is available, or install an ADB IME helper (such as ADBKeyboard).",
+
+            let paste_result: CoreResult<()> = async {
+                // Positive clipboard readback verification BEFORE clearing the field or pasting!
+                // Redact any secret text from ADB stderr on error, and check exact readback match
+                // first so valid user text containing "error:" or "exception" is not falsely rejected.
+                let readback_out = self
+                    .adb_with_options(
+                        &["shell", "cmd", "clipboard", "get-text"],
+                        None,
+                        None,
+                        Some(text),
                     )
-                })?;
-            let readback_stderr_only = SubprocessOutput {
-                status_code: readback_out.status_code,
-                stdout: Vec::new(),
-                stderr: readback_out.stderr.clone(),
-            };
-            if cmd_clipboard_output_indicates_unsupported(&readback_stderr_only)
-                || !clipboard_readback_matches(&readback_out.stdout_string(), text)
-            {
-                return Err(CoreError::with_hint(
-                    "ANDROID_UNICODE_INPUT_UNSUPPORTED",
-                    "Android clipboard readback (`cmd clipboard get-text`) did not match the expected text; refusing to clear field or paste stale clipboard contents.",
-                    "Verify the device supports Android 10+ `cmd clipboard set-text`/`get-text` or install an ADB IME helper (such as ADBKeyboard).",
-                ));
+                    .await
+                    .map_err(|err| {
+                        CoreError::with_hint(
+                            "ANDROID_UNICODE_INPUT_UNSUPPORTED",
+                            format!("Android `cmd clipboard get-text` readback failed: {err}"),
+                            "Ensure Android 10+ `cmd clipboard get-text` is available, or install an ADB IME helper (such as ADBKeyboard).",
+                        )
+                    })?;
+                let readback_stderr_only = SubprocessOutput {
+                    status_code: readback_out.status_code,
+                    stdout: Vec::new(),
+                    stderr: readback_out.stderr.clone(),
+                };
+                if cmd_clipboard_output_indicates_unsupported(&readback_stderr_only)
+                    || !clipboard_readback_matches(&readback_out.stdout_string(), text)
+                {
+                    return Err(CoreError::with_hint(
+                        "ANDROID_UNICODE_INPUT_UNSUPPORTED",
+                        "Android clipboard readback (`cmd clipboard get-text`) did not match the expected text; refusing to clear field or paste stale clipboard contents.",
+                        "Verify the device supports Android 10+ `cmd clipboard set-text`/`get-text` or install an ADB IME helper (such as ADBKeyboard).",
+                    ));
+                }
+                if clear {
+                    let _ = self.adb(&["shell", "input", "keyevent", "123"]).await;
+                    let _ = PhoneBackend::press_key(self, "del", 16).await;
+                }
+                // KEYCODE_PASTE = 279
+                let _ = self.adb(&["shell", "input", "keyevent", "279"]).await?;
+                Ok(())
             }
-            if clear {
-                let _ = self.adb(&["shell", "input", "keyevent", "123"]).await;
-                let _ = PhoneBackend::press_key(self, "del", 16).await;
-            }
-            // KEYCODE_PASTE = 279
-            let _ = self.adb(&["shell", "input", "keyevent", "279"]).await?;
+            .await;
+
+            // Always restore prior clipboard (or clear to empty) after setting clipboard so secrets
+            // never linger on the Android clipboard.
+            let restore_text = prior_clipboard.as_deref().unwrap_or("");
+            let restore_b64 =
+                base64::engine::general_purpose::STANDARD.encode(restore_text.as_bytes());
+            let restore_script = format!(
+                "t=$(printf '%s' '{restore_b64}' | base64 -d && printf x) || exit 2\nt=${{t%x}}\ncmd clipboard set-text \"$t\"\n"
+            );
+            let _ = self
+                .adb_with_stdin_redacted(
+                    &["shell", "sh", "-s"],
+                    restore_script.as_bytes(),
+                    &["shell", "sh", "-s"],
+                    restore_text,
+                )
+                .await;
+
+            paste_result?;
             "adb_clipboard_paste"
         } else {
             if clear {
@@ -4261,9 +4338,8 @@ impl PhoneBackend for AndroidAdbDriver {
             // secrets NEVER appear in host `adb` process argv (`ps`).
             let input_payload = text.replace(' ', "%s");
             let b64 = base64::engine::general_purpose::STANDARD.encode(input_payload.as_bytes());
-            let input_script = format!(
-                "t=$(printf '%s' '{b64}' | base64 -d) || exit 2\ninput text \"$t\"\n"
-            );
+            let input_script =
+                format!("t=$(printf '%s' '{b64}' | base64 -d) || exit 2\ninput text \"$t\"\n");
             let _ = self
                 .adb_with_stdin_redacted(
                     &["shell", "sh", "-s"],
@@ -4358,7 +4434,10 @@ impl PhoneBackend for AndroidAdbDriver {
                 return Err(CoreError::with_details(
                     "AX_UNAVAILABLE",
                     "uiautomator dump did not return valid XML hierarchy.",
-                    Some("Ensure no other UiAutomation service is attached to the Android device.".into()),
+                    Some(
+                        "Ensure no other UiAutomation service is attached to the Android device."
+                            .into(),
+                    ),
                     serde_json::json!({ "stdout": raw_stdout }),
                 ));
             }
@@ -4730,7 +4809,8 @@ impl PhoneBackend for AndroidAdbDriver {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("recording.mp4");
-        let staging_path = parent_dir.join(format!(".{base_name}.staging.{}", uuid::Uuid::new_v4()));
+        let staging_path =
+            parent_dir.join(format!(".{base_name}.staging.{}", uuid::Uuid::new_v4()));
         let staging_s = staging_path.to_string_lossy().into_owned();
         if let Err(err) = self.adb(&["pull", &remote_path, &staging_s]).await {
             let _ = std::fs::remove_file(&staging_path);
@@ -4743,7 +4823,9 @@ impl PhoneBackend for AndroidAdbDriver {
                 return Err(CoreError::with_details(
                     err.code(),
                     format!("{err} Retained remote recording at {remote_path}."),
-                    Some("Retry record_stop or pull the remote MP4 manually via `adb pull`.".into()),
+                    Some(
+                        "Retry record_stop or pull the remote MP4 manually via `adb pull`.".into(),
+                    ),
                     serde_json::json!({ "remote_path": remote_path }),
                 ));
             }
@@ -4752,10 +4834,7 @@ impl PhoneBackend for AndroidAdbDriver {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &staging_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&staging_path, std::fs::Permissions::from_mode(0o600));
         }
         if let Err(err) = std::fs::rename(&staging_path, &output_path) {
             let _ = std::fs::remove_file(&staging_path);
@@ -4807,9 +4886,7 @@ impl PhoneBackend for AndroidAdbDriver {
                 height,
                 ..
             } => {
-                let bytes_written = std::fs::metadata(output_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
                 Ok(RecordingStatus {
                     recording: true,
                     output_path: Some(output_path.clone()),
@@ -4873,7 +4950,10 @@ impl PhoneBackend for AndroidAdbDriver {
                     format!(
                         "Refusing to open custom URL scheme {scheme:?} on Android: failed to pre-resolve target package via `cmd package resolve-activity`: {err}"
                     ),
-                    Some("Pass an explicit bundle_id/package name or ensure ADB connectivity.".into()),
+                    Some(
+                        "Pass an explicit bundle_id/package name or ensure ADB connectivity."
+                            .into(),
+                    ),
                     serde_json::json!({ "scheme": scheme, "url": url }),
                 ));
             }
@@ -4889,7 +4969,10 @@ impl PhoneBackend for AndroidAdbDriver {
             format!(
                 "Refusing to open custom URL scheme {scheme:?} on Android: unable to pre-resolve target package via `cmd package resolve-activity`."
             ),
-            Some("Pass an explicit bundle_id/package name or ensure the target app is installed.".into()),
+            Some(
+                "Pass an explicit bundle_id/package name or ensure the target app is installed."
+                    .into(),
+            ),
             serde_json::json!({ "scheme": scheme, "url": url }),
         ))
     }
@@ -4916,10 +4999,7 @@ impl PhoneBackend for AndroidAdbDriver {
             args.push(qp.as_str());
         }
         let _ = self.adb(&args).await?;
-        Ok((
-            pkg.unwrap_or("android.intent.action.VIEW").to_string(),
-            0,
-        ))
+        Ok((pkg.unwrap_or("android.intent.action.VIEW").to_string(), 0))
     }
 
     async fn install_app(&self, local_path: &Path, upgrade: bool) -> CoreResult<Value> {
@@ -5100,10 +5180,11 @@ mod tests {
                 .lock()
                 .await
                 .push((program.to_string(), args.to_vec()));
-            self.stdin_calls
-                .lock()
-                .await
-                .push((program.to_string(), args.to_vec(), stdin.to_vec()));
+            self.stdin_calls.lock().await.push((
+                program.to_string(),
+                args.to_vec(),
+                stdin.to_vec(),
+            ));
             Ok((self.handler)(program, args))
         }
     }
@@ -5246,7 +5327,10 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let net = &screen.elements[0];
         assert_eq!(net.label.as_deref(), Some("Network & internet"));
         assert_eq!(net.hint.as_deref(), Some("Network settings"));
-        assert_eq!(net.identifier.as_deref(), Some("com.android.settings:id/title"));
+        assert_eq!(
+            net.identifier.as_deref(),
+            Some("com.android.settings:id/title")
+        );
         assert_eq!(net.role, "static_text");
         assert_eq!(
             net.frame,
@@ -5311,8 +5395,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let dir = tempfile::tempdir().unwrap();
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(driver.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(driver.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
 
         let status = client.status().await.unwrap();
         assert_eq!(status["udid"], "emulator-5554");
@@ -5320,7 +5404,11 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
 
         // Find Android element using our cross-platform Selector DSL!
         let found = client
-            .find(&serde_json::json!("label=\"Wi-Fi\" role=button"), false, None)
+            .find(
+                &serde_json::json!("label=\"Wi-Fi\" role=button"),
+                false,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(found["count"], 1);
@@ -5374,15 +5462,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
 
         let calls = runner.recorded_calls().await;
         assert!(calls.iter().any(|(_, a)| {
-            a == &[
-                "-s",
-                "emulator-5554",
-                "shell",
-                "input",
-                "tap",
-                "300",
-                "450",
-            ]
+            a == &["-s", "emulator-5554", "shell", "input", "tap", "300", "450"]
         }));
         let stdin_calls = runner.recorded_stdin_calls().await;
         assert!(
@@ -5399,9 +5479,11 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 && script.contains(&expected_b64)
                 && script.contains("input text \"$t\"")
         }));
-        assert!(calls.iter().any(|(_, a)| {
-            a == &["-s", "emulator-5554", "shell", "input", "keyevent", "4"]
-        }));
+        assert!(
+            calls
+                .iter()
+                .any(|(_, a)| { a == &["-s", "emulator-5554", "shell", "input", "keyevent", "4"] })
+        );
     }
 
     #[tokio::test]
@@ -5441,8 +5523,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let dir = tempfile::tempdir().unwrap();
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(driver.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(driver.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
 
         let status = client.status().await.unwrap();
         assert_eq!(status["udid"], "SIM-16PRO-ABCD");
@@ -5470,15 +5552,21 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert_eq!(logs[0].pid, 7788);
 
         let calls = runner.recorded_calls().await;
-        assert!(calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "openurl", "booted", "https://example.com"]));
-        assert!(calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "location", "booted", "set", "37.5665,126.978"]));
-        assert!(calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "ui", "booted", "appearance", "dark"]));
+        assert!(
+            calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "openurl", "booted", "https://example.com"])
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "location", "booted", "set", "37.5665,126.978"])
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "ui", "booted", "appearance", "dark"])
+        );
     }
 
     #[tokio::test]
@@ -5491,27 +5579,38 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 SubprocessOutput::ok("")
             }
         }));
-        let sim: Arc<dyn PhoneBackend> =
-            Arc::new(IosSimulatorDriver::with_runner("booted", sim_runner.clone()));
+        let sim: Arc<dyn PhoneBackend> = Arc::new(IosSimulatorDriver::with_runner(
+            "booted",
+            sim_runner.clone(),
+        ));
         let (bid, _) = sim.open_url("https://example.com", None).await.unwrap();
         assert_eq!(bid, "com.apple.mobilesafari");
         assert_eq!(sim.get_appearance().await.unwrap(), "dark");
         assert_eq!(sim.set_appearance("light").await.unwrap(), "light");
         sim.set_location(37.5, 127.0).await.unwrap();
         sim.clear_location().await.unwrap();
-        let _ = sim.install_app(Path::new("/tmp/Demo.app"), true).await.unwrap();
+        let _ = sim
+            .install_app(Path::new("/tmp/Demo.app"), true)
+            .await
+            .unwrap();
         sim.uninstall_app("com.example.demo").await.unwrap();
 
         let sim_calls = sim_runner.recorded_calls().await;
-        assert!(sim_calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "openurl", "booted", "https://example.com"]));
-        assert!(sim_calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "install", "booted", "/tmp/Demo.app"]));
-        assert!(sim_calls
-            .iter()
-            .any(|(_, a)| a == &["simctl", "uninstall", "booted", "com.example.demo"]));
+        assert!(
+            sim_calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "openurl", "booted", "https://example.com"])
+        );
+        assert!(
+            sim_calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "install", "booted", "/tmp/Demo.app"])
+        );
+        assert!(
+            sim_calls
+                .iter()
+                .any(|(_, a)| a == &["simctl", "uninstall", "booted", "com.example.demo"])
+        );
 
         let adb_runner = Arc::new(MockSubprocessRunner::new(|_prog, _args| {
             SubprocessOutput::ok("Success\n")
@@ -5525,7 +5624,10 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             .await
             .unwrap();
         assert_eq!(pkg, "com.android.chrome");
-        let _ = adb.install_app(Path::new("/tmp/app.apk"), true).await.unwrap();
+        let _ = adb
+            .install_app(Path::new("/tmp/app.apk"), true)
+            .await
+            .unwrap();
         adb.uninstall_app("com.example.android").await.unwrap();
 
         let adb_calls = adb_runner.recorded_calls().await;
@@ -5544,12 +5646,16 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 "'com.android.chrome'",
             ]
         }));
-        assert!(adb_calls
-            .iter()
-            .any(|(_, a)| a == &["-s", "emulator-5554", "install", "-r", "/tmp/app.apk"]));
-        assert!(adb_calls
-            .iter()
-            .any(|(_, a)| a == &["-s", "emulator-5554", "uninstall", "com.example.android"]));
+        assert!(
+            adb_calls
+                .iter()
+                .any(|(_, a)| a == &["-s", "emulator-5554", "install", "-r", "/tmp/app.apk"])
+        );
+        assert!(
+            adb_calls
+                .iter()
+                .any(|(_, a)| a == &["-s", "emulator-5554", "uninstall", "com.example.android"])
+        );
     }
 
     #[tokio::test]
@@ -5595,8 +5701,14 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let sim = IosSimulatorDriver::with_runner("booted", sim_runner);
         // Honest capabilities: on non-macOS without WDA, HID/AX are false; on macOS with osascript+simctl they are true.
         let caps = DeviceDriver::capabilities(&sim);
-        assert_eq!(caps.supports_hid_touch, probe_xcrun_simctl() && probe_osascript());
-        assert_eq!(caps.supports_ax_tree, probe_xcrun_simctl() && probe_osascript());
+        assert_eq!(
+            caps.supports_hid_touch,
+            probe_xcrun_simctl() && probe_osascript()
+        );
+        assert_eq!(
+            caps.supports_ax_tree,
+            probe_xcrun_simctl() && probe_osascript()
+        );
 
         // Missing identifier rejected.
         assert_eq!(
@@ -5690,7 +5802,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
 
     #[tokio::test]
     async fn b3_android_and_simulator_open_url_no_safari_regression_and_prelaunch_custom_scheme_guard()
-    {
+     {
         use crate::policy::ControlPolicy;
         use crate::service::PhoneClient;
 
@@ -5741,7 +5853,11 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             .iter()
             .filter(|a| a.iter().any(|s| s == "am") && a.iter().any(|s| s == "start"))
             .collect();
-        assert_eq!(am_start_calls.len(), 1, "expected 1 am start call: {recorded:?}");
+        assert_eq!(
+            am_start_calls.len(),
+            1,
+            "expected 1 am start call: {recorded:?}"
+        );
         assert!(
             !am_start_calls[0]
                 .iter()
@@ -5844,8 +5960,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let sim_driver = Arc::new(IosSimulatorDriver::with_runner("SIM-UDID-1", sim_runner));
         let mut sim_policy = ControlPolicy::new(true, false);
         sim_policy.min_action_interval_ms = 0.0;
-        let sim_client = PhoneClient::new(sim_driver, sim_policy)
-            .with_runtime_dir(tmp.path().join("sim-rt"));
+        let sim_client =
+            PhoneClient::new(sim_driver, sim_policy).with_runtime_dir(tmp.path().join("sim-rt"));
 
         let sim_bank_ok = sim_client
             .open_url("kb-internal://wire", None, false, None, None)
@@ -5945,7 +6061,13 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let safe_client = PhoneClient::new(sim_driver, safe_policy)
             .with_runtime_dir(tmp.path().join("sim-n1-safe"));
         let ok = safe_client
-            .open_url("safeapp://home", Some("com.example.safe"), false, None, None)
+            .open_url(
+                "safeapp://home",
+                Some("com.example.safe"),
+                false,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(ok["ok"], true);
@@ -5977,7 +6099,10 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                     stdin_bytes.to_vec(),
                 ));
                 let joined = args.join(" ");
-                if program.contains("osascript") && joined.contains("iOSContentGroup") && joined.contains("AXSecureTextField") {
+                if program.contains("osascript")
+                    && joined.contains("iOSContentGroup")
+                    && joined.contains("AXSecureTextField")
+                {
                     Ok(SubprocessOutput::ok(self.jxa_ax_json.clone()))
                 } else if joined.contains("simctl pbpaste") {
                     Ok(SubprocessOutput::ok(b"prior-clipboard".to_vec()))
@@ -6046,7 +6171,9 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         // 2. Pointer gestures: tap, double_tap, long_press, drag, Option-drag pinch.
         PhoneBackend::tap(&sim, 32768, 32768).await.unwrap();
         PhoneBackend::double_tap(&sim, 10000, 20000).await.unwrap();
-        PhoneBackend::long_press(&sim, 10000, 20000, 0.7).await.unwrap();
+        PhoneBackend::long_press(&sim, 10000, 20000, 0.7)
+            .await
+            .unwrap();
         PhoneBackend::drag(&sim, 10000, 50000, 10000, 15000, 0.3, 10)
             .await
             .unwrap();
@@ -6149,7 +6276,9 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         trunc.extend_from_slice(b"moov\x00\x00\x00\x00");
         std::fs::write(&bad_mp4, &trunc).unwrap();
         assert_eq!(
-            validate_mp4_file_has_ftyp_and_moov(&bad_mp4).unwrap_err().code(),
+            validate_mp4_file_has_ftyp_and_moov(&bad_mp4)
+                .unwrap_err()
+                .code(),
             "RECORDING_MP4_INVALID"
         );
 
@@ -6160,7 +6289,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert!(caps.supports_keyboard);
 
         // 1. Multi-touch pinch executes two-pointer monkey script (ACTION_DOWN=0, POINTER_2_DOWN=261, MOVE=2, POINTER_2_UP=262, UP=1).
-        let script = build_android_monkey_pinch_script(540.0, 1200.0, 1080, 2400, 1.6, 15.0, 0.4, 6);
+        let script =
+            build_android_monkey_pinch_script(540.0, 1200.0, 1080, 2400, 1.6, 15.0, 0.4, 6);
         assert!(script.contains("DispatchPointer(0, 0, 0,"));
         assert!(script.contains("DispatchPointer(0, 0, 261,"));
         assert!(script.contains("DispatchPointer(0, 0, 2,"));
@@ -6202,7 +6332,11 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         }));
         let cmd1 = calls
             .iter()
-            .find_map(|(_, a)| a.iter().find(|s| s.contains("sendevent $DEV 3 47 0")).cloned())
+            .find_map(|(_, a)| {
+                a.iter()
+                    .find(|s| s.contains("sendevent $DEV 3 47 0"))
+                    .cloned()
+            })
             .unwrap();
         // R10 regression: verify the generated `sh -c '...'` command has no unescaped single
         // quotes inside the inner body and passes POSIX `sh -n` syntax validation cleanly.
@@ -6238,7 +6372,9 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert!(calls.iter().any(|(_, a)| {
             let j = a.join(" ");
             j.contains("echo $$ > /data/local/tmp/.agent_iphone_rec_")
-                && j.contains("exec screenrecord --time-limit 180 /sdcard/Download/agent_iphone_rec_")
+                && j.contains(
+                    "exec screenrecord --time-limit 180 /sdcard/Download/agent_iphone_rec_",
+                )
         }));
         assert!(calls.iter().any(|(_, a)| {
             let j = a.join(" ");
@@ -6354,10 +6490,22 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         // Raw text MUST NEVER appear in host `adb` argv!
         for (argv, _) in &calls {
             let joined = argv.join(" ");
-            assert!(!joined.contains("안녕하세요"), "argv leaked Korean text: {joined}");
-            assert!(!joined.contains("-한국어"), "argv leaked hyphen text: {joined}");
-            assert!(!joined.contains("hello world"), "argv leaked ASCII text: {joined}");
-            assert!(!joined.contains("hello%sworld"), "argv leaked escaped ASCII text: {joined}");
+            assert!(
+                !joined.contains("안녕하세요"),
+                "argv leaked Korean text: {joined}"
+            );
+            assert!(
+                !joined.contains("-한국어"),
+                "argv leaked hyphen text: {joined}"
+            );
+            assert!(
+                !joined.contains("hello world"),
+                "argv leaked ASCII text: {joined}"
+            );
+            assert!(
+                !joined.contains("hello%sworld"),
+                "argv leaked escaped ASCII text: {joined}"
+            );
         }
         // Stdin scripts must NOT pass `--` to `cmd clipboard set-text`!
         assert!(calls.iter().any(|(a, stdin)| {
@@ -6366,8 +6514,16 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
                 && s.contains("cmd clipboard set-text \"$t\"")
                 && !s.contains("set-text --")
         }));
-        assert!(calls.iter().any(|(a, _)| a.join(" ").contains("cmd clipboard get-text")));
-        assert!(calls.iter().any(|(a, _)| a.join(" ").contains("input keyevent 279")));
+        assert!(
+            calls
+                .iter()
+                .any(|(a, _)| a.join(" ").contains("cmd clipboard get-text"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(a, _)| a.join(" ").contains("input keyevent 279"))
+        );
         assert!(calls.iter().any(|(a, stdin)| {
             let s = String::from_utf8_lossy(stdin);
             a.join(" ").ends_with("shell sh -s") && s.contains("input text \"$t\"")
@@ -6382,18 +6538,23 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             fail_set_exc: false,
             override_readback: None,
         });
-        let adb_fail = AndroidAdbDriver::with_runner(Some("old-android".into()), fail_runner.clone());
+        let adb_fail =
+            AndroidAdbDriver::with_runner(Some("old-android".into()), fail_runner.clone());
         let err_cjk = PhoneBackend::type_text(&adb_fail, "日本語テスト", "auto", false, false)
             .await
             .expect_err("failed cmd clipboard set-text must fail closed");
         assert_eq!(err_cjk.code(), "ANDROID_UNICODE_INPUT_UNSUPPORTED");
         let fail_calls = fail_runner.calls.lock().await.clone();
         assert!(
-            !fail_calls.iter().any(|(a, _)| a.join(" ").contains("service call clipboard")),
+            !fail_calls
+                .iter()
+                .any(|(a, _)| a.join(" ").contains("service call clipboard")),
             "must NOT fall back to broken Android-4 service call clipboard"
         );
         assert!(
-            !fail_calls.iter().any(|(a, _)| a.join(" ").contains("input keyevent 279")),
+            !fail_calls
+                .iter()
+                .any(|(a, _)| a.join(" ").contains("input keyevent 279")),
             "must NOT send KEYCODE_PASTE after clipboard injection failure"
         );
 
@@ -6428,7 +6589,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             fail_set_exc: false,
             override_readback: Some("--".to_string()),
         });
-        let adb_mm = AndroidAdbDriver::with_runner(Some("mismatch".into()), mismatch_runner.clone());
+        let adb_mm =
+            AndroidAdbDriver::with_runner(Some("mismatch".into()), mismatch_runner.clone());
         let err_mm = PhoneBackend::type_text(&adb_mm, "한국어", "auto", true, false)
             .await
             .expect_err("clipboard readback mismatch must fail closed");
@@ -6469,7 +6631,9 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         // Without WDA attached, rotate returns honest SIMCTL_UNSUPPORTED.
         let dummy_runner = Arc::new(MockSubprocessRunner::new(|_, _| SubprocessOutput::ok("")));
         let sim_no_wda = IosSimulatorDriver::with_runner("SIM-NO-WDA", dummy_runner.clone());
-        let err = PhoneBackend::rotate(&sim_no_wda, "right").await.unwrap_err();
+        let err = PhoneBackend::rotate(&sim_no_wda, "right")
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), "SIMCTL_UNSUPPORTED");
 
         // Spin up a local loopback mock WDA HTTP server to verify POST /session/{id}/orientation.
@@ -6546,29 +6710,36 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let _ = server_task.await;
         let reqs = seen_requests.lock().await.clone();
         assert!(
-            reqs.iter().any(|r| r.contains("POST /session/wda-sim-sess-1/orientation") && r.contains("\"LANDSCAPE\"")),
+            reqs.iter()
+                .any(|r| r.contains("POST /session/wda-sim-sess-1/orientation")
+                    && r.contains("\"LANDSCAPE\"")),
             "expected WDA orientation LANDSCAPE request: {reqs:?}"
         );
         assert!(
-            reqs.iter().any(|r| r.contains("POST /session/wda-sim-sess-1/orientation") && r.contains("\"PORTRAIT\"")),
+            reqs.iter()
+                .any(|r| r.contains("POST /session/wda-sim-sess-1/orientation")
+                    && r.contains("\"PORTRAIT\"")),
             "expected WDA orientation PORTRAIT request: {reqs:?}"
         );
     }
 
     #[tokio::test]
-    async fn gpt_p1_android_type_text_redacts_secrets_and_validates_before_clear_and_record_retains_on_pull_fail() {
+    async fn gpt_p1_android_type_text_redacts_secrets_and_validates_before_clear_and_record_retains_on_pull_fail()
+     {
         use std::sync::atomic::AtomicUsize;
 
         // 1. Failed ASCII stdin `input text` MUST redact raw secret text & base64 from ADB_ERROR.
         let secret_ascii = "SuperSecretPassw0rd!9876";
-        let secret_ascii_b64 = base64::engine::general_purpose::STANDARD.encode(secret_ascii.as_bytes());
+        let secret_ascii_b64 =
+            base64::engine::general_purpose::STANDARD.encode(secret_ascii.as_bytes());
         let ascii_fail_runner = Arc::new(MockSubprocessRunner::new(move |_prog, args| {
             let joined = args.join(" ");
             if joined.ends_with("shell sh -s") {
                 return SubprocessOutput {
                     status_code: 1,
                     stdout: Vec::new(),
-                    stderr: format!("error typing {secret_ascii} ({secret_ascii_b64})").into_bytes(),
+                    stderr: format!("error typing {secret_ascii} ({secret_ascii_b64})")
+                        .into_bytes(),
                 };
             }
             SubprocessOutput::ok("")
@@ -6604,7 +6775,10 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert_eq!(uni_err.code(), "ANDROID_UNICODE_INPUT_UNSUPPORTED");
         assert!(
             !uni_err.to_string().contains(secret_unicode)
-                && !uni_err.to_json_envelope().to_string().contains(secret_unicode),
+                && !uni_err
+                    .to_json_envelope()
+                    .to_string()
+                    .contains(secret_unicode),
             "Unicode error must NEVER leak secret text"
         );
         let uni_calls = uni_fail_runner.recorded_calls().await;
@@ -6629,7 +6803,8 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             }
             SubprocessOutput::ok("")
         }));
-        let adb_bad_start = AndroidAdbDriver::with_runner(Some("rec-fail".into()), bad_start_runner);
+        let adb_bad_start =
+            AndroidAdbDriver::with_runner(Some("rec-fail".into()), bad_start_runner);
         let start_err = adb_bad_start
             .record_start(tmp.path().join("bad.mp4"), 0, 0, Some(10.0))
             .await
@@ -6693,18 +6868,19 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         let first_stop_err = adb_pull.record_stop().await.unwrap_err();
         assert_eq!(first_stop_err.code(), "ADB_ERROR");
         assert!(adb_pull.record_status().await.unwrap().recording);
-        assert!(exit_polls.load(Ordering::SeqCst) >= 2, "must poll until remote process exits");
+        assert!(
+            exit_polls.load(Ordering::SeqCst) >= 2,
+            "must poll until remote process exits"
+        );
         let concurrent_start_err = adb_pull
             .record_start(tmp.path().join("other.mp4"), 0, 0, Some(10.0))
             .await
             .unwrap_err();
         assert_eq!(concurrent_start_err.code(), "RECORDING_ALREADY_ACTIVE");
         assert!(
-            !pull_runner
-                .recorded_calls()
-                .await
-                .iter()
-                .any(|(_, a)| a.join(" ").contains("rm -f /sdcard/Download/agent_iphone_rec_")),
+            !pull_runner.recorded_calls().await.iter().any(|(_, a)| a
+                .join(" ")
+                .contains("rm -f /sdcard/Download/agent_iphone_rec_")),
             "remote MP4 must NOT be deleted when adb pull fails"
         );
 
@@ -6713,13 +6889,14 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         pull_mode.store(1, Ordering::SeqCst);
         let bad_mp4_err = adb_pull.record_stop().await.unwrap_err();
         assert_eq!(bad_mp4_err.code(), "RECORDING_MP4_INVALID");
-        assert!(!out_mp4.exists(), "invalid staged MP4 must not be renamed to destination");
         assert!(
-            !pull_runner
-                .recorded_calls()
-                .await
-                .iter()
-                .any(|(_, a)| a.join(" ").contains("rm -f /sdcard/Download/agent_iphone_rec_")),
+            !out_mp4.exists(),
+            "invalid staged MP4 must not be renamed to destination"
+        );
+        assert!(
+            !pull_runner.recorded_calls().await.iter().any(|(_, a)| a
+                .join(" ")
+                .contains("rm -f /sdcard/Download/agent_iphone_rec_")),
             "remote MP4 must NOT be deleted when staged MP4 validation fails"
         );
 
@@ -6731,12 +6908,100 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert_eq!(recovered.bytes_written, sample_mp4.len() as u64);
         assert!(out_mp4.exists());
         assert!(!adb_pull.record_status().await.unwrap().recording);
-        assert!(
-            pull_runner
-                .recorded_calls()
-                .await
-                .iter()
-                .any(|(_, a)| a.join(" ").contains("rm -f /sdcard/Download/agent_iphone_rec_"))
+        assert!(pull_runner.recorded_calls().await.iter().any(|(_, a)| {
+            a.join(" ")
+                .contains("rm -f /sdcard/Download/agent_iphone_rec_")
+        }));
+    }
+
+    #[tokio::test]
+    async fn android_clipboard_routes_percent_s_and_dash_and_restores_clipboard_after_paste() {
+        assert!(needs_android_clipboard_paste("foo%sbar", "auto"));
+        assert!(needs_android_clipboard_paste("-flag", "auto"));
+        assert!(!needs_android_clipboard_paste("plain ascii", "auto"));
+
+        struct RestoreCheckRunner {
+            clipboard: Mutex<String>,
+            calls: Mutex<Vec<(Vec<String>, Vec<u8>)>>,
+        }
+
+        #[async_trait]
+        impl SubprocessRunner for RestoreCheckRunner {
+            async fn run(&self, program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
+                self.run_with_stdin(program, args, &[]).await
+            }
+
+            async fn run_with_stdin(
+                &self,
+                _program: &str,
+                args: &[String],
+                stdin_bytes: &[u8],
+            ) -> CoreResult<SubprocessOutput> {
+                self.calls
+                    .lock()
+                    .await
+                    .push((args.to_vec(), stdin_bytes.to_vec()));
+                let joined = args.join(" ");
+                let stdin_str = String::from_utf8_lossy(stdin_bytes);
+                if joined.ends_with("shell sh -s") && stdin_str.contains("cmd clipboard set-text") {
+                    if let Some(after) = stdin_str.split("printf '%s' '").nth(1)
+                        && let Some(b64) = after.split('\'').next()
+                        && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+                    {
+                        *self.clipboard.lock().await =
+                            String::from_utf8_lossy(&decoded).into_owned();
+                    }
+                    return Ok(SubprocessOutput::ok(""));
+                }
+                if joined.contains("cmd clipboard get-text") {
+                    let cur = self.clipboard.lock().await.clone();
+                    return Ok(SubprocessOutput::ok(format!("{cur}\n")));
+                }
+                Ok(SubprocessOutput::ok(""))
+            }
+        }
+
+        let runner = Arc::new(RestoreCheckRunner {
+            clipboard: Mutex::new("prior-clipboard-item".to_string()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let adb = AndroidAdbDriver::with_runner(Some("clip-restore".into()), runner.clone());
+
+        let m1 = PhoneBackend::type_text(&adb, "foo%sbar", "auto", false, false)
+            .await
+            .unwrap();
+        assert_eq!(m1, "adb_clipboard_paste");
+        assert_eq!(
+            *runner.clipboard.lock().await,
+            "prior-clipboard-item",
+            "clipboard must be restored to prior content after KEYCODE_PASTE"
         );
+
+        let m2 = PhoneBackend::type_text(&adb, "-secret-flag", "auto", false, false)
+            .await
+            .unwrap();
+        assert_eq!(m2, "adb_clipboard_paste");
+        assert_eq!(
+            *runner.clipboard.lock().await,
+            "prior-clipboard-item",
+            "clipboard must be restored after pasting leading-hyphen text"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tokio_subprocess_runner_handles_large_stdin_stdout_without_deadlock() {
+        let runner = TokioSubprocessRunner;
+        // 192 KiB > typical 64 KiB OS pipe buffer: sequential write-then-wait would deadlock!
+        let payload = vec![b'x'; 192 * 1024];
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            runner.run_with_stdin("cat", &[], &payload),
+        )
+        .await
+        .expect("run_with_stdin must not deadlock on >64 KiB pipe I/O")
+        .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert_eq!(out.stdout.len(), payload.len());
     }
 }

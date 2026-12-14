@@ -103,10 +103,99 @@ fn transform_node(
                     .or_else(|| ref_str.strip_prefix("#/definitions/"))
                 && let Some(target) = defs.get(key)
             {
-                return transform_node(target, defs, profile, depth + 1);
+                let mut resolved = transform_node(target, defs, profile, depth + 1);
+                if let Value::Object(ref mut out) = resolved
+                    && let Some(desc) = map.get("description")
+                {
+                    out.entry("description".to_owned())
+                        .or_insert_with(|| desc.clone());
+                }
+                return resolved;
             }
 
             if matches!(profile, SchemaProfile::Gemini | SchemaProfile::OpenApi) {
+                if let Some(Value::Array(subschemas)) = map.get("allOf") {
+                    let mut merged = Map::new();
+                    let mut merged_props = Map::new();
+                    let mut merged_required: Vec<Value> = Vec::new();
+                    for sub in subschemas {
+                        let transformed = transform_node(sub, defs, profile, depth + 1);
+                        if let Value::Object(sub_obj) = transformed {
+                            for (sk, sv) in sub_obj {
+                                match sk.as_str() {
+                                    "properties" => {
+                                        if let Value::Object(props) = sv {
+                                            for (pk, pv) in props {
+                                                merged_props.insert(pk, pv);
+                                            }
+                                        }
+                                    }
+                                    "required" => {
+                                        if let Value::Array(reqs) = sv {
+                                            for r in reqs {
+                                                if !merged_required.contains(&r) {
+                                                    merged_required.push(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        merged.entry(sk).or_insert(sv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Also merge any sibling fields from `map` (e.g. `description`, `properties`, `required`).
+                    for (k, v) in map {
+                        match k.as_str() {
+                            "allOf" | "$schema" | "$defs" | "definitions" | "title" => continue,
+                            "additionalProperties" => continue,
+                            "format" | "minimum" | "maximum" | "minLength" | "maxLength"
+                            | "minItems" | "maxItems"
+                                if profile == SchemaProfile::Gemini =>
+                            {
+                                continue;
+                            }
+                            "properties" => {
+                                if let Value::Object(props) = v {
+                                    for (pk, pv) in props {
+                                        merged_props.insert(
+                                            pk.clone(),
+                                            transform_node(pv, defs, profile, depth + 1),
+                                        );
+                                    }
+                                }
+                            }
+                            "required" => {
+                                if let Value::Array(reqs) = v {
+                                    for r in reqs {
+                                        if !merged_required.contains(r) {
+                                            merged_required.push(r.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    if !merged_props.is_empty() {
+                        merged.insert("properties".to_owned(), Value::Object(merged_props));
+                        merged
+                            .entry("type".to_owned())
+                            .or_insert_with(|| Value::String("object".to_owned()));
+                    }
+                    if !merged_required.is_empty() {
+                        merged.insert("required".to_owned(), Value::Array(merged_required));
+                    }
+                    if !merged.get("type").is_some_and(Value::is_string) {
+                        merged.insert("type".to_owned(), Value::String("object".to_owned()));
+                    }
+                    return Value::Object(merged);
+                }
+
                 for combiner in ["oneOf", "anyOf"] {
                     if let Some(Value::Array(variants)) = map.get(combiner) {
                         let non_null: Vec<&Value> =
@@ -124,6 +213,9 @@ fn transform_node(
                             }
                             if had_null && profile == SchemaProfile::OpenApi {
                                 out.insert("nullable".to_owned(), Value::Bool(true));
+                            }
+                            if !out.get("type").is_some_and(Value::is_string) {
+                                out.insert("type".to_owned(), Value::String("object".to_owned()));
                             }
                         }
                         return chosen;
@@ -200,6 +292,12 @@ fn transform_node(
                         out.insert("items".to_owned(), json!({ "type": "object" }));
                     }
                 }
+            }
+
+            if matches!(profile, SchemaProfile::Gemini | SchemaProfile::OpenApi)
+                && !out.get("type").is_some_and(Value::is_string)
+            {
+                out.insert("type".to_owned(), Value::String("object".to_owned()));
             }
 
             if profile == SchemaProfile::OpenAi
@@ -349,13 +447,22 @@ fn validate_node(
 
             if let Some(Value::Object(props)) = map.get("properties") {
                 for (prop_name, prop_val) in props {
-                    validate_node(
-                        tool_name,
-                        &format!("{path}.properties.{prop_name}"),
-                        prop_val,
-                        profile,
-                        out,
-                    );
+                    let prop_path = format!("{path}.properties.{prop_name}");
+                    if matches!(profile, SchemaProfile::Gemini | SchemaProfile::OpenApi)
+                        && let Value::Object(prop_obj) = prop_val
+                        && !prop_obj.get("type").is_some_and(Value::is_string)
+                    {
+                        out.push(SchemaViolation {
+                            tool_name: tool_name.to_owned(),
+                            json_path: prop_path.clone(),
+                            code: "untyped_property".to_owned(),
+                            detail: format!(
+                                "property '{prop_name}' must declare a concrete string 'type' for {}",
+                                profile.as_str()
+                            ),
+                        });
+                    }
+                    validate_node(tool_name, &prop_path, prop_val, profile, out);
                 }
             }
         }
@@ -420,5 +527,107 @@ mod tests {
         let after = validate_schema_for_profile("phone_batch", &fixed, SchemaProfile::Gemini);
         assert!(after.is_empty());
         assert_eq!(fixed["properties"]["steps"]["items"]["type"], "object");
+    }
+
+    #[test]
+    fn audit13_allof_untyped_properties_format_and_openapi_nullable() {
+        use crate::schemas::{ToolProfile, build_tool_definitions_for_profiles};
+
+        // 1. `allOf` with `$ref` normalizes cleanly for both Gemini and OpenApi
+        let allof_schema = json!({
+            "type": "object",
+            "definitions": {
+                "Region": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "integer", "format": "uint32" }
+                    }
+                }
+            },
+            "properties": {
+                "region": {
+                    "description": "Crop region",
+                    "allOf": [{ "$ref": "#/definitions/Region" }]
+                },
+                "untyped_val": {}
+            }
+        });
+        let raw_violations =
+            validate_schema_for_profile("test_tool", &allof_schema, SchemaProfile::Gemini);
+        assert!(
+            raw_violations
+                .iter()
+                .any(|v| v.code == "unsupported_combiner")
+        );
+        assert!(raw_violations.iter().any(|v| v.code == "untyped_property"));
+
+        for profile in [SchemaProfile::Gemini, SchemaProfile::OpenApi] {
+            let norm = normalize_schema_for_profile(&allof_schema, profile);
+            let after = validate_schema_for_profile("test_tool", &norm, profile);
+            assert!(
+                after.is_empty(),
+                "profile {profile:?} still had violations after normalization: {after:?}"
+            );
+            assert_eq!(norm["properties"]["region"]["type"], "object");
+            assert_eq!(norm["properties"]["region"]["description"], "Crop region");
+            assert_eq!(norm["properties"]["untyped_val"]["type"], "object");
+        }
+
+        // 2. Every property across all 30 full & 5 compact tools has an explicit string `type` under Gemini
+        for tp in [ToolProfile::Full, ToolProfile::Compact] {
+            let catalog = build_tool_definitions_for_profiles(true, SchemaProfile::Gemini, tp);
+            for tool in &catalog {
+                let props = tool.input_schema["properties"].as_object().unwrap();
+                for (k, v) in props {
+                    assert!(
+                        v.get("type").and_then(Value::as_str).is_some(),
+                        "tool {} property {} missing concrete string type under Gemini: {}",
+                        tool.name,
+                        k,
+                        v
+                    );
+                }
+            }
+        }
+
+        // 3. Option<String> emits `nullable: true` under SchemaProfile::OpenApi
+        let openapi_tools = build_tool_definitions_for_profile(true, SchemaProfile::OpenApi);
+        let obs = openapi_tools
+            .iter()
+            .find(|t| t.name == "phone_observe")
+            .unwrap();
+        assert_eq!(
+            obs.input_schema["properties"]["output_path"]["nullable"],
+            true
+        );
+        assert_eq!(
+            obs.input_schema["properties"]["output_path"]["type"],
+            "string"
+        );
+        assert_eq!(obs.input_schema["properties"]["region"]["nullable"], true);
+
+        // 4. `format` is preserved under StrictMcp and OpenAi, stripped under Gemini
+        let strict_tools = build_tool_definitions_for_profile(true, SchemaProfile::StrictMcp);
+        let strict_obs = strict_tools
+            .iter()
+            .find(|t| t.name == "phone_observe")
+            .unwrap();
+        assert!(
+            strict_obs.input_schema["properties"]["max_dim"]
+                .get("format")
+                .is_some(),
+            "StrictMcp should preserve format"
+        );
+        let openai_tools = build_tool_definitions_for_profile(true, SchemaProfile::OpenAi);
+        let openai_obs = openai_tools
+            .iter()
+            .find(|t| t.name == "phone_observe")
+            .unwrap();
+        assert!(
+            openai_obs.input_schema["properties"]["max_dim"]
+                .get("format")
+                .is_some(),
+            "OpenAi should preserve format"
+        );
     }
 }

@@ -14,14 +14,24 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
 
-use crate::oauth::{AuthorizeRequest, DcrRequest, OAuthConfig, OAuthServer, TokenRequest};
-use crate::server::{MCP_PROTOCOL_VERSION, McpServer};
+use crate::oauth::{
+    AuthorizeRequest, DcrRequest, OAuthConfig, OAuthServer, TokenRequest, constant_time_eq,
+};
+use crate::server::{MCP_PROTOCOL_VERSION, McpServer, tool_requires_control};
 
 /// Maximum accepted HTTP request body size (4 MiB).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum accepted HTTP header block size (32 KiB).
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+/// Maximum concurrent HTTP connections accepted simultaneously.
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Socket read timeout for HTTP request headers/body (slowloris defense).
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Socket write timeout for HTTP responses.
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default maximum concurrent HTTP MCP sessions before LRU eviction.
 pub const DEFAULT_MAX_HTTP_SESSIONS: usize = 64;
 /// Default HTTP MCP session idle TTL (30 minutes).
@@ -41,7 +51,20 @@ struct SessionStore {
     sessions: HashMap<String, HttpSession>,
     lru_order: VecDeque<String>,
     evicted_count: u64,
-    next_id: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionTouchResult {
+    Touched { evicted: Vec<String> },
+    NotFound,
+    ForbiddenOwner,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionDeleteResult {
+    Removed,
+    NotFound,
+    ForbiddenOwner,
 }
 
 /// LRU-evicting bounded session manager capping concurrent Streamable HTTP MCP sessions
@@ -61,7 +84,6 @@ impl BoundedSessionManager {
                 sessions: HashMap::new(),
                 lru_order: VecDeque::new(),
                 evicted_count: 0,
-                next_id: 1,
             }),
         }
     }
@@ -125,9 +147,7 @@ impl BoundedSessionManager {
             }
         }
 
-        let seq = guard.next_id;
-        guard.next_id = guard.next_id.saturating_add(1);
-        let id = format!("mcp-http-{}-{seq}", std::process::id());
+        let id = format!("mcp-http-{}", Uuid::new_v4());
         guard.sessions.insert(
             id.clone(),
             HttpSession {
@@ -142,6 +162,29 @@ impl BoundedSessionManager {
         (id, evicted)
     }
 
+    /// Touch an existing session verifying client ownership (returning `ForbiddenOwner` on
+    /// cross-client mismatch or `NotFound` if absent/expired).
+    fn touch_existing(&self, session_id: &str, client_id: Option<&str>) -> SessionTouchResult {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return SessionTouchResult::NotFound;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let evicted = self.prune_expired_locked(&mut guard, now);
+        let Some(sess) = guard.sessions.get_mut(sid) else {
+            return SessionTouchResult::NotFound;
+        };
+        if sess.client_id.is_some() && sess.client_id.as_deref() != client_id {
+            return SessionTouchResult::ForbiddenOwner;
+        }
+        sess.last_accessed = now;
+        sess.request_count = sess.request_count.saturating_add(1);
+        guard.lru_order.retain(|id| id != sid);
+        guard.lru_order.push_back(sid.to_string());
+        SessionTouchResult::Touched { evicted }
+    }
+
     /// Touch an existing session (promoting it to MRU) or create a new session if absent/expired.
     /// Returns `(session_id, reused_existing, evicted_session_ids)`.
     pub fn touch_or_create(
@@ -154,14 +197,20 @@ impl BoundedSessionManager {
             let now = Instant::now();
             let evicted = self.prune_expired_locked(&mut guard, now);
             if let Some(sess) = guard.sessions.get_mut(sid) {
-                sess.last_accessed = now;
-                sess.request_count = sess.request_count.saturating_add(1);
-                if sess.client_id.is_none() {
-                    sess.client_id = client_id;
+                let owner_conflict = match (&sess.client_id, &client_id) {
+                    (Some(owner), Some(caller)) => owner != caller,
+                    _ => false,
+                };
+                if !owner_conflict {
+                    sess.last_accessed = now;
+                    sess.request_count = sess.request_count.saturating_add(1);
+                    if sess.client_id.is_none() {
+                        sess.client_id = client_id;
+                    }
+                    guard.lru_order.retain(|id| id != sid);
+                    guard.lru_order.push_back(sid.to_string());
+                    return (sid.to_string(), true, evicted);
                 }
-                guard.lru_order.retain(|id| id != sid);
-                guard.lru_order.push_back(sid.to_string());
-                return (sid.to_string(), true, evicted);
             }
         }
         let (new_id, evicted) = self.create_session(client_id);
@@ -180,6 +229,21 @@ impl BoundedSessionManager {
         let mut guard = self.inner.lock().unwrap();
         guard.lru_order.retain(|id| id != session_id);
         guard.sessions.remove(session_id).is_some()
+    }
+
+    /// Remove a session only if owned by `client_id` (preventing cross-client session deletion).
+    fn remove_for_client(&self, session_id: &str, client_id: Option<&str>) -> SessionDeleteResult {
+        let mut guard = self.inner.lock().unwrap();
+        self.prune_expired_locked(&mut guard, Instant::now());
+        let Some(sess) = guard.sessions.get(session_id) else {
+            return SessionDeleteResult::NotFound;
+        };
+        if sess.client_id.is_some() && sess.client_id.as_deref() != client_id {
+            return SessionDeleteResult::ForbiddenOwner;
+        }
+        guard.lru_order.retain(|id| id != session_id);
+        guard.sessions.remove(session_id);
+        SessionDeleteResult::Removed
     }
 }
 
@@ -328,7 +392,7 @@ pub async fn serve_http_on_listener(
 }
 
 /// Serve Streamable HTTP MCP requests with explicit [`OAuthServer`] and [`BoundedSessionManager`]
-/// (OAuth endpoints disabled by default).
+/// (OAuth endpoints disabled by default; refuses non-loopback listeners unless configured explicitly).
 pub async fn serve_http_on_listener_with_state(
     server: Arc<McpServer>,
     listener: TcpListener,
@@ -342,7 +406,7 @@ pub async fn serve_http_on_listener_with_state(
     let config = HttpMcpConfig {
         bind_addr,
         bearer_token,
-        allow_non_loopback: !bind_addr.ip().is_loopback(),
+        allow_non_loopback: false,
         enable_oauth: false,
         oauth_consent_token: None,
     };
@@ -354,10 +418,15 @@ pub async fn serve_http_on_listener_with_state(
 pub async fn serve_http_on_listener_with_config(
     server: Arc<McpServer>,
     listener: TcpListener,
-    config: HttpMcpConfig,
+    mut config: HttpMcpConfig,
     oauth: Arc<OAuthServer>,
     sessions: Arc<BoundedSessionManager>,
 ) -> std::io::Result<()> {
+    if let Ok(actual_addr) = listener.local_addr() {
+        config.bind_addr = actual_addr;
+    }
+    config.validate()?;
+
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
@@ -367,30 +436,26 @@ pub async fn serve_http_on_listener_with_config(
 
     let _watchdog = AbortOnDrop(server.spawn_idle_watchdog());
     let security = Arc::new(HttpSecurityPolicy::from_config(&config));
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let permit = match Arc::clone(&conn_semaphore).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
         let srv = Arc::clone(&server);
         let sec = Arc::clone(&security);
         let oa = Arc::clone(&oauth);
         let sess = Arc::clone(&sessions);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_connection(stream, srv, sec, oa, sess).await {
                 tracing::debug!(error = %err, "HTTP MCP connection closed");
             }
         });
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    Ok(())
 }
 
 fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
@@ -486,11 +551,7 @@ fn check_bearer_auth(
     if let Some(presented) = extract_bearer_token(auth_header) {
         if security.enable_oauth {
             if let Some(info) = oauth.validate_bearer_token(presented) {
-                let scopes = info
-                    .scope
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect();
+                let scopes = info.scope.split_whitespace().map(str::to_string).collect();
                 return Ok(AuthContext {
                     client_id: Some(info.client_id),
                     granted_scopes: Some(scopes),
@@ -511,118 +572,9 @@ fn check_bearer_auth(
 }
 
 /// Returns `true` when the given MCP tool call performs a mutating/control operation that
-/// requires the `mcp:control` OAuth scope. Fails closed (`true`) for any unknown tool.
+/// requires the `mcp:control` OAuth scope. Delegates to the canonical fail-closed classifier.
 fn tool_requires_control_scope(tool_name: &str, args: &Value) -> bool {
-    match tool_name {
-        "phone_devices"
-        | "phone_capabilities"
-        | "phone_status"
-        | "phone_apps"
-        | "phone_icons"
-        | "phone_ax"
-        | "phone_pull"
-        | "phone_observe"
-        | "phone_wait"
-        | "phone_wait_auth"
-        | "phone_doctor"
-        | "phone_read"
-        | "phone_find"
-        | "phone_syslog"
-        | "phone_diagnose"
-        | "phone_crashes"
-        | "phone_audio"
-        | "phone_describe" => false,
-        "phone_wait_ready" => args
-            .get("auto_acquire")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        "phone_act"
-        | "phone_batch"
-        | "phone_script"
-        | "phone_eval"
-        | "phone_push"
-        | "phone_fill_secret"
-        | "phone_pause"
-        | "phone_connect" => true,
-        "phone_dnd" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("status")
-                .trim()
-                .to_ascii_lowercase();
-            action != "status"
-        }
-        "phone_control_lock" => {
-            let op = args
-                .get("operation")
-                .or_else(|| args.get("action"))
-                .and_then(Value::as_str)
-                .unwrap_or("status")
-                .trim()
-                .to_ascii_lowercase();
-            op != "status"
-        }
-        "phone_record" => {
-            let action = args
-                .get("action")
-                .or_else(|| args.get("operation"))
-                .and_then(Value::as_str)
-                .unwrap_or("status")
-                .trim()
-                .to_ascii_lowercase();
-            action != "status"
-        }
-        "phone_manage_workflows" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("list")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(action.as_str(), "list" | "status")
-        }
-        "phone_control" => {
-            let op = args
-                .get("op")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            match op.as_str() {
-                "wait" | "wait_auth" => false,
-                "wait_ready" => args
-                    .get("params")
-                    .and_then(|p| p.get("auto_acquire"))
-                    .or_else(|| args.get("auto_acquire"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                "lock" => {
-                    let action = args
-                        .get("params")
-                        .and_then(|p| p.get("operation").or_else(|| p.get("action")))
-                        .or_else(|| args.get("operation").or_else(|| args.get("action")))
-                        .and_then(Value::as_str)
-                        .unwrap_or("status")
-                        .trim()
-                        .to_ascii_lowercase();
-                    action != "status"
-                }
-                "estop" | "record" => {
-                    let action = args
-                        .get("params")
-                        .and_then(|p| p.get("action").or_else(|| p.get("operation")))
-                        .and_then(Value::as_str)
-                        .unwrap_or("status")
-                        .trim()
-                        .to_ascii_lowercase();
-                    action != "status"
-                }
-                _ => true,
-            }
-        }
-        _ => true,
-    }
+    tool_requires_control(tool_name, args)
 }
 
 /// Check OAuth scopes for a single parsed JSON-RPC message.
@@ -664,6 +616,195 @@ fn check_jsonrpc_scopes(
     Ok(())
 }
 
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut line = String::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.take(limit).read_line(&mut line))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP header read timeout")
+        })??;
+    if read == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if read > max_bytes || (!line.ends_with('\n') && read >= max_bytes) {
+        return Ok(BoundedLine::TooLong);
+    }
+    Ok(BoundedLine::Line(line))
+}
+
+enum BodyReadError {
+    Io(std::io::Error),
+    TooLarge,
+    Malformed(&'static str),
+}
+
+async fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = match read_bounded_line(reader, 1024).await {
+            Ok(BoundedLine::Line(l)) => l,
+            Ok(BoundedLine::Eof) => {
+                return Err(BodyReadError::Malformed("unexpected EOF in chunked body"));
+            }
+            Ok(BoundedLine::TooLong) => {
+                return Err(BodyReadError::Malformed("chunk size line too long"));
+            }
+            Err(e) => return Err(BodyReadError::Io(e)),
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(BodyReadError::Malformed("missing chunk size"));
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| BodyReadError::Malformed("invalid hex chunk size"))?;
+        if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                match read_bounded_line(reader, 4096).await {
+                    Ok(BoundedLine::Eof) => break,
+                    Ok(BoundedLine::Line(l)) if l == "\r\n" || l == "\n" => break,
+                    Ok(BoundedLine::Line(l)) => {
+                        trailer_bytes = trailer_bytes.saturating_add(l.len());
+                        if trailer_bytes > MAX_HEADER_BYTES {
+                            return Err(BodyReadError::Malformed("chunked trailers too large"));
+                        }
+                    }
+                    Ok(BoundedLine::TooLong) => {
+                        return Err(BodyReadError::Malformed("chunked trailer line too long"));
+                    }
+                    Err(e) => return Err(BodyReadError::Io(e)),
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_body_bytes {
+            return Err(BodyReadError::TooLarge);
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut out[start..]))
+            .await
+            .map_err(|_| {
+                BodyReadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HTTP chunked body read timeout",
+                ))
+            })?
+            .map_err(BodyReadError::Io)?;
+        let mut crlf = [0u8; 2];
+        tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| {
+                BodyReadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HTTP chunk terminator timeout",
+                ))
+            })?
+            .map_err(BodyReadError::Io)?;
+        if &crlf != b"\r\n" {
+            return Err(BodyReadError::Malformed("missing CRLF after chunk data"));
+        }
+    }
+    Ok(out)
+}
+
+fn percent_decode_form(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("incomplete percent-encoding".to_string());
+                }
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .map_err(|_| "invalid UTF-8 in percent-encoding".to_string())?;
+                let val = u8::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid hex escape %{hex}"))?;
+                out.push(val);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "decoded form field is not valid UTF-8".to_string())
+}
+
+fn parse_token_request(body: &[u8], content_type: Option<&str>) -> Result<TokenRequest, String> {
+    let media_type = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "application/x-www-form-urlencoded" {
+        let raw = std::str::from_utf8(body)
+            .map_err(|_| "form-urlencoded body is not valid UTF-8".to_string())?;
+        let mut fields: HashMap<String, String> = HashMap::new();
+        for pair in raw.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode_form(k)?;
+            let val = percent_decode_form(v)?;
+            fields.insert(key, val);
+        }
+        let grant_type = fields
+            .remove("grant_type")
+            .unwrap_or_else(|| "authorization_code".to_string());
+        let client_id = fields
+            .remove("client_id")
+            .ok_or_else(|| "missing required field 'client_id'".to_string())?;
+        let code = fields
+            .remove("code")
+            .ok_or_else(|| "missing required field 'code'".to_string())?;
+        let redirect_uri = fields
+            .remove("redirect_uri")
+            .ok_or_else(|| "missing required field 'redirect_uri'".to_string())?;
+        let code_verifier = fields
+            .remove("code_verifier")
+            .ok_or_else(|| "missing required field 'code_verifier'".to_string())?;
+        Ok(TokenRequest {
+            grant_type,
+            client_id,
+            code,
+            redirect_uri,
+            code_verifier,
+        })
+    } else {
+        serde_json::from_slice::<TokenRequest>(body).map_err(|e| format!("Invalid JSON body: {e}"))
+    }
+}
+
+fn oauth_status_reason(status: u16) -> &'static str {
+    match status {
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        429 => "Too Many Requests",
+        _ => "Bad Request",
+    }
+}
+
 async fn handle_connection(
     stream: TcpStream,
     server: Arc<McpServer>,
@@ -672,11 +813,23 @@ async fn handle_connection(
     sessions: Arc<BoundedSessionManager>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_BYTES).await? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            write_http_response(
+                reader.get_mut(),
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                br#"{"ok":false,"error":"headers too large"}"#,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        BoundedLine::Line(line) => line,
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         write_http_response(
@@ -695,7 +848,9 @@ async fn handle_connection(
     let raw_target = parts[1];
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
+    let mut content_type: Option<String> = None;
     let mut auth_header: Option<String> = None;
     let mut session_header: Option<String> = None;
     let mut host_header: Option<String> = None;
@@ -704,12 +859,28 @@ async fn handle_connection(
     let mut header_bytes: usize = request_line.len();
 
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes).max(2);
+        let line = match read_bounded_line(&mut reader, remaining).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                write_http_response(
+                    reader.get_mut(),
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    br#"{"ok":false,"error":"headers too large"}"#,
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+            BoundedLine::Line(line) => line,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        header_bytes += read;
+        header_bytes = header_bytes.saturating_add(line.len());
         if header_bytes > MAX_HEADER_BYTES {
             write_http_response(
                 reader.get_mut(),
@@ -727,16 +898,116 @@ async fn handle_connection(
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                let parsed_len = match val.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        write_http_response(
+                            reader.get_mut(),
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            br#"{"ok":false,"error":"malformed_content_length"}"#,
+                            None,
+                            None,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+                if let Some(prev) = content_length
+                    && prev != parsed_len
+                {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"conflicting_content_length"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                content_length = Some(parsed_len);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if transfer_encoding.is_some() {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"duplicate_transfer_encoding"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                transfer_encoding = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("authorization") {
+                if auth_header.is_some() {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"duplicate_header","header":"Authorization"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 auth_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("mcp-session-id") {
                 session_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("host") {
+                if host_header.is_some() {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"duplicate_header","header":"Host"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 host_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("origin") {
+                if origin_header.is_some() {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"duplicate_header","header":"Origin"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 origin_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("x-oauth-consent-token") {
+                if consent_header.is_some() {
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"ok":false,"error":"duplicate_header","header":"X-OAuth-Consent-Token"}"#,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 consent_header = Some(val.to_string());
             }
         }
@@ -781,13 +1052,14 @@ async fn handle_connection(
         None
     };
 
-    if content_length > MAX_BODY_BYTES {
+    // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length.
+    if transfer_encoding.is_some() && content_length.is_some() {
         write_http_response(
             reader.get_mut(),
-            413,
-            "Payload Too Large",
+            400,
+            "Bad Request",
             "application/json",
-            br#"{"ok":false,"error":"request body exceeds limit"}"#,
+            br#"{"ok":false,"error":"conflicting_framing","message":"Both Transfer-Encoding and Content-Length are present"}"#,
             None,
             validated_origin.as_deref(),
         )
@@ -795,10 +1067,82 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).await?;
-    }
+    let body = if let Some(ref te) = transfer_encoding {
+        if te.eq_ignore_ascii_case("chunked") {
+            match read_chunked_body(&mut reader, MAX_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(BodyReadError::TooLarge) => {
+                    write_http_response(
+                        reader.get_mut(),
+                        413,
+                        "Payload Too Large",
+                        "application/json",
+                        br#"{"ok":false,"error":"request body exceeds limit"}"#,
+                        None,
+                        validated_origin.as_deref(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(BodyReadError::Malformed(msg)) => {
+                    let err_body = serde_json::to_vec(&serde_json::json!({
+                        "ok": false,
+                        "error": "malformed_chunked_body",
+                        "message": msg,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &err_body,
+                        None,
+                        validated_origin.as_deref(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(BodyReadError::Io(e)) => return Err(e),
+            }
+        } else {
+            write_http_response(
+                reader.get_mut(),
+                501,
+                "Not Implemented",
+                "application/json",
+                br#"{"ok":false,"error":"unsupported_transfer_encoding"}"#,
+                None,
+                validated_origin.as_deref(),
+            )
+            .await?;
+            return Ok(());
+        }
+    } else {
+        let len = content_length.unwrap_or(0);
+        if len > MAX_BODY_BYTES {
+            write_http_response(
+                reader.get_mut(),
+                413,
+                "Payload Too Large",
+                "application/json",
+                br#"{"ok":false,"error":"request body exceeds limit"}"#,
+                None,
+                validated_origin.as_deref(),
+            )
+            .await?;
+            return Ok(());
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut buf))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP body read timeout")
+                })??;
+        }
+        buf
+    };
 
     let mut stream = reader.into_inner();
     let origin_ref = validated_origin.as_deref();
@@ -886,15 +1230,10 @@ async fn handle_connection(
                 }
                 Err(err) => {
                     let bytes = serde_json::to_vec(&err.to_json()).unwrap_or_default();
-                    let reason = if err.http_status == 401 {
-                        "Unauthorized"
-                    } else {
-                        "Bad Request"
-                    };
                     write_http_response(
                         &mut stream,
                         err.http_status,
-                        reason,
+                        oauth_status_reason(err.http_status),
                         "application/json",
                         &bytes,
                         None,
@@ -979,15 +1318,10 @@ async fn handle_connection(
                 }
                 Err(err) => {
                     let bytes = serde_json::to_vec(&err.to_json()).unwrap_or_default();
-                    let reason = if err.http_status == 401 {
-                        "Unauthorized"
-                    } else {
-                        "Bad Request"
-                    };
                     write_http_response(
                         &mut stream,
                         err.http_status,
-                        reason,
+                        oauth_status_reason(err.http_status),
                         "application/json",
                         &bytes,
                         None,
@@ -1010,12 +1344,12 @@ async fn handle_connection(
                 )
                 .await;
             }
-            let req: TokenRequest = match serde_json::from_slice(&body) {
+            let req: TokenRequest = match parse_token_request(&body, content_type.as_deref()) {
                 Ok(r) => r,
                 Err(err) => {
                     let err_body = serde_json::to_vec(&serde_json::json!({
                         "error": "invalid_request",
-                        "error_description": format!("Invalid JSON body: {err}"),
+                        "error_description": err,
                     }))
                     .unwrap_or_default();
                     return write_http_response(
@@ -1046,15 +1380,10 @@ async fn handle_connection(
                 }
                 Err(err) => {
                     let bytes = serde_json::to_vec(&err.to_json()).unwrap_or_default();
-                    let reason = if err.http_status == 401 {
-                        "Unauthorized"
-                    } else {
-                        "Bad Request"
-                    };
                     write_http_response(
                         &mut stream,
                         err.http_status,
-                        reason,
+                        oauth_status_reason(err.http_status),
                         "application/json",
                         &bytes,
                         None,
@@ -1076,23 +1405,54 @@ async fn handle_connection(
             )
             .await
         }
+        ("GET", "/mcp") => {
+            write_http_response_with_extra_headers(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                br#"{"ok":false,"error":"method_not_allowed","message":"GET /mcp SSE stream is not enabled; use POST /mcp or DELETE /mcp"}"#,
+                None,
+                origin_ref,
+                "Allow: POST, DELETE, OPTIONS\r\n",
+            )
+            .await
+        }
         ("DELETE", "/mcp") => {
-            if check_bearer_auth(auth_header.as_deref(), &security, &oauth).is_err() {
-                return write_http_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "application/json",
-                    br#"{"ok":false,"error":"missing or invalid Bearer token"}"#,
-                    None,
-                    origin_ref,
-                )
-                .await;
-            }
-            let removed = session_header
-                .as_deref()
-                .map(|sid| sessions.remove(sid))
-                .unwrap_or(false);
+            let auth = match check_bearer_auth(auth_header.as_deref(), &security, &oauth) {
+                Ok(ctx) => ctx,
+                Err(()) => {
+                    return write_http_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "application/json",
+                        br#"{"ok":false,"error":"missing or invalid Bearer token"}"#,
+                        None,
+                        origin_ref,
+                    )
+                    .await;
+                }
+            };
+            let removed = match session_header.as_deref() {
+                Some(sid) => match sessions.remove_for_client(sid, auth.client_id.as_deref()) {
+                    SessionDeleteResult::Removed => true,
+                    SessionDeleteResult::NotFound => false,
+                    SessionDeleteResult::ForbiddenOwner => {
+                        return write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            br#"{"ok":false,"error":"forbidden_session","message":"Session belongs to another client"}"#,
+                            None,
+                            origin_ref,
+                        )
+                        .await;
+                    }
+                },
+                None => false,
+            };
             let payload = serde_json::json!({
                 "ok": true,
                 "removed": removed,
@@ -1127,12 +1487,8 @@ async fn handle_connection(
                 }
             };
 
-            let (session_id, _reused, evicted) =
-                sessions.touch_or_create(session_header.as_deref(), auth.client_id);
-            if !evicted.is_empty() {
-                tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
-            }
-
+            // Validate UTF-8, JSON-RPC structure, and OAuth scopes BEFORE touching/creating
+            // sessions so malformed or unauthorized requests can never evict legitimate LRU sessions.
             let body_str = match std::str::from_utf8(&body) {
                 Ok(s) => s.trim(),
                 Err(_) => {
@@ -1142,7 +1498,7 @@ async fn handle_connection(
                         "Bad Request",
                         "application/json",
                         br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid UTF-8 body"}}"#,
-                        Some(&session_id),
+                        None,
                         origin_ref,
                     )
                     .await;
@@ -1164,17 +1520,59 @@ async fn handle_connection(
                         "Bad Request",
                         "application/json",
                         &err_body,
-                        Some(&session_id),
+                        None,
                         origin_ref,
                     )
                     .await;
                 }
             };
 
-            if let Value::Array(items) = parsed {
-                for item in &items {
+            match &parsed {
+                Value::Array(items) if items.is_empty() => {
+                    return write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: empty batch"}}"#,
+                        None,
+                        origin_ref,
+                    )
+                    .await;
+                }
+                Value::Array(items) => {
+                    let scope_errors: Vec<Option<(Value, String)>> = items
+                        .iter()
+                        .map(|item| check_jsonrpc_scopes(item, auth.granted_scopes.as_deref()).err())
+                        .collect();
+                    if scope_errors.iter().all(Option::is_some) {
+                        let errs: Vec<Value> = scope_errors
+                            .into_iter()
+                            .flatten()
+                            .map(|(req_id, msg)| {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": -32003, "message": msg }
+                                })
+                            })
+                            .collect();
+                        let err_body = serde_json::to_vec(&errs).unwrap_or_default();
+                        return write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            &err_body,
+                            None,
+                            origin_ref,
+                        )
+                        .await;
+                    }
+                }
+                Value::Object(_) => {
                     if let Err((req_id, msg)) =
-                        check_jsonrpc_scopes(item, auth.granted_scopes.as_deref())
+                        check_jsonrpc_scopes(&parsed, auth.granted_scopes.as_deref())
                     {
                         let err_body = serde_json::to_vec(&serde_json::json!({
                             "jsonrpc": "2.0",
@@ -1188,14 +1586,97 @@ async fn handle_connection(
                             "Forbidden",
                             "application/json",
                             &err_body,
-                            Some(&session_id),
+                            None,
                             origin_ref,
                         )
                         .await;
                     }
                 }
+                _ => {
+                    return write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: JSON-RPC request must be an object or non-empty batch array"}}"#,
+                        None,
+                        origin_ref,
+                    )
+                    .await;
+                }
+            }
+
+            let is_initialize = match &parsed {
+                Value::Object(map) => map.get("method").and_then(Value::as_str) == Some("initialize"),
+                Value::Array(items) => items
+                    .iter()
+                    .any(|it| it.get("method").and_then(Value::as_str) == Some("initialize")),
+                _ => false,
+            };
+
+            let session_id = match session_header.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sid) => match sessions.touch_existing(sid, auth.client_id.as_deref()) {
+                    SessionTouchResult::Touched { evicted } => {
+                        if !evicted.is_empty() {
+                            tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                        }
+                        sid.to_string()
+                    }
+                    SessionTouchResult::ForbiddenOwner => {
+                        return write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            br#"{"ok":false,"error":"forbidden_session","message":"Session belongs to another client"}"#,
+                            None,
+                            origin_ref,
+                        )
+                        .await;
+                    }
+                    SessionTouchResult::NotFound => {
+                        if is_initialize {
+                            let (new_id, evicted) = sessions.create_session(auth.client_id.clone());
+                            if !evicted.is_empty() {
+                                tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                            }
+                            new_id
+                        } else {
+                            return write_http_response(
+                                &mut stream,
+                                404,
+                                "Not Found",
+                                "application/json",
+                                br#"{"ok":false,"error":"session_not_found","message":"Unknown or expired Mcp-Session-Id"}"#,
+                                None,
+                                origin_ref,
+                            )
+                            .await;
+                        }
+                    }
+                },
+                None => {
+                    let (new_id, evicted) = sessions.create_session(auth.client_id.clone());
+                    if !evicted.is_empty() {
+                        tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                    }
+                    new_id
+                }
+            };
+
+            if let Value::Array(items) = parsed {
                 let mut responses = Vec::new();
                 for item in items {
+                    if let Err((req_id, msg)) =
+                        check_jsonrpc_scopes(&item, auth.granted_scopes.as_deref())
+                    {
+                        responses.push(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32003, "message": msg }
+                        }));
+                        continue;
+                    }
                     let line = serde_json::to_string(&item).unwrap_or_default();
                     if let Some(resp) = server.handle_json_line(&line).await {
                         responses.push(resp);
@@ -1220,27 +1701,6 @@ async fn handle_connection(
                     "OK",
                     "application/json",
                     &bytes,
-                    Some(&session_id),
-                    origin_ref,
-                )
-                .await;
-            }
-
-            if let Err((req_id, msg)) =
-                check_jsonrpc_scopes(&parsed, auth.granted_scopes.as_deref())
-            {
-                let err_body = serde_json::to_vec(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32003, "message": msg }
-                }))
-                .unwrap_or_default();
-                return write_http_response(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "application/json",
-                    &err_body,
                     Some(&session_id),
                     origin_ref,
                 )
@@ -1299,6 +1759,30 @@ async fn write_http_response(
     session_id: Option<&str>,
     allowed_origin: Option<&str>,
 ) -> std::io::Result<()> {
+    write_http_response_with_extra_headers(
+        stream,
+        status,
+        reason,
+        content_type,
+        body,
+        session_id,
+        allowed_origin,
+        "",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_response_with_extra_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    session_id: Option<&str>,
+    allowed_origin: Option<&str>,
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let session_hdr = session_id
         .map(|sid| format!("Mcp-Session-Id: {sid}\r\n"))
         .unwrap_or_default();
@@ -1318,15 +1802,20 @@ async fn write_http_response(
          Content-Length: {}\r\n\
          MCP-Protocol-Version: {MCP_PROTOCOL_VERSION}\r\n\
          {session_hdr}\
+         {extra_headers}\
          {cors_hdr}\
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
+    tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout"))?
 }
 
 #[cfg(test)]
@@ -1570,7 +2059,9 @@ mod tests {
         ] {
             let resp = send_raw_http(
                 addr,
-                &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"),
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
             )
             .await;
             assert!(
@@ -1589,7 +2080,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!("http://{addr}"))));
+        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!(
+            "http://{addr}"
+        ))));
         let reg = oauth
             .register_client(DcrRequest {
                 client_name: Some("attacker".into()),
@@ -1606,11 +2099,7 @@ mod tests {
             .with_oauth("consent-secret");
         let sessions = Arc::new(BoundedSessionManager::default_bounded());
         let task = tokio::spawn(serve_http_on_listener_with_config(
-            server,
-            listener,
-            cfg,
-            oauth,
-            sessions,
+            server, listener, cfg, oauth, sessions,
         ));
 
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
@@ -1703,14 +2192,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let cfg = HttpMcpConfig::loopback(addr.port()).with_oauth("op-consent-xyz");
-        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!("http://{addr}"))));
+        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!(
+            "http://{addr}"
+        ))));
         let sessions = Arc::new(BoundedSessionManager::default_bounded());
         let task = tokio::spawn(serve_http_on_listener_with_config(
-            server,
-            listener,
-            cfg,
-            oauth,
-            sessions,
+            server, listener, cfg, oauth, sessions,
         ));
 
         // 1. OAuth metadata discovery
@@ -1721,7 +2208,10 @@ mod tests {
         .await;
         assert!(meta_resp.starts_with("HTTP/1.1 200 OK"));
         let meta = http_json_body(&meta_resp);
-        assert_eq!(meta["code_challenge_methods_supported"], serde_json::json!(["S256"]));
+        assert_eq!(
+            meta["code_challenge_methods_supported"],
+            serde_json::json!(["S256"])
+        );
 
         // 2. Dynamic Client Registration (RFC 7591 POST /register) with read-only scope
         let dcr_body = r#"{"client_name":"codex","redirect_uris":["http://127.0.0.1:9999/cb"],"scope":"mcp:read"}"#;
@@ -1851,6 +2341,485 @@ mod tests {
         .await;
         assert!(del_resp.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(http_json_body(&del_resp)["removed"], true);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn audit04_oauth_scope_escalation_blocked_and_canvas_read_allowed() {
+        // Direct classifier checks
+        assert!(tool_requires_control_scope(
+            "phone_doctor",
+            &serde_json::json!({"install_ddi": true})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_doctor",
+            &serde_json::json!({"reset_stream": true})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_doctor",
+            &serde_json::json!({})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_diagnose",
+            &serde_json::json!({"mitm_action": "start"})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_diagnose",
+            &serde_json::json!({"mitm_clear": true})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_diagnose",
+            &serde_json::json!({"mitm_action": "status"})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_describe",
+            &serde_json::json!({"op": "doctor", "params": {"install_ddi": true}})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_describe",
+            &serde_json::json!({"op": "diagnose", "params": {"mitm_action": "start"}})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_describe",
+            &serde_json::json!({"op": "doctor", "params": {}})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_canvas",
+            &serde_json::json!({"op": "act"})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_canvas",
+            &serde_json::json!({"op": "observe"})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_canvas",
+            &serde_json::json!({"op": "status"})
+        ));
+        assert!(!tool_requires_control_scope(
+            "phone_control",
+            &serde_json::json!({"op": "mitm", "params": {"action": "status"}})
+        ));
+        assert!(tool_requires_control_scope(
+            "phone_control",
+            &serde_json::json!({"op": "mitm", "params": {"action": "start"}})
+        ));
+
+        // Full HTTP OAuth integration test with mcp:read-only token
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = Arc::new(McpServer::new(client, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cfg = HttpMcpConfig::loopback(addr.port()).with_oauth("consent-04");
+        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!(
+            "http://{addr}"
+        ))));
+        let reg = oauth
+            .register_client(DcrRequest {
+                client_name: Some("reader".into()),
+                redirect_uris: vec!["http://127.0.0.1:9999/cb".into()],
+                scope: Some("mcp:read".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let tok = oauth
+            .issue_token_for_client(&reg.client_id, Some("mcp:read"), None)
+            .unwrap();
+        let sessions = Arc::new(BoundedSessionManager::default_bounded());
+        let task = tokio::spawn(serve_http_on_listener_with_config(
+            server, listener, cfg, oauth, sessions,
+        ));
+
+        for escalated in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_doctor","arguments":{"install_ddi":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_diagnose","arguments":{"mitm_action":"start"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_describe","arguments":{"op":"doctor","params":{"install_ddi":true}}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_canvas","arguments":{"op":"act"}}}"#,
+        ] {
+            let resp = send_raw_http(
+                addr,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    tok.access_token,
+                    escalated.len(),
+                    escalated
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden") && resp.contains("insufficient_scope"),
+                "expected 403 insufficient_scope for {escalated}, got: {resp}"
+            );
+        }
+
+        // Read-only phone_canvas(op="status") succeeds with mcp:read
+        let canvas_status = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"phone_canvas","arguments":{"op":"status"}}}"#;
+        let ok = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tok.access_token,
+                canvas_status.len(),
+                canvas_status
+            ),
+        )
+        .await;
+        assert!(
+            ok.starts_with("HTTP/1.1 200 OK"),
+            "canvas status failed: {ok}"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn audit07_listener_validation_content_length_chunked_and_431() {
+        let client = Arc::new(PhoneClient::mock(true, false));
+        let server = Arc::new(McpServer::new(client, None));
+
+        // 1. Non-loopback config without bearer_token fails serve_http_on_listener_with_config
+        let listener_lan = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let oauth_lan = Arc::new(OAuthServer::new(OAuthConfig::default()));
+        let sessions_lan = Arc::new(BoundedSessionManager::default_bounded());
+        let lan_err = serve_http_on_listener_with_state(
+            Arc::clone(&server),
+            listener_lan,
+            None,
+            oauth_lan,
+            sessions_lan,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(lan_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Start valid loopback server for framing tests
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_http_on_listener(server, listener, None));
+
+        // 2. Malformed Content-Length -> 400
+        let bad_cl = send_raw_http(
+            addr,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: xyz\r\n\r\n",
+        )
+        .await;
+        assert!(
+            bad_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {bad_cl}"
+        );
+
+        // 3. Duplicate conflicting Content-Length -> 400
+        let dup_cl = send_raw_http(
+            addr,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {dup_cl}"
+        );
+
+        // 4. Transfer-Encoding: chunked is decoded cleanly
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let chunked_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            ping.len(),
+            ping
+        );
+        let chunked_resp = send_raw_http(addr, &chunked_req).await;
+        assert!(
+            chunked_resp.starts_with("HTTP/1.1 200 OK") && chunked_resp.contains("\"id\":1"),
+            "chunked failed: {chunked_resp}"
+        );
+
+        // 5. Unsupported Transfer-Encoding -> 501
+        let bad_te = send_raw_http(
+            addr,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        assert!(
+            bad_te.starts_with("HTTP/1.1 501 Not Implemented"),
+            "got: {bad_te}"
+        );
+
+        // 6. Single >32 KiB header line without newline -> 431
+        let giant_val = "A".repeat(MAX_HEADER_BYTES + 1024);
+        let huge_hdr_req =
+            format!("GET /health HTTP/1.1\r\nHost: localhost\r\nX-Giant: {giant_val}");
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let _ = s.write_all(huge_hdr_req.as_bytes()).await;
+        let _ = s.flush().await;
+        let mut resp_buf = Vec::new();
+        let _ = s.read_to_end(&mut resp_buf).await;
+        let huge_resp = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            huge_resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "expected 431 for oversized single header line, got: {huge_resp}"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn audit08_sessions_uuidv4_cross_client_isolation_404_and_invalid_no_eviction() {
+        let client = Arc::new(PhoneClient::mock(true, false));
+        let server = Arc::new(McpServer::new(client, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cfg = HttpMcpConfig::loopback(addr.port()).with_oauth("consent-08");
+        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!(
+            "http://{addr}"
+        ))));
+        let reg_a = oauth
+            .register_client(DcrRequest {
+                client_name: Some("client-a".into()),
+                redirect_uris: vec!["http://127.0.0.1:9001/cb".into()],
+                scope: Some("mcp:read".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let reg_b = oauth
+            .register_client(DcrRequest {
+                client_name: Some("client-b".into()),
+                redirect_uris: vec!["http://127.0.0.1:9002/cb".into()],
+                scope: Some("mcp:read".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let tok_a = oauth
+            .issue_token_for_client(&reg_a.client_id, Some("mcp:read"), None)
+            .unwrap();
+        let tok_b = oauth
+            .issue_token_for_client(&reg_b.client_id, Some("mcp:read"), None)
+            .unwrap();
+
+        let sessions = Arc::new(BoundedSessionManager::new(2, Duration::from_secs(60)));
+        let task = tokio::spawn(serve_http_on_listener_with_config(
+            server,
+            listener,
+            cfg,
+            oauth,
+            Arc::clone(&sessions),
+        ));
+
+        // 1. Invalid JSON does NOT create a session or evict anything
+        let invalid = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\nnotjson",
+                tok_a.access_token
+            ),
+        )
+        .await;
+        assert!(invalid.starts_with("HTTP/1.1 400 Bad Request"));
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(sessions.evicted_count(), 0);
+
+        // 2. Client A creates a session with UUIDv4 ID
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let resp_a = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tok_a.access_token,
+                ping.len(),
+                ping
+            ),
+        )
+        .await;
+        assert!(resp_a.starts_with("HTTP/1.1 200 OK"));
+        let sid_a = resp_a
+            .lines()
+            .find_map(|l| l.strip_prefix("Mcp-Session-Id: "))
+            .unwrap()
+            .trim()
+            .to_string();
+        let uuid_part = sid_a.strip_prefix("mcp-http-").expect("mcp-http- prefix");
+        let parsed_uuid = Uuid::parse_str(uuid_part).expect("session ID must embed valid UUIDv4");
+        assert_eq!(parsed_uuid.get_version_num(), 4);
+
+        // 3. Client B cannot touch Client A's session (403)
+        let hijack = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tok_b.access_token,
+                ping.len(),
+                ping
+            ),
+        )
+        .await;
+        assert!(
+            hijack.starts_with("HTTP/1.1 403 Forbidden"),
+            "got: {hijack}"
+        );
+
+        // 4. Client B cannot DELETE Client A's session (403)
+        let cross_del = send_raw_http(
+            addr,
+            &format!(
+                "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid_a}\r\n\r\n",
+                tok_b.access_token
+            ),
+        )
+        .await;
+        assert!(
+            cross_del.starts_with("HTTP/1.1 403 Forbidden"),
+            "got: {cross_del}"
+        );
+        assert!(
+            sessions.get(&sid_a).is_some(),
+            "Client A session must survive"
+        );
+
+        // 5. Unknown/expired Mcp-Session-Id on non-initialize returns 404 Not Found
+        let unknown_sid = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: mcp-http-nonexistent\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tok_a.access_token,
+                ping.len(),
+                ping
+            ),
+        )
+        .await;
+        assert!(
+            unknown_sid.starts_with("HTTP/1.1 404 Not Found"),
+            "expected 404 for unknown session, got: {unknown_sid}"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn audit09_10_12_form_token_duplicate_headers_get_405_and_empty_batch() {
+        let client = Arc::new(PhoneClient::mock(true, false));
+        let server = Arc::new(McpServer::new(client, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cfg = HttpMcpConfig::loopback(addr.port()).with_oauth("consent-10");
+        let oauth = Arc::new(OAuthServer::new(OAuthConfig::for_issuer(format!(
+            "http://{addr}"
+        ))));
+        let sessions = Arc::new(BoundedSessionManager::default_bounded());
+        let task = tokio::spawn(serve_http_on_listener_with_config(
+            server,
+            listener,
+            cfg,
+            Arc::clone(&oauth),
+            sessions,
+        ));
+
+        // 1. Duplicate Host or Origin -> 400 Bad Request
+        let dup_host = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: evil.example.com\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {dup_host}"
+        );
+
+        let dup_origin = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.com\r\nOrigin: http://localhost:3000\r\n\r\n",
+        )
+        .await;
+        assert!(
+            dup_origin.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {dup_origin}"
+        );
+
+        // 2. GET /mcp -> 405 Method Not Allowed with Allow header
+        let get_mcp = send_raw_http(addr, "GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            get_mcp.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "got: {get_mcp}"
+        );
+        assert!(get_mcp.contains("Allow: POST, DELETE, OPTIONS"));
+
+        // 3. POST /oauth/token with application/x-www-form-urlencoded succeeds
+        let reg = oauth
+            .register_client(DcrRequest {
+                client_name: Some("form-client".into()),
+                redirect_uris: vec!["http://127.0.0.1:9999/cb".into()],
+                scope: Some("mcp:read".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let verifier = "form-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+        let challenge = compute_pkce_s256_challenge(verifier);
+        let code = oauth
+            .issue_authorization_code(&AuthorizeRequest {
+                client_id: reg.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:9999/cb".into(),
+                code_challenge: challenge,
+                code_challenge_method: "S256".into(),
+                scope: Some("mcp:read".into()),
+                state: None,
+            })
+            .unwrap();
+        let form_body = format!(
+            "grant_type=authorization_code&client_id={}&code={}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_verifier={}",
+            reg.client_id, code, verifier
+        );
+        let form_resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+                form_body.len(),
+                form_body
+            ),
+        )
+        .await;
+        assert!(
+            form_resp.starts_with("HTTP/1.1 200 OK"),
+            "form token failed: {form_resp}"
+        );
+        let token = http_json_body(&form_resp)["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 4. Empty JSON-RPC batch `[]` -> 400 with -32600 (NOT 202 Accepted)
+        let empty_batch = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]"
+            ),
+        )
+        .await;
+        assert!(
+            empty_batch.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {empty_batch}"
+        );
+        assert_eq!(http_json_body(&empty_batch)["error"]["code"], -32600);
+
+        // 5. initialize negotiates protocolVersion 2025-03-26 and sets tools.listChanged=false on HTTP
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+        let init_resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                init_body.len(),
+                init_body
+            ),
+        )
+        .await;
+        assert!(init_resp.starts_with("HTTP/1.1 200 OK"), "got: {init_resp}");
+        let init_json = http_json_body(&init_resp);
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(
+            init_json["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
 
         task.abort();
     }

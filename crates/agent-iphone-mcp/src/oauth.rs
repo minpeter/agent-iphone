@@ -23,6 +23,8 @@ pub const DEFAULT_AUTH_CODE_TTL_SECS: u64 = 120;
 pub const DEFAULT_MAX_CLIENTS: usize = 128;
 /// Default maximum number of active short-lived Bearer tokens.
 pub const DEFAULT_MAX_TOKENS: usize = 512;
+/// Default maximum number of pending authorization codes.
+pub const DEFAULT_MAX_AUTH_CODES: usize = 256;
 
 /// Configuration for the embedded OAuth 2.1 authorization server.
 #[derive(Debug, Clone)]
@@ -192,6 +194,7 @@ struct OAuthState {
     clients: HashMap<String, RegisteredClient>,
     client_order: Vec<String>,
     auth_codes: HashMap<String, AuthCodeRecord>,
+    auth_code_order: Vec<String>,
     tokens: HashMap<String, AccessTokenRecord>,
     token_order: Vec<String>,
 }
@@ -222,15 +225,16 @@ pub fn verify_pkce_s256(code_verifier: &str, expected_challenge: &str) -> bool {
     constant_time_eq(computed.as_bytes(), expected_challenge.as_bytes())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+/// Constant-time equality over SHA-256 digests so secret length is never leaked by timing
+/// and compiler short-circuiting is prevented via `std::hint::black_box`.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(*x ^ *y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn generate_opaque_token(prefix: &str) -> String {
@@ -344,9 +348,9 @@ pub fn validate_redirect_uri(uri: &str) -> Result<String, OAuthError> {
         }
     } else {
         let valid_https_host = !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'));
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':')
+            });
         if !valid_https_host {
             return Err(OAuthError::bad_request(
                 "invalid_redirect_uri",
@@ -392,6 +396,7 @@ fn unix_timestamp_secs() -> u64 {
 /// Bearer access tokens.
 pub struct OAuthServer {
     config: OAuthConfig,
+    max_auth_codes: usize,
     state: Mutex<OAuthState>,
 }
 
@@ -399,8 +404,14 @@ impl OAuthServer {
     pub fn new(config: OAuthConfig) -> Self {
         Self {
             config,
+            max_auth_codes: DEFAULT_MAX_AUTH_CODES,
             state: Mutex::new(OAuthState::default()),
         }
+    }
+
+    pub fn with_max_auth_codes(mut self, max_auth_codes: usize) -> Self {
+        self.max_auth_codes = max_auth_codes.max(1);
+        self
     }
 
     pub fn config(&self) -> &OAuthConfig {
@@ -440,10 +451,10 @@ impl OAuthServer {
             .grant_types
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["authorization_code".to_string()]);
-        if !grant_types.iter().any(|g| g == "authorization_code") {
+        if !grant_types.iter().all(|g| g == "authorization_code") {
             return Err(OAuthError::bad_request(
                 "invalid_client_metadata",
-                "grant_types must include 'authorization_code'",
+                "Only grant_types=['authorization_code'] is supported",
             ));
         }
 
@@ -451,10 +462,24 @@ impl OAuthServer {
             .response_types
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["code".to_string()]);
+        if !response_types.iter().all(|r| r == "code") {
+            return Err(OAuthError::bad_request(
+                "invalid_client_metadata",
+                "Only response_types=['code'] is supported",
+            ));
+        }
+
         let token_endpoint_auth_method = req
             .token_endpoint_auth_method
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "none".to_string());
+        if token_endpoint_auth_method != "none" {
+            return Err(OAuthError::bad_request(
+                "invalid_client_metadata",
+                "Only token_endpoint_auth_method='none' is supported",
+            ));
+        }
+
         let client_name = req
             .client_name
             .filter(|s| !s.trim().is_empty())
@@ -476,16 +501,32 @@ impl OAuthServer {
         };
 
         let mut guard = self.state.lock().unwrap();
-        while guard.clients.len() >= self.config.max_clients.max(1) {
-            if let Some(oldest) = guard.client_order.first().cloned() {
-                guard.client_order.remove(0);
-                guard.clients.remove(&oldest);
+        let state = &mut *guard;
+        let now = Instant::now();
+        state.tokens.retain(|_, rec| rec.expires_at > now);
+        state.token_order.retain(|t| state.tokens.contains_key(t));
+
+        while state.clients.len() >= self.config.max_clients.max(1) {
+            // Protect active registered clients that currently hold live unexpired tokens
+            // from eviction by unauthenticated DCR floods.
+            let evict_idx = state
+                .client_order
+                .iter()
+                .position(|cid| !state.tokens.values().any(|tok| tok.client_id == *cid));
+            if let Some(idx) = evict_idx {
+                let oldest = state.client_order.remove(idx);
+                state.clients.remove(&oldest);
             } else {
-                break;
+                return Err(OAuthError {
+                    code: "too_many_clients",
+                    description: "Maximum number of active registered OAuth clients reached"
+                        .to_string(),
+                    http_status: 429,
+                });
             }
         }
-        guard.client_order.push(client.client_id.clone());
-        guard
+        state.client_order.push(client.client_id.clone());
+        state
             .clients
             .insert(client.client_id.clone(), client.clone());
         Ok(client)
@@ -499,19 +540,31 @@ impl OAuthServer {
                 "OAuth 2.1 requires code_challenge_method='S256'",
             ));
         }
-        if req.code_challenge.trim().len() < 43 {
+        let valid_challenge = req.code_challenge.len() == 43
+            && req
+                .code_challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid_challenge {
             return Err(OAuthError::bad_request(
                 "invalid_request",
-                "code_challenge must be a valid base64url-encoded SHA-256 digest",
+                "code_challenge must be an exact 43-character base64url-encoded SHA-256 digest",
             ));
         }
 
         let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         let now = Instant::now();
-        guard.auth_codes.retain(|_, rec| rec.expires_at > now);
+        state.auth_codes.retain(|_, rec| rec.expires_at > now);
+        state
+            .auth_code_order
+            .retain(|c| state.auth_codes.contains_key(c));
 
-        let client = guard.clients.get(&req.client_id).ok_or_else(|| {
-            OAuthError::unauthorized("invalid_client", "Unknown client_id; register via /register")
+        let client = state.clients.get(&req.client_id).ok_or_else(|| {
+            OAuthError::unauthorized(
+                "invalid_client",
+                "Unknown client_id; register via /register",
+            )
         })?;
 
         if !client.redirect_uris.iter().any(|u| u == &req.redirect_uri) {
@@ -521,7 +574,12 @@ impl OAuthServer {
             ));
         }
 
-        let scope = match req.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let scope = match req
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(requested) => {
                 let req_scopes = parse_valid_scopes(requested)?;
                 let allowed_scopes: Vec<&str> = client.scope.split_whitespace().collect();
@@ -538,8 +596,18 @@ impl OAuthServer {
             None => client.scope.clone(),
         };
 
+        while state.auth_codes.len() >= self.max_auth_codes.max(1) {
+            if let Some(oldest) = state.auth_code_order.first().cloned() {
+                state.auth_code_order.remove(0);
+                state.auth_codes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
         let code = generate_opaque_token("ac");
-        guard.auth_codes.insert(
+        state.auth_code_order.push(code.clone());
+        state.auth_codes.insert(
             code.clone(),
             AuthCodeRecord {
                 client_id: req.client_id.clone(),
@@ -565,8 +633,12 @@ impl OAuthServer {
         let mut guard = self.state.lock().unwrap();
         let now = Instant::now();
 
+        guard.auth_code_order.retain(|c| c != &req.code);
         let record = guard.auth_codes.remove(&req.code).ok_or_else(|| {
-            OAuthError::bad_request("invalid_grant", "Authorization code is invalid or already used")
+            OAuthError::bad_request(
+                "invalid_grant",
+                "Authorization code is invalid or already used",
+            )
         })?;
 
         if record.expires_at <= now {
@@ -625,15 +697,28 @@ impl OAuthServer {
         ttl_override: Option<Duration>,
     ) -> Result<TokenResponse, OAuthError> {
         let mut guard = self.state.lock().unwrap();
-        let client = guard.clients.get(client_id).ok_or_else(|| {
-            OAuthError::unauthorized("invalid_client", "Unknown client_id")
-        })?;
-        let scope_str = scope
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&client.scope)
-            .to_string();
-        let ttl = ttl_override.unwrap_or_else(|| Duration::from_secs(self.config.token_ttl_secs.max(1)));
+        let client = guard
+            .clients
+            .get(client_id)
+            .ok_or_else(|| OAuthError::unauthorized("invalid_client", "Unknown client_id"))?;
+        let scope_str = match scope.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(requested) => {
+                let req_scopes = parse_valid_scopes(requested)?;
+                let allowed_scopes: Vec<&str> = client.scope.split_whitespace().collect();
+                for s in &req_scopes {
+                    if !allowed_scopes.contains(&s.as_str()) {
+                        return Err(OAuthError::bad_request(
+                            "invalid_scope",
+                            format!("Requested scope {s:?} exceeds registered client scope"),
+                        ));
+                    }
+                }
+                req_scopes.join(" ")
+            }
+            None => client.scope.clone(),
+        };
+        let ttl =
+            ttl_override.unwrap_or_else(|| Duration::from_secs(self.config.token_ttl_secs.max(1)));
         let now = Instant::now();
         let token = generate_opaque_token("at");
         Self::insert_token_locked(
@@ -714,6 +799,18 @@ impl OAuthServer {
         state.token_order.retain(|t| state.tokens.contains_key(t));
         state.tokens.len()
     }
+
+    /// Number of currently active (unexpired) pending authorization codes.
+    pub fn active_auth_code_count(&self) -> usize {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let now = Instant::now();
+        state.auth_codes.retain(|_, rec| rec.expires_at > now);
+        state
+            .auth_code_order
+            .retain(|c| state.auth_codes.contains_key(c));
+        state.auth_codes.len()
+    }
 }
 
 #[cfg(test)]
@@ -727,9 +824,15 @@ mod tests {
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(compute_pkce_s256_challenge(verifier), expected);
         assert!(verify_pkce_s256(verifier, expected));
-        assert!(!verify_pkce_s256("wrong-verifier-of-sufficient-length-1234567890123456", expected));
+        assert!(!verify_pkce_s256(
+            "wrong-verifier-of-sufficient-length-1234567890123456",
+            expected
+        ));
         // Too short (< 43 chars) rejected
-        assert!(!verify_pkce_s256("short", &compute_pkce_s256_challenge("short")));
+        assert!(!verify_pkce_s256(
+            "short",
+            &compute_pkce_s256_challenge("short")
+        ));
     }
 
     #[test]
@@ -737,8 +840,14 @@ mod tests {
         let oauth = OAuthServer::new(OAuthConfig::for_issuer("http://127.0.0.1:8787"));
         let meta = oauth.metadata_json();
         assert_eq!(meta["issuer"], "http://127.0.0.1:8787");
-        assert_eq!(meta["registration_endpoint"], "http://127.0.0.1:8787/register");
-        assert_eq!(meta["code_challenge_methods_supported"], serde_json::json!(["S256"]));
+        assert_eq!(
+            meta["registration_endpoint"],
+            "http://127.0.0.1:8787/register"
+        );
+        assert_eq!(
+            meta["code_challenge_methods_supported"],
+            serde_json::json!(["S256"])
+        );
 
         // 1. Dynamic Client Registration (RFC 7591)
         let client = oauth
@@ -811,7 +920,11 @@ mod tests {
         assert_eq!(info.scope, "mcp:read");
 
         assert!(oauth.revoke_token(&token_resp.access_token));
-        assert!(oauth.validate_bearer_token(&token_resp.access_token).is_none());
+        assert!(
+            oauth
+                .validate_bearer_token(&token_resp.access_token)
+                .is_none()
+        );
     }
 
     #[test]
@@ -836,7 +949,10 @@ mod tests {
 
         // Empty redirect_uris must be rejected
         assert_eq!(
-            oauth.register_client(DcrRequest::default()).unwrap_err().code,
+            oauth
+                .register_client(DcrRequest::default())
+                .unwrap_err()
+                .code,
             "invalid_redirect_uri"
         );
 
@@ -900,5 +1016,120 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.code, "invalid_scope");
+    }
+
+    #[test]
+    fn audit09_auth_codes_bounded_pkce_43_dcr_metadata_and_issue_token_scope() {
+        let mut cfg = OAuthConfig::for_issuer("http://127.0.0.1:8787");
+        cfg.max_clients = 2;
+        let oauth = OAuthServer::new(cfg).with_max_auth_codes(3);
+
+        // 1. Unsupported response_types & token_endpoint_auth_method rejected
+        let bad_resp_type = oauth
+            .register_client(DcrRequest {
+                redirect_uris: vec!["http://127.0.0.1:41234/cb".into()],
+                response_types: Some(vec!["token".into()]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(bad_resp_type.code, "invalid_client_metadata");
+
+        let bad_auth_method = oauth
+            .register_client(DcrRequest {
+                redirect_uris: vec!["http://127.0.0.1:41234/cb".into()],
+                token_endpoint_auth_method: Some("client_secret_basic".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(bad_auth_method.code, "invalid_client_metadata");
+
+        // 2. Register read-only client
+        let c1 = oauth
+            .register_client(DcrRequest {
+                redirect_uris: vec!["http://127.0.0.1:41234/cb".into()],
+                scope: Some("mcp:read".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 3. PKCE code_challenge must be exact 43 base64url chars (no whitespace, no padding, no 44-char)
+        let verifier = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4";
+        let valid_challenge = compute_pkce_s256_challenge(verifier);
+        assert_eq!(valid_challenge.len(), 43);
+        for bad_challenge in [
+            format!(" {valid_challenge}"),
+            format!("{valid_challenge} "),
+            format!("{valid_challenge}A"),
+            format!("{}=", &valid_challenge[..42]),
+            format!("{}+", &valid_challenge[..42]),
+            "too-short".to_string(),
+        ] {
+            let err = oauth
+                .issue_authorization_code(&AuthorizeRequest {
+                    client_id: c1.client_id.clone(),
+                    redirect_uri: "http://127.0.0.1:41234/cb".into(),
+                    code_challenge: bad_challenge.clone(),
+                    code_challenge_method: "S256".into(),
+                    scope: Some("mcp:read".into()),
+                    state: None,
+                })
+                .unwrap_err();
+            assert_eq!(
+                err.code, "invalid_request",
+                "expected invalid_request for {bad_challenge:?}"
+            );
+        }
+
+        // 4. auth_codes stays strictly bounded at max_auth_codes (3)
+        for _ in 0..5 {
+            oauth
+                .issue_authorization_code(&AuthorizeRequest {
+                    client_id: c1.client_id.clone(),
+                    redirect_uri: "http://127.0.0.1:41234/cb".into(),
+                    code_challenge: valid_challenge.clone(),
+                    code_challenge_method: "S256".into(),
+                    scope: Some("mcp:read".into()),
+                    state: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(oauth.active_auth_code_count(), 3);
+
+        // 5. issue_token_for_client enforces parse_valid_scopes + client subset check
+        let esc = oauth
+            .issue_token_for_client(&c1.client_id, Some("mcp:control"), None)
+            .unwrap_err();
+        assert_eq!(esc.code, "invalid_scope");
+        let unknown = oauth
+            .issue_token_for_client(&c1.client_id, Some("mcp:admin"), None)
+            .unwrap_err();
+        assert_eq!(unknown.code, "invalid_scope");
+
+        // 6. Active clients with live tokens are protected from DCR eviction
+        let _t1 = oauth
+            .issue_token_for_client(&c1.client_id, Some("mcp:read"), None)
+            .unwrap();
+        let c2 = oauth
+            .register_client(DcrRequest {
+                redirect_uris: vec!["http://127.0.0.1:41234/cb".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let _t2 = oauth
+            .issue_token_for_client(&c2.client_id, Some("mcp:read"), None)
+            .unwrap();
+        let overflow = oauth
+            .register_client(DcrRequest {
+                redirect_uris: vec!["http://127.0.0.1:41234/cb".into()],
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(overflow.http_status, 429);
+        assert_eq!(overflow.code, "too_many_clients");
+
+        // 7. Digest-based constant_time_eq handles differing lengths safely
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"much-longer-secret"));
     }
 }

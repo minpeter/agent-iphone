@@ -19065,6 +19065,7 @@ mod wait_ready_tests {
         // 4. `diagnose()` redacts LAN IPs / UDIDs / emails and writes 0600 file
         let diag = client.diagnose(None).await.unwrap();
         let report_path = PathBuf::from(diag["report_path"].as_str().unwrap());
+        assert!(report_path.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

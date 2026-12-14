@@ -168,6 +168,7 @@ pub(crate) fn sort_reading_order(items: &mut [(Bounds, String, f64)]) {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(deprecated)]
 fn cached_supported_languages() -> Option<&'static [String]> {
     use std::panic::AssertUnwindSafe;
     use std::sync::OnceLock;

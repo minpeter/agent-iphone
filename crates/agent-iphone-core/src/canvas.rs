@@ -1138,7 +1138,7 @@ fn write_private_file_0600_with_runtime(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 fn write_private_file_0600(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     write_private_file_0600_with_runtime(path, bytes, None)
 }

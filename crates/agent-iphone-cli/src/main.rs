@@ -13,16 +13,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_iphone_core::{
-    AndroidAdbDriver, ApprovalBroker, ApprovalDecisionKind, CompositeSecretProvider,
-    ConnectionConfig, ControlLock, ControlPolicy, DaemonConfig, DeviceFleetRouter, ExploreOptions,
-    ExternalApprovalBrokerServer, FileDomain, FileTransport, FillSecretRequest, FlowRunOptions,
-    IosCoreDeviceBackend, IosOsVersion, IosSimulatorDriver, MacroRecorder, MacroRecording,
-    MacroReplayer, MockPhoneBackend, ObserveOptions, PasskeyAssertion, PhoneAction, PhoneBackend,
-    PhoneClient, PilotConfig, PilotProvider, PreflightReport, ScriptRunOptions, SecretHandle,
-    SecretProvider, SyslogFilter, TargetPlatform, UnlockRequest, WaitAuthOptions, WaitLockOptions,
-    WaitOptions,
-    WaitReadyOptions, WdaHttpBackend, call_ipc, default_ipc_endpoint, device_runtime_dir_for,
-    find_script, has_controlling_tty, is_daemon_unreachable, list_scripts,
+    AndroidAdbDriver, ApprovalBroker, ApprovalDecisionKind, CanvasActRequest, CanvasActionItem,
+    CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
+    CompositeSecretProvider, ConnectionConfig, ControlLock, ControlPolicy, DaemonConfig,
+    DeviceFleetRouter, ExploreOptions, ExternalApprovalBrokerServer, FileDomain, FileTransport,
+    FillSecretRequest, FlowRunOptions, IosCoreDeviceBackend, IosOsVersion, IosSimulatorDriver,
+    MacroRecorder, MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions,
+    PasskeyAssertion, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
+    PreflightReport, ScriptRunOptions, SecretHandle, SecretProvider, SyslogFilter, TargetPlatform,
+    UnlockRequest, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, WdaHttpBackend,
+    call_ipc, default_ipc_endpoint, device_runtime_dir_for, find_script, has_controlling_tty,
+    is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
     register_cli_agent_invocation_in_dir, run_script, serve_ipc,
     verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
     verify_interactive_operator_tty_with,
@@ -459,6 +460,8 @@ enum Commands {
     },
     /// Record or replay deterministic action macros (`record` | `replay`).
     Macro(Box<MacroArgs>),
+    /// Multi-device `--canvas` orchestrator (`observe` | `act` | `status`) with auto-tiling and failure isolation.
+    Canvas(Box<CanvasArgs>),
     /// Register `agent-iphone-mcp` in Claude, Cursor, Codex, or Antigravity config JSON.
     AddMcp {
         /// Target client: `claude`, `cursor`, `codex`, `antigravity`, or `all`.
@@ -1239,6 +1242,79 @@ struct ObserveArgs {
     wait_stable: bool,
     #[arg(long)]
     no_image: bool,
+    /// Enable multi-device `--canvas` auto-tiled observation (`agent-canvas/v1`).
+    #[arg(long)]
+    canvas: bool,
+    /// Comma-separated canvas device specs (`[alias=][platform:]device_id`) used with `--canvas`.
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// Canvas auto-tiling layout (`auto`, `horizontal`, `vertical`, `grid`) used with `--canvas`.
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Explicit grid column count when `--canvas --layout grid`.
+    #[arg(long)]
+    columns: Option<u32>,
+    /// Per-device timeout in milliseconds when `--canvas` is enabled (default: 10000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events when `--canvas` is enabled.
+    #[arg(long)]
+    emit_events: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+struct CanvasArgs {
+    /// Canvas operation: `observe` (default), `act`, or `status`.
+    #[arg(default_value = "observe")]
+    op: String,
+    /// Target devices (`[alias=][platform:]device_id`, comma-separated or repeatable).
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// Auto-tiling layout mode (`auto`, `horizontal`, `vertical`, `grid`).
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Explicit column count when `--layout grid`.
+    #[arg(long)]
+    columns: Option<u32>,
+    /// Maximum pixel edge per tile (default: 720).
+    #[arg(long)]
+    tile_max_dim: Option<u32>,
+    /// Per-device timeout in milliseconds for failure isolation (default: 10000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Maximum concurrent device tasks (default: 4).
+    #[arg(long)]
+    max_concurrency: Option<usize>,
+    /// Output PNG path for `canvas observe`.
+    #[arg(short, long)]
+    output: Option<String>,
+    /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
+    #[arg(long)]
+    elements_mode: Option<String>,
+    /// Overlay Set-of-Mark badges on per-tile captures.
+    #[arg(long)]
+    som: bool,
+    /// Overlay coordinate grid on per-tile captures.
+    #[arg(long)]
+    grid: bool,
+    /// JSON array of targeted actions for `canvas act` (e.g. `[{"action":"tap","ref":"iphone:e1"}]`).
+    #[arg(long)]
+    actions: Option<String>,
+    /// Single-action shorthand verb for `canvas act` when `--actions` is omitted (e.g. `tap`, `home`).
+    #[arg(long)]
+    action: Option<String>,
+    /// Target device alias or `platform:device_id` for single-action shorthand.
+    #[arg(long)]
+    target: Option<String>,
+    /// Namespaced element ref (e.g. `iphone:e1` or `ios:<udid>:e1`) for single-action shorthand.
+    #[arg(long = "ref")]
+    element_ref: Option<String>,
+    /// Capture a fresh multi-device canvas observation after `canvas act`.
+    #[arg(long)]
+    observe_after: bool,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events in the JSON output.
+    #[arg(long)]
+    emit_events: bool,
 }
 
 const TOKIO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -1620,6 +1696,22 @@ async fn async_main() -> Result<()> {
             };
             client.teardown_on_process_exit().await;
             mirror_res?;
+            return Ok(());
+        }
+        Commands::Canvas(canvas_args) => {
+            let out = Box::pin(run_canvas_subcommand(
+                *canvas_args,
+                parsed_platform,
+                cli.udid.clone(),
+                cli.wda_url.clone(),
+                cli.mock,
+                cli.session.clone(),
+                &cfg,
+                Arc::clone(&client),
+            ))
+            .await?;
+            client.teardown_on_process_exit().await;
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
         Commands::Audio(audio_args) => {
@@ -2008,6 +2100,200 @@ async fn async_main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_canvas_subcommand(
+    args: CanvasArgs,
+    parsed_platform: TargetPlatform,
+    cli_udid: Option<String>,
+    cli_wda_url: Option<String>,
+    cli_mock: bool,
+    cli_session: Option<String>,
+    cfg: &ConnectionConfig,
+    client: Arc<PhoneClient>,
+) -> Result<Value> {
+    let op = args.op.trim().to_ascii_lowercase();
+    let default_platform = match parsed_platform {
+        TargetPlatform::PhysicalIos => CanvasPlatform::Ios,
+        TargetPlatform::IosSimulator => CanvasPlatform::IosSimulator,
+        TargetPlatform::AndroidAdb => CanvasPlatform::Android,
+    };
+    let mut raw_devices = args.devices;
+    if raw_devices.is_empty()
+        && let Some(ref u) = cli_udid
+    {
+        raw_devices.push(u.clone());
+    }
+    let devices = parse_canvas_device_specs(&raw_devices, default_platform)?;
+    let platform_map: std::collections::HashMap<String, CanvasPlatform> = devices
+        .iter()
+        .map(|d| (d.device_id.to_ascii_lowercase(), d.platform))
+        .collect();
+    let base_runtime_dir = client.base_runtime_dir().to_path_buf();
+    let factory_base_dir = base_runtime_dir.clone();
+    let factory_cfg = cfg.clone();
+    let factory_wda = cli_wda_url;
+    let factory_mock = cli_mock;
+    let factory_parent = Arc::clone(&client);
+    let fleet = Arc::new(
+        DeviceFleetRouter::new(Arc::clone(&client), cli_udid)
+            .with_base_runtime_dir(base_runtime_dir)
+            .with_factory(Arc::new(move |target_udid: &str| {
+                let dev_dir = device_runtime_dir_for(&factory_base_dir, target_udid)?;
+                let backend: Arc<dyn PhoneBackend> = if factory_mock {
+                    Arc::new(MockPhoneBackend::default())
+                } else {
+                    let plat = platform_map
+                        .get(&target_udid.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(default_platform);
+                    match plat {
+                        CanvasPlatform::Android | CanvasPlatform::AndroidEmulator => {
+                            Arc::new(AndroidAdbDriver::new(Some(target_udid.to_string())))
+                        }
+                        CanvasPlatform::IosSimulator => {
+                            Arc::new(IosSimulatorDriver::new(target_udid.to_string()))
+                        }
+                        CanvasPlatform::Ios => {
+                            if let Some(ref wda_url) = factory_wda {
+                                Arc::new(WdaHttpBackend::from_url(wda_url)?)
+                            } else {
+                                let mut dev_cfg = factory_cfg.clone();
+                                dev_cfg.udid = Some(target_udid.to_string());
+                                Arc::new(IosCoreDeviceBackend::new(dev_cfg))
+                            }
+                        }
+                    }
+                };
+                Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
+            })),
+    );
+    let orch = CanvasOrchestrator::new(fleet);
+    let out: Value = match op.as_str() {
+        "observe" => {
+            let layout = CanvasLayoutMode::parse(&args.layout).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unsupported --layout {:?}; expected auto, horizontal, vertical, or grid",
+                    args.layout
+                )
+            })?;
+            let mut obs = orch
+                .observe(&CanvasObserveOptions {
+                    devices,
+                    layout,
+                    columns: args.columns,
+                    tile_max_dim: args.tile_max_dim,
+                    per_device_timeout_ms: args.timeout_ms,
+                    max_concurrency: args.max_concurrency,
+                    output_path: args.output,
+                    restrict_output_to_runtime: false,
+                    include_image: false,
+                    elements_mode: args.elements_mode,
+                    som: args.som,
+                    grid: args.grid,
+                    session_key: cli_session.clone(),
+                    include_lucy_vd_events: args.emit_events,
+                })
+                .await?;
+            obs.inline_image = None;
+            serde_json::to_value(obs)?
+        }
+        "act" => {
+            let actions: Vec<CanvasActionItem> = if let Some(ref json_str) = args.actions {
+                serde_json::from_str(json_str)?
+            } else if let Some(ref verb) = args.action {
+                vec![CanvasActionItem {
+                    target: args.target,
+                    action: verb.clone(),
+                    element_ref: args.element_ref,
+                    ..Default::default()
+                }]
+            } else {
+                anyhow::bail!(
+                    "`agent-iphone canvas act` requires --actions '<JSON>' or --action <verb>"
+                );
+            };
+            let report = orch
+                .act(&CanvasActRequest {
+                    devices,
+                    actions,
+                    per_device_timeout_ms: args.timeout_ms,
+                    max_concurrency: args.max_concurrency,
+                    observe_after: args.observe_after,
+                    session_key: cli_session,
+                    include_lucy_vd_events: args.emit_events,
+                })
+                .await?;
+            serde_json::to_value(report)?
+        }
+        "status" => {
+            let report = orch
+                .status(&devices, args.timeout_ms, args.emit_events)
+                .await?;
+            serde_json::to_value(report)?
+        }
+        other => {
+            anyhow::bail!(
+                "Unsupported canvas operation {other:?}; expected observe, act, or status"
+            );
+        }
+    };
+    Ok(out)
+}
+
+async fn run_observe_canvas(
+    client: Arc<PhoneClient>,
+    a: ObserveArgs,
+    session: Option<String>,
+) -> agent_iphone_core::CoreResult<Value> {
+    let default_platform = match client.backend().platform() {
+        "android" => CanvasPlatform::Android,
+        "ios_simulator" => CanvasPlatform::IosSimulator,
+        _ => CanvasPlatform::Ios,
+    };
+    let devices = parse_canvas_device_specs(&a.devices, default_platform)?;
+    let base_runtime_dir = client.base_runtime_dir().to_path_buf();
+    let factory_base_dir = base_runtime_dir.clone();
+    let factory_parent = Arc::clone(&client);
+    let is_mock = client.backend().is_mock();
+    let fleet = Arc::new(
+        DeviceFleetRouter::new(Arc::clone(&client), None)
+            .with_base_runtime_dir(base_runtime_dir)
+            .with_factory(Arc::new(move |target_udid: &str| {
+                let dev_dir = device_runtime_dir_for(&factory_base_dir, target_udid)?;
+                let backend: Arc<dyn PhoneBackend> = if is_mock {
+                    Arc::new(MockPhoneBackend::default())
+                } else {
+                    Arc::new(IosCoreDeviceBackend::new(ConnectionConfig {
+                        udid: Some(target_udid.to_string()),
+                        ..Default::default()
+                    }))
+                };
+                Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
+            })),
+    );
+    let layout = CanvasLayoutMode::parse(&a.layout).unwrap_or(CanvasLayoutMode::Auto);
+    let mut obs = CanvasOrchestrator::new(fleet)
+        .observe(&CanvasObserveOptions {
+            devices,
+            layout,
+            columns: a.columns,
+            tile_max_dim: a.max_dim,
+            per_device_timeout_ms: a.timeout_ms,
+            output_path: a.output,
+            restrict_output_to_runtime: false,
+            include_image: false,
+            elements_mode: Some(a.elements_mode),
+            som: a.som,
+            grid: a.grid,
+            session_key: session,
+            include_lucy_vd_events: a.emit_events,
+            ..Default::default()
+        })
+        .await?;
+    obs.inline_image = None;
+    Ok(serde_json::to_value(obs)?)
+}
+
 async fn run_subcommand(
     client: Arc<PhoneClient>,
     session: Option<String>,
@@ -2057,6 +2343,9 @@ async fn run_subcommand_inner(
         Commands::Observe(a) => {
             let a = *a;
             let _ = a.no_image; // Accepted for CLI compatibility; stdout never embeds base64 blobs.
+            if a.canvas {
+                return Box::pin(run_observe_canvas(client, a, session)).await;
+            }
             let mut obs = client
                 .observe(&ObserveOptions {
                     output_path: a.output,
@@ -3548,7 +3837,8 @@ async fn run_subcommand_inner(
         | Commands::AddMcp { .. }
         | Commands::Repl
         | Commands::ServeMirror { .. }
-        | Commands::Audio(_) => unreachable!(),
+        | Commands::Audio(_)
+        | Commands::Canvas(_) => unreachable!(),
     }
 }
 
@@ -4220,6 +4510,9 @@ async fn try_dispatch_via_daemon_at(
         ),
         Commands::Icons => ("icons", serde_json::json!({})),
         Commands::Observe(a) => {
+            if a.canvas {
+                return None;
+            }
             let _ = a.no_image; // CLI stdout never embeds base64 inline images.
             strip_inline_image = true;
             let opts = ObserveOptions {
@@ -5185,6 +5478,7 @@ async fn try_dispatch_via_daemon_at(
         | Commands::Repl
         | Commands::ServeMirror { .. }
         | Commands::Audio(_)
+        | Commands::Canvas(_)
         | Commands::Crashes { .. }
         | Commands::FillSecret { .. }
         | Commands::Unlock { .. }
@@ -6565,27 +6859,26 @@ mod cli_tests {
 
         // 2. Unconditional operator TTY gate blocks ALL privileged commands when `has_tty == false`
         //    (and CANNOT be bypassed by env vars like AGENT_IPHONE_OPERATOR_UID).
-        let privileged_cmds = [
-            Cli::try_parse_from(["agent-iphone", "approve", "card-1"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "resume"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "estop", "--clear"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "kill-switch", "--reset"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "passkey", "revoke", "cred-1"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "passkey", "invite"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "clear-taint"]).unwrap().command,
-            Cli::try_parse_from(["agent-iphone", "quarantine-clear", "--device", "DEV-A"])
-                .unwrap()
-                .command,
+        let privileged_argvs: [&[&str]; 8] = [
+            &["agent-iphone", "approve", "card-1"],
+            &["agent-iphone", "resume"],
+            &["agent-iphone", "estop", "--clear"],
+            &["agent-iphone", "kill-switch", "--reset"],
+            &["agent-iphone", "passkey", "revoke", "cred-1"],
+            &["agent-iphone", "passkey", "invite"],
+            &["agent-iphone", "clear-taint"],
+            &["agent-iphone", "quarantine-clear", "--device", "DEV-A"],
         ];
-        for cmd in &privileged_cmds {
-            let err = enforce_cli_operator_security_gate(cmd, tmp.path(), false).unwrap_err();
+        for argv in privileged_argvs {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            let err = enforce_cli_operator_security_gate(&cmd, tmp.path(), false).unwrap_err();
             assert_eq!(
                 err.code(),
                 "OPERATOR_TTY_OR_PASSKEY_REQUIRED",
                 "expected unconditional TTY rejection for {cmd:?}"
             );
             assert!(
-                enforce_cli_operator_security_gate(cmd, tmp.path(), true).is_ok(),
+                enforce_cli_operator_security_gate(&cmd, tmp.path(), true).is_ok(),
                 "expected interactive TTY acceptance for {cmd:?}"
             );
         }
@@ -7665,5 +7958,57 @@ mod cli_tests {
             stop_parsed.command,
             Commands::Daemon { ref action, .. } if action == "stop"
         ));
+    }
+
+    #[test]
+    fn canvas_subcommand_and_observe_canvas_flag_parse() {
+        let obs_canvas = Cli::try_parse_from([
+            "agent-iphone",
+            "--mock",
+            "observe",
+            "--canvas",
+            "--devices",
+            "iphone=ios:SIM-1,android=android:emu-5554",
+            "--layout",
+            "horizontal",
+            "--timeout-ms",
+            "2500",
+        ])
+        .expect("observe --canvas should parse");
+        match obs_canvas.command {
+            Commands::Observe(args) => {
+                assert!(args.canvas);
+                assert_eq!(args.devices.len(), 2);
+                assert_eq!(args.layout, "horizontal");
+                assert_eq!(args.timeout_ms, Some(2500));
+            }
+            other => panic!("expected Observe, got {other:?}"),
+        }
+
+        let sub = Cli::try_parse_from([
+            "agent-iphone",
+            "--mock",
+            "--allow-control",
+            "canvas",
+            "act",
+            "--devices",
+            "iphone=ios:SIM-1,ipad=ios:SIM-2",
+            "--action",
+            "tap",
+            "--ref",
+            "iphone:e1",
+            "--emit-events",
+        ])
+        .expect("canvas act should parse");
+        match sub.command {
+            Commands::Canvas(args) => {
+                assert_eq!(args.op, "act");
+                assert_eq!(args.devices.len(), 2);
+                assert_eq!(args.action.as_deref(), Some("tap"));
+                assert_eq!(args.element_ref.as_deref(), Some("iphone:e1"));
+                assert!(args.emit_events);
+            }
+            other => panic!("expected Canvas, got {other:?}"),
+        }
     }
 }

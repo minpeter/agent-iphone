@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 - 2026-12-14
+
+### Features
+
+- **Multi-device `--canvas` (`agent-canvas/v1`)**: Added cross-platform auto-tiling composite observation, namespaced element refs (`ios:<udid>:eN`, `android:<serial>:eN`, short aliases like `iphone:e5`), concurrent failure-isolated batch actions, and `lucy-vd/canvas-event/v1` spatial canvas events across `agent-iphone-core`, MCP (`phone_canvas`, 30-tool catalog), and CLI (`agent-iphone observe --canvas`, `agent-iphone canvas {observe|act|status}`).
+- **Deterministic simulation & property testing (`anomalyco/tear`)**: Added Rust JSON-lines state-machine harnesses (`tear_state_harness`, `tear_mux_harness`) and MBT/PBT suites (`tests/tear/`) verifying `ControlLock`, E-Stop, `TaintTracker`, `HIDInputQuarantine`, `request_id` idempotency, USB `FrameDecoder` resync, and `--canvas`.
+- **Clean-room Linux headless CI smoke**: Added `scripts/ci-headless-smoke.sh`, `.github/workflows/headless-sim-smoke.yml`, and `docs/headless-macless-ci.md` (strictly excluding Apple-SLA/GPL-encumbered simulators).
+
+### Bug Fixes
+
+- **`agent-iphone-mux` (`FrameDecoder::next_packet`)**: Fixed V2 frame resynchronization (`drop_corrupt_prefix`) so a corrupt USB prefix no longer clears and drops trailing valid V2 packets in the same bulk read (caught by `tests/tear/mux_resync.tear.ts`).
+- **`agent-iphone-core` (`ControlPolicy::set_pause_state_path`)**: Reset stale in-memory `paused` state when switching from a default runtime dir to an isolated per-device runtime dir without a `pause_state.json`, while preserving fail-closed behavior on corrupt files.
+- **`agent-iphone-cli`**: Boxed `run_canvas_subcommand` / `run_observe_canvas` futures and streamlined CLI parser test stack allocations to keep debug-mode test threads within the default 2 MiB stack.
+
 ## 0.3.0 - 2026-12-13
 
 ### Highlights

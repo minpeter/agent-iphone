@@ -293,7 +293,10 @@ pub struct PolicyRule {
 impl PolicyRule {
     pub fn allow(pattern: &str, reason: Option<String>) -> CoreResult<Self> {
         let regex = Regex::new(pattern).map_err(|e| {
-            CoreError::coded("INVALID_POLICY_RULE", format!("bad allow regex {pattern:?}: {e}"))
+            CoreError::coded(
+                "INVALID_POLICY_RULE",
+                format!("bad allow regex {pattern:?}: {e}"),
+            )
         })?;
         Ok(Self {
             kind: PolicyRuleKind::Allow,
@@ -305,7 +308,10 @@ impl PolicyRule {
 
     pub fn deny(pattern: &str, reason: Option<String>) -> CoreResult<Self> {
         let regex = Regex::new(pattern).map_err(|e| {
-            CoreError::coded("INVALID_POLICY_RULE", format!("bad deny regex {pattern:?}: {e}"))
+            CoreError::coded(
+                "INVALID_POLICY_RULE",
+                format!("bad deny regex {pattern:?}: {e}"),
+            )
         })?;
         Ok(Self {
             kind: PolicyRuleKind::Deny,
@@ -754,12 +760,27 @@ impl ControlPolicy {
     /// Configure or clear the cross-process disk-persisted pause state file path.
     pub fn set_pause_state_path(&self, path: Option<PathBuf>) {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let switched_from_previous_path =
+            rt.pause_state_path.is_some() && rt.pause_state_path != path;
         rt.pause_state_path = path;
-        if let Some(ref p) = rt.pause_state_path
-            && let Some(Ok(rec)) = read_pause_state_file(p)
-        {
-            rt.paused = rec.paused;
-            rt.pause_reason = if rec.paused { rec.reason } else { None };
+        if let Some(ref p) = rt.pause_state_path {
+            match read_pause_state_file(p) {
+                Some(Ok(rec)) => {
+                    rt.paused = rec.paused;
+                    rt.pause_reason = if rec.paused { rec.reason } else { None };
+                }
+                Some(Err(err_msg)) => {
+                    rt.paused = true;
+                    rt.pause_reason = Some(format!(
+                        "pause state file unreadable/corrupted ({err_msg}); failing closed"
+                    ));
+                }
+                None if switched_from_previous_path => {
+                    rt.paused = false;
+                    rt.pause_reason = None;
+                }
+                None => {}
+            }
         }
     }
 
@@ -1200,7 +1221,10 @@ impl ControlPolicy {
         }
         if let Some(Value::Array(arr)) = safe_params.get("labels") {
             let n = arr.len();
-            safe_params.insert("labels".into(), Value::String(format!("<redacted count={n}>")));
+            safe_params.insert(
+                "labels".into(),
+                Value::String(format!("<redacted count={n}>")),
+            );
         }
         let line = serde_json::json!({
             "ts": chrono::Utc::now().to_rfc3339(),
@@ -1263,7 +1287,9 @@ fn has_hidden_or_secure_keypad_trait(el: &AxElement) -> bool {
 
     if el.traits.iter().any(|t| {
         let lower = t.trim().to_ascii_lowercase();
-        MARKER_TRAITS.iter().any(|m| lower == *m || lower.contains(m))
+        MARKER_TRAITS
+            .iter()
+            .any(|m| lower == *m || lower.contains(m))
     }) {
         return true;
     }
@@ -1365,7 +1391,10 @@ mod tests {
     #[test]
     fn enforces_read_only_pause_and_risky_labels() {
         let ro = ControlPolicy::new(false, false);
-        assert!(ro.check_action("observe", &Value::Null, None, false, true).is_ok());
+        assert!(
+            ro.check_action("observe", &Value::Null, None, false, true)
+                .is_ok()
+        );
         assert_eq!(
             ro.check_action("tap", &Value::Null, None, false, true)
                 .unwrap_err()
@@ -1375,12 +1404,20 @@ mod tests {
 
         let rw = ControlPolicy::new(true, false);
         // Financial/wallet apps are NOT arbitrarily blocked when control is enabled.
-        assert!(rw
-            .check_action("tap", &Value::Null, Some("com.apple.Passbook"), false, true)
-            .is_ok());
-        assert!(rw
-            .check_action("tap", &Value::Null, Some("com.kakaobank.channel"), false, true)
-            .is_ok());
+        assert!(
+            rw.check_action("tap", &Value::Null, Some("com.apple.Passbook"), false, true)
+                .is_ok()
+        );
+        assert!(
+            rw.check_action(
+                "tap",
+                &Value::Null,
+                Some("com.kakaobank.channel"),
+                false,
+                true
+            )
+            .is_ok()
+        );
 
         assert_eq!(
             rw.check_target_label_risk(Some("즉시결제"), false)
@@ -1404,8 +1441,16 @@ mod tests {
         let policy = ControlPolicy::new(true, false);
 
         // SAFE_LABEL whitelist prevents false positives
-        assert!(policy.check_target_label_risk(Some("검색어 지우기"), false).is_ok());
-        assert!(policy.check_target_label_risk(Some("허용 안 함"), false).is_ok());
+        assert!(
+            policy
+                .check_target_label_risk(Some("검색어 지우기"), false)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_target_label_risk(Some("허용 안 함"), false)
+                .is_ok()
+        );
         assert!(policy.check_target_label_risk(Some("취소"), false).is_ok());
         assert!(policy.check_target_label_risk(Some("닫기"), false).is_ok());
 
@@ -1415,9 +1460,17 @@ mod tests {
             "press_key",
             &serde_json::json!({ "key": "escape" }),
         ));
-        assert!(policy
-            .check_action("tap", &Value::Null, Some("com.kakaobank.channel"), false, true)
-            .is_ok());
+        assert!(
+            policy
+                .check_action(
+                    "tap",
+                    &Value::Null,
+                    Some("com.kakaobank.channel"),
+                    false,
+                    true
+                )
+                .is_ok()
+        );
 
         // Messenger Enter-to-send guard
         assert_eq!(
@@ -1433,15 +1486,17 @@ mod tests {
                 .code(),
             "APPROVAL_REQUIRED"
         );
-        assert!(policy
-            .check_action(
-                "press_key",
-                &serde_json::json!({ "key": "enter" }),
-                Some("com.iwilab.KakaoTalk"),
-                true,
-                true
-            )
-            .is_ok());
+        assert!(
+            policy
+                .check_action(
+                    "press_key",
+                    &serde_json::json!({ "key": "enter" }),
+                    Some("com.iwilab.KakaoTalk"),
+                    true,
+                    true
+                )
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1456,9 +1511,17 @@ mod tests {
             .add_deny_regex(r":com\.forbidden\.", Some("forbidden app".into()))
             .unwrap();
 
-        assert!(policy
-            .check_action("tap", &Value::Null, Some("com.apple.Preferences"), false, true)
-            .is_ok());
+        assert!(
+            policy
+                .check_action(
+                    "tap",
+                    &Value::Null,
+                    Some("com.apple.Preferences"),
+                    false,
+                    true
+                )
+                .is_ok()
+        );
         assert_eq!(
             policy
                 .check_action("swipe", &Value::Null, None, false, true)
@@ -1575,7 +1638,13 @@ mod tests {
         assert_eq!(p2.is_paused(), (true, Some("human takeover".into())));
 
         let err = p2
-            .check_action("tap", &serde_json::json!({"x": 10, "y": 10}), None, false, false)
+            .check_action(
+                "tap",
+                &serde_json::json!({"x": 10, "y": 10}),
+                None,
+                false,
+                false,
+            )
             .unwrap_err();
         assert_eq!(err.code(), "PAUSED_BY_HUMAN");
         let msg = err.to_string();

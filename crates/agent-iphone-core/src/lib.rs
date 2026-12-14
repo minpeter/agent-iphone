@@ -7,6 +7,7 @@
 pub mod anti_self_approval;
 pub mod approval;
 pub mod backend;
+pub mod canvas;
 pub mod control_lock;
 pub mod driver;
 pub mod error;
@@ -101,6 +102,17 @@ pub use approval::{
 };
 pub use backend::{
     IosCoreDeviceBackend, MockPhoneBackend, PhoneBackend, RecordedAction, WdaHttpBackend,
+};
+pub use canvas::{
+    CANVAS_SCHEMA_VERSION, CanvasActReport, CanvasActRequest, CanvasActionItem, CanvasActionResult,
+    CanvasDeviceSpec, CanvasDeviceStatus, CanvasElement, CanvasLayoutInfo, CanvasLayoutMode,
+    CanvasObservation, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, CanvasRect,
+    CanvasRef, CanvasRefTarget, CanvasStatusReport, CanvasTile, CanvasTileRect, CanvasTileStatus,
+    DEFAULT_CANVAS_HEADER_PX, DEFAULT_CANVAS_MAX_CONCURRENCY, DEFAULT_CANVAS_PADDING_PX,
+    DEFAULT_CANVAS_TILE_MAX_DIM, DEFAULT_CANVAS_TIMEOUT_MS, LUCY_VD_EVENT_SCHEMA,
+    LucyVdCanvasEvent, compute_canvas_layout, parse_canvas_device_specs, parse_element_number,
+    project_bounds_to_canvas, render_canvas_composite_png, resolve_device_target,
+    scale_tile_dimensions, validate_canvas_alias,
 };
 pub use control_lock::{
     ControlLock, ControlLockResponse, ControlLockWaitResponse, DEFAULT_TTL, DEFAULT_WAIT_INTERVAL,

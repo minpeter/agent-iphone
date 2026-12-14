@@ -609,7 +609,46 @@ pub struct AudioParams {
     pub udid: Option<String>,
 }
 
-/// Tool surface profile: full (27 tools) or compact (5 multiplexed tools).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CanvasParams {
+    /// Operation: `observe` (default), `act`, or `status`.
+    pub op: Option<String>,
+    /// Target devices (`[alias=][platform:]device_id`, e.g. `iphone=ios:00008140-AAAA`, `android:emulator-5554`).
+    pub devices: Option<Vec<String>>,
+    /// Auto-tiling layout mode (`auto`, `horizontal`, `vertical`, `grid`).
+    pub layout: Option<String>,
+    /// Explicit column count when `layout="grid"`.
+    pub columns: Option<u32>,
+    /// Maximum edge in pixels per device tile (default: 720).
+    pub tile_max_dim: Option<u32>,
+    /// Per-device timeout in milliseconds for failure isolation (default: 10000).
+    pub per_device_timeout_ms: Option<u64>,
+    /// Maximum concurrent device tasks (default: 4).
+    pub max_concurrency: Option<usize>,
+    /// Optional output PNG filename confined inside `<runtime_dir>/canvas/`.
+    pub output_path: Option<String>,
+    /// Include inline composite image block (default: `true` for observe).
+    pub include_image: Option<bool>,
+    /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
+    pub elements_mode: Option<String>,
+    /// Overlay Set-of-Mark badges on per-tile observations.
+    pub som: Option<bool>,
+    /// Overlay coordinate grid on per-tile observations.
+    pub grid: Option<bool>,
+    /// Targeted multi-device actions when `op="act"` (each item accepts `action`, `target`, namespaced `ref` like `iphone:e1`, `x`, `y`, `text`, `key`, `direction`, `request_id`).
+    #[serde(default)]
+    pub actions: Vec<Map<String, Value>>,
+    /// Capture a fresh multi-device canvas observation after `op="act"`.
+    pub observe_after: Option<bool>,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events in the response.
+    pub include_lucy_vd_events: Option<bool>,
+    pub session_key: Option<String>,
+    /// Optional single-device UDID shorthand when `devices` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+}
+
+/// Tool surface profile: full (30 tools) or compact (5 multiplexed tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolProfile {
@@ -934,6 +973,13 @@ pub fn build_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
             description: "Capture live CoreDevice iPhone system audio (`capture`, `capture_and_transcribe`) or inspect/transcribe a local WAV inside the runtime directory using a -50 dB RMS silence gate and local whisper.cpp CLI (`status`, `check_silence`, `transcribe`).".into(),
             input_schema: schema_json::<AudioParams>(),
         },
+        McpToolDefinition {
+            name: "phone_canvas".into(),
+            description: format!(
+                "Multi-device `--canvas` orchestrator (`agent-canvas/v1`): `op=\"observe\"` captures N devices concurrently into one auto-tiled composite PNG + unified namespaced element tree (`ios:<udid>:e1`, `iphone:e1`, `android:<serial>:e2`) with per-device timeout isolation; `op=\"act\"` dispatches concurrent multi-device actions ({control_note}); `op=\"status\"` inspects fleet locks/taint/quarantine/estop."
+            ),
+            input_schema: schema_json::<CanvasParams>(),
+        },
     ]
 }
 
@@ -995,8 +1041,10 @@ pub fn build_tool_definitions_for_profiles(
     };
     base.into_iter()
         .map(|mut tool| {
-            tool.input_schema =
-                crate::schema_compat::normalize_schema_for_profile(&tool.input_schema, schema_profile);
+            tool.input_schema = crate::schema_compat::normalize_schema_for_profile(
+                &tool.input_schema,
+                schema_profile,
+            );
             tool
         })
         .collect()

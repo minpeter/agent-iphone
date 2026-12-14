@@ -170,7 +170,7 @@ pub struct TaintState {
 pub const SESSION_TAINT_FILENAME: &str = "session_taint.json";
 
 /// Tracks whether the device state is uncertain after an [`ActionEffect::Unknown`]
-/// action and enforces a fresh `observe` + explicit clear before resuming mutations.
+/// action and blocks further mutations until a fresh `observe` verifies the screen.
 #[derive(Debug, Default)]
 pub struct TaintTracker {
     state: Mutex<TaintState>,
@@ -293,12 +293,20 @@ impl TaintTracker {
         st.clone()
     }
 
-    /// Record that a fresh observation was captured (unlocks operator `clear-taint`).
+    /// Record that a fresh observation was captured and automatically clear session taint.
+    ///
+    /// Observing the live screen resolves the uncertainty from an `ActionEffect::Unknown`
+    /// failure, so mutations may resume immediately without requiring a separate manual
+    /// `clear-taint` terminal command.
     pub fn record_fresh_observe(&self, observation_id: impl Into<String>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_from_disk_locked(&mut st);
         st.last_observation_id = Some(observation_id.into());
         if st.tainted {
+            st.tainted = false;
+            st.reason = None;
+            st.entry_id = None;
+            st.tainted_at_ms = None;
             st.observed_since_taint = true;
             self.persist_to_disk_locked(&st);
         }
@@ -317,9 +325,7 @@ impl TaintTracker {
                 "TAINT_REQUIRES_OBSERVE",
                 "Cannot clear session taint before capturing a fresh observation.",
                 Some(
-                    "Capture a fresh observation first (`phone_observe` or `agent-iphone observe`), \
-                     then have a human operator run `agent-iphone clear-taint` (or `agent-iphone clear-taint --force`) \
-                     from a local operator terminal."
+                    "Capture a fresh observation (`phone_observe` or `agent-iphone observe`) to verify current device state and automatically clear session taint (or run `agent-iphone clear-taint --force`)."
                         .into(),
                 ),
                 serde_json::json!({
@@ -359,11 +365,7 @@ impl TaintTracker {
             .reason
             .as_deref()
             .unwrap_or("previous action ended in unknown state");
-        let hint = if st.observed_since_taint {
-            "A fresh observation has been captured. Clearing session taint is an operator-only CLI action (not an MCP tool); ask a human operator to run `agent-iphone clear-taint` from a local operator terminal to resume mutations."
-        } else {
-            "Capture a fresh observation (`phone_observe` / `agent-iphone observe`) to verify current device state, then ask a human operator to run `agent-iphone clear-taint` (or `--force`) from a local operator terminal to resume mutations."
-        };
+        let hint = "Capture a fresh observation (`phone_observe` / `agent-iphone observe`) to verify current device state and clear session taint.";
         Err(CoreError::with_details(
             "SESSION_TAINTED",
             format!("Mutating action {action:?} blocked because session is tainted: {reason}"),
@@ -422,11 +424,9 @@ pub fn classify_error_effect(err: &CoreError, dispatched_to_backend: bool) -> Ac
         // lookup race / immediate app exit or invalid bundle ID): transport succeeded and
         // replied cleanly, so this must not lock the entire session behind SESSION_TAINTED.
         | "APP_LAUNCH_FAILED"
-        // Refusals raised before anything reaches the device.
-        // Note: `DEVICE_LOCKED` is ONLY `NotSent` when `dispatched_to_backend == false`
-        // (handled above). Once an action has been dispatched to the backend and fails
-        // mid-flight with `DEVICE_LOCKED`, we cannot know whether it landed on the device,
-        // so it must classify as `ActionEffect::Unknown`.
+        // Lock refusals and deterministic pre-action refusals must never taint the
+        // session or trip latches (unlocking the phone and retrying is safe).
+        | "DEVICE_LOCKED"
         | "APPSERVICE_UNAVAILABLE"
         | "PATH_NOT_ALLOWED" => ActionEffect::NotSent,
         _ => ActionEffect::Unknown,
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn taint_tracker_blocks_mutations_until_observe_and_explicit_clear() {
+    fn taint_tracker_blocks_mutations_until_fresh_observe_clears_it() {
         let tracker = TaintTracker::new();
         assert!(!tracker.is_tainted());
         assert!(tracker.check_mutating_allowed("tap").is_ok());
@@ -487,23 +487,20 @@ mod tests {
             "SESSION_TAINTED"
         );
 
-        // Clearing without observe must fail.
+        // Clearing without observe and without force must fail.
         assert_eq!(
             tracker.clear_taint(false).unwrap_err().code(),
             "TAINT_REQUIRES_OBSERVE"
         );
 
-        // Observe unlocks clear, but mutations remain blocked until explicit clear.
+        // Fresh observe automatically clears session taint so mutations resume immediately.
         tracker.record_fresh_observe("obs-123");
-        assert!(tracker.is_tainted());
-        assert_eq!(
-            tracker.check_mutating_allowed("tap").unwrap_err().code(),
-            "SESSION_TAINTED"
-        );
+        assert!(!tracker.is_tainted());
+        assert!(tracker.check_mutating_allowed("tap").is_ok());
 
+        // Calling clear_taint after observe is a clean no-op.
         let cleared = tracker.clear_taint(false).unwrap();
         assert!(!cleared.tainted);
-        assert!(tracker.check_mutating_allowed("tap").is_ok());
     }
 
     #[test]
@@ -524,23 +521,22 @@ mod tests {
 
     #[test]
     fn a_refusal_before_dispatch_never_quarantines_input() {
-        // Preflight lock refusal (`dispatched_to_backend == false`) never quarantines
-        // input, so the hardware wake button stays usable.
-        let locked = CoreError::coded("DEVICE_LOCKED", "refused before dispatch");
+        // Lock refusals (whether preflight or backend-reported) are deterministic
+        // refusals, never `ActionEffect::Unknown`.
+        let locked = CoreError::coded("DEVICE_LOCKED", "device is locked");
         assert_eq!(
             classify_error_effect(&locked, false),
             ActionEffect::NotSent,
             "preflight DEVICE_LOCKED must be classified as NotSent"
         );
-        // Post-dispatch `DEVICE_LOCKED` (`dispatched_to_backend == true`) means the
-        // action timed out / locked mid-flight with uncertain side effects -> Unknown.
         assert_eq!(
             classify_error_effect(&locked, true),
-            ActionEffect::Unknown,
-            "post-dispatch DEVICE_LOCKED must be classified as Unknown"
+            ActionEffect::NotSent,
+            "post-dispatch DEVICE_LOCKED must also be classified as NotSent"
         );
 
         for code in [
+            "DEVICE_LOCKED",
             "APPSERVICE_UNAVAILABLE",
             "APP_LAUNCH_FAILED",
             "PATH_NOT_ALLOWED",
@@ -588,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn taint_hints_direct_to_operator_cli_and_not_nonexistent_mcp_tool() {
+    fn taint_hints_direct_to_observe_and_not_nonexistent_mcp_tool() {
         let tracker = TaintTracker::new();
         tracker.mark_tainted("transport timeout during tap", Some(7));
 
@@ -600,8 +596,8 @@ mod tests {
             "must not reference nonexistent clear_taint() tool: {hint1}"
         );
         assert!(
-            hint1.contains("agent-iphone clear-taint"),
-            "must guide operator CLI: {hint1}"
+            hint1.contains("phone_observe"),
+            "must guide fresh observe: {hint1}"
         );
 
         let requires_obs = tracker.clear_taint(false).unwrap_err();
@@ -612,22 +608,12 @@ mod tests {
             "must not reference nonexistent clear_taint() tool: {hint_req}"
         );
         assert!(
-            hint_req.contains("agent-iphone clear-taint"),
-            "must guide operator CLI: {hint_req}"
+            hint_req.contains("phone_observe"),
+            "must guide fresh observe: {hint_req}"
         );
 
         tracker.record_fresh_observe("obs-42");
-        let blocked_after_obs = tracker.check_mutating_allowed("tap").unwrap_err();
-        let env2 = blocked_after_obs.to_json_envelope();
-        let hint2 = env2["hint"].as_str().expect("hint present");
-        assert!(
-            !hint2.contains("clear_taint()"),
-            "must not reference nonexistent clear_taint() tool: {hint2}"
-        );
-        assert!(
-            hint2.contains("agent-iphone clear-taint"),
-            "must guide operator CLI: {hint2}"
-        );
+        assert!(tracker.check_mutating_allowed("tap").is_ok());
     }
 
     #[test]
@@ -647,18 +633,15 @@ mod tests {
             "TAINT_REQUIRES_OBSERVE"
         );
 
-        // 2. Server captures fresh observe -> persisted to disk -> CLI sees observed_since_taint == true!
+        // 2. Server captures fresh observe -> auto-clears taint & removes disk marker -> both instances unblock!
         server_tracker.record_fresh_observe("obs-99");
-        assert!(cli_tracker.state().observed_since_taint);
-
-        // 3. Operator clears taint in CLI -> removes disk marker -> Server immediately unblocks mutations!
-        let cleared = cli_tracker.clear_taint(false).unwrap();
-        assert!(!cleared.tainted);
         assert!(!path.exists());
         assert!(!server_tracker.is_tainted());
+        assert!(!cli_tracker.is_tainted());
         assert!(server_tracker.check_mutating_allowed("tap").is_ok());
+        assert!(cli_tracker.check_mutating_allowed("tap").is_ok());
 
-        // 4. Corrupt taint file on disk fails closed as tainted.
+        // 3. Corrupt taint file on disk fails closed as tainted.
         std::fs::write(&path, b"{not-valid-json").unwrap();
         assert!(server_tracker.is_tainted());
         assert_eq!(

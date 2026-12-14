@@ -587,13 +587,15 @@ impl FrameDecoder {
     /// # Errors
     ///
     /// Propagates [`FrameError`] for malformed headers. On error the offending
-    /// bytes are dropped so the caller can resynchronise.
+    /// prefix bytes are dropped so the caller can resynchronise onto the next
+    /// valid version-2 header (if present in the same USB bulk transfer)
+    /// without discarding trailing packets.
     pub fn next_packet(&mut self) -> Result<Option<MuxPacket>, FrameError> {
         let (header, header_len) = match MuxHeader::decode(&self.buf, self.version) {
             Ok(v) => v,
             Err(FrameError::ShortHeader { .. }) => return Ok(None),
             Err(e) => {
-                self.buf.clear();
+                self.drop_corrupt_prefix();
                 return Err(e);
             }
         };
@@ -613,6 +615,21 @@ impl FrameDecoder {
             rx_seq: header.rx_seq,
             payload: packet[header_len..].to_vec(),
         }))
+    }
+
+    /// Drops the corrupt prefix at offset 0 while preserving any valid V2
+    /// header that starts later in the same buffered USB transfer.
+    fn drop_corrupt_prefix(&mut self) {
+        if self.version == MuxVersion::V2 && self.buf.len() > MUX_HEADER_V2_LEN {
+            let max_start = self.buf.len() - MUX_HEADER_V2_LEN;
+            for start in 1..=max_start {
+                if MuxHeader::decode(&self.buf[start..], MuxVersion::V2).is_ok() {
+                    self.buf.drain(..start);
+                    return;
+                }
+            }
+        }
+        self.buf.clear();
     }
 
     /// Borrows up to `len` buffered bytes without consuming them.
@@ -786,6 +803,35 @@ mod tests {
             decoder.next_packet(),
             Err(FrameError::BadMagic(0xdeed_face))
         );
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn decoder_resynchronizes_over_corrupt_prefix_to_trailing_v2_packet() {
+        let header = TcpHeader {
+            source_port: 0x1001,
+            dest_port: 62078,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let valid = MuxPacket::tcp(&header, b"recovered", 42, 7);
+
+        let mut decoder = FrameDecoder::new();
+        decoder.set_version(MuxVersion::V2);
+        let mut combined = vec![0xff, 0x00, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44];
+        combined.extend_from_slice(&valid);
+        decoder.extend_from_slice(&combined);
+
+        assert!(decoder.next_packet().is_err());
+        let pkt = decoder
+            .next_packet()
+            .expect("resynced decode should succeed")
+            .expect("trailing valid V2 packet must be preserved");
+        assert_eq!(pkt.tx_seq, 42);
+        let (_, data) = MuxPacket::split_tcp(&pkt.payload).unwrap();
+        assert_eq!(data, b"recovered");
+        assert_eq!(decoder.buffered(), 0);
     }
 
     #[test]

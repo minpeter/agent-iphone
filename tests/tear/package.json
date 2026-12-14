@@ -1,0 +1,15 @@
+{
+  "name": "agent-iphone-tear-suite",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test:pbt": "bun test *.test.ts",
+    "test:mbt": "bunx tear test --runs 100",
+    "test:all": "bun run test:pbt && bun run test:mbt"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.1"
+  }
+}

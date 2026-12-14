@@ -68,12 +68,24 @@ impl WorkflowGroup {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Core => "Device discovery, status, capabilities, installed apps, icons, connect, and workflow manager",
-            Self::Input => "HID actions, app/URL/location/appearance controls, batches, flows, macros, UI exploration, VLM sub-agent pilot, QuickJS scripts, file push/pull/list, and DND/Focus control",
-            Self::Vision => "Screen observation, OCR/SoM, accessibility tree read/find/ax, wait, and recording",
-            Self::Safety => "Control lock coordination, human pause, Face ID/PIN auth wait, ready wait, and secret injection",
-            Self::Diagnostics => "Workstation/device doctor (with zero-config Cryptex DDI), redacted diagnose reports, pcapd traffic capture, Wi-Fi HTTPS MITM proxy, structured Live Activities, rich WebView inspection, screen history, syslog streaming, and crash reports",
-            Self::Audio => "System audio perception with -50 dB RMS silence gate and local whisper.cpp transcription",
+            Self::Core => {
+                "Device discovery, status, capabilities, installed apps, icons, connect, and workflow manager"
+            }
+            Self::Input => {
+                "HID actions, app/URL/location/appearance controls, batches, flows, macros, UI exploration, VLM sub-agent pilot, QuickJS scripts, file push/pull/list, and DND/Focus control"
+            }
+            Self::Vision => {
+                "Screen observation, OCR/SoM, accessibility tree read/find/ax, wait, and recording"
+            }
+            Self::Safety => {
+                "Control lock coordination, human pause, Face ID/PIN auth wait, ready wait, and secret injection"
+            }
+            Self::Diagnostics => {
+                "Workstation/device doctor (with zero-config Cryptex DDI), redacted diagnose reports, pcapd traffic capture, Wi-Fi HTTPS MITM proxy, structured Live Activities, rich WebView inspection, screen history, syslog streaming, and crash reports"
+            }
+            Self::Audio => {
+                "System audio perception with -50 dB RMS silence gate and local whisper.cpp transcription"
+            }
         }
     }
 }
@@ -88,29 +100,17 @@ pub fn tool_workflow_group(tool_name: &str) -> WorkflowGroup {
         | "phone_icons"
         | "phone_connect"
         | "phone_manage_workflows"
+        | "phone_canvas"
         | "phone_describe" => WorkflowGroup::Core,
 
-        "phone_act"
-        | "phone_batch"
-        | "phone_script"
-        | "phone_eval"
-        | "phone_push"
-        | "phone_pull"
-        | "phone_dnd" => WorkflowGroup::Input,
+        "phone_act" | "phone_batch" | "phone_script" | "phone_eval" | "phone_push"
+        | "phone_pull" | "phone_dnd" => WorkflowGroup::Input,
 
-        "phone_observe"
-        | "phone_ax"
-        | "phone_read"
-        | "phone_find"
-        | "phone_wait"
+        "phone_observe" | "phone_ax" | "phone_read" | "phone_find" | "phone_wait"
         | "phone_record" => WorkflowGroup::Vision,
 
-        "phone_control_lock"
-        | "phone_pause"
-        | "phone_wait_auth"
-        | "phone_wait_ready"
-        | "phone_fill_secret"
-        | "phone_control" => WorkflowGroup::Safety,
+        "phone_control_lock" | "phone_pause" | "phone_wait_auth" | "phone_wait_ready"
+        | "phone_fill_secret" | "phone_control" => WorkflowGroup::Safety,
 
         "phone_doctor" | "phone_diagnose" | "phone_syslog" | "phone_crashes" => {
             WorkflowGroup::Diagnostics
@@ -199,8 +199,7 @@ impl WorkflowRegistry {
         all_tools
             .iter()
             .filter(|t| {
-                t.name == "phone_manage_workflows"
-                    || guard.contains(&tool_workflow_group(&t.name))
+                t.name == "phone_manage_workflows" || guard.contains(&tool_workflow_group(&t.name))
             })
             .cloned()
             .collect()
@@ -228,8 +227,7 @@ impl WorkflowRegistry {
         let active_tools: Vec<&str> = all_tools
             .iter()
             .filter(|t| {
-                t.name == "phone_manage_workflows"
-                    || guard.contains(&tool_workflow_group(&t.name))
+                t.name == "phone_manage_workflows" || guard.contains(&tool_workflow_group(&t.name))
             })
             .map(|t| t.name.as_str())
             .collect();
@@ -476,17 +474,22 @@ mod tests {
 
         let desc = live_mirror_resource_descriptor();
         assert_eq!(desc["uri"], LIVE_MIRROR_RESOURCE_URI);
-        assert_eq!(desc["_meta"]["ui"]["visibility"], serde_json::json!(["app"]));
+        assert_eq!(
+            desc["_meta"]["ui"]["visibility"],
+            serde_json::json!(["app"])
+        );
 
         let read = build_live_mirror_resource_read(&lease, Some("AAAA"), "image/jpeg");
         assert_eq!(
             read["contents"][0]["_meta"]["ui"]["visibility"],
             serde_json::json!(["app"])
         );
-        assert!(read["contents"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("data:image/jpeg;base64,AAAA"));
+        assert!(
+            read["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("data:image/jpeg;base64,AAAA")
+        );
 
         std::thread::sleep(Duration::from_millis(35));
         assert!(!mgr.is_leased());

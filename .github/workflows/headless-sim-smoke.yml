@@ -1,0 +1,90 @@
+name: Headless Canvas, Tear DST & Clean-Room CI Smoke
+
+on:
+  push:
+    branches: ["feat/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos_sim_e2e:
+        description: "Run Tier 2 Apple-SLA-compliant Xcode Simulator E2E on macos-latest"
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tier0-linux-headless-smoke:
+    name: Tier 0 — Linux x86_64 Clean-Room Headless Canvas & Tear DST
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Enforce architecture DAG, unsafe & clean-room gate
+        run: python3 scripts/check-layers.py
+
+      - name: Build CLI, MCP & Tear Rust state-machine harnesses
+        run: |
+          cargo build -p agent-iphone --bins
+          cargo build -p agent-iphone-core --example tear_state_harness
+          cargo build -p agent-iphone-mux --example tear_mux_harness
+
+      - name: Run headless multi-device --canvas & MCP smoke
+        env:
+          TEAR_RUNS: "40"
+        run: bash scripts/ci-headless-smoke.sh --skip-build
+
+  tier2-macos-xcode-sim-e2e:
+    name: Tier 2 — Licensed macOS Xcode Simulator Canvas E2E (Apple-SLA Compliant)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_sim_e2e == true
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build agent-iphone binary
+        run: cargo build -p agent-iphone --bin agent-iphone
+
+      - name: Boot official iOS Simulator & run read-only canvas observe smoke
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          ./target/debug/agent-iphone --no-daemon --platform simulator canvas observe \
+            --devices "iphone=ios_simulator:${UDID}" \
+            --layout horizontal \
+            --emit-events > /tmp/sim-canvas.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/sim-canvas.json"))
+          assert d["schema"] == "agent-canvas/v1"
+          assert d["ok"] is True
+          assert d["succeeded_count"] == 1
+          '
+          xcrun simctl shutdown "$UDID" || true

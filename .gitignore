@@ -29,8 +29,9 @@ Thumbs.db
 *.swp
 *.swo
 
-# Changesets CLI dependencies
-/node_modules/
+# Changesets & Tear test dependencies / failure dumps
+node_modules/
+.tear-failures/
 
 # Rust Cargo build artifacts
 /target/

@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_iphone_core::{
-    AndroidAdbDriver, BatchOptions, ConnectionConfig, CoreError, CoreResult, DeviceFleetRouter,
-    ExploreOptions, FileDomain, FileTransport, FillSecretRequest, FleetClientFactory,
-    FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver, MacroRecording,
-    MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction, PhoneBackend, PhoneClient,
-    PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions, SecretHandle, SyslogFilter,
-    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts, run_script,
+    AndroidAdbDriver, BatchOptions, CanvasActRequest, CanvasActionItem, CanvasLayoutMode,
+    CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, ConnectionConfig, CoreError,
+    CoreResult, DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
+    FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
+    MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction, PhoneBackend,
+    PhoneClient, PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions, SecretHandle,
+    SyslogFilter, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
+    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts,
+    parse_canvas_device_specs, run_script,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -24,16 +26,16 @@ use crate::audio::{
     server_whisper_bin_from_env, server_whisper_model_from_env,
 };
 use crate::schema_compat::{SchemaProfile, validate_catalog};
+use crate::schemas::{
+    AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, CompactControlParams,
+    CompactDescribeParams, ConnectParams, ControlLockParams, CrashesParams, DevicesParams,
+    DiagnoseParams, DndParams, DoctorParams, FillSecretParams, FindParams, ManageWorkflowsParams,
+    McpToolDefinition, ObserveParams, PauseParams, PullParams, PushParams, ReadParams,
+    RecordParams, ScriptParams, SyslogParams, ToolProfile, WaitAuthParams, WaitParams,
+    WaitReadyParams, build_tool_definitions_for_profiles, filter_tools,
+};
 #[cfg(test)]
 use crate::schemas::{build_compact_tool_definitions, build_tool_definitions};
-use crate::schemas::{
-    AppsParams, AudioParams, AxParams, BatchParams, CompactControlParams, CompactDescribeParams,
-    ConnectParams, ControlLockParams, CrashesParams, DevicesParams, DiagnoseParams, DndParams,
-    DoctorParams, FillSecretParams, FindParams, ManageWorkflowsParams, McpToolDefinition,
-    ObserveParams, PauseParams, PullParams, PushParams, ReadParams, RecordParams, ScriptParams,
-    SyslogParams, ToolProfile, WaitAuthParams, WaitParams, WaitReadyParams,
-    build_tool_definitions_for_profiles, filter_tools,
-};
 use crate::workflows::{
     DARWIN_EVENTS_RESOURCE_URI, FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, WorkflowGroup,
     WorkflowRegistry, build_darwin_events_resource_read, build_live_mirror_resource_read,
@@ -488,11 +490,9 @@ impl McpServer {
                                 .and_then(Value::as_str)
                                 .is_some_and(|txt| txt.contains("\"list_changed\": true"))
                         {
-                            let _ = write_json_line(
-                                &writer_clone,
-                                &tools_list_changed_notification(),
-                            )
-                            .await;
+                            let _ =
+                                write_json_line(&writer_clone, &tools_list_changed_notification())
+                                    .await;
                         }
                     }
                 }));
@@ -911,8 +911,8 @@ impl McpServer {
                                 "Tool \"phone_describe(op=history)\" is disabled by workflow group policy",
                             ));
                         }
-                        let res = Box::pin(self.dispatch_screen_history(inner_udid.as_deref()))
-                            .await?;
+                        let res =
+                            Box::pin(self.dispatch_screen_history(inner_udid.as_deref())).await?;
                         return Ok((res, None));
                     }
                     "appearance" => {
@@ -1093,8 +1093,7 @@ impl McpServer {
                     }
                     "wait_ready" => {
                         check_enabled("phone_wait_ready")?;
-                        Box::pin(self.dispatch_tool("phone_wait_ready", Value::Object(inner)))
-                            .await
+                        Box::pin(self.dispatch_tool("phone_wait_ready", Value::Object(inner))).await
                     }
                     "connect" => {
                         check_enabled("phone_connect")?;
@@ -1428,7 +1427,8 @@ impl McpServer {
         udid: Option<&str>,
     ) -> CoreResult<Value> {
         let op = action.trim().to_ascii_lowercase();
-        if (matches!(op.as_str(), "start" | "stop") || clear) && !self.client.policy().allow_control {
+        if (matches!(op.as_str(), "start" | "stop") || clear) && !self.client.policy().allow_control
+        {
             return Err(CoreError::coded(
                 "CONTROL_DISABLED",
                 "Mutating MITM proxy lifecycle requires --allow-control.",
@@ -1675,6 +1675,11 @@ impl McpServer {
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            "phone_canvas" => args
+                .get("op")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|op| op == "act"),
             _ => false,
         };
         if denied {
@@ -1696,9 +1701,12 @@ impl McpServer {
             return Some(Err(err));
         }
 
-        // MCP-instance workflow management and local whisper.cpp audio pipelines execute on the
-        // MCP server (`phone_audio` capture routes its device stream step via `phone_audio_capture`).
-        if matches!(name, "phone_manage_workflows" | "phone_audio") {
+        // MCP-instance workflow management, multi-device canvas orchestration, and local
+        // whisper.cpp audio pipelines execute on the MCP server.
+        if matches!(
+            name,
+            "phone_manage_workflows" | "phone_audio" | "phone_canvas"
+        ) {
             return None;
         }
 
@@ -1716,7 +1724,9 @@ impl McpServer {
         // `include_screen_history`, `include_live_activities`, `mitm_action`) compose daemon
         // sub-RPCs inside `dispatch_diagnose_extended`.
         if name == "phone_diagnose"
-            && (args.get("capture_traffic_secs").is_some_and(|v| !v.is_null())
+            && (args
+                .get("capture_traffic_secs")
+                .is_some_and(|v| !v.is_null())
                 || args
                     .get("webview_mode")
                     .and_then(Value::as_str)
@@ -1937,7 +1947,7 @@ impl McpServer {
             .map(ToString::to_string);
         let client = if matches!(
             name,
-            "phone_devices" | "phone_connect" | "phone_manage_workflows"
+            "phone_devices" | "phone_connect" | "phone_manage_workflows" | "phone_canvas"
         ) {
             Arc::clone(&self.client)
         } else {
@@ -2214,10 +2224,7 @@ impl McpServer {
                     let res = Box::pin(client.run_pilot(&cfg)).await?;
                     return Ok((res, None));
                 }
-                if let Some(flow_yaml) = p
-                    .flow_yaml
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(flow_yaml) = p.flow_yaml.filter(|s| !s.trim().is_empty()) {
                     let flow_args: HashMap<String, String> = p
                         .args
                         .unwrap_or_default()
@@ -2611,7 +2618,9 @@ impl McpServer {
                                             .or_else(|| entry.get("name"))
                                             .or_else(|| entry.get("file"))
                                             .and_then(Value::as_str)
-                                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+                                            .is_some_and(|s| {
+                                                s.to_ascii_lowercase().contains(&needle)
+                                            })
                                     });
                                     let new_count = arr.len();
                                     obj.insert("count".into(), Value::from(new_count));
@@ -2683,10 +2692,7 @@ impl McpServer {
                     obj.insert("action".into(), Value::String(action));
                     obj.insert("list_changed".into(), Value::Bool(list_changed));
                     if list_changed {
-                        obj.insert(
-                            "notification".into(),
-                            tools_list_changed_notification(),
-                        );
+                        obj.insert("notification".into(), tools_list_changed_notification());
                     }
                 }
                 Ok((summary, None))
@@ -2825,6 +2831,99 @@ impl McpServer {
                 .map_err(|e| CoreError::coded("AUDIO_ERROR", e.to_string()))?;
                 Ok((serde_json::to_value(res)?, None))
             }
+            "phone_canvas" => {
+                let p: CanvasParams = serde_json::from_value(args)?;
+                let op =
+                    p.op.as_deref()
+                        .unwrap_or("observe")
+                        .trim()
+                        .to_ascii_lowercase();
+                let mut raw_devices = p.devices.unwrap_or_default();
+                if raw_devices.is_empty()
+                    && let Some(u) = p.udid.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    raw_devices.push(u.to_string());
+                }
+                let default_platform = match self.client.backend().platform() {
+                    "android" => CanvasPlatform::Android,
+                    "ios_simulator" => CanvasPlatform::IosSimulator,
+                    _ => CanvasPlatform::Ios,
+                };
+                let devices = parse_canvas_device_specs(&raw_devices, default_platform)?;
+                let sk = self.resolve_session_key(p.session_key);
+                let orch = CanvasOrchestrator::new(Arc::clone(&self.fleet));
+                match op.as_str() {
+                    "observe" => {
+                        let layout = match p.layout.as_deref() {
+                            Some(raw) => CanvasLayoutMode::parse(raw).ok_or_else(|| {
+                                CoreError::coded(
+                                    "INVALID_PARAMS",
+                                    format!(
+                                        "Unsupported canvas layout {raw:?}; expected auto, horizontal, vertical, or grid."
+                                    ),
+                                )
+                            })?,
+                            None => CanvasLayoutMode::Auto,
+                        };
+                        let mut obs = orch
+                            .observe(&CanvasObserveOptions {
+                                devices,
+                                layout,
+                                columns: p.columns,
+                                tile_max_dim: p.tile_max_dim,
+                                per_device_timeout_ms: p.per_device_timeout_ms,
+                                max_concurrency: p.max_concurrency,
+                                output_path: p.output_path,
+                                restrict_output_to_runtime: true,
+                                include_image: p.include_image.unwrap_or(true),
+                                elements_mode: p.elements_mode,
+                                som: p.som.unwrap_or(false),
+                                grid: p.grid.unwrap_or(false),
+                                session_key: sk,
+                                include_lucy_vd_events: p.include_lucy_vd_events.unwrap_or(false),
+                            })
+                            .await?;
+                        let img = obs.inline_image.take();
+                        Ok((serde_json::to_value(obs)?, img))
+                    }
+                    "act" => {
+                        let mut actions = Vec::with_capacity(p.actions.len());
+                        for map in p.actions {
+                            let item: CanvasActionItem =
+                                serde_json::from_value(Value::Object(map))?;
+                            actions.push(item);
+                        }
+                        let report = orch
+                            .act(&CanvasActRequest {
+                                devices,
+                                actions,
+                                per_device_timeout_ms: p.per_device_timeout_ms,
+                                max_concurrency: p.max_concurrency,
+                                observe_after: p.observe_after.unwrap_or(false),
+                                session_key: sk,
+                                include_lucy_vd_events: p.include_lucy_vd_events.unwrap_or(false),
+                            })
+                            .await?;
+                        Ok((serde_json::to_value(report)?, None))
+                    }
+                    "status" => {
+                        let report = orch
+                            .status(
+                                &devices,
+                                p.per_device_timeout_ms,
+                                p.include_lucy_vd_events.unwrap_or(false),
+                            )
+                            .await?;
+                        Ok((serde_json::to_value(report)?, None))
+                    }
+                    other => Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!(
+                            "Unsupported phone_canvas op {other:?}; expected observe, act, or status."
+                        ),
+                    )),
+                }
+            }
             other => Err(CoreError::coded(
                 "UNKNOWN_TOOL",
                 format!("Unsupported MCP tool: {other}"),
@@ -2952,12 +3051,13 @@ mod tests {
         "phone_fill_secret",
         "phone_manage_workflows",
         "phone_audio",
+        "phone_canvas",
     ];
 
     #[test]
     fn exposes_exact_29_mcp_tool_schemas() {
         let defs = build_tool_definitions(true);
-        assert_eq!(defs.len(), 29);
+        assert_eq!(defs.len(), 30);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, EXPECTED_29_TOOLS);
         for d in &defs {
@@ -2986,7 +3086,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_profile_routes_describe_eval_and_control_and_full_handles_crashes_and_secrets() {
+    async fn compact_profile_routes_describe_eval_and_control_and_full_handles_crashes_and_secrets()
+    {
         let tmp = tempfile::tempdir().unwrap();
         let mem = Arc::new(agent_iphone_core::InMemorySecretProvider::new());
         mem.insert("APP_PIN", b"2468".to_vec());
@@ -3053,7 +3154,7 @@ mod tests {
             .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 30);
 
         let obs = server
             .call_tool(
@@ -3195,7 +3296,7 @@ mod tests {
         }
 
         let tools = build_tool_definitions(true);
-        assert_eq!(tools.len(), 29);
+        assert_eq!(tools.len(), 30);
         for t in &tools {
             check_node(&t.input_schema, &t.name);
         }
@@ -3701,7 +3802,12 @@ mod tests {
             parsed["notification"]["method"],
             "notifications/tools/list_changed"
         );
-        assert!(!server.active_tools().iter().any(|t| t.name == "phone_audio"));
+        assert!(
+            !server
+                .active_tools()
+                .iter()
+                .any(|t| t.name == "phone_audio")
+        );
 
         // Disabled tool returns UNKNOWN_TOOL
         let blocked = server
@@ -3719,8 +3825,11 @@ mod tests {
         assert_eq!(reenable["isError"], false);
 
         let wav_path = tmp.path().join("silent.wav");
-        std::fs::write(&wav_path, crate::audio::encode_wav_pcm16(16_000, 1, &vec![0i16; 1600]))
-            .unwrap();
+        std::fs::write(
+            &wav_path,
+            crate::audio::encode_wav_pcm16(16_000, 1, &vec![0i16; 1600]),
+        )
+        .unwrap();
         let audio = server
             .call_tool(
                 "phone_audio",
@@ -3758,7 +3867,10 @@ mod tests {
             .unwrap();
         let content = &res_read["result"]["contents"][0];
         assert_eq!(content["uri"], LIVE_MIRROR_RESOURCE_URI);
-        assert_eq!(content["_meta"]["ui"]["visibility"], serde_json::json!(["app"]));
+        assert_eq!(
+            content["_meta"]["ui"]["visibility"],
+            serde_json::json!(["app"])
+        );
         assert_eq!(content["_meta"]["frameLease"]["duration_secs"], 5);
         assert!(server.frame_leases().is_leased());
     }
@@ -3870,7 +3982,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let client =
             Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
-        let server = McpServer::with_profiles(client, None, SchemaProfile::Gemini, ToolProfile::Compact);
+        let server =
+            McpServer::with_profiles(client, None, SchemaProfile::Gemini, ToolProfile::Compact);
 
         // Pause is allowed over MCP
         let paused = server
@@ -3897,7 +4010,10 @@ mod tests {
                 serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "safety" } }),
             )
             .await;
-        assert_eq!(triggered["isError"], false, "estop trigger failed: {triggered}");
+        assert_eq!(
+            triggered["isError"], false,
+            "estop trigger failed: {triggered}"
+        );
 
         // Clearing or resetting estop MUST be rejected with ESTOP_CLEAR_LOCAL_CLI_ONLY
         for action in ["clear", "reset"] {
@@ -3988,7 +4104,10 @@ mod tests {
         let desc_status = server
             .call_tool("phone_describe", serde_json::json!({ "op": "status" }))
             .await;
-        assert_eq!(desc_status["isError"], false, "phone_describe(status) failed: {desc_status}");
+        assert_eq!(
+            desc_status["isError"], false,
+            "phone_describe(status) failed: {desc_status}"
+        );
 
         let desc_find = server
             .call_tool(
@@ -3996,7 +4115,10 @@ mod tests {
                 serde_json::json!({ "op": "find", "params": { "selector": "General" } }),
             )
             .await;
-        assert_eq!(desc_find["isError"], false, "phone_describe(find) failed: {desc_find}");
+        assert_eq!(
+            desc_find["isError"], false,
+            "phone_describe(find) failed: {desc_find}"
+        );
 
         let ctrl_lock = server
             .call_tool(
@@ -4004,7 +4126,10 @@ mod tests {
                 serde_json::json!({ "op": "lock", "params": { "operation": "status" } }),
             )
             .await;
-        assert_eq!(ctrl_lock["isError"], false, "phone_control(lock) failed: {ctrl_lock}");
+        assert_eq!(
+            ctrl_lock["isError"], false,
+            "phone_control(lock) failed: {ctrl_lock}"
+        );
 
         let ctrl_estop = server
             .call_tool(
@@ -4012,13 +4137,19 @@ mod tests {
                 serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "daemon-ipc-test" } }),
             )
             .await;
-        assert_eq!(ctrl_estop["isError"], false, "phone_control(estop) failed: {ctrl_estop}");
+        assert_eq!(
+            ctrl_estop["isError"], false,
+            "phone_control(estop) failed: {ctrl_estop}"
+        );
         assert!(daemon_client.estop_status().unwrap().active);
 
         let eval_list = server
             .call_tool("phone_eval", serde_json::json!({ "list_only": true }))
             .await;
-        assert_eq!(eval_list["isError"], false, "phone_eval(list_only) failed: {eval_list}");
+        assert_eq!(
+            eval_list["isError"], false,
+            "phone_eval(list_only) failed: {eval_list}"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = daemon_task.await;
@@ -4067,7 +4198,10 @@ mod tests {
 
         // 1. phone_manage_workflows MUST run locally without UNKNOWN_METHOD from daemon
         let wf = server
-            .call_tool("phone_manage_workflows", serde_json::json!({ "action": "list" }))
+            .call_tool(
+                "phone_manage_workflows",
+                serde_json::json!({ "action": "list" }),
+            )
             .await;
         assert_eq!(wf["isError"], false, "phone_manage_workflows failed: {wf}");
 
@@ -4082,7 +4216,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(silent_cap["isError"], false, "silent capture failed: {silent_cap}");
+        assert_eq!(
+            silent_cap["isError"], false,
+            "silent capture failed: {silent_cap}"
+        );
         let silent_body: Value =
             serde_json::from_str(silent_cap["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(silent_body["silent"], true);
@@ -4116,10 +4253,16 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(audible_cap["isError"], false, "audible capture failed: {audible_cap}");
+        assert_eq!(
+            audible_cap["isError"], false,
+            "audible capture failed: {audible_cap}"
+        );
         let audible_body: Value =
             serde_json::from_str(audible_cap["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(audible_body["silent"], false, "audible body: {audible_body}");
+        assert_eq!(
+            audible_body["silent"], false,
+            "audible body: {audible_body}"
+        );
         assert_eq!(audible_body["packets_captured"], 1);
         assert_eq!(audible_body["decode_method"], "native_rtp_l16");
         assert!(audible_body["rms_dbfs"].as_f64().unwrap() > -15.0);
@@ -4130,7 +4273,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn r4_gemini_b2_require_human_approval_enforced_over_less_strict_daemon_and_compact_workflows() {
+    async fn r4_gemini_b2_require_human_approval_enforced_over_less_strict_daemon_and_compact_workflows()
+     {
         use agent_iphone_core::{ApprovalDecisionKind, InMemorySecretProvider};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -4142,7 +4286,9 @@ mod tests {
         let daemon_client = Arc::new(
             PhoneClient::mock(true, false)
                 .with_runtime_dir(tmp.path().to_path_buf())
-                .with_secret_provider(Arc::clone(&mem) as Arc<dyn agent_iphone_core::SecretProvider>),
+                .with_secret_provider(
+                    Arc::clone(&mem) as Arc<dyn agent_iphone_core::SecretProvider>
+                ),
         );
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let sock_bg = sock_path.clone();
@@ -4168,8 +4314,8 @@ mod tests {
                 .with_secret_provider(mem)
                 .with_require_human_approval(true),
         );
-        let server = McpServer::new(Arc::clone(&mcp_client), None)
-            .with_daemon_endpoint(sock_path.clone());
+        let server =
+            McpServer::new(Arc::clone(&mcp_client), None).with_daemon_endpoint(sock_path.clone());
 
         // 1. `phone_act` with `confirm_risky: true` MUST STILL be blocked with `APPROVAL_REQUIRED`!
         let act_res = server
@@ -4185,7 +4331,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(act_res["isError"], true, "expected APPROVAL_REQUIRED: {act_res}");
+        assert_eq!(
+            act_res["isError"], true,
+            "expected APPROVAL_REQUIRED: {act_res}"
+        );
         let act_err: Value =
             serde_json::from_str(act_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(act_err["error"], "APPROVAL_REQUIRED");
@@ -4223,13 +4372,18 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(batch_res["isError"], true, "batch must fail risky step: {batch_res}");
+        assert_eq!(
+            batch_res["isError"], true,
+            "batch must fail risky step: {batch_res}"
+        );
 
         // 4. After out-of-band operator approval, retrying `phone_act` with `approval_card_id` succeeds
         //    (respecting the daemon's 50ms default min_action_interval_ms rate-limit window)!
-        daemon_client
-            .approval_broker()
-            .set_card_creator_for_test(&card_id, Some(999_992), Vec::new());
+        daemon_client.approval_broker().set_card_creator_for_test(
+            &card_id,
+            Some(999_992),
+            Vec::new(),
+        );
         daemon_client
             .decide_approval_operator(&card_id, ApprovalDecisionKind::AllowOnce, "human-op", None)
             .unwrap();
@@ -4248,7 +4402,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(approved_res["isError"], false, "approved retry failed: {approved_res}");
+        assert_eq!(
+            approved_res["isError"], false,
+            "approved retry failed: {approved_res}"
+        );
 
         // 5. Compact profile respects disabled workflow groups (`diagnostics` disabled -> `phone_describe(op="doctor")` blocked).
         let compact = McpServer::with_profiles(
@@ -4287,7 +4444,7 @@ mod tests {
                 let catalog =
                     build_tool_definitions_for_profiles(true, schema_profile, tool_profile);
                 let expected_len = match tool_profile {
-                    ToolProfile::Full => 29,
+                    ToolProfile::Full => 30,
                     ToolProfile::Compact => 5,
                 };
                 assert_eq!(catalog.len(), expected_len);
@@ -4327,10 +4484,7 @@ mod tests {
 
         // Spot-check newly wired fields on phone_act, phone_pull, phone_doctor, phone_batch, phone_diagnose
         let find_props = |name: &str| {
-            full.iter()
-                .find(|t| t.name == name)
-                .unwrap()
-                .input_schema["properties"]
+            full.iter().find(|t| t.name == name).unwrap().input_schema["properties"]
                 .as_object()
                 .unwrap()
                 .clone()
@@ -4445,8 +4599,14 @@ mod tests {
             )
             .await;
         assert_eq!(set_dark["isError"], false, "set_dark failed: {set_dark}");
-        assert_eq!(client1.get_appearance().await.unwrap()["appearance"], "dark");
-        assert_eq!(client2.get_appearance().await.unwrap()["appearance"], "light");
+        assert_eq!(
+            client1.get_appearance().await.unwrap()["appearance"],
+            "dark"
+        );
+        assert_eq!(
+            client2.get_appearance().await.unwrap()["appearance"],
+            "light"
+        );
 
         // 3. Trigger E-STOP on DEV1 ONLY via compact server sharing the same fleet router.
         let compact = McpServer::with_profiles(
@@ -4512,10 +4672,7 @@ mod tests {
 
         // 4. Path traversal UDID fails closed with INVALID_UDID.
         let bad_udid = server
-            .call_tool(
-                "phone_status",
-                serde_json::json!({ "udid": "../escape" }),
-            )
+            .call_tool("phone_status", serde_json::json!({ "udid": "../escape" }))
             .await;
         assert_eq!(bad_udid["isError"], true);
         assert_eq!(parse_tool_json(&bad_udid)["error"], "INVALID_UDID");
@@ -4565,7 +4722,10 @@ mod tests {
             )
             .await;
         assert_eq!(install["isError"], false, "install_app failed: {install}");
-        assert_eq!(parse_tool_json(&install)["install"]["bundle_id"], "com.mock.installed");
+        assert_eq!(
+            parse_tool_json(&install)["install"]["bundle_id"],
+            "com.mock.installed"
+        );
 
         // 3. uninstall_app (third-party allowed with confirm_risky; com.apple.* blocked!)
         let uninstall = server
@@ -4578,7 +4738,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(uninstall["isError"], false, "uninstall_app failed: {uninstall}");
+        assert_eq!(
+            uninstall["isError"], false,
+            "uninstall_app failed: {uninstall}"
+        );
         assert_eq!(parse_tool_json(&uninstall)["uninstalled"], true);
 
         let sys_uninstall = server
@@ -4592,7 +4755,10 @@ mod tests {
             )
             .await;
         assert_eq!(sys_uninstall["isError"], true);
-        assert_eq!(parse_tool_json(&sys_uninstall)["error"], "BLOCKED_SYSTEM_APP");
+        assert_eq!(
+            parse_tool_json(&sys_uninstall)["error"],
+            "BLOCKED_SYSTEM_APP"
+        );
 
         // 4. set_location & clear_location
         let set_loc = server
@@ -4609,9 +4775,15 @@ mod tests {
         assert_eq!(parse_tool_json(&set_loc)["latitude"], 37.5665);
 
         let clear_loc = server
-            .call_tool("phone_act", serde_json::json!({ "action": "clear_location" }))
+            .call_tool(
+                "phone_act",
+                serde_json::json!({ "action": "clear_location" }),
+            )
             .await;
-        assert_eq!(clear_loc["isError"], false, "clear_location failed: {clear_loc}");
+        assert_eq!(
+            clear_loc["isError"], false,
+            "clear_location failed: {clear_loc}"
+        );
         assert_eq!(parse_tool_json(&clear_loc)["location_cleared"], true);
 
         // 5. set_appearance & launch_app with locale
@@ -4624,7 +4796,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(set_app["isError"], false, "set_appearance failed: {set_app}");
+        assert_eq!(
+            set_app["isError"], false,
+            "set_appearance failed: {set_app}"
+        );
         assert_eq!(client.get_appearance().await.unwrap()["appearance"], "dark");
 
         let launch_loc = server
@@ -4637,7 +4812,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(launch_loc["isError"], false, "launch_app locale failed: {launch_loc}");
+        assert_eq!(
+            launch_loc["isError"], false,
+            "launch_app locale failed: {launch_loc}"
+        );
 
         // 6. phone_pull with list_only=true -> house_arrest / list_files
         let ls = server
@@ -4689,8 +4867,8 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes())
-                        .await;
+                    let _ =
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes()).await;
                     let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &body).await;
                 });
             }
@@ -4723,7 +4901,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(doc_install["isError"], false, "doctor install failed: {doc_install}");
+        assert_eq!(
+            doc_install["isError"], false,
+            "doctor install failed: {doc_install}"
+        );
         let doc_i_body = parse_tool_json(&doc_install);
         assert_eq!(doc_i_body["ddi_install"]["installed"], true);
         assert_eq!(doc_i_body["ddi_status"]["mounted"], true);
@@ -4802,7 +4983,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(macro_res["isError"], false, "macro_recording failed: {macro_res}");
+        assert_eq!(
+            macro_res["isError"], false,
+            "macro_recording failed: {macro_res}"
+        );
         let macro_body = parse_tool_json(&macro_res);
         assert_eq!(macro_body["ok"], true);
         assert_eq!(macro_body["status"], "completed");
@@ -4885,10 +5069,12 @@ mod tests {
         assert_eq!(diag_body["traffic"]["packetsCaptured"], 1);
         assert!(tmp.path().join("diag.pcap").exists());
         assert_eq!(diag_body["webview"]["mode"], "dom");
-        assert!(diag_body["webview"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("Mock WebView DOM"));
+        assert!(
+            diag_body["webview"]["html"]
+                .as_str()
+                .unwrap()
+                .contains("Mock WebView DOM")
+        );
         assert_eq!(diag_body["files"]["count"], 3);
         assert!(diag_body["screen_history"]["count"].as_u64().unwrap() >= 1);
 
@@ -4913,13 +5099,29 @@ mod tests {
 
         // 2. Compact phone_describe reaches 100% of new read-only capabilities
         for (op, params, check_key) in [
-            ("files", serde_json::json!({ "domain": "app_data", "remote_path": "/" }), "entries"),
+            (
+                "files",
+                serde_json::json!({ "domain": "app_data", "remote_path": "/" }),
+                "entries",
+            ),
             ("ls", serde_json::json!({ "path": "/" }), "entries"),
             ("webview", serde_json::json!({ "mode": "list" }), "targets"),
             ("webview", serde_json::json!({ "mode": "dom" }), "html"),
-            ("webview", serde_json::json!({ "mode": "console" }), "entries"),
-            ("webview", serde_json::json!({ "mode": "network" }), "entries"),
-            ("traffic", serde_json::json!({ "duration_secs": 0.1, "max_packets": 5 }), "packetsCaptured"),
+            (
+                "webview",
+                serde_json::json!({ "mode": "console" }),
+                "entries",
+            ),
+            (
+                "webview",
+                serde_json::json!({ "mode": "network" }),
+                "entries",
+            ),
+            (
+                "traffic",
+                serde_json::json!({ "duration_secs": 0.1, "max_packets": 5 }),
+                "packetsCaptured",
+            ),
             ("history", serde_json::json!({}), "screens"),
             ("appearance", serde_json::json!({}), "appearance"),
             ("location_scenarios", serde_json::json!({}), "scenarios"),
@@ -4930,7 +5132,10 @@ mod tests {
                     serde_json::json!({ "op": op, "params": params }),
                 )
                 .await;
-            assert_eq!(res["isError"], false, "phone_describe(op={op}) failed: {res}");
+            assert_eq!(
+                res["isError"], false,
+                "phone_describe(op={op}) failed: {res}"
+            );
             let body = parse_tool_json(&res);
             assert!(
                 body.get(check_key).is_some(),
@@ -4946,7 +5151,10 @@ mod tests {
             )
             .await;
         assert_eq!(compact_eval_denied["isError"], true);
-        assert_eq!(parse_tool_json(&compact_eval_denied)["error"], "INVALID_PARAMS");
+        assert_eq!(
+            parse_tool_json(&compact_eval_denied)["error"],
+            "INVALID_PARAMS"
+        );
     }
 
     #[cfg(unix)]
@@ -4996,11 +5204,10 @@ mod tests {
         }
         assert!(sock_path.exists());
 
-        let local_client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")),
-        );
-        let full = McpServer::new(Arc::clone(&local_client), None)
-            .with_daemon_endpoint(sock_path.clone());
+        let local_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")));
+        let full =
+            McpServer::new(Arc::clone(&local_client), None).with_daemon_endpoint(sock_path.clone());
         let compact = McpServer::with_profiles(
             local_client,
             None,
@@ -5020,7 +5227,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(set1["isError"], false, "daemon set_appearance failed: {set1}");
+        assert_eq!(
+            set1["isError"], false,
+            "daemon set_appearance failed: {set1}"
+        );
 
         let app1 = compact
             .call_tool(
@@ -5060,7 +5270,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(pull_ls["isError"], false, "daemon phone_pull(list_only) failed: {pull_ls}");
+        assert_eq!(
+            pull_ls["isError"], false,
+            "daemon phone_pull(list_only) failed: {pull_ls}"
+        );
         assert_eq!(parse_tool_json(&pull_ls)["count"], 3);
 
         let diag = full
@@ -5074,7 +5287,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(diag["isError"], false, "daemon phone_diagnose failed: {diag}");
+        assert_eq!(
+            diag["isError"], false,
+            "daemon phone_diagnose failed: {diag}"
+        );
         let diag_body = parse_tool_json(&diag);
         assert_eq!(diag_body["traffic"]["packetsCaptured"], 1);
         assert_eq!(diag_body["webview"]["mode"], "dom");
@@ -5131,7 +5347,7 @@ mod tests {
                 let catalog =
                     build_tool_definitions_for_profiles(true, schema_profile, tool_profile);
                 let expected_len = match tool_profile {
-                    ToolProfile::Full => 29,
+                    ToolProfile::Full => 30,
                     ToolProfile::Compact => 5,
                 };
                 assert_eq!(catalog.len(), expected_len);
@@ -5159,7 +5375,10 @@ mod tests {
             "pilot_api_key_handle",
             "max_duration_secs",
         ] {
-            assert!(batch_props.contains_key(field), "phone_batch missing {field}");
+            assert!(
+                batch_props.contains_key(field),
+                "phone_batch missing {field}"
+            );
         }
 
         let diag_props = full
@@ -5176,12 +5395,19 @@ mod tests {
             "mitm_export_dir",
             "mitm_clear",
         ] {
-            assert!(diag_props.contains_key(field), "phone_diagnose missing {field}");
+            assert!(
+                diag_props.contains_key(field),
+                "phone_diagnose missing {field}"
+            );
         }
 
         assert!(WorkflowGroup::Input.description().contains("VLM"));
         assert!(WorkflowGroup::Diagnostics.description().contains("MITM"));
-        assert!(WorkflowGroup::Diagnostics.description().contains("Live Activities"));
+        assert!(
+            WorkflowGroup::Diagnostics
+                .description()
+                .contains("Live Activities")
+        );
     }
 
     #[tokio::test]
@@ -5266,9 +5492,7 @@ mod tests {
 
         // Over streaming run_io transport, initialize honestly advertises subscribe == true.
         stdin_tx
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}\n",
-            )
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}\n")
             .await
             .unwrap();
         stdin_tx.flush().await.unwrap();
@@ -5327,7 +5551,10 @@ mod tests {
                 .unwrap();
             let notif: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(notif["method"], "notifications/resources/updated");
-            assert_eq!(notif["params"]["meta"]["notification"], "spring_board_lock_state");
+            assert_eq!(
+                notif["params"]["meta"]["notification"],
+                "spring_board_lock_state"
+            );
             assert_eq!(notif["params"]["meta"]["seq"], 42);
             assert_eq!(notif["params"]["meta"]["stateValue"], 0);
             received_uris.push(notif["params"]["uri"].as_str().unwrap().to_string());
@@ -5425,17 +5652,19 @@ mod tests {
             .with_runtime_dir(tmp.path().to_path_buf()),
         );
         let full = McpServer::new(Arc::clone(&client), None);
-        let compact = McpServer::with_profiles(
-            client,
-            None,
-            SchemaProfile::Gemini,
-            ToolProfile::Compact,
-        );
+        let compact =
+            McpServer::with_profiles(client, None, SchemaProfile::Gemini, ToolProfile::Compact);
 
         let desc = compact
-            .call_tool("phone_describe", serde_json::json!({ "op": "live_activities" }))
+            .call_tool(
+                "phone_describe",
+                serde_json::json!({ "op": "live_activities" }),
+            )
             .await;
-        assert_eq!(desc["isError"], false, "describe live_activities failed: {desc}");
+        assert_eq!(
+            desc["isError"], false,
+            "describe live_activities failed: {desc}"
+        );
         let desc_body = parse_tool_json(&desc);
         assert_eq!(desc_body["ok"], true);
         assert!(desc_body["count"].as_u64().unwrap() >= 1);
@@ -5451,7 +5680,10 @@ mod tests {
                 serde_json::json!({ "include_live_activities": true }),
             )
             .await;
-        assert_eq!(diag["isError"], false, "diagnose live_activities failed: {diag}");
+        assert_eq!(
+            diag["isError"], false,
+            "diagnose live_activities failed: {diag}"
+        );
         let diag_body = parse_tool_json(&diag);
         assert_eq!(diag_body["live_activities"]["ok"], true);
         assert!(diag_body["live_activities"]["count"].as_u64().unwrap() >= 1);
@@ -5465,7 +5697,10 @@ mod tests {
         let mitm_ro = compact
             .call_tool("phone_describe", serde_json::json!({ "op": "mitm" }))
             .await;
-        assert_eq!(mitm_ro["isError"], false, "describe mitm status failed: {mitm_ro}");
+        assert_eq!(
+            mitm_ro["isError"], false,
+            "describe mitm status failed: {mitm_ro}"
+        );
         assert_eq!(parse_tool_json(&mitm_ro)["running"], false);
 
         for forbidden_act in ["start", "stop"] {
@@ -5486,16 +5721,11 @@ mod tests {
 
         // 1. Read-only server MUST enforce CONTROL_DISABLED on mitm_action="start",
         //    phone_doctor(install_ddi=true) with ddi_dir: None, and pilot!
-        let ro_client = Arc::new(
-            PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")),
-        );
+        let ro_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")));
         let ro_full = McpServer::new(Arc::clone(&ro_client), None);
-        let ro_compact = McpServer::with_profiles(
-            ro_client,
-            None,
-            SchemaProfile::Gemini,
-            ToolProfile::Compact,
-        );
+        let ro_compact =
+            McpServer::with_profiles(ro_client, None, SchemaProfile::Gemini, ToolProfile::Compact);
 
         let ro_mitm = ro_full
             .call_tool(
@@ -5564,13 +5794,19 @@ mod tests {
         assert!(start_body["mitm_proxy"]["listen_addr"].as_str().is_some());
 
         let status = rw_full
-            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "status" }))
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "mitm_action": "status" }),
+            )
             .await;
         assert_eq!(status["isError"], false, "mitm status failed: {status}");
         assert_eq!(parse_tool_json(&status)["mitm_proxy"]["running"], true);
 
         let stopped = rw_full
-            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "stop" }))
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "mitm_action": "stop" }),
+            )
             .await;
         assert_eq!(stopped["isError"], false, "mitm stop failed: {stopped}");
         assert_eq!(parse_tool_json(&stopped)["mitm_proxy"]["running"], false);
@@ -5585,7 +5821,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(c_start["isError"], false, "compact mitm start failed: {c_start}");
+        assert_eq!(
+            c_start["isError"], false,
+            "compact mitm start failed: {c_start}"
+        );
         assert_eq!(parse_tool_json(&c_start)["running"], true);
 
         let c_stop = rw_compact
@@ -5594,7 +5833,10 @@ mod tests {
                 serde_json::json!({ "op": "mitm", "params": { "action": "stop" } }),
             )
             .await;
-        assert_eq!(c_stop["isError"], false, "compact mitm stop failed: {c_stop}");
+        assert_eq!(
+            c_stop["isError"], false,
+            "compact mitm stop failed: {c_stop}"
+        );
         assert_eq!(parse_tool_json(&c_stop)["running"], false);
 
         // 3. VLM Pilot end-to-end against a local loopback mock OpenAI endpoint (both phone_batch & phone_control)
@@ -5633,7 +5875,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(batch_pilot["isError"], false, "batch pilot failed: {batch_pilot}");
+        assert_eq!(
+            batch_pilot["isError"], false,
+            "batch pilot failed: {batch_pilot}"
+        );
         let bp_body = parse_tool_json(&batch_pilot);
         assert_eq!(bp_body["ok"], true);
         assert_eq!(bp_body["outcome"]["kind"], "completed");
@@ -5653,7 +5898,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(compact_pilot["isError"], false, "compact pilot failed: {compact_pilot}");
+        assert_eq!(
+            compact_pilot["isError"], false,
+            "compact pilot failed: {compact_pilot}"
+        );
         assert_eq!(parse_tool_json(&compact_pilot)["ok"], true);
 
         let _ = vlm_srv.await;
@@ -5718,9 +5966,8 @@ mod tests {
         }
         assert!(sock_path.exists());
 
-        let local_client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")),
-        );
+        let local_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-local")));
         let server = McpServer::new(local_client, None).with_daemon_endpoint(sock_path.clone());
 
         // 1. phone_doctor(install_ddi=true) forwards via daemon phone_ddi and merges ddi_install + ddi_status
@@ -5735,7 +5982,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(doc["isError"], false, "daemon doctor install_ddi failed: {doc}");
+        assert_eq!(
+            doc["isError"], false,
+            "daemon doctor install_ddi failed: {doc}"
+        );
         let doc_body = parse_tool_json(&doc);
         assert_eq!(doc_body["ddi_install"]["installed"], true);
         assert_eq!(doc_body["ddi_status"]["mounted"], true);
@@ -5761,7 +6011,10 @@ mod tests {
         assert_eq!(diag_body["mitm_proxy"]["running"], true);
 
         let stop = server
-            .call_tool("phone_diagnose", serde_json::json!({ "mitm_action": "stop" }))
+            .call_tool(
+                "phone_diagnose",
+                serde_json::json!({ "mitm_action": "stop" }),
+            )
             .await;
         assert_eq!(stop["isError"], false);
         assert_eq!(parse_tool_json(&stop)["mitm_proxy"]["running"], false);
@@ -5801,11 +6054,16 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(pilot_full["isError"], false, "daemon phone_pilot failed: {pilot_full}");
+        assert_eq!(
+            pilot_full["isError"], false,
+            "daemon phone_pilot failed: {pilot_full}"
+        );
         assert_eq!(parse_tool_json(&pilot_full)["ok"], true);
 
         let compact = McpServer::with_profiles(
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-compact"))),
+            Arc::new(
+                PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-compact")),
+            ),
             None,
             SchemaProfile::Gemini,
             ToolProfile::Compact,
@@ -5844,9 +6102,8 @@ mod tests {
         let sock_path = rt_dir.join("daemon.sock");
 
         // Permissive daemon: `always_require_passkey == false`, `require_human_approval == false`.
-        let daemon_client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(rt_dir.clone()),
-        );
+        let daemon_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(rt_dir.clone()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();
         let sp_clone = sock_path.clone();
@@ -5936,7 +6193,8 @@ mod tests {
         // 1. Read-only MCP client (`allow_control = false`) MUST block `mitm_clear: true` and
         //    `mitm_action: "stop"` locally BEFORE forwarding to a control-enabled daemon!
         let ro_client = PhoneClient::mock(false, false).with_runtime_dir(rt_dir.clone());
-        let ro_mcp = McpServer::new(Arc::new(ro_client), None).with_daemon_endpoint(sock_path.clone());
+        let ro_mcp =
+            McpServer::new(Arc::new(ro_client), None).with_daemon_endpoint(sock_path.clone());
         let diag_clear = ro_mcp
             .call_tool(
                 "phone_diagnose",
@@ -5960,15 +6218,16 @@ mod tests {
         let strict_client = PhoneClient::mock(true, false)
             .with_runtime_dir(rt_dir.clone())
             .with_always_require_passkey(true);
-        let strict_mcp = McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
+        let strict_mcp =
+            McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
         let flow_yaml = "- tapOn: \"송금\"\n";
         let flow_res = strict_mcp
-            .call_tool(
-                "phone_batch",
-                serde_json::json!({ "flow_yaml": flow_yaml }),
-            )
+            .call_tool("phone_batch", serde_json::json!({ "flow_yaml": flow_yaml }))
             .await;
-        assert_eq!(flow_res["isError"], true, "expected APPROVAL_REQUIRED via phone_flow: {flow_res}");
+        assert_eq!(
+            flow_res["isError"], true,
+            "expected APPROVAL_REQUIRED via phone_flow: {flow_res}"
+        );
         let body = parse_tool_json(&flow_res);
         assert_eq!(body["ok"], false, "body={body}");
         assert_eq!(
@@ -6026,7 +6285,8 @@ mod tests {
         let strict_client = PhoneClient::mock(true, false)
             .with_runtime_dir(rt_dir.clone())
             .with_always_require_passkey(true);
-        let strict_mcp = McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
+        let strict_mcp =
+            McpServer::new(Arc::new(strict_client), None).with_daemon_endpoint(sock_path);
 
         // Execute a QuickJS script that triggers a risky tap requiring human approval.
         // Because QuickJS runs on a dedicated OS thread, `FORCE_REQUIRE_PASSKEY` must be bridged
@@ -6039,7 +6299,10 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(script_res["isError"], true, "expected APPROVAL_REQUIRED via phone_script: {script_res}");
+        assert_eq!(
+            script_res["isError"], true,
+            "expected APPROVAL_REQUIRED via phone_script: {script_res}"
+        );
         let pending = daemon_client
             .approval_broker()
             .list_pending_checked()
@@ -6114,7 +6377,8 @@ mod tests {
             )
             .await;
         assert_eq!(res["isError"], false, "expected batch ok: {res}");
-        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let body: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["ok"], true);
         assert!(
             body.get("elements_at_end").is_some(),
@@ -6125,7 +6389,10 @@ mod tests {
         let dnd_status_res = server
             .call_tool("phone_dnd", serde_json::json!({ "action": "status" }))
             .await;
-        assert_eq!(dnd_status_res["isError"], false, "status should succeed: {dnd_status_res}");
+        assert_eq!(
+            dnd_status_res["isError"], false,
+            "status should succeed: {dnd_status_res}"
+        );
         let dnd_status: Value =
             serde_json::from_str(dnd_status_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(dnd_status["ok"], true);
@@ -6218,7 +6485,10 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let acq_resp: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(acq_resp["result"]["isError"], false, "acquire failed: {acq_resp}");
+        assert_eq!(
+            acq_resp["result"]["isError"], false,
+            "acquire failed: {acq_resp}"
+        );
 
         // 2. Perform a HID tap so the DisplayService/virtual HID stream is marked active.
         let tap = serde_json::json!({
@@ -6241,11 +6511,17 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let tap_resp: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(tap_resp["result"]["isError"], false, "tap failed: {tap_resp}");
+        assert_eq!(
+            tap_resp["result"]["isError"], false,
+            "tap failed: {tap_resp}"
+        );
 
         // 3. Drop stdin (simulating host client exit / EOF) without calling lock release.
         drop(stdin_tx);
-        srv_task.await.unwrap().expect("run_io must exit cleanly on EOF");
+        srv_task
+            .await
+            .unwrap()
+            .expect("run_io must exit cleanly on EOF");
 
         // 4. Verify ephemeral control lock was released and DisplayService was put to sleep!
         let lock_status = client
@@ -6267,5 +6543,97 @@ mod tests {
             sleep_count >= 1,
             "active DisplayService/HID stream MUST be slept on MCP EOF (got {sleep_count})"
         );
+    }
+
+    #[tokio::test]
+    async fn phone_canvas_mcp_observes_acts_and_enforces_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")));
+        let ro_server = McpServer::new(ro_client, None);
+
+        // Read-only observe across 2 devices succeeds and returns composite image + namespaced refs.
+        let obs_res = ro_server
+            .call_tool(
+                "phone_canvas",
+                serde_json::json!({
+                    "op": "observe",
+                    "devices": ["iphone=ios:00008140-DEV1", "ipad=ios:00008140-DEV2"],
+                    "layout": "horizontal",
+                    "include_lucy_vd_events": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            obs_res["isError"], false,
+            "canvas observe failed: {obs_res}"
+        );
+        assert_eq!(obs_res["content"].as_array().unwrap().len(), 2);
+        let obs_body: Value =
+            serde_json::from_str(obs_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(obs_body["schema"], "agent-canvas/v1");
+        assert_eq!(obs_body["ok"], true);
+        assert_eq!(obs_body["succeeded_count"], 2);
+        assert_eq!(
+            obs_body["lucy_vd_events"][0]["schema"],
+            "lucy-vd/canvas-event/v1"
+        );
+
+        // Read-only server rejects phone_canvas(op="act") with CONTROL_DISABLED.
+        let denied = ro_server
+            .call_tool(
+                "phone_canvas",
+                serde_json::json!({
+                    "op": "act",
+                    "devices": ["iphone=ios:00008140-DEV1"],
+                    "actions": [{ "action": "home", "target": "iphone" }]
+                }),
+            )
+            .await;
+        assert_eq!(denied["isError"], true);
+        let denied_body: Value =
+            serde_json::from_str(denied["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(denied_body["error"], "CONTROL_DISABLED");
+
+        // Control-enabled server executes concurrent multi-device act with namespaced ref.
+        let rw_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("rw")));
+        let rw_server = McpServer::new(rw_client, None);
+        let obs2 = rw_server
+            .call_tool(
+                "phone_canvas",
+                serde_json::json!({
+                    "op": "observe",
+                    "devices": ["iphone=ios:00008140-DEV1", "ipad=ios:00008140-DEV2"],
+                    "include_image": false
+                }),
+            )
+            .await;
+        let obs2_body: Value =
+            serde_json::from_str(obs2["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_ref = obs2_body["elements"][0]["alias_ref"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let act_res = rw_server
+            .call_tool(
+                "phone_canvas",
+                serde_json::json!({
+                    "op": "act",
+                    "devices": ["iphone=ios:00008140-DEV1", "ipad=ios:00008140-DEV2"],
+                    "actions": [
+                        { "action": "tap", "ref": first_ref },
+                        { "action": "home", "target": "ipad" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(act_res["isError"], false, "canvas act failed: {act_res}");
+        let act_body: Value =
+            serde_json::from_str(act_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(act_body["ok"], true);
+        assert_eq!(act_body["outcome"], "done");
+        assert_eq!(act_body["succeeded"], 2);
     }
 }

@@ -3569,19 +3569,15 @@ fn fingerprint_artifact_file(path: &Path) -> Option<ArtifactFileFingerprint> {
         (meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
     let stat_key = FileStatKey::from_metadata(&meta);
-    let digest = stat_key
-        .and_then(|key| lookup_verified_digest(path, key))
-        .or_else(|| {
-            if len <= SMALL_FINGERPRINT_HASH_MAX_BYTES || modified.is_none() {
-                let got = sha256_file(path).ok()?;
-                if let Some(key) = stat_key {
-                    record_verified_digest(path.to_path_buf(), key, got.clone());
-                }
-                Some(got)
-            } else {
-                None
-            }
-        });
+    let digest = if len <= SMALL_FINGERPRINT_HASH_MAX_BYTES || modified.is_none() {
+        // Always hash small files (<= 1 MiB) directly instead of trusting stat-key
+        // memoization: on coarse-mtime filesystems (Windows ~15.6 ms ticks, FAT, or
+        // same-tick overwrites), an in-place same-length overwrite keeps an identical
+        // `(len, mtime)` key and would otherwise return a stale cached digest.
+        sha256_file(path).ok()
+    } else {
+        stat_key.and_then(|key| lookup_verified_digest(path, key))
+    };
     Some(ArtifactFileFingerprint {
         len,
         modified,

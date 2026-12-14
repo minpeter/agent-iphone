@@ -3097,7 +3097,14 @@ fn load_batch_steps(spec: &str) -> agent_iphone_core::CoreResult<Vec<Value>> {
         std::io::stdin().read_to_string(&mut buf)?;
         buf
     } else {
-        let p = std::path::Path::new(trimmed);
+        let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+        if path_str.is_empty() {
+            return Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                "batch @file path must not be empty",
+            ));
+        }
+        let p = std::path::Path::new(path_str);
         std::fs::read_to_string(p).map_err(|e| {
             agent_iphone_core::CoreError::coded(
                 "IO_ERROR",
@@ -9806,6 +9813,13 @@ mod cli_tests {
                 .len(),
             1
         );
+        assert_eq!(
+            load_batch_steps(&format!("@{}", batch_file.display()))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(load_batch_steps("@").unwrap_err().code(), "INVALID_PARAMS");
         assert_eq!(load_batch_steps(r#"[{"action":"home"}]"#).unwrap().len(), 1);
         assert!(load_batch_steps(tmp.path().join("missing.json").to_str().unwrap()).is_err());
 

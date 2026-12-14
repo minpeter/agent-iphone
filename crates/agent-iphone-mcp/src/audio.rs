@@ -402,10 +402,18 @@ pub fn confine_audio_path(raw_path: &str, runtime_dir: &Path) -> Result<PathBuf,
                     "audio_path {raw_path:?} contains forbidden parent-directory traversal ('..')"
                 ));
             }
-            Component::Prefix(_) => {
-                return Err(format!(
-                    "audio_path {raw_path:?} contains a forbidden path prefix"
-                ));
+            Component::Prefix(prefix) => {
+                let allowed_win_disk = idx == 0
+                    && raw.is_absolute()
+                    && matches!(
+                        prefix.kind(),
+                        std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                    );
+                if !allowed_win_disk {
+                    return Err(format!(
+                        "audio_path {raw_path:?} contains a forbidden path prefix"
+                    ));
+                }
             }
             Component::Normal(os) => {
                 let s = os.to_string_lossy();
@@ -961,7 +969,7 @@ mod tests {
         std::fs::write(
             &fake_whisper,
             format!(
-                "#!/bin/sh\nwav=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then wav=\"$2\"; shift 2; else shift; fi\ndone\nprintf '%s' \"$wav\" > {}\nstat -c '%a' \"$wav\"\n",
+                "#!/bin/sh\nwav=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then wav=\"$2\"; shift 2; else shift; fi\ndone\nprintf '%s' \"$wav\" > {}\n(stat -c '%a' \"$wav\" 2>/dev/null || stat -f '%Lp' \"$wav\")\n",
                 seen_file.display()
             ),
         )

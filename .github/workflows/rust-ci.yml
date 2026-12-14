@@ -14,9 +14,9 @@ jobs:
     name: Architecture Layer Gate & Script Checks
     runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Enforce 5-layer crate DAG & unsafe audit
+      - name: Enforce 6-layer crate DAG & unsafe audit
         run: python3 scripts/check-layers.py
 
       - name: Validate shell & Python tooling scripts
@@ -45,13 +45,13 @@ jobs:
             platform: windows
     runs-on: ${{ (matrix.platform == 'linux' && (vars.RUNNER_LINUX || 'ubuntu-latest')) || (matrix.platform == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_WINDOWS || 'windows-latest') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
 
-      - name: Enforce 5-layer crate DAG & unsafe audit
+      - name: Enforce 6-layer crate DAG & unsafe audit
         run: python3 scripts/check-layers.py
 
       - name: Check workspace (all targets)

@@ -21,24 +21,47 @@ pub const OFFLINE_ENV: &str = "AGENT_IPHONE_OFFLINE";
 pub const NO_MODEL_AUTO_FETCH_ENV: &str = "AGENT_IPHONE_NO_MODEL_AUTO_FETCH";
 pub const DEFAULT_VISION_MODEL_BASE_URL: &str =
     "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65";
-pub const PINNED_OCR_DET_URL: &str =
-    "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/detection/v5/det.onnx";
+pub const PINNED_OCR_DET_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/detection/v5/det.onnx";
 pub const PINNED_OCR_DET_SHA256: &str =
     "61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133";
 pub const PINNED_OCR_DET_ALT_SHA256S: [&str; 2] = [
     "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
     "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
 ];
-pub const PINNED_KOREAN_REC_URL: &str =
-    "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/rec.onnx";
+pub const PINNED_KOREAN_REC_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/rec.onnx";
 pub const PINNED_KOREAN_REC_SHA256: &str =
     "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa";
-pub const PINNED_KOREAN_DICT_URL: &str =
-    "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt";
+pub const PINNED_KOREAN_DICT_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt";
 pub const PINNED_KOREAN_DICT_SHA256: &str =
     "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7";
+/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, Aether v3.1 release).
+pub const PINNED_AETHER_COMMIT: &str = "5af4a28e674303cd26e97a0d55dfd34fd2d18740";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-s-v1.onnx";
+pub const PINNED_AETHER_S_SHA256: &str =
+    "7e98b625eaadb09096294d953d7da434d8f9b7b66dad066f62d1b2443087b323";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-s-v2.onnx";
+pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
+    "502a02377023a8429731950b81577ea6533d351341fa4b45741437a1ffa589df";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-nano-v1.onnx";
+pub const PINNED_AETHER_NANO_SHA256: &str =
+    "74e713034f211ac3ac1f5c57cf57e149169237c1b944c9e6dd6eba6e309aa8d2";
 pub const MAX_VISION_MODEL_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const AETHER_UI_DETECT_FILENAME: &str = "aether_ui_detect.onnx";
+pub const AETHER_UI_OMEGA_FILENAME: &str = "aether_ui_omega_detect.onnx";
+pub const AETHER_UI_CONF_ENV: &str = "AGENT_IPHONE_AETHER_CONF";
+/// Calibrated default confidence threshold for single-class `AetherUI-v3.1` models
+/// (empirically Pareto-optimal `0.60` for `aether-nano-v1` in 50-trial real E2E iPhone-use runs).
+pub const DEFAULT_AETHER_UI_CONF: f32 = 0.60;
+/// Calibrated default confidence threshold for 10-role semantic `AetherUI-Omega` models.
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.48;
+/// Default IoU threshold for deduplicating overlapping Micro/Macro queries from `AetherUI` / D-FINE.
+pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50;
+/// Default containment (`inter / min_area`) threshold for suppressing concentric Micro/Macro duplicates
+/// when `max_area / min_area <= 2.4` (preserves distinct small icons inside larger cards/toolbars).
+pub const DEFAULT_AETHER_DEDUP_NESTED: f64 = 0.82;
+/// Default confidence threshold for legacy D-FINE / RT-DETRv2 icon detectors.
+pub const DEFAULT_DFINE_CONF: f32 = 0.25;
 pub const DFINE_ICON_DETECT_FILENAME: &str = "dfine_icon_detect.onnx";
 pub const DFINE_ICON_DETECT_UINT8_FILENAME: &str = "dfine_icon_detect_uint8.onnx";
 pub const OMNIPARSER_FILENAME: &str = "omniparser_icon_detect.onnx";
@@ -112,11 +135,29 @@ pub fn candidate_vision_cache_dirs() -> Vec<PathBuf> {
     dirs_out
 }
 
+/// Return the highest-priority cached UI/icon detector `(filename, engine_id)` in `dir`.
+///
+/// Priority order:
+/// 1. `aether_ui_detect.onnx` (`aether-ui-onnx`)
+/// 2. `aether_ui_omega_detect.onnx` (`aether-ui-omega-onnx`)
+/// 3. `dfine_icon_detect.onnx` / `dfine_icon_detect_uint8.onnx` (`dfine-n-onnx`)
+/// 4. `omniparser_icon_detect.onnx` / `omniparser_icon_detect_uint8.onnx` (`omniparser-yolov8-onnx`)
+pub fn active_icon_detector_file(dir: &Path) -> Option<(&'static str, &'static str)> {
+    const CANDIDATES: [(&str, &str); 6] = [
+        (AETHER_UI_DETECT_FILENAME, "aether-ui-onnx"),
+        (AETHER_UI_OMEGA_FILENAME, "aether-ui-omega-onnx"),
+        (DFINE_ICON_DETECT_FILENAME, "dfine-n-onnx"),
+        (DFINE_ICON_DETECT_UINT8_FILENAME, "dfine-n-onnx"),
+        (OMNIPARSER_FILENAME, "omniparser-yolov8-onnx"),
+        (OMNIPARSER_UINT8_FILENAME, "omniparser-yolov8-onnx"),
+    ];
+    CANDIDATES
+        .into_iter()
+        .find(|(file, _)| dir.join(file).is_file())
+}
+
 fn dir_has_any_model(dir: &Path) -> bool {
-    dir.join(DFINE_ICON_DETECT_FILENAME).is_file()
-        || dir.join(DFINE_ICON_DETECT_UINT8_FILENAME).is_file()
-        || dir.join(OMNIPARSER_UINT8_FILENAME).is_file()
-        || dir.join(OMNIPARSER_FILENAME).is_file()
+    active_icon_detector_file(dir).is_some()
         || dir.join(OCR_DET_FILENAME).is_file()
         || dir.join(KOREAN_REC_FILENAME).is_file()
 }
@@ -305,6 +346,59 @@ pub fn download_vision_models(
     download_vision_models_with_options(target_dir, base_url, expected_sha256, false)
 }
 
+/// Build the ordered list of commit-pinned `minpeter/aether` UI detector download specs
+/// (`aether-nano-v1.onnx` -> `aether_ui_detect.onnx`, `aether-omega-s-v2.onnx` ->
+/// `aether_ui_omega_detect.onnx`) for AX-aware dual-slot automatic routing.
+pub fn aether_model_specs(
+    base_url: Option<&str>,
+    expected_sha256: Option<&std::collections::HashMap<String, String>>,
+    skip_sha256: bool,
+) -> Vec<ModelDownloadSpec> {
+    let custom_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    AETHER_ARTIFACTS
+        .iter()
+        .map(|artifact| {
+            let explicit_sha = expected_sha256
+                .and_then(|map| map.get(artifact.filename))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+            let url = match custom_base.as_deref() {
+                Some(raw_base) => {
+                    format!("{}/{}", raw_base.trim_end_matches('/'), artifact.filename)
+                }
+                None => artifact.url.to_owned(),
+            };
+            let sha = if skip_sha256 && custom_base.is_some() {
+                explicit_sha
+            } else {
+                Some(explicit_sha.unwrap_or_else(|| artifact.sha256.to_owned()))
+            };
+            ModelDownloadSpec {
+                filename: artifact.filename.to_owned(),
+                url,
+                expected_sha256: sha,
+                required: true,
+            }
+        })
+        .collect()
+}
+
+/// Download commit-pinned `minpeter/aether` dual-slot models (`aether_ui_detect.onnx` +
+/// `aether_ui_omega_detect.onnx`) into `target_dir` with atomic temp writes and SHA-256 verification.
+pub fn download_aether_models_with_options(
+    target_dir: Option<&Path>,
+    base_url: Option<&str>,
+    expected_sha256: Option<&std::collections::HashMap<String, String>>,
+    skip_sha256: bool,
+) -> crate::error::VisionResult<Vec<ModelDownloadOutcome>> {
+    let specs = aether_model_specs(base_url, expected_sha256, skip_sha256);
+    download_specs_into_dir(target_dir, specs)
+}
+
 /// Download ONNX vision models into `target_dir` with explicit `skip_sha256` control for
 /// custom mirrors (`base_url` / `AGENT_IPHONE_MODEL_BASE_URL`).
 pub fn download_vision_models_with_options(
@@ -312,6 +406,14 @@ pub fn download_vision_models_with_options(
     base_url: Option<&str>,
     expected_sha256: Option<&std::collections::HashMap<String, String>>,
     skip_sha256: bool,
+) -> crate::error::VisionResult<Vec<ModelDownloadOutcome>> {
+    let specs = vision_model_specs_with_options(base_url, expected_sha256, skip_sha256);
+    download_specs_into_dir(target_dir, specs)
+}
+
+fn download_specs_into_dir(
+    target_dir: Option<&Path>,
+    specs: Vec<ModelDownloadSpec>,
 ) -> crate::error::VisionResult<Vec<ModelDownloadOutcome>> {
     use crate::error::VisionError;
     use std::time::Duration;
@@ -321,7 +423,6 @@ pub fn download_vision_models_with_options(
         .unwrap_or_else(resolve_vision_cache_dir);
     std::fs::create_dir_all(&dir)?;
 
-    let specs = vision_model_specs_with_options(base_url, expected_sha256, skip_sha256);
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(180)))
         .http_status_as_error(false)
@@ -429,10 +530,7 @@ pub fn inspect_model_cache(cache_dir: Option<&Path>) -> ModelCacheInspection {
         }
     }
     let ocr_cached = missing_files.is_empty();
-    let icon_detector_cached = dir.join(DFINE_ICON_DETECT_FILENAME).is_file()
-        || dir.join(DFINE_ICON_DETECT_UINT8_FILENAME).is_file()
-        || dir.join(OMNIPARSER_UINT8_FILENAME).is_file()
-        || dir.join(OMNIPARSER_FILENAME).is_file();
+    let icon_detector_cached = active_icon_detector_file(&dir).is_some();
     let ready_for_onnx = cfg!(feature = "onnx") && (ocr_cached || icon_detector_cached);
     ModelCacheInspection {
         cache_dir: dir.display().to_string(),
@@ -472,6 +570,22 @@ const OCR_ARTIFACTS: &[ModelArtifact] = &[
         filename: KOREAN_DICT_FILENAME,
         url: PINNED_KOREAN_DICT_URL,
         sha256: PINNED_KOREAN_DICT_SHA256,
+    },
+];
+
+/// Canonical commit-pinned `minpeter/aether` v3.1 UI detector pair (Apache-2.0):
+/// - `aether_ui_detect.onnx` (`aether-nano-v1.onnx`, 12.3 MB, 1-class, E2E Pareto #1: 90% success, 136 ms 4T CPU)
+/// - `aether_ui_omega_detect.onnx` (`aether-omega-s-v2.onnx`, 31.5 MB, 10-role semantic for sparse/0-AX UIs)
+const AETHER_ARTIFACTS: &[ModelArtifact] = &[
+    ModelArtifact {
+        filename: AETHER_UI_DETECT_FILENAME,
+        url: PINNED_AETHER_NANO_URL,
+        sha256: PINNED_AETHER_NANO_SHA256,
+    },
+    ModelArtifact {
+        filename: AETHER_UI_OMEGA_FILENAME,
+        url: PINNED_AETHER_OMEGA_S_URL,
+        sha256: PINNED_AETHER_OMEGA_S_SHA256,
     },
 ];
 
@@ -831,10 +945,7 @@ fn fetch_one_with_options(
     })
 }
 
-fn verify_artifacts_local_only(
-    artifacts: &[ModelArtifact],
-    dir: &Path,
-) -> LocalOcrModelsStatus {
+fn verify_artifacts_local_only(artifacts: &[ModelArtifact], dir: &Path) -> LocalOcrModelsStatus {
     let cache_dir = dir.display().to_string();
     let mut reports = Vec::with_capacity(artifacts.len());
     let mut missing_files = Vec::new();
@@ -926,7 +1037,9 @@ pub fn are_onnx_ocr_models_verified_local(cache_dir: Option<&Path>) -> bool {
 /// Returns `Ok(reports)` when all pinned artifacts are verified on disk, or immediately returns
 /// `Err(VisionError::Unavailable(..))` if any artifact is missing or corrupt without ever
 /// attempting an HTTP download or repair.
-pub fn ensure_ocr_models_local_only(cache_dir: Option<&Path>) -> VisionResult<Vec<ModelFetchReport>> {
+pub fn ensure_ocr_models_local_only(
+    cache_dir: Option<&Path>,
+) -> VisionResult<Vec<ModelFetchReport>> {
     match verify_ocr_models_local_only(cache_dir) {
         LocalOcrModelsStatus::Ready { reports, .. } => Ok(reports),
         LocalOcrModelsStatus::Missing {
@@ -971,7 +1084,12 @@ pub fn ensure_ocr_models_with_options(
     OCR_ARTIFACTS
         .iter()
         .map(|artifact| {
-            fetch_one_with_options(artifact, &dir, MAX_MODEL_DOWNLOAD_BYTES, auto_fetch_disabled)
+            fetch_one_with_options(
+                artifact,
+                &dir,
+                MAX_MODEL_DOWNLOAD_BYTES,
+                auto_fetch_disabled,
+            )
         })
         .collect()
 }
@@ -1026,11 +1144,8 @@ fn detect_vision_info_for_runtime(
     onnx_enabled: bool,
     is_macos: bool,
 ) -> VisionRuntimeInfo {
-    let dfine_ok = dir.join(DFINE_ICON_DETECT_FILENAME).is_file()
-        || dir.join(DFINE_ICON_DETECT_UINT8_FILENAME).is_file();
-    let omni_ok = dfine_ok
-        || dir.join(OMNIPARSER_UINT8_FILENAME).is_file()
-        || dir.join(OMNIPARSER_FILENAME).is_file();
+    let active_detector = active_icon_detector_file(dir);
+    let omni_ok = active_detector.is_some();
     let det_ok = dir.join(OCR_DET_FILENAME).is_file();
     let ko_rec_ok = dir.join(KOREAN_REC_FILENAME).is_file();
     let ko_dict_ok = dir.join(KOREAN_DICT_FILENAME).is_file();
@@ -1045,10 +1160,8 @@ fn detect_vision_info_for_runtime(
     } else {
         None
     };
-    let icon_detector = if onnx_enabled && dfine_ok {
-        Some("dfine-n-onnx".to_string())
-    } else if onnx_enabled && omni_ok {
-        Some("omniparser-yolov8-onnx".to_string())
+    let icon_detector = if onnx_enabled {
+        active_detector.map(|(_, id)| id.to_string())
     } else {
         None
     };
@@ -1125,10 +1238,249 @@ fn is_icon_sized(bounds: &Bounds) -> bool {
     (0.6..=1.6).contains(&aspect)
 }
 
-/// Decode NMS-free D-FINE outputs (`logits [Q, C]` + `pred_boxes [Q, 4]` normalized `(cx, cy, w, h)`)
-/// back through the letterbox transform into original image pixel `Bounds`.
+/// Canonical 10-class semantic UI roles emitted by multi-class `AetherUI-2026` (`logits [1, Q, 10]`).
+pub const UI_SEMANTIC_ROLES_10: [&str; 10] = [
+    "button",
+    "icon_button",
+    "nav_back_close",
+    "search_field",
+    "switch",
+    "tab",
+    "list_row",
+    "keyboard_key",
+    "media_map_control",
+    "chip_or_link",
+];
+
+/// Select which cached `Aether` detector slot to run based on whether semantic 10-role
+/// classification is preferred (e.g., AX tree absent/sparse `< 3` elements).
+///
+/// - When `prefer_semantic_roles` is `true` and `has_omega` is `true`: `"aether-ui-omega"`
+/// - Otherwise when `has_primary` is `true`: `"aether-ui"`
+/// - Fallback when only `has_omega` is `true`: `"aether-ui-omega"`
+pub fn select_aether_detector_slot(
+    prefer_semantic_roles: bool,
+    has_primary: bool,
+    has_omega: bool,
+) -> Option<&'static str> {
+    if prefer_semantic_roles && has_omega {
+        Some("aether-ui-omega")
+    } else if has_primary {
+        Some("aether-ui")
+    } else if has_omega {
+        Some("aether-ui-omega")
+    } else {
+        None
+    }
+}
+
+/// Return `true` when both `aether_ui_detect.onnx` and `aether_ui_omega_detect.onnx` are cached
+/// in `dir`, enabling zero-overhead AX-aware automatic routing (`aether-nano/s <-> aether-omega-s`).
+pub fn aether_auto_routing_ready(dir: &Path) -> bool {
+    dir.join(AETHER_UI_DETECT_FILENAME).is_file() && dir.join(AETHER_UI_OMEGA_FILENAME).is_file()
+}
+
+/// Map a predicted class index from `[0, num_classes)` to a canonical UI role string.
+pub fn semantic_role_for_class(class_idx: usize, num_classes: usize) -> &'static str {
+    if num_classes == UI_SEMANTIC_ROLES_10.len() {
+        UI_SEMANTIC_ROLES_10
+            .get(class_idx)
+            .copied()
+            .unwrap_or("button")
+    } else {
+        "button"
+    }
+}
+
+/// Resolve the confidence threshold for `AetherUI` or D-FINE/RT-DETR detectors.
+///
+/// Honors `AGENT_IPHONE_AETHER_CONF` (clamped to `[0.05, 0.95]`) when set; otherwise selects the
+/// empirically calibrated operating threshold (`0.48` for 10-role `AetherUI-Omega`, `0.60` for
+/// single-class `AetherUI` / `aether-nano-v1`, or `0.25` for legacy D-FINE detectors).
+pub fn resolve_aether_ui_min_conf(num_classes: usize, is_aether_ui: bool) -> f32 {
+    resolve_aether_ui_min_conf_with(num_classes, is_aether_ui, |k| std::env::var(k).ok())
+}
+
+fn resolve_aether_ui_min_conf_with<F>(num_classes: usize, is_aether_ui: bool, env_lookup: F) -> f32
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if is_aether_ui
+        && let Some(raw) = env_lookup(AETHER_UI_CONF_ENV)
+        && let Ok(parsed) = raw.trim().parse::<f32>()
+        && parsed.is_finite()
+    {
+        return parsed.clamp(0.05, 0.95);
+    }
+    if num_classes == UI_SEMANTIC_ROLES_10.len() {
+        DEFAULT_AETHER_UI_OMEGA_CONF
+    } else if is_aether_ui {
+        DEFAULT_AETHER_UI_CONF
+    } else {
+        DEFAULT_DFINE_CONF
+    }
+}
+
+/// Atomically install a local `AetherUI` ONNX export (`Nano` / `S` / `M` / `Pro` / `Omega`) into
+/// the model cache directory so `agent-iphone` automatically uses it for UI element detection.
+///
+/// When `omega` is `false` (default), installs as `aether_ui_detect.onnx` (highest priority;
+/// 10-role `AetherUI-Omega` exports also work directly at this path because 10 classes are
+/// auto-detected from the ONNX `logits` output tensor). When `omega` is `true`, installs as
+/// `aether_ui_omega_detect.onnx`.
+pub fn install_aether_ui_model(
+    source_onnx: &Path,
+    target_dir: Option<&Path>,
+    omega: bool,
+) -> VisionResult<ModelDownloadOutcome> {
+    let meta = std::fs::metadata(source_onnx).map_err(|e| {
+        VisionError::Execution(format!(
+            "cannot read AetherUI ONNX model '{}': {e}",
+            source_onnx.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(VisionError::Execution(format!(
+            "AetherUI model path '{}' is not a regular file",
+            source_onnx.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(VisionError::Execution(format!(
+            "AetherUI model file '{}' is empty",
+            source_onnx.display()
+        )));
+    }
+    if meta.len() > MAX_VISION_MODEL_BYTES {
+        return Err(VisionError::Execution(format!(
+            "AetherUI model '{}' ({} bytes) exceeds max allowed size ({MAX_VISION_MODEL_BYTES} bytes)",
+            source_onnx.display(),
+            meta.len()
+        )));
+    }
+    let has_onnx_ext = source_onnx
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+    if !has_onnx_ext {
+        return Err(VisionError::Execution(format!(
+            "AetherUI model '{}' must have a .onnx extension",
+            source_onnx.display()
+        )));
+    }
+
+    let dir = target_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_vision_cache_dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let filename = if omega {
+        AETHER_UI_OMEGA_FILENAME
+    } else {
+        AETHER_UI_DETECT_FILENAME
+    };
+    let dest_path = dir.join(filename);
+    let bytes = std::fs::read(source_onnx)?;
+    let sha256 = vision_sha256_hex(&bytes);
+
+    if dest_path.is_file()
+        && let Ok(existing_sha) = sha256_file(&dest_path)
+        && existing_sha == sha256
+    {
+        return Ok(ModelDownloadOutcome {
+            filename: filename.to_string(),
+            path: dest_path,
+            size_bytes: bytes.len() as u64,
+            sha256,
+            skipped_existing: true,
+        });
+    }
+
+    let tmp_path = unique_partial_path(&dir, filename);
+    write_bytes_atomically_via_temp(&tmp_path, &dest_path, &bytes)?;
+    if let Ok(dest_meta) = std::fs::metadata(&dest_path)
+        && let Some(key) = FileStatKey::from_metadata(&dest_meta)
+    {
+        record_verified_digest(dest_path.clone(), key, sha256.clone());
+    } else {
+        invalidate_verified_digest(&dest_path);
+    }
+
+    Ok(ModelDownloadOutcome {
+        filename: filename.to_string(),
+        path: dest_path,
+        size_bytes: bytes.len() as u64,
+        sha256,
+        skipped_existing: false,
+    })
+}
+
+/// Deduplicate overlapping or concentric duplicate UI detections (for example when Dual
+/// Micro+Macro query pools in `AetherUI-v3.1` fire twice on the same button/icon/switch).
+///
+/// Keeps highest-confidence boxes first and suppresses a lower-confidence candidate when:
+/// - `IoU(cand, kept) >= iou_threshold`, or
+/// - `intersection / min(area_cand, area_kept) >= nested_threshold` AND
+///   `max_area / min_area <= 2.4` (suppresses inner-glyph vs outer-circle duplicates while
+///   preserving genuine child icons nested inside larger cards or toolbars).
+pub fn dedup_ui_boxes_with_roles(
+    mut boxes: Vec<(Bounds, f64, &'static str)>,
+    iou_threshold: f64,
+    nested_threshold: f64,
+) -> Vec<(Bounds, f64, &'static str)> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+    boxes.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                let area_a = i64::from(a.0.width.max(0)) * i64::from(a.0.height.max(0));
+                let area_b = i64::from(b.0.width.max(0)) * i64::from(b.0.height.max(0));
+                area_b.cmp(&area_a)
+            })
+            .then_with(|| a.0.y.cmp(&b.0.y))
+            .then_with(|| a.0.x.cmp(&b.0.x))
+    });
+
+    let mut kept: Vec<(Bounds, f64, &'static str)> = Vec::with_capacity(boxes.len());
+    for cand in boxes {
+        let cb = cand.0;
+        let c_area = (f64::from(cb.width.max(0)) * f64::from(cb.height.max(0))).max(1.0);
+        let cx2 = cb.x + cb.width;
+        let cy2 = cb.y + cb.height;
+        let is_dup = kept.iter().any(|(kb, _, _)| {
+            let ix1 = cb.x.max(kb.x);
+            let iy1 = cb.y.max(kb.y);
+            let ix2 = cx2.min(kb.x + kb.width);
+            let iy2 = cy2.min(kb.y + kb.height);
+            if ix2 <= ix1 || iy2 <= iy1 {
+                return false;
+            }
+            let inter = f64::from(ix2 - ix1) * f64::from(iy2 - iy1);
+            let k_area = (f64::from(kb.width.max(0)) * f64::from(kb.height.max(0))).max(1.0);
+            let union = (c_area + k_area - inter).max(1.0);
+            let iou = inter / union;
+            if iou >= iou_threshold {
+                return true;
+            }
+            let min_area = c_area.min(k_area);
+            let max_area = c_area.max(k_area);
+            inter / min_area >= nested_threshold && (max_area / min_area) <= 2.4
+        });
+        if !is_dup {
+            kept.push(cand);
+        }
+    }
+    kept
+}
+
+/// Decode NMS-free D-FINE / AetherUI outputs (`logits [Q, C]` + `pred_boxes [Q, 4]` normalized `(cx, cy, w, h)`)
+/// back through the letterbox transform into original image pixel `(Bounds, confidence_pct, semantic_role)`.
+///
+/// Applies lightweight IoU + concentric-box deduplication ([`dedup_ui_boxes_with_roles`]) so dual
+/// Micro/Macro queries firing on the same control never emit overlapping Set-of-Mark badges.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_dfine_outputs(
+pub fn decode_dfine_outputs_with_roles(
     logits: &[f32],
     num_queries: usize,
     num_classes: usize,
@@ -1140,7 +1492,7 @@ pub fn decode_dfine_outputs(
     orig_w: u32,
     orig_h: u32,
     min_conf: f32,
-) -> Vec<(Bounds, f64)> {
+) -> Vec<(Bounds, f64, &'static str)> {
     if num_queries == 0
         || num_classes == 0
         || scale <= 0.0
@@ -1152,10 +1504,12 @@ pub fn decode_dfine_outputs(
     let mut out = Vec::new();
     for q in 0..num_queries {
         let mut max_logit = f32::NEG_INFINITY;
+        let mut best_cls = 0usize;
         let row = &logits[q * num_classes..(q + 1) * num_classes];
-        for &v in row {
+        for (ci, &v) in row.iter().enumerate() {
             if v > max_logit {
                 max_logit = v;
+                best_cls = ci;
             }
         }
         let prob = 1.0 / (1.0 + (-max_logit.clamp(-20.0, 20.0)).exp());
@@ -1182,6 +1536,143 @@ pub fn decode_dfine_outputs(
                     height: px_h,
                 },
                 (f64::from(prob) * 1000.0).round() / 10.0,
+                semantic_role_for_class(best_cls, num_classes),
+            ));
+        }
+    }
+    dedup_ui_boxes_with_roles(out, DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED)
+}
+
+/// Decode NMS-free D-FINE outputs (`logits [Q, C]` + `pred_boxes [Q, 4]` normalized `(cx, cy, w, h)`)
+/// back through the letterbox transform into original image pixel `Bounds`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_dfine_outputs(
+    logits: &[f32],
+    num_queries: usize,
+    num_classes: usize,
+    pred_boxes: &[f32],
+    input_size: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale: f32,
+    orig_w: u32,
+    orig_h: u32,
+    min_conf: f32,
+) -> Vec<(Bounds, f64)> {
+    decode_dfine_outputs_with_roles(
+        logits,
+        num_queries,
+        num_classes,
+        pred_boxes,
+        input_size,
+        pad_x,
+        pad_y,
+        scale,
+        orig_w,
+        orig_h,
+        min_conf,
+    )
+    .into_iter()
+    .map(|(b, c, _)| (b, c))
+    .collect()
+}
+
+/// Resolve static square spatial input size from an ONNX NCHW input shape (`[N, C, H, W]`),
+/// falling back to `default_size` when dynamic (`<= 0`) or out of range.
+pub fn resolve_onnx_input_size(dims: &[i64], default_size: u32) -> u32 {
+    dims.get(2)
+        .copied()
+        .filter(|&d| d > 0 && d <= 2048)
+        .map(|d| d as u32)
+        .unwrap_or(default_size)
+}
+
+/// Decode anchor-free, NMS-free CenterNet-UI outputs (`heatmap_boxes [1, 5, H, W]` with channels
+/// `(hm_logit, w_norm, h_norm, ox, oy)`) using 3×3 max-pool peak suppression and letterbox
+/// inversion back into original image pixel `Bounds`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_centernet_ui_outputs(
+    heatmap_boxes: &[f32],
+    grid_h: usize,
+    grid_w: usize,
+    input_size: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale: f32,
+    orig_w: u32,
+    orig_h: u32,
+    min_conf: f32,
+) -> Vec<(Bounds, f64)> {
+    let plane = grid_h.saturating_mul(grid_w);
+    if grid_h == 0 || grid_w == 0 || scale <= 0.0 || heatmap_boxes.len() < plane.saturating_mul(5) {
+        return Vec::new();
+    }
+
+    let mut hm = Vec::with_capacity(plane);
+    for &logit in &heatmap_boxes[..plane] {
+        hm.push(1.0 / (1.0 + (-logit.clamp(-20.0, 20.0)).exp()));
+    }
+
+    let mut peaks: Vec<(f32, usize, usize)> = Vec::new();
+    for y in 0..grid_h {
+        let y_start = y.saturating_sub(1);
+        let y_end = (y + 1).min(grid_h - 1);
+        for x in 0..grid_w {
+            let score = hm[y * grid_w + x];
+            if score < min_conf {
+                continue;
+            }
+            let x_start = x.saturating_sub(1);
+            let x_end = (x + 1).min(grid_w - 1);
+            let mut local_max = 0.0f32;
+            for ny in y_start..=y_end {
+                let row_off = ny * grid_w;
+                for nx in x_start..=x_end {
+                    let v = hm[row_off + nx];
+                    if v > local_max {
+                        local_max = v;
+                    }
+                }
+            }
+            if score == local_max {
+                peaks.push((score, y, x));
+            }
+        }
+    }
+
+    if peaks.len() > 300 {
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        peaks.truncate(300);
+    }
+
+    let stride_x = input_size / grid_w as f32;
+    let stride_y = input_size / grid_h as f32;
+    let mut out = Vec::with_capacity(peaks.len());
+    for (score, y, x) in peaks {
+        let idx = y * grid_w + x;
+        let w_norm = heatmap_boxes[plane + idx].clamp(0.0, 1.0);
+        let h_norm = heatmap_boxes[2 * plane + idx].clamp(0.0, 1.0);
+        let ox = heatmap_boxes[3 * plane + idx].clamp(0.0, 1.0);
+        let oy = heatmap_boxes[4 * plane + idx].clamp(0.0, 1.0);
+        let cx = (x as f32 + ox) * stride_x;
+        let cy = (y as f32 + oy) * stride_y;
+        let bw = w_norm * input_size;
+        let bh = h_norm * input_size;
+        let x1 = ((cx - bw * 0.5 - pad_x) / scale).clamp(0.0, orig_w as f32);
+        let y1 = ((cy - bh * 0.5 - pad_y) / scale).clamp(0.0, orig_h as f32);
+        let x2 = ((cx + bw * 0.5 - pad_x) / scale).clamp(0.0, orig_w as f32);
+        let y2 = ((cy + bh * 0.5 - pad_y) / scale).clamp(0.0, orig_h as f32);
+        let px_w = (x2 - x1).round() as i32;
+        let px_h = (y2 - y1).round() as i32;
+        if px_w >= 10 && px_h >= 10 {
+            out.push((
+                Bounds {
+                    x: x1.round() as i32,
+                    y: y1.round() as i32,
+                    width: px_w,
+                    height: px_h,
+                },
+                (f64::from(score) * 1000.0).round() / 10.0,
             ));
         }
     }
@@ -1196,10 +1687,107 @@ pub fn fuse_text_and_icons(
     image_height: i32,
     is_cropped_region: bool,
 ) -> Vec<UiElement> {
+    let with_roles: Vec<(Bounds, f64, &str)> =
+        icon_items.iter().map(|&(b, c)| (b, c, "button")).collect();
+    fuse_text_and_icons_with_roles(
+        text_items,
+        &with_roles,
+        image_width,
+        image_height,
+        is_cropped_region,
+        "omniparser",
+    )
+}
+
+/// Returns `true` when an OCR string looks like icon-row symbol soup (e.g. `"o Q 0 → A i :"`
+/// hallucinated across a toolbar of pure icons) rather than real text.
+///
+/// Conservative by design: protects all Hangul/CJK text, any 3+ letter word, any 3+ digit
+/// number, pure numeric keypads (`"1 2 3"`), and short 1–2 token labels (`"2 >"`, `"127.0.0.1"`).
+pub fn is_symbol_soup_ocr_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut cur_alpha = 0usize;
+    let mut max_alpha = 0usize;
+    let mut cur_digit = 0usize;
+    let mut max_digit = 0usize;
+    for ch in trimmed.chars() {
+        if is_hangul(ch)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+        {
+            return false;
+        }
+        if ch.is_alphabetic() {
+            cur_alpha += 1;
+            max_alpha = max_alpha.max(cur_alpha);
+            cur_digit = 0;
+        } else if ch.is_ascii_digit() {
+            cur_digit += 1;
+            max_digit = max_digit.max(cur_digit);
+            cur_alpha = 0;
+        } else {
+            cur_alpha = 0;
+            cur_digit = 0;
+        }
+    }
+    if max_alpha >= 3 || max_digit >= 3 {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 3 {
+        // Also catch compact 2-token icon-row hallucinations glued by geometric/arrow glyphs
+        // such as `"0 □→A"` (multiple non-ASCII graphic symbols, no real 3+ char words/numbers).
+        let non_ascii_symbols = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
+            .count();
+        let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+        return tokens.len() == 2 && non_ascii_symbols >= 2 && alnum_chars <= 3;
+    }
+    // Preserve numeric keypads / sequences like "1 2 3" or "4 5 6".
+    if tokens
+        .iter()
+        .all(|t| t.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let short_alnum_tokens = tokens
+        .iter()
+        .filter(|t| t.chars().filter(|c| c.is_alphanumeric()).count() <= 1)
+        .count();
+    short_alnum_tokens * 10 >= tokens.len() * 7
+}
+
+/// Merge OCR text lines with role-tagged UI detections (`AetherUI` / `AetherUI-Omega` 10-role /
+/// D-FINE / OmniParser) into `@e1..@eN` UI elements while preserving semantic roles such as
+/// `nav_back_close`, `search_field`, `switch`, `tab`, `list_row`, and `icon_button`.
+pub fn fuse_text_and_icons_with_roles(
+    text_items: &[(Bounds, String, f64)],
+    icon_items: &[(Bounds, f64, &str)],
+    image_width: i32,
+    image_height: i32,
+    is_cropped_region: bool,
+    icon_source: &str,
+) -> Vec<UiElement> {
     let is_tall = !is_cropped_region && image_height >= 1400 && image_height > image_width;
-    let status_bar_y = if is_tall { (f64::from(image_height) * 0.050) as i32 } else { 0 };
-    let top_clock_y = if is_tall { (f64::from(image_height) * 0.033) as i32 } else { 0 };
-    let home_bar_y = if is_tall { (f64::from(image_height) * 0.978) as i32 } else { image_height };
+    let status_bar_y = if is_tall {
+        (f64::from(image_height) * 0.050) as i32
+    } else {
+        0
+    };
+    let top_clock_y = if is_tall {
+        (f64::from(image_height) * 0.033) as i32
+    } else {
+        0
+    };
+    let home_bar_y = if is_tall {
+        (f64::from(image_height) * 0.978) as i32
+    } else {
+        image_height
+    };
 
     struct Item {
         bounds: Bounds,
@@ -1235,7 +1823,11 @@ pub fn fuse_text_and_icons(
             continue;
         }
         let trimmed = BULLET_RE.replace(label, "").trim().to_string();
-        let clean_lbl = if trimmed.is_empty() { label.clone() } else { trimmed };
+        let clean_lbl = if trimmed.is_empty() {
+            label.clone()
+        } else {
+            trimmed
+        };
         cleaned_texts.push(Item {
             bounds: *bounds,
             label: clean_lbl,
@@ -1245,13 +1837,50 @@ pub fn fuse_text_and_icons(
         });
     }
 
+    // Drop wide symbol-soup OCR spans (e.g. "o Q 0 → A i :" merged across a pure-icon toolbar)
+    // whenever >= 2 distinct smaller UI icon detections sit inside them, so individual icons
+    // are preserved as separate `@eN` targets instead of collapsed into one fake text box.
+    cleaned_texts.retain(|t_item| {
+        let tb = t_item.bounds;
+        if tb.height <= 0 || tb.width * 10 < tb.height * 22 {
+            return true;
+        }
+        if !is_symbol_soup_ocr_label(&t_item.label) {
+            return true;
+        }
+        let pad = 10;
+        let max_child_w = (tb.width * 6) / 10;
+        let contained_icons = icon_items
+            .iter()
+            .filter(|(ib, ic, _)| {
+                if *ic < 15.0 || ib.width > max_child_w || ib.width < 16 || ib.height < 16 {
+                    return false;
+                }
+                let (icx, icy) = ib.center();
+                icx >= tb.x - pad
+                    && icx <= tb.x + tb.width + pad
+                    && icy >= tb.y - pad
+                    && icy <= tb.y + tb.height + pad
+            })
+            .count();
+        contained_icons < 2
+    });
+
+    let is_aether = icon_source.starts_with("aether-ui");
     let max_icon_w = (f64::from(image_width) * 0.48) as i32;
+    let max_wide_control_w = (f64::from(image_width) * 0.96) as i32;
     let max_icon_h = (f64::from(image_height) * 0.14) as i32;
+    let is_wide_semantic_role = |role: &str| {
+        matches!(
+            role,
+            "search_field" | "list_row" | "tab" | "switch" | "media_map_control"
+        )
+    };
 
     // Precompute center-y anchors for horizontal icon/action-bar row alignment
     // (candidate icon-sized boxes down to 10% confidence + short numeric counters).
     let mut row_anchor_ys: Vec<i32> = Vec::new();
-    for (ibounds, icon_conf) in icon_items {
+    for (ibounds, icon_conf, _) in icon_items {
         let (_, icy) = ibounds.center();
         if ibounds.width > max_icon_w || ibounds.height > max_icon_h {
             continue;
@@ -1270,9 +1899,19 @@ pub fn fuse_text_and_icons(
     }
 
     let mut pure_icons: Vec<Item> = Vec::new();
-    for (ibounds, icon_conf) in icon_items {
+    for (ibounds, icon_conf, raw_role) in icon_items {
+        let role = if raw_role.trim().is_empty() {
+            "button"
+        } else {
+            *raw_role
+        };
         let (_, icy) = ibounds.center();
-        if ibounds.width > max_icon_w || ibounds.height > max_icon_h {
+        let allowed_max_w = if is_aether || is_wide_semantic_role(role) {
+            max_wide_control_w
+        } else {
+            max_icon_w
+        };
+        if ibounds.width > allowed_max_w || ibounds.height > max_icon_h {
             continue;
         }
         if ibounds.width < 22 || ibounds.height < 20 {
@@ -1325,14 +1964,17 @@ pub fn fuse_text_and_icons(
                     bounds: *ibounds,
                     label: "ICON".to_string(),
                     confidence: *icon_conf,
-                    role: "button".to_string(),
-                    source: "omniparser".to_string(),
+                    role: role.to_string(),
+                    source: icon_source.to_string(),
                 });
                 continue;
             }
-            if t_item.label.chars().count() <= 22
-                && ibounds.width <= (f64::from(image_width) * 0.44) as i32
-            {
+            let max_pill_w = if is_aether || is_wide_semantic_role(role) {
+                max_wide_control_w
+            } else {
+                (f64::from(image_width) * 0.44) as i32
+            };
+            if t_item.label.chars().count() <= 32 && ibounds.width <= max_pill_w {
                 let tb = t_item.bounds;
                 let ux1 = tb.x.min(ibounds.x);
                 let uy1 = tb.y.min(ibounds.y);
@@ -1344,19 +1986,24 @@ pub fn fuse_text_and_icons(
                     width: ux2 - ux1,
                     height: uy2 - uy1,
                 };
-                t_item.role = "button".to_string();
+                t_item.role = role.to_string();
             }
             continue;
         }
         if overlapping.len() >= 2 {
             continue;
         }
+        // Avoid emitting unlabeled full-width generic boxes as "ICON" unless they carry a
+        // specific non-button semantic role (e.g., search_field / switch / media_map_control).
+        if ibounds.width > max_icon_w && !is_wide_semantic_role(role) {
+            continue;
+        }
         pure_icons.push(Item {
             bounds: *ibounds,
             label: "ICON".to_string(),
             confidence: *icon_conf,
-            role: "button".to_string(),
-            source: "omniparser".to_string(),
+            role: role.to_string(),
+            source: icon_source.to_string(),
         });
     }
 
@@ -1390,7 +2037,8 @@ pub fn fuse_text_and_icons(
                         height: ny2 - ny1,
                     };
                     prev.label = format!("{} {}", prev.label, item.label).trim().to_string();
-                    prev.confidence = (((prev.confidence + item.confidence) * 0.5) * 10.0).round() / 10.0;
+                    prev.confidence =
+                        (((prev.confidence + item.confidence) * 0.5) * 10.0).round() / 10.0;
                     continue;
                 }
             }
@@ -1398,7 +2046,44 @@ pub fn fuse_text_and_icons(
         merged.push(item);
     }
 
-    merged.extend(pure_icons);
+    // Deduplicate overlapping pure-icon boxes (regardless of detector family) so VLM Set-of-Mark
+    // screenshots never render nested duplicate badges over the same button or switch.
+    pure_icons.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.bounds.y.cmp(&b.bounds.y))
+            .then_with(|| a.bounds.x.cmp(&b.bounds.x))
+    });
+    let mut dedup_icons: Vec<Item> = Vec::with_capacity(pure_icons.len());
+    for cand in pure_icons {
+        let cb = cand.bounds;
+        let c_area = (f64::from(cb.width.max(0)) * f64::from(cb.height.max(0))).max(1.0);
+        let cx2 = cb.x + cb.width;
+        let cy2 = cb.y + cb.height;
+        let is_dup = dedup_icons.iter().any(|kept| {
+            let kb = kept.bounds;
+            let ix1 = cb.x.max(kb.x);
+            let iy1 = cb.y.max(kb.y);
+            let ix2 = cx2.min(kb.x + kb.width);
+            let iy2 = cy2.min(kb.y + kb.height);
+            if ix2 <= ix1 || iy2 <= iy1 {
+                return false;
+            }
+            let inter = f64::from(ix2 - ix1) * f64::from(iy2 - iy1);
+            let k_area = (f64::from(kb.width.max(0)) * f64::from(kb.height.max(0))).max(1.0);
+            let union = (c_area + k_area - inter).max(1.0);
+            let iou = inter / union;
+            let min_area = c_area.min(k_area);
+            let max_area = c_area.max(k_area);
+            iou >= DEFAULT_AETHER_DEDUP_IOU
+                || (inter / min_area >= DEFAULT_AETHER_DEDUP_NESTED && (max_area / min_area) <= 2.4)
+        });
+        if !is_dup {
+            dedup_icons.push(cand);
+        }
+    }
+
+    merged.extend(dedup_icons);
     let row_band = ((f64::from(image_height) * 0.014).round() as i32).max(16);
     merged.sort_by_key(|it| (it.bounds.y / row_band, it.bounds.x));
 
@@ -1416,6 +2101,205 @@ pub fn fuse_text_and_icons(
             )
         })
         .collect()
+}
+
+/// Deterministically classify a toggle switch bounding box as `Some(true)` (ON),
+/// `Some(false)` (OFF), or `None` (uncertain / not a toggle switch) directly from RGB pixels.
+///
+/// Uses two complementary cues so both Light/Dark iOS switches and custom colored/monochrome
+/// web switches work reliably with sub-millisecond cost:
+/// 1. Accent chroma ratio inside the inner pill core (iOS green/blue/orange ON track >= 18%,
+///    gray OFF track <= 6%).
+/// 2. Bright white thumb horizontal balance (right side brighter when ON, left side brighter
+///    when OFF).
+pub fn classify_switch_state_rgb(
+    rgb: &image::RgbImage,
+    bounds: Bounds,
+    explicit_switch_role: bool,
+) -> Option<bool> {
+    let (img_w, img_h) = (rgb.width() as i32, rgb.height() as i32);
+    if bounds.width < 24 || bounds.height < 14 || img_w <= 0 || img_h <= 0 {
+        return None;
+    }
+    let x0 = (bounds.x + (bounds.width * 8) / 100).clamp(0, img_w - 1);
+    let x1 = (bounds.x + (bounds.width * 92) / 100).clamp(x0 + 1, img_w);
+    let y0 = (bounds.y + (bounds.height * 16) / 100).clamp(0, img_h - 1);
+    let y1 = (bounds.y + (bounds.height * 84) / 100).clamp(y0 + 1, img_h);
+    let inner_w = x1 - x0;
+    let inner_h = y1 - y0;
+    if inner_w < 12 || inner_h < 6 {
+        return None;
+    }
+
+    let left_end = x0 + (inner_w * 42) / 100;
+    let right_start = x0 + (inner_w * 58) / 100;
+    let step = if inner_w > 120 { 2 } else { 1 };
+
+    let mut total = 0u32;
+    let mut accent = 0u32;
+    let mut left_cnt = 0u32;
+    let mut right_cnt = 0u32;
+    let mut left_bright = 0u32;
+    let mut right_bright = 0u32;
+    let mut left_luma_sum = 0.0f64;
+    let mut right_luma_sum = 0.0f64;
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = rgb.get_pixel(x as u32, y as u32);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+
+            total += 1;
+            if chroma >= 40 && max_c >= 85 {
+                accent += 1;
+            }
+            let is_white_thumb = luma >= 215.0 && chroma <= 32;
+            if x < left_end {
+                left_cnt += 1;
+                left_luma_sum += luma;
+                if is_white_thumb {
+                    left_bright += 1;
+                }
+            } else if x >= right_start {
+                right_cnt += 1;
+                right_luma_sum += luma;
+                if is_white_thumb {
+                    right_bright += 1;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+
+    if total < 20 || left_cnt == 0 || right_cnt == 0 {
+        return None;
+    }
+    let accent_ratio = f64::from(accent) / f64::from(total);
+    let left_bright_ratio = f64::from(left_bright) / f64::from(left_cnt);
+    let right_bright_ratio = f64::from(right_bright) / f64::from(right_cnt);
+    let left_luma = left_luma_sum / f64::from(left_cnt);
+    let right_luma = right_luma_sum / f64::from(right_cnt);
+
+    // Chromatic ON track (green/blue/orange/teal). Guard against a non-switch colored icon
+    // whose bright part is strongly on the left when chroma is borderline.
+    if accent_ratio >= 0.18
+        && !(left_bright_ratio > right_bright_ratio + 0.25 && accent_ratio < 0.30)
+    {
+        return Some(true);
+    }
+
+    // Achromatic OFF track (light gray or dark gray track with bright white thumb on the left).
+    if accent_ratio <= 0.06
+        && (left_bright_ratio > right_bright_ratio + 0.08 || left_luma > right_luma + 10.0)
+    {
+        return Some(false);
+    }
+
+    // High-contrast monochrome ON switch (explicit switch role, white thumb on the right).
+    if explicit_switch_role
+        && accent_ratio <= 0.06
+        && right_bright_ratio > left_bright_ratio + 0.12
+        && right_luma > left_luma + 14.0
+    {
+        return Some(true);
+    }
+
+    None
+}
+
+/// Annotate toggle-switch elements in `elements` with deterministic pixel-derived `"on"` / `"off"`
+/// values and same-row left text labels (e.g., `role = "switch"`, `value = Some("off")`,
+/// `label = "Auto-Correction (OFF)"`) while preserving exact tap coordinates on the switch pill.
+pub fn annotate_switch_states(elements: &mut [UiElement], rgb: &image::RgbImage) {
+    let (img_w, img_h) = (rgb.width() as i32, rgb.height() as i32);
+    if img_w <= 0 || img_h <= 0 || elements.is_empty() {
+        return;
+    }
+    let scale_f = (img_h as f32 / 1360.0).max(1.0);
+    let max_switch_h = (110.0 * scale_f).round() as i32;
+    let min_y = (f64::from(img_h) * 0.06) as i32;
+    let max_y = (f64::from(img_h) * 0.975) as i32;
+
+    // Snapshot non-switch text labels before mutating so we can pair each right-aligned switch
+    // with its left row label cleanly.
+    let row_labels: Vec<(Bounds, String)> = elements
+        .iter()
+        .filter(|el| {
+            let lbl = el.label.trim();
+            !el.role.eq_ignore_ascii_case("switch")
+                && !lbl.is_empty()
+                && !lbl.eq_ignore_ascii_case("ICON")
+        })
+        .map(|el| (el.bounds, el.label.trim().to_string()))
+        .collect();
+
+    for el in elements.iter_mut() {
+        let explicit_switch = el.role.eq_ignore_ascii_case("switch");
+        let b = el.bounds;
+        let lbl = el.label.trim();
+        let unlabeled = lbl.is_empty() || lbl.eq_ignore_ascii_case("ICON");
+        let switch_shaped_right_pill = unlabeled
+            && b.x >= img_w / 2
+            && b.y >= min_y
+            && b.y + b.height <= max_y
+            && b.height >= 16
+            && b.height <= max_switch_h
+            && b.width * 10 >= b.height * 13
+            && b.width * 10 <= b.height * 28;
+
+        if !explicit_switch && !switch_shaped_right_pill {
+            continue;
+        }
+        let Some(is_on) = classify_switch_state_rgb(rgb, b, explicit_switch) else {
+            continue;
+        };
+
+        let state_val = if is_on { "on" } else { "off" };
+        let state_tag = if is_on { "ON" } else { "OFF" };
+        el.role = "switch".to_string();
+        el.value = Some(state_val.to_string());
+
+        if unlabeled {
+            let sw_cy = b.center().1;
+            let max_dy = ((f64::from(b.height) * 0.75).round() as i32).max(28);
+            let paired = row_labels
+                .iter()
+                .filter(|(lb, _)| {
+                    let lb_cy = lb.center().1;
+                    (lb_cy - sw_cy).abs() <= max_dy && lb.x + lb.width <= b.x + 20
+                })
+                .min_by_key(|(lb, _)| {
+                    (lb.center().1 - sw_cy).abs() * 4 + (b.x - (lb.x + lb.width)).abs()
+                })
+                .or_else(|| {
+                    // Fallback for full-row card containers that wrap both the row label on the
+                    // left and the switch pill on the right (e.g. iOS Settings "Show Notifications").
+                    row_labels
+                        .iter()
+                        .filter(|(lb, _)| {
+                            let lb_cy = lb.center().1;
+                            (lb_cy - sw_cy).abs() <= max_dy
+                                && lb.x < b.x
+                                && lb.x + lb.width >= b.x + b.width - 20
+                                && lb.height <= b.height * 3
+                        })
+                        .min_by_key(|(lb, _)| (lb.center().1 - sw_cy).abs() * 4 + lb.height)
+                });
+
+            if let Some((_, row_txt)) = paired {
+                el.label = format!("{row_txt} ({state_tag})");
+            } else {
+                el.label = format!("SWITCH ({state_tag})");
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "onnx", test))]
@@ -1782,7 +2666,9 @@ fn select_icon_cls_label<'a>(
 const SMALL_FINGERPRINT_HASH_MAX_BYTES: u64 = 1024 * 1024;
 
 #[cfg(any(feature = "onnx", test))]
-const ONNX_SESSION_WATCHED_FILES: [&str; 7] = [
+const ONNX_SESSION_WATCHED_FILES: [&str; 9] = [
+    AETHER_UI_DETECT_FILENAME,
+    AETHER_UI_OMEGA_FILENAME,
     DFINE_ICON_DETECT_FILENAME,
     DFINE_ICON_DETECT_UINT8_FILENAME,
     OMNIPARSER_FILENAME,
@@ -1886,6 +2772,22 @@ fn preserve_ocr_on_icon_detector_error(
 }
 
 #[cfg(feature = "onnx")]
+fn preserve_ocr_on_icon_detector_error_with_roles(
+    detector_name: &str,
+    icon_result: VisionResult<Vec<(Bounds, f64, &'static str)>>,
+) -> Vec<(Bounds, f64, &'static str)> {
+    match icon_result {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(
+                "Optional icon detector ({detector_name}) inference failed ({err}); preserving extracted OCR text elements"
+            );
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(feature = "onnx")]
 pub mod onnx_runtime {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
@@ -1893,15 +2795,18 @@ pub mod onnx_runtime {
     use crate::error::{VisionError, VisionResult};
     use crate::ocr::{Bounds, OcrEngine, OcrOptions, TesseractEngine, UiElement};
     use crate::onnx_vision::{
-        CacheDirFingerprint, DFINE_ICON_DETECT_FILENAME, DFINE_ICON_DETECT_UINT8_FILENAME,
+        AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, CacheDirFingerprint,
+        DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME, DFINE_ICON_DETECT_UINT8_FILENAME,
         ICON_CLS_MIN_MARGIN, ICON_CLS_WATCHED_FILES, KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME,
         OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME,
-        ONNX_SESSION_WATCHED_FILES, accept_rec_token, border_median_rgb,
-        compute_cache_dir_fingerprint, ctc_valid_steps, decode_dfine_outputs, detect_vision_info,
-        extract_dbnet_boxes, fuse_text_and_icons, is_icon_placeholder_label,
-        maybe_gamma_lift_dark_mode, nms_boxes_xyxy, onnx_session_cache_needs_reload,
-        prepare_icon_cls_crop, preserve_ocr_on_icon_detector_error, resolve_vision_cache_dir,
-        select_icon_cls_label,
+        ONNX_SESSION_WATCHED_FILES, accept_rec_token, annotate_switch_states, border_median_rgb,
+        compute_cache_dir_fingerprint, ctc_valid_steps, decode_centernet_ui_outputs,
+        decode_dfine_outputs_with_roles, detect_vision_info, extract_dbnet_boxes,
+        fuse_text_and_icons_with_roles, is_icon_placeholder_label, maybe_gamma_lift_dark_mode,
+        nms_boxes_xyxy, onnx_session_cache_needs_reload, prepare_icon_cls_crop,
+        preserve_ocr_on_icon_detector_error, preserve_ocr_on_icon_detector_error_with_roles,
+        resolve_aether_ui_min_conf, resolve_onnx_input_size, resolve_vision_cache_dir,
+        select_aether_detector_slot, select_icon_cls_label,
     };
     use image::imageops::FilterType;
     use ort::environment::Environment;
@@ -1911,12 +2816,57 @@ pub mod onnx_runtime {
     struct CachedOnnxState {
         cache_dir: PathBuf,
         fingerprint: CacheDirFingerprint,
-        _env: Environment,
+        env: Environment,
+        aether: Option<Session>,
+        aether_omega: Option<Session>,
+        aether_omega_attempted: bool,
         dfine: Option<Session>,
         omni: Option<Session>,
         det: Option<Session>,
         rec: Option<Session>,
         dict: Vec<String>,
+    }
+
+    fn load_ort_session(env: &Environment, cache_dir: &Path, filename: &str) -> Option<Session> {
+        let p = cache_dir.join(filename);
+        if !p.is_file() {
+            return None;
+        }
+        let builder = match Session::builder(env) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to create ONNX SessionBuilder for '{}': {e}",
+                    p.display()
+                );
+                return None;
+            }
+        };
+        let mut builder = match builder.with_intra_threads(4) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("Failed to set intra_threads for '{}': {e}", p.display());
+                return None;
+            }
+        };
+        match builder.commit_from_file(&p) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!("Failed to load ONNX model '{}': {e}", p.display());
+                None
+            }
+        }
+    }
+
+    impl CachedOnnxState {
+        fn ensure_aether_omega(&mut self) -> Option<&mut Session> {
+            if self.aether_omega.is_none() && !self.aether_omega_attempted {
+                self.aether_omega_attempted = true;
+                self.aether_omega =
+                    load_ort_session(&self.env, &self.cache_dir, AETHER_UI_OMEGA_FILENAME);
+            }
+            self.aether_omega.as_mut()
+        }
     }
 
     static ONNX_CACHE: OnceLock<Mutex<Option<CachedOnnxState>>> = OnceLock::new();
@@ -1936,51 +2886,47 @@ pub mod onnx_runtime {
             let env = ort::init()
                 .build()
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
-            let load_session = |filename: &str| -> Option<Session> {
-                let p = cache_dir.join(filename);
-                if !p.is_file() {
-                    return None;
-                }
-                let builder = match Session::builder(&env) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!("Failed to create ONNX SessionBuilder for '{}': {e}", p.display());
-                        return None;
-                    }
-                };
-                let mut builder = match builder.with_intra_threads(4) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!("Failed to set intra_threads for '{}': {e}", p.display());
-                        return None;
-                    }
-                };
-                match builder.commit_from_file(&p) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        tracing::warn!("Failed to load ONNX model '{}': {e}", p.display());
-                        None
-                    }
-                }
+            // Priority 1: Native Aether (`aether_ui_detect.onnx` primary; `aether_ui_omega_detect.onnx`
+            // is loaded lazily on first AX-sparse/semantic request so normal AX-rich apps pay 0 MB RAM,
+            // or eagerly when primary is absent).
+            let aether = load_ort_session(&env, cache_dir, AETHER_UI_DETECT_FILENAME);
+            let (aether_omega, aether_omega_attempted) = if aether.is_none() {
+                (
+                    load_ort_session(&env, cache_dir, AETHER_UI_OMEGA_FILENAME),
+                    true,
+                )
+            } else {
+                (None, false)
             };
-            // Prefer Apache-2.0 D-FINE-N (FP32 is faster than uint8 on x86_64 AVX CPU at 960px
+            let has_any_aether = aether.is_some()
+                || aether_omega.is_some()
+                || cache_dir.join(AETHER_UI_OMEGA_FILENAME).is_file();
+            // Priority 2: Apache-2.0 D-FINE-N (FP32 is faster than uint8 on x86_64 AVX CPU at 960px
             // with zero dark-mode quantization loss), falling back to OmniParser YOLO when absent.
-            let dfine = load_session(DFINE_ICON_DETECT_FILENAME)
-                .or_else(|| load_session(DFINE_ICON_DETECT_UINT8_FILENAME));
-            // Prefer FP32 OmniParser (faster on x86_64 AVX CPU: 99.9ms vs 151.6ms uint8,
-            // and +2.7%p F1 / +2.8%p R@50 on dark-mode iOS/iPadOS) when cached, falling back to uint8.
-            let omni = if dfine.is_some() {
+            let dfine = if has_any_aether {
                 None
             } else {
-                load_session(OMNIPARSER_FILENAME)
-                    .or_else(|| load_session(OMNIPARSER_UINT8_FILENAME))
+                load_ort_session(&env, cache_dir, DFINE_ICON_DETECT_FILENAME)
+                    .or_else(|| load_ort_session(&env, cache_dir, DFINE_ICON_DETECT_UINT8_FILENAME))
             };
-            let det = load_session(OCR_DET_FILENAME);
-            let rec = load_session(KOREAN_REC_FILENAME);
+            // Priority 3: FP32 OmniParser (faster on x86_64 AVX CPU: 99.9ms vs 151.6ms uint8,
+            // and +2.7%p F1 / +2.8%p R@50 on dark-mode iOS/iPadOS) when cached, falling back to uint8.
+            let omni = if has_any_aether || dfine.is_some() {
+                None
+            } else {
+                load_ort_session(&env, cache_dir, OMNIPARSER_FILENAME)
+                    .or_else(|| load_ort_session(&env, cache_dir, OMNIPARSER_UINT8_FILENAME))
+            };
+            let det = load_ort_session(&env, cache_dir, OCR_DET_FILENAME);
+            let rec = load_ort_session(&env, cache_dir, KOREAN_REC_FILENAME);
             let dict_path = cache_dir.join(KOREAN_DICT_FILENAME);
             let dict = if dict_path.is_file() {
                 std::fs::read_to_string(&dict_path)
-                    .map(|s| s.lines().map(|l| l.trim_end_matches('\r').to_string()).collect())
+                    .map(|s| {
+                        s.lines()
+                            .map(|l| l.trim_end_matches('\r').to_string())
+                            .collect()
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -1988,7 +2934,10 @@ pub mod onnx_runtime {
             *guard = Some(CachedOnnxState {
                 cache_dir: cache_dir.to_path_buf(),
                 fingerprint: current_fp,
-                _env: env,
+                env,
+                aether,
+                aether_omega,
+                aether_omega_attempted,
                 dfine,
                 omni,
                 det,
@@ -2213,10 +3162,7 @@ pub mod onnx_runtime {
 
         // Restore original reading order
         results.sort_by_key(|r| r.0);
-        Ok(results
-            .into_iter()
-            .map(|(_, b, t, c)| (b, t, c))
-            .collect())
+        Ok(results.into_iter().map(|(_, b, t, c)| (b, t, c)).collect())
     }
 
     pub struct OnnxVisionEngine {
@@ -2314,35 +3260,48 @@ pub mod onnx_runtime {
             Ok(out)
         }
 
-        /// Run Apache-2.0 NMS-free D-FINE-N (`dfine_icon_detect.onnx`) on an RGB screenshot.
+        /// Run NMS-free UI detector (`AetherUI` 1-class / 10-role Omega, `D-FINE`, `RT-DETRv2`,
+        /// or `CenterNet-UI`) on an RGB screenshot, returning `(Bounds, confidence_pct, role)`.
         ///
-        /// Input: `pixel_values [1, 3, S, S]` (RGB `[0, 1]`, letterboxed to `S = 960`).
-        /// Outputs: `logits [1, Q, C]`, `pred_boxes [1, Q, 4]` (normalized `(cx, cy, w, h)`).
-        fn detect_icons_with_dfine(
+        /// Auto-detects native spatial size `S` (`640`, `768`, `896`, `960`) from `session.inputs()[0]`
+        /// and 1-class vs 10-role semantic output from `logits [1, Q, C]`.
+        pub fn detect_icons_with_dfine_roles(
             session: &mut Session,
             rgb: &image::RgbImage,
-            min_conf: f32,
-        ) -> VisionResult<Vec<(Bounds, f64)>> {
-            const INPUT_SIZE: u32 = 960;
+            min_conf_override: Option<f32>,
+            is_aether_ui: bool,
+        ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
+            let input_name = session.inputs()[0].name().to_string();
+            let input_size = session.inputs()[0]
+                .dtype()
+                .tensor_shape()
+                .map(|dims| resolve_onnx_input_size(dims, 960))
+                .unwrap_or(960);
+            let is_centernet_ui = session.outputs().len() == 1
+                && session.outputs()[0]
+                    .dtype()
+                    .tensor_shape()
+                    .is_some_and(|dims| dims.len() == 4 && dims[1] == 5);
+
             let (orig_w, orig_h) = rgb.dimensions();
             let lifted = maybe_gamma_lift_dark_mode(rgb);
             let src_img = lifted.as_ref().unwrap_or(rgb);
 
-            let scale = (INPUT_SIZE as f32 / orig_w.max(1) as f32)
-                .min(INPUT_SIZE as f32 / orig_h.max(1) as f32);
-            let new_w = ((orig_w as f32 * scale).round() as u32).clamp(1, INPUT_SIZE);
-            let new_h = ((orig_h as f32 * scale).round() as u32).clamp(1, INPUT_SIZE);
-            let pad_x = (INPUT_SIZE - new_w) / 2;
-            let pad_y = (INPUT_SIZE - new_h) / 2;
+            let scale = (input_size as f32 / orig_w.max(1) as f32)
+                .min(input_size as f32 / orig_h.max(1) as f32);
+            let new_w = ((orig_w as f32 * scale).round() as u32).clamp(1, input_size);
+            let new_h = ((orig_h as f32 * scale).round() as u32).clamp(1, input_size);
+            let pad_x = (input_size - new_w) / 2;
+            let pad_y = (input_size - new_h) / 2;
             let resized = image::imageops::resize(src_img, new_w, new_h, FilterType::Triangle);
 
-            let hw = (INPUT_SIZE as usize) * (INPUT_SIZE as usize);
+            let hw = (input_size as usize) * (input_size as usize);
             let mut input_data = vec![114.0f32 / 255.0; 3 * hw];
             for y in 0..new_h as usize {
                 let dst_y = y + pad_y as usize;
                 for x in 0..new_w as usize {
                     let dst_x = x + pad_x as usize;
-                    let idx = dst_y * (INPUT_SIZE as usize) + dst_x;
+                    let idx = dst_y * (input_size as usize) + dst_x;
                     let p = resized.get_pixel(x as u32, y as u32);
                     input_data[idx] = f32::from(p[0]) / 255.0;
                     input_data[hw + idx] = f32::from(p[1]) / 255.0;
@@ -2351,13 +3310,40 @@ pub mod onnx_runtime {
             }
 
             let tensor = Tensor::from_array((
-                [1usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize],
+                [1usize, 3, input_size as usize, input_size as usize],
                 input_data,
             ))
             .map_err(|e| VisionError::Execution(e.to_string()))?;
             let outputs = session
-                .run(ort::inputs!["pixel_values" => tensor])
+                .run(ort::inputs![input_name.as_str() => tensor])
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
+
+            if is_centernet_ui || outputs.len() == 1 {
+                let (h_shape, h_data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| VisionError::Execution(e.to_string()))?;
+                if h_shape.len() != 4 || h_shape[1] != 5 {
+                    return Ok(Vec::new());
+                }
+                let grid_h = h_shape[2] as usize;
+                let grid_w = h_shape[3] as usize;
+                let min_conf = min_conf_override.unwrap_or(0.35).max(0.35);
+                return Ok(decode_centernet_ui_outputs(
+                    h_data,
+                    grid_h,
+                    grid_w,
+                    input_size as f32,
+                    pad_x as f32,
+                    pad_y as f32,
+                    scale,
+                    orig_w,
+                    orig_h,
+                    min_conf,
+                )
+                .into_iter()
+                .map(|(b, c)| (b, c, "button"))
+                .collect());
+            }
 
             let (l_shape, l_data) = outputs["logits"]
                 .try_extract_tensor::<f32>()
@@ -2370,12 +3356,14 @@ pub mod onnx_runtime {
             }
             let num_queries = l_shape[1] as usize;
             let num_classes = l_shape[2] as usize;
-            Ok(decode_dfine_outputs(
+            let min_conf = min_conf_override
+                .unwrap_or_else(|| resolve_aether_ui_min_conf(num_classes, is_aether_ui));
+            Ok(decode_dfine_outputs_with_roles(
                 l_data,
                 num_queries,
                 num_classes,
                 b_data,
-                INPUT_SIZE as f32,
+                input_size as f32,
                 pad_x as f32,
                 pad_y as f32,
                 scale,
@@ -2383,6 +3371,35 @@ pub mod onnx_runtime {
                 orig_h,
                 min_conf,
             ))
+        }
+
+        /// Standalone `AetherUI` detection helper (usable on both macOS and Linux) returning
+        /// raw role-tagged boxes `(Bounds, confidence_pct, semantic_role)` from the cached
+        /// `aether_ui_detect.onnx` / `aether_ui_omega_detect.onnx` / `dfine_icon_detect.onnx` model.
+        pub fn detect_ui_boxes(
+            &self,
+            image_bytes: &[u8],
+            min_conf_override: Option<f32>,
+        ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
+            let rgb = image::load_from_memory(image_bytes)?.to_rgb8();
+            with_onnx_state(&self.cache_dir, |state| {
+                if let Some(aether) = state.aether.as_mut() {
+                    Self::detect_icons_with_dfine_roles(aether, &rgb, min_conf_override, true)
+                } else if let Some(dfine) = state.dfine.as_mut() {
+                    Self::detect_icons_with_dfine_roles(dfine, &rgb, min_conf_override, false)
+                } else if let Some(omni) = state.omni.as_mut() {
+                    Ok(Self::detect_icons_with_session(
+                        omni,
+                        &rgb,
+                        min_conf_override.unwrap_or(0.07),
+                    )?
+                    .into_iter()
+                    .map(|(b, c)| (b, c, "button"))
+                    .collect())
+                } else {
+                    Ok(Vec::new())
+                }
+            })
         }
     }
 
@@ -2401,13 +3418,19 @@ pub mod onnx_runtime {
             vec!["kor".into(), "eng".into()]
         }
 
-        fn extract(&self, image_bytes: &[u8], options: &OcrOptions) -> VisionResult<Vec<UiElement>> {
+        fn extract(
+            &self,
+            image_bytes: &[u8],
+            options: &OcrOptions,
+        ) -> VisionResult<Vec<UiElement>> {
             let rgb = image::load_from_memory(image_bytes)?.to_rgb8();
             let (w, h) = rgb.dimensions();
 
-            let (text_items, icon_items) = with_onnx_state(&self.cache_dir, |state| {
-                let text_items: Vec<(Bounds, String, f64)> =
-                    if let (Some(det), Some(rec)) = (state.det.as_mut(), state.rec.as_mut())
+            let (text_items, icon_items, icon_source) = with_onnx_state(
+                &self.cache_dir,
+                |state| {
+                    let text_items: Vec<(Bounds, String, f64)> = if let (Some(det), Some(rec)) =
+                        (state.det.as_mut(), state.rec.as_mut())
                         && !state.dict.is_empty()
                     {
                         let boxes = run_dbnet_det(det, &rgb)?;
@@ -2434,26 +3457,87 @@ pub mod onnx_runtime {
                             .collect()
                     };
 
-                let icon_items = if let Some(dfine) = state.dfine.as_mut() {
-                    preserve_ocr_on_icon_detector_error(
-                        "dfine-n-onnx",
-                        Self::detect_icons_with_dfine(dfine, &rgb, 0.25),
-                    )
-                } else if let Some(omni) = state.omni.as_mut() {
-                    preserve_ocr_on_icon_detector_error(
-                        "omniparser-yolov8-onnx",
-                        Self::detect_icons_with_session(omni, &rgb, 0.07),
-                    )
-                } else {
-                    Vec::new()
-                };
+                    let has_primary = state.aether.is_some();
+                    let has_omega_candidate = state.aether_omega.is_some()
+                        || (!state.aether_omega_attempted
+                            && state.cache_dir.join(AETHER_UI_OMEGA_FILENAME).is_file());
+                    let aether_slot = select_aether_detector_slot(
+                        options.prefer_semantic_roles,
+                        has_primary,
+                        has_omega_candidate,
+                    );
 
-                Ok((text_items, icon_items))
-            })?;
+                    let (icon_items, icon_source): (
+                        Vec<(Bounds, f64, &'static str)>,
+                        &'static str,
+                    ) = if aether_slot == Some("aether-ui-omega")
+                        && let Some(omega) = state.ensure_aether_omega()
+                    {
+                        (
+                            preserve_ocr_on_icon_detector_error_with_roles(
+                                "aether-ui-omega-onnx",
+                                Self::detect_icons_with_dfine_roles(omega, &rgb, None, true),
+                            ),
+                            "aether-ui-omega",
+                        )
+                    } else if let Some(aether) = state.aether.as_mut() {
+                        (
+                            preserve_ocr_on_icon_detector_error_with_roles(
+                                "aether-ui-onnx",
+                                Self::detect_icons_with_dfine_roles(aether, &rgb, None, true),
+                            ),
+                            "aether-ui",
+                        )
+                    } else if let Some(omega) = state.ensure_aether_omega() {
+                        (
+                            preserve_ocr_on_icon_detector_error_with_roles(
+                                "aether-ui-omega-onnx",
+                                Self::detect_icons_with_dfine_roles(omega, &rgb, None, true),
+                            ),
+                            "aether-ui-omega",
+                        )
+                    } else if let Some(dfine) = state.dfine.as_mut() {
+                        (
+                            preserve_ocr_on_icon_detector_error_with_roles(
+                                "dfine-n-onnx",
+                                Self::detect_icons_with_dfine_roles(
+                                    dfine,
+                                    &rgb,
+                                    Some(DEFAULT_DFINE_CONF),
+                                    false,
+                                ),
+                            ),
+                            "dfine",
+                        )
+                    } else if let Some(omni) = state.omni.as_mut() {
+                        (
+                            preserve_ocr_on_icon_detector_error(
+                                "omniparser-yolov8-onnx",
+                                Self::detect_icons_with_session(omni, &rgb, 0.07),
+                            )
+                            .into_iter()
+                            .map(|(b, c)| (b, c, "button"))
+                            .collect(),
+                            "omniparser",
+                        )
+                    } else {
+                        (Vec::new(), "omniparser")
+                    };
+
+                    Ok((text_items, icon_items, icon_source))
+                },
+            )?;
 
             let is_cropped = options.offset_x != 0 || options.offset_y != 0;
-            let fused =
-                fuse_text_and_icons(&text_items, &icon_items, w as i32, h as i32, is_cropped);
+            let mut fused = fuse_text_and_icons_with_roles(
+                &text_items,
+                &icon_items,
+                w as i32,
+                h as i32,
+                is_cropped,
+                icon_source,
+            );
+            annotate_switch_states(&mut fused, &rgb);
             if is_cropped {
                 Ok(fused
                     .into_iter()
@@ -2673,7 +3757,14 @@ pub fn classify_remaining_icons(
     }
     #[cfg(not(feature = "onnx"))]
     {
-        let _ = (image_bytes, elements, offset_x, offset_y, cache_dir, min_similarity);
+        let _ = (
+            image_bytes,
+            elements,
+            offset_x,
+            offset_y,
+            cache_dir,
+            min_similarity,
+        );
         0
     }
 }
@@ -2696,10 +3787,35 @@ mod tests {
 
     #[test]
     fn fuses_text_pill_and_pure_icon_elements() {
-        let texts = vec![(Bounds { x: 40, y: 400, width: 120, height: 32 }, "Confirm".into(), 94.0)];
+        let texts = vec![(
+            Bounds {
+                x: 40,
+                y: 400,
+                width: 120,
+                height: 32,
+            },
+            "Confirm".into(),
+            94.0,
+        )];
         let icons = vec![
-            (Bounds { x: 28, y: 390, width: 144, height: 52 }, 82.0), // wraps Confirm -> upgrades to button
-            (Bounds { x: 320, y: 120, width: 44, height: 44 }, 65.0), // pure chrome icon
+            (
+                Bounds {
+                    x: 28,
+                    y: 390,
+                    width: 144,
+                    height: 52,
+                },
+                82.0,
+            ), // wraps Confirm -> upgrades to button
+            (
+                Bounds {
+                    x: 320,
+                    y: 120,
+                    width: 44,
+                    height: 44,
+                },
+                65.0,
+            ), // pure chrome icon
         ];
         let fused = fuse_text_and_icons(&texts, &icons, 1179, 2556, false);
         assert_eq!(fused.len(), 2);
@@ -2747,7 +3863,11 @@ mod tests {
         std::fs::write(&dest, b"not the published model").unwrap();
         assert_ne!(sha256_file(&dest).unwrap(), artifact.sha256);
         assert_eq!(OCR_ARTIFACTS.len(), 3);
-        assert!(OCR_ARTIFACTS.iter().any(|a| a.filename == KOREAN_DICT_FILENAME));
+        assert!(
+            OCR_ARTIFACTS
+                .iter()
+                .any(|a| a.filename == KOREAN_DICT_FILENAME)
+        );
     }
 
     #[test]
@@ -2792,18 +3912,55 @@ mod tests {
     #[test]
     fn fuse_keeps_low_conf_body_icon_row_and_drops_isolated_low_conf_icon() {
         let texts = vec![(
-            Bounds { x: 260, y: 1205, width: 48, height: 30 },
+            Bounds {
+                x: 260,
+                y: 1205,
+                width: 48,
+                height: 30,
+            },
             "1.2K".into(),
             92.0,
         )];
         let icons = vec![
             // Row of 2 icon-sized boxes + 1 short count "1.2K" within +-18px center-y at y~1220
-            (Bounds { x: 100, y: 1200, width: 44, height: 44 }, 12.0),
-            (Bounds { x: 200, y: 1204, width: 44, height: 44 }, 11.5),
+            (
+                Bounds {
+                    x: 100,
+                    y: 1200,
+                    width: 44,
+                    height: 44,
+                },
+                12.0,
+            ),
+            (
+                Bounds {
+                    x: 200,
+                    y: 1204,
+                    width: 44,
+                    height: 44,
+                },
+                11.5,
+            ),
             // Isolated low-conf icon in body band -> dropped
-            (Bounds { x: 100, y: 1500, width: 44, height: 44 }, 18.0),
+            (
+                Bounds {
+                    x: 100,
+                    y: 1500,
+                    width: 44,
+                    height: 44,
+                },
+                18.0,
+            ),
             // Isolated icon >= 26% in body band -> kept
-            (Bounds { x: 100, y: 1700, width: 44, height: 44 }, 28.0),
+            (
+                Bounds {
+                    x: 100,
+                    y: 1700,
+                    width: 44,
+                    height: 44,
+                },
+                28.0,
+            ),
         ];
         let fused = fuse_text_and_icons(&texts, &icons, 1179, 2556, false);
         let icon_ys: Vec<i32> = fused
@@ -2817,14 +3974,48 @@ mod tests {
     #[test]
     fn fuse_keeps_square_icon_separate_from_short_numeric_counter() {
         let texts = vec![
-            (Bounds { x: 120, y: 1006, width: 42, height: 28 }, "42".into(), 95.0),
-            (Bounds { x: 320, y: 1006, width: 52, height: 28 }, "3.5만".into(), 94.0),
+            (
+                Bounds {
+                    x: 120,
+                    y: 1006,
+                    width: 42,
+                    height: 28,
+                },
+                "42".into(),
+                95.0,
+            ),
+            (
+                Bounds {
+                    x: 320,
+                    y: 1006,
+                    width: 52,
+                    height: 28,
+                },
+                "3.5만".into(),
+                94.0,
+            ),
         ];
         let icons = vec![
             // Overlaps "42" but is a pure square icon -> must NOT be absorbed
-            (Bounds { x: 104, y: 1000, width: 40, height: 40 }, 45.0),
+            (
+                Bounds {
+                    x: 104,
+                    y: 1000,
+                    width: 40,
+                    height: 40,
+                },
+                45.0,
+            ),
             // Overlaps "3.5만" and is a pure square icon -> must NOT be absorbed
-            (Bounds { x: 304, y: 1000, width: 40, height: 40 }, 45.0),
+            (
+                Bounds {
+                    x: 304,
+                    y: 1000,
+                    width: 40,
+                    height: 40,
+                },
+                45.0,
+            ),
         ];
         let fused = fuse_text_and_icons(&texts, &icons, 1179, 2556, false);
         assert_eq!(fused.len(), 4);
@@ -2836,9 +4027,36 @@ mod tests {
     #[test]
     fn bogus_re_filters_unicode_arrows_and_checks_at_low_conf() {
         let texts = vec![
-            (Bounds { x: 100, y: 500, width: 30, height: 30 }, "→".into(), 60.0),
-            (Bounds { x: 150, y: 500, width: 30, height: 30 }, "✓".into(), 65.0),
-            (Bounds { x: 200, y: 500, width: 30, height: 30 }, "×".into(), 82.0),
+            (
+                Bounds {
+                    x: 100,
+                    y: 500,
+                    width: 30,
+                    height: 30,
+                },
+                "→".into(),
+                60.0,
+            ),
+            (
+                Bounds {
+                    x: 150,
+                    y: 500,
+                    width: 30,
+                    height: 30,
+                },
+                "✓".into(),
+                65.0,
+            ),
+            (
+                Bounds {
+                    x: 200,
+                    y: 500,
+                    width: 30,
+                    height: 30,
+                },
+                "×".into(),
+                82.0,
+            ),
         ];
         let fused = fuse_text_and_icons(&texts, &[], 1179, 2556, false);
         assert_eq!(fused.len(), 1);
@@ -2872,7 +4090,11 @@ mod tests {
         }
 
         let boxes = extract_dbnet_boxes(&data, map_w, map_h, 640, 160);
-        assert_eq!(boxes.len(), 2, "expected wide chip row to split into 2 boxes: {boxes:?}");
+        assert_eq!(
+            boxes.len(),
+            2,
+            "expected wide chip row to split into 2 boxes: {boxes:?}"
+        );
         assert!(boxes[0].x < boxes[1].x);
     }
 
@@ -2896,7 +4118,12 @@ mod tests {
                 img.put_pixel(x, y, image::Rgb([240, 240, 240]));
             }
         }
-        let bounds = Bounds { x: 40, y: 50, width: 40, height: 20 };
+        let bounds = Bounds {
+            x: 40,
+            y: 50,
+            width: 40,
+            height: 20,
+        };
         let out = prepare_icon_cls_crop(&img, &bounds, 0, 0, 256).expect("valid crop");
         assert_eq!(out.dimensions(), (256, 256));
         // Top letterbox margin should match border median color.
@@ -2921,22 +4148,42 @@ mod tests {
             "__reject_photo".to_string(),
         ];
         assert_eq!(
-            select_icon_cls_label(&[0.29, 0.25, 0.10], &labels, DEFAULT_ICON_CLS_MIN_SIMILARITY, ICON_CLS_MIN_MARGIN),
+            select_icon_cls_label(
+                &[0.29, 0.25, 0.10],
+                &labels,
+                DEFAULT_ICON_CLS_MIN_SIMILARITY,
+                ICON_CLS_MIN_MARGIN
+            ),
             Some(("reply", 0.29))
         );
         // Margin too small (0.28 - 0.265 = 0.015 < 0.025)
         assert_eq!(
-            select_icon_cls_label(&[0.28, 0.265, 0.10], &labels, DEFAULT_ICON_CLS_MIN_SIMILARITY, ICON_CLS_MIN_MARGIN),
+            select_icon_cls_label(
+                &[0.28, 0.265, 0.10],
+                &labels,
+                DEFAULT_ICON_CLS_MIN_SIMILARITY,
+                ICON_CLS_MIN_MARGIN
+            ),
             None
         );
         // Below min similarity (0.24 < 0.25)
         assert_eq!(
-            select_icon_cls_label(&[0.24, 0.10, 0.05], &labels, DEFAULT_ICON_CLS_MIN_SIMILARITY, ICON_CLS_MIN_MARGIN),
+            select_icon_cls_label(
+                &[0.24, 0.10, 0.05],
+                &labels,
+                DEFAULT_ICON_CLS_MIN_SIMILARITY,
+                ICON_CLS_MIN_MARGIN
+            ),
             None
         );
         // __reject_* winner must be skipped
         assert_eq!(
-            select_icon_cls_label(&[0.20, 0.18, 0.45], &labels, DEFAULT_ICON_CLS_MIN_SIMILARITY, ICON_CLS_MIN_MARGIN),
+            select_icon_cls_label(
+                &[0.20, 0.18, 0.45],
+                &labels,
+                DEFAULT_ICON_CLS_MIN_SIMILARITY,
+                ICON_CLS_MIN_MARGIN
+            ),
             None
         );
     }
@@ -2971,6 +4218,76 @@ mod tests {
         assert_eq!(b.x, 480);
         assert_eq!(b.width, 240);
         assert_eq!(b.height, 120);
+    }
+
+    #[test]
+    fn decode_dfine_outputs_with_roles_maps_10_class_semantic_roles() {
+        let mut logits = vec![-4.0f32; 20];
+        logits[3] = 3.0; // query 0 -> class 3 ("search_field")
+        logits[10 + 4] = 2.5; // query 1 -> class 4 ("switch")
+        let pred_boxes = [0.5, 0.2, 0.6, 0.08, 0.8, 0.5, 0.1, 0.06];
+        let dets = super::decode_dfine_outputs_with_roles(
+            &logits,
+            2,
+            10,
+            &pred_boxes,
+            768.0,
+            0.0,
+            0.0,
+            1.0,
+            768,
+            768,
+            0.25,
+        );
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].2, "search_field");
+        assert_eq!(dets[1].2, "switch");
+    }
+
+    #[test]
+    fn resolve_onnx_input_size_reads_static_dims_and_falls_back_on_dynamic() {
+        assert_eq!(resolve_onnx_input_size(&[1, 3, 640, 640], 960), 640);
+        assert_eq!(resolve_onnx_input_size(&[1, 3, 768, 768], 960), 768);
+        assert_eq!(resolve_onnx_input_size(&[1, 3, 960, 960], 960), 960);
+        assert_eq!(resolve_onnx_input_size(&[1, 3, -1, -1], 960), 960);
+        assert_eq!(resolve_onnx_input_size(&[1, 3], 960), 960);
+    }
+
+    #[test]
+    fn decode_centernet_ui_outputs_suppresses_non_max_and_inverts_letterbox() {
+        // 4x4 grid over 768x768 letterbox (stride=192) for a 768x768 image (scale=1, pad=0).
+        // Cell (y=1, x=2): strong peak (+3.0 -> sigmoid ~0.9526), w=0.25 (192px), h=0.125 (96px), ox=0.5, oy=0.5
+        // Cell (y=1, x=1): adjacent weaker cell (+2.0) -> must be suppressed by 3x3 maxpool!
+        // Cell (y=3, x=0): distant weaker cell (+1.0 -> sigmoid ~0.7311), w=0.1, h=0.1 -> kept!
+        let gh = 4usize;
+        let gw = 4usize;
+        let plane = gh * gw;
+        let mut buf = vec![-10.0f32; 5 * plane];
+
+        let set_cell =
+            |buf: &mut [f32], y: usize, x: usize, logit: f32, w: f32, h: f32, ox: f32, oy: f32| {
+                let idx = y * gw + x;
+                buf[idx] = logit;
+                buf[plane + idx] = w;
+                buf[2 * plane + idx] = h;
+                buf[3 * plane + idx] = ox;
+                buf[4 * plane + idx] = oy;
+            };
+        set_cell(&mut buf, 1, 2, 3.0, 0.25, 0.125, 0.5, 0.5);
+        set_cell(&mut buf, 1, 1, 2.0, 0.25, 0.125, 0.5, 0.5);
+        set_cell(&mut buf, 3, 0, 1.0, 0.1, 0.1, 0.5, 0.5);
+
+        let dets = decode_centernet_ui_outputs(&buf, gh, gw, 768.0, 0.0, 0.0, 1.0, 768, 768, 0.35);
+        assert_eq!(dets.len(), 2, "adjacent non-max cell should be suppressed");
+        let peak = dets
+            .iter()
+            .find(|(_, conf)| *conf > 94.0)
+            .expect("strong peak present");
+        // cx = (2 + 0.5) * 192 = 480, cy = (1 + 0.5) * 192 = 288; bw = 192, bh = 96 -> x=384, y=240
+        assert_eq!(peak.0.x, 384);
+        assert_eq!(peak.0.y, 240);
+        assert_eq!(peak.0.width, 192);
+        assert_eq!(peak.0.height, 96);
     }
 
     fn spawn_local_model_server(
@@ -3083,7 +4400,8 @@ mod tests {
         assert!(
             !specs
                 .iter()
-                .any(|s| s.filename == OMNIPARSER_FILENAME || s.filename == OMNIPARSER_UINT8_FILENAME),
+                .any(|s| s.filename == OMNIPARSER_FILENAME
+                    || s.filename == OMNIPARSER_UINT8_FILENAME),
             "incompatible public OmniParser must not be in default_vision_model_specs"
         );
         for spec in &specs {
@@ -3182,7 +4500,10 @@ mod tests {
             cfg!(target_os = "macos") || cfg!(feature = "onnx")
         );
         assert!(!host.icon_detector_available);
-        assert_eq!(host.available, host.ocr_available || host.icon_detector_available);
+        assert_eq!(
+            host.available,
+            host.ocr_available || host.icon_detector_available
+        );
         assert!(host.models_cached);
 
         let inspection = inspect_model_cache(Some(dir.path()));
@@ -3300,7 +4621,11 @@ mod tests {
                 "expected temp filename starting with {prefix}, got {name}"
             );
             let uuid_part = &name[prefix.len()..];
-            assert_eq!(uuid_part.len(), 36, "expected 36-char UUID, got {uuid_part}");
+            assert_eq!(
+                uuid_part.len(),
+                36,
+                "expected 36-char UUID, got {uuid_part}"
+            );
             assert_eq!(&uuid_part[8..9], "-");
             assert_eq!(&uuid_part[13..14], "-");
             assert_eq!(&uuid_part[18..19], "-");
@@ -3318,8 +4643,7 @@ mod tests {
         ]);
         let (addr, server) = spawn_local_model_server(files, 2);
 
-        let big_url: &'static str =
-            Box::leak(format!("http://{addr}/big.onnx").into_boxed_str());
+        let big_url: &'static str = Box::leak(format!("http://{addr}/big.onnx").into_boxed_str());
         let big_artifact = ModelArtifact {
             filename: "big.onnx",
             url: big_url,
@@ -3433,9 +4757,8 @@ mod tests {
         assert!(err.to_string().contains("SHA-256 mismatch"));
 
         // Explicit skip_sha256 = true succeeds without re-injecting built-in pins.
-        let ok =
-            download_vision_models_with_options(Some(tmp.path()), Some(&base_url), None, true)
-                .expect("explicit skip_sha256 with custom base_url should succeed");
+        let ok = download_vision_models_with_options(Some(tmp.path()), Some(&base_url), None, true)
+            .expect("explicit skip_sha256 with custom base_url should succeed");
         server.join().unwrap();
         assert_eq!(ok.len(), 3);
         assert!(ok.iter().all(|o| !o.skipped_existing && o.path.is_file()));
@@ -3583,5 +4906,496 @@ mod tests {
         std::fs::write(&proto_path, b"{\"dim\":2,\"labels\":[],\"embeddings\":[]}").unwrap();
         let cls_v2 = compute_cache_dir_fingerprint(dir.path(), &ICON_CLS_WATCHED_FILES);
         assert!(onnx_session_cache_needs_reload(Some(&cls_v1), &cls_v2));
+    }
+
+    #[test]
+    fn aether_ui_priority_beats_dfine_and_omniparser_and_hot_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(OMNIPARSER_FILENAME), b"omni").unwrap();
+        std::fs::write(dir.path().join(DFINE_ICON_DETECT_FILENAME), b"dfine").unwrap();
+        let before = detect_vision_info_for_runtime(dir.path(), true, false);
+        assert_eq!(before.icon_detector.as_deref(), Some("dfine-n-onnx"));
+
+        let fp_before = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
+
+        // Installing AetherUI-Omega takes priority over D-FINE and OmniParser.
+        std::fs::write(dir.path().join(AETHER_UI_OMEGA_FILENAME), b"omega").unwrap();
+        let omega_info = detect_vision_info_for_runtime(dir.path(), true, false);
+        assert_eq!(
+            omega_info.icon_detector.as_deref(),
+            Some("aether-ui-omega-onnx")
+        );
+        assert!(omega_info.icon_detector_available);
+        let fp_omega = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
+        assert!(onnx_session_cache_needs_reload(Some(&fp_before), &fp_omega));
+
+        // Installing canonical aether_ui_detect.onnx takes top priority and triggers reload.
+        std::fs::write(dir.path().join(AETHER_UI_DETECT_FILENAME), b"aether-v31").unwrap();
+        let aether_info = detect_vision_info_for_runtime(dir.path(), true, false);
+        assert_eq!(aether_info.icon_detector.as_deref(), Some("aether-ui-onnx"));
+        let fp_aether = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
+        assert!(onnx_session_cache_needs_reload(Some(&fp_omega), &fp_aether));
+    }
+
+    #[test]
+    fn resolve_aether_ui_min_conf_selects_calibrated_defaults_and_honors_env() {
+        assert!(
+            (resolve_aether_ui_min_conf_with(1, true, |_| None) - DEFAULT_AETHER_UI_CONF).abs()
+                < 1e-6
+        );
+        assert!(
+            (resolve_aether_ui_min_conf_with(10, true, |_| None) - DEFAULT_AETHER_UI_OMEGA_CONF)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (resolve_aether_ui_min_conf_with(1, false, |_| None) - DEFAULT_DFINE_CONF).abs() < 1e-6
+        );
+        // Env override applies to AetherUI and clamps out-of-range values safely.
+        assert!(
+            (resolve_aether_ui_min_conf_with(1, true, |_| Some("0.62".into())) - 0.62).abs() < 1e-6
+        );
+        assert!(
+            (resolve_aether_ui_min_conf_with(1, true, |_| Some("2.0".into())) - 0.95).abs() < 1e-6
+        );
+        assert!(
+            (resolve_aether_ui_min_conf_with(1, false, |_| Some("0.62".into()))
+                - DEFAULT_DFINE_CONF)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn fuse_text_and_icons_with_roles_preserves_omega_10role_semantics() {
+        let texts = vec![
+            (
+                Bounds {
+                    x: 100,
+                    y: 200,
+                    width: 300,
+                    height: 42,
+                },
+                "검색어를 입력하세요".into(),
+                95.0,
+            ),
+            (
+                Bounds {
+                    x: 520,
+                    y: 2350,
+                    width: 80,
+                    height: 34,
+                },
+                "홈".into(),
+                96.0,
+            ),
+        ];
+        let icons = vec![
+            // Wide search bar wrapping text -> role becomes "search_field"
+            (
+                Bounds {
+                    x: 40,
+                    y: 185,
+                    width: 1080,
+                    height: 72,
+                },
+                78.0,
+                "search_field",
+            ),
+            // Pure back button in top chrome -> role preserved as "nav_back_close"
+            (
+                Bounds {
+                    x: 24,
+                    y: 145,
+                    width: 48,
+                    height: 48,
+                },
+                84.0,
+                "nav_back_close",
+            ),
+            // Bottom tab wrapping label -> role becomes "tab"
+            (
+                Bounds {
+                    x: 480,
+                    y: 2330,
+                    width: 160,
+                    height: 74,
+                },
+                81.0,
+                "tab",
+            ),
+            // Pure toggle switch -> role preserved as "switch"
+            (
+                Bounds {
+                    x: 1020,
+                    y: 640,
+                    width: 104,
+                    height: 62,
+                },
+                76.0,
+                "switch",
+            ),
+        ];
+        let fused = fuse_text_and_icons_with_roles(&texts, &icons, 1179, 2556, false, "aether-ui");
+        assert_eq!(fused.len(), 4);
+
+        let find_role = |label: &str| {
+            fused
+                .iter()
+                .find(|el| el.label == label)
+                .map(|el| el.role.as_str())
+        };
+        assert_eq!(find_role("검색어를 입력하세요"), Some("search_field"));
+        assert_eq!(find_role("홈"), Some("tab"));
+        assert!(fused.iter().any(|el| el.label == "ICON"
+            && el.role == "nav_back_close"
+            && el.source == "aether-ui"));
+        assert!(
+            fused
+                .iter()
+                .any(|el| el.label == "ICON" && el.role == "switch" && el.source == "aether-ui")
+        );
+    }
+
+    #[test]
+    fn install_aether_ui_model_copies_atomically_and_rejects_bad_inputs() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+
+        // Rejects non-.onnx extension
+        let bad_ext = src_dir.path().join("model.bin");
+        std::fs::write(&bad_ext, b"weights").unwrap();
+        assert!(install_aether_ui_model(&bad_ext, Some(cache_dir.path()), false).is_err());
+
+        // Rejects empty .onnx
+        let empty_onnx = src_dir.path().join("empty.onnx");
+        std::fs::write(&empty_onnx, b"").unwrap();
+        assert!(install_aether_ui_model(&empty_onnx, Some(cache_dir.path()), false).is_err());
+
+        // Installs valid .onnx cleanly and idempotently skips identical re-install
+        let good_onnx = src_dir.path().join("aether_ui_s_v1.onnx");
+        std::fs::write(&good_onnx, b"fake-aether-onnx-payload").unwrap();
+        let out1 = install_aether_ui_model(&good_onnx, Some(cache_dir.path()), false).unwrap();
+        assert_eq!(out1.filename, AETHER_UI_DETECT_FILENAME);
+        assert!(!out1.skipped_existing);
+        assert_eq!(out1.path, cache_dir.path().join(AETHER_UI_DETECT_FILENAME));
+
+        let out2 = install_aether_ui_model(&good_onnx, Some(cache_dir.path()), false).unwrap();
+        assert!(out2.skipped_existing);
+        assert_eq!(out2.sha256, out1.sha256);
+
+        // Omega flag installs to aether_ui_omega_detect.onnx
+        let omega_out = install_aether_ui_model(&good_onnx, Some(cache_dir.path()), true).unwrap();
+        assert_eq!(omega_out.filename, AETHER_UI_OMEGA_FILENAME);
+        assert!(cache_dir.path().join(AETHER_UI_OMEGA_FILENAME).is_file());
+        assert!(aether_auto_routing_ready(cache_dir.path()));
+    }
+
+    #[test]
+    fn aether_model_specs_pin_immutable_commit_and_sha256() {
+        let specs = aether_model_specs(None, None, false);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].filename, AETHER_UI_DETECT_FILENAME);
+        assert_eq!(specs[0].url, PINNED_AETHER_NANO_URL);
+        assert_eq!(
+            specs[0].expected_sha256.as_deref(),
+            Some(PINNED_AETHER_NANO_SHA256)
+        );
+        assert_eq!(specs[1].filename, AETHER_UI_OMEGA_FILENAME);
+        assert_eq!(specs[1].url, PINNED_AETHER_OMEGA_S_URL);
+        assert_eq!(
+            specs[1].expected_sha256.as_deref(),
+            Some(PINNED_AETHER_OMEGA_S_SHA256)
+        );
+        for spec in &specs {
+            assert!(
+                spec.url.contains(PINNED_AETHER_COMMIT),
+                "Aether URL must be commit-pinned: {}",
+                spec.url
+            );
+            assert!(
+                !spec.url.contains("/resolve/main/"),
+                "Aether URL must not use floating /main/: {}",
+                spec.url
+            );
+            assert_eq!(spec.expected_sha256.as_ref().map(String::len), Some(64));
+        }
+    }
+
+    #[test]
+    fn dedup_ui_boxes_suppresses_micro_macro_duplicates_and_preserves_distinct_children() {
+        // 1. High-IoU duplicate on the same Play button (92% vs 74%) -> keep 92% only.
+        let play_outer = Bounds {
+            x: 500,
+            y: 800,
+            width: 120,
+            height: 120,
+        };
+        let play_dup = Bounds {
+            x: 504,
+            y: 803,
+            width: 116,
+            height: 116,
+        };
+        // 2. Concentric inner-glyph box on the same Play button (area ratio = 1.78 <= 2.4, nested = 1.0) -> suppressed!
+        let play_inner = Bounds {
+            x: 515,
+            y: 815,
+            width: 90,
+            height: 90,
+        };
+        // 3. Large card + small child heart icon inside it (area ratio = 20.0 > 2.4) -> keep BOTH!
+        let card = Bounds {
+            x: 40,
+            y: 200,
+            width: 400,
+            height: 400,
+        };
+        let card_heart = Bounds {
+            x: 340,
+            y: 220,
+            width: 80,
+            height: 100,
+        };
+        // 4. Adjacent distinct switch -> kept!
+        let switch_box = Bounds {
+            x: 920,
+            y: 800,
+            width: 140,
+            height: 80,
+        };
+
+        let deduped = dedup_ui_boxes_with_roles(
+            vec![
+                (play_dup, 74.0, "icon_button"),
+                (play_outer, 92.0, "media_map_control"),
+                (play_inner, 68.0, "button"),
+                (card, 81.0, "button"),
+                (card_heart, 88.0, "icon_button"),
+                (switch_box, 90.0, "switch"),
+            ],
+            DEFAULT_AETHER_DEDUP_IOU,
+            DEFAULT_AETHER_DEDUP_NESTED,
+        );
+
+        assert_eq!(
+            deduped.len(),
+            4,
+            "expected 4 distinct elements, got {deduped:?}"
+        );
+        assert_eq!(deduped[0], (play_outer, 92.0, "media_map_control"));
+        assert!(deduped.contains(&(switch_box, 90.0, "switch")));
+        assert!(deduped.contains(&(card_heart, 88.0, "icon_button")));
+        assert!(deduped.contains(&(card, 81.0, "button")));
+        assert!(
+            !deduped
+                .iter()
+                .any(|(b, _, _)| *b == play_dup || *b == play_inner)
+        );
+    }
+
+    #[test]
+    fn download_aether_models_fetches_verifies_sha256_and_skips_cached() {
+        use std::collections::HashMap;
+        let files = HashMap::from([
+            (
+                AETHER_UI_DETECT_FILENAME.to_owned(),
+                b"aether-s-v1-onnx-bytes".to_vec(),
+            ),
+            (
+                AETHER_UI_OMEGA_FILENAME.to_owned(),
+                b"aether-omega-s-v2-onnx-bytes".to_vec(),
+            ),
+        ]);
+        let hashes: HashMap<String, String> = files
+            .iter()
+            .map(|(k, v)| (k.clone(), vision_sha256_hex(v)))
+            .collect();
+
+        let (addr, server) = spawn_local_model_server(files, 2);
+        let base_url = format!("http://{addr}");
+        let tmp = tempfile::tempdir().unwrap();
+
+        let first = download_aether_models_with_options(
+            Some(tmp.path()),
+            Some(&base_url),
+            Some(&hashes),
+            false,
+        )
+        .expect("first Aether download should succeed");
+        server.join().unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|o| !o.skipped_existing));
+        assert!(aether_auto_routing_ready(tmp.path()));
+
+        // Second call verifies local SHA-256 and skips network completely.
+        let second = download_aether_models_with_options(
+            Some(tmp.path()),
+            Some(&base_url),
+            Some(&hashes),
+            false,
+        )
+        .expect("cached Aether download should skip network");
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().all(|o| o.skipped_existing));
+    }
+
+    #[test]
+    fn select_aether_detector_slot_routes_by_ax_semantic_preference_with_fallback() {
+        // Both cached: rich AX (prefer_semantic_roles=false) -> aether-s; sparse AX (true) -> omega-s.
+        assert_eq!(
+            select_aether_detector_slot(false, true, true),
+            Some("aether-ui")
+        );
+        assert_eq!(
+            select_aether_detector_slot(true, true, true),
+            Some("aether-ui-omega")
+        );
+        // Only primary cached -> always falls back to primary.
+        assert_eq!(
+            select_aether_detector_slot(true, true, false),
+            Some("aether-ui")
+        );
+        assert_eq!(
+            select_aether_detector_slot(false, true, false),
+            Some("aether-ui")
+        );
+        // Only omega cached -> always uses omega.
+        assert_eq!(
+            select_aether_detector_slot(false, false, true),
+            Some("aether-ui-omega")
+        );
+        assert_eq!(
+            select_aether_detector_slot(true, false, true),
+            Some("aether-ui-omega")
+        );
+        // Neither cached -> None.
+        assert_eq!(select_aether_detector_slot(false, false, false), None);
+        assert_eq!(select_aether_detector_slot(true, false, false), None);
+    }
+
+    #[test]
+    fn symbol_soup_ocr_guard_drops_merged_icon_bar_and_preserves_real_text() {
+        assert!(is_symbol_soup_ocr_label("o Q 0 → A i :"));
+        assert!(is_symbol_soup_ocr_label("0 Q 0 -> A I ..."));
+        assert!(is_symbol_soup_ocr_label("0 □→A"));
+        assert!(!is_symbol_soup_ocr_label("Hardware Keyboard"));
+        assert!(!is_symbol_soup_ocr_label("100% + Fit"));
+        assert!(!is_symbol_soup_ocr_label("1 2 3"));
+        assert!(!is_symbol_soup_ocr_label("2 >"));
+        assert!(!is_symbol_soup_ocr_label("설정 홈 뒤로"));
+
+        // Excalidraw-style bottom toolbar: fake OCR line spans 5 distinct icon boxes.
+        let texts = vec![
+            (
+                Bounds {
+                    x: 332,
+                    y: 2190,
+                    width: 786,
+                    height: 82,
+                },
+                "o Q 0 → A i :".to_string(),
+                88.0,
+            ),
+            (
+                Bounds {
+                    x: 120,
+                    y: 400,
+                    width: 420,
+                    height: 54,
+                },
+                "Hardware Keyboard".to_string(),
+                96.0,
+            ),
+        ];
+        let icons = vec![
+            (Bounds { x: 350, y: 2196, width: 64, height: 64 }, 78.0, "icon_button"),
+            (Bounds { x: 470, y: 2196, width: 64, height: 64 }, 82.0, "icon_button"),
+            (Bounds { x: 590, y: 2196, width: 64, height: 64 }, 85.0, "icon_button"),
+            (Bounds { x: 710, y: 2196, width: 64, height: 64 }, 80.0, "icon_button"),
+            (Bounds { x: 830, y: 2196, width: 64, height: 64 }, 79.0, "icon_button"),
+        ];
+        let fused = fuse_text_and_icons_with_roles(&texts, &icons, 1206, 2622, false, "aether-ui");
+        assert!(
+            !fused.iter().any(|e| e.label.contains("o Q 0")),
+            "symbol-soup OCR span covering icons must be dropped"
+        );
+        let icon_cnt = fused.iter().filter(|e| e.label == "ICON").count();
+        assert_eq!(icon_cnt, 5, "all 5 toolbar icons must survive as separate refs");
+        assert!(
+            fused.iter().any(|e| e.label == "Hardware Keyboard"),
+            "real text button must remain intact"
+        );
+    }
+
+    #[test]
+    fn annotate_switch_states_detects_on_and_off_and_pairs_row_labels() {
+        let mut rgb = image::RgbImage::from_pixel(1206, 2622, image::Rgb([250, 250, 252]));
+        let sw_on = Bounds {
+            x: 920,
+            y: 1680,
+            width: 180,
+            height: 92,
+        };
+        let sw_off = Bounds {
+            x: 920,
+            y: 1850,
+            width: 180,
+            height: 92,
+        };
+        // Green ON switch: green left track + white right thumb.
+        for y in sw_on.y..(sw_on.y + sw_on.height) {
+            for x in sw_on.x..(sw_on.x + sw_on.width) {
+                let px = if x >= sw_on.x + 100 {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([52, 199, 89])
+                };
+                rgb.put_pixel(x as u32, y as u32, px);
+            }
+        }
+        // Gray OFF switch: white left thumb + gray right track.
+        for y in sw_off.y..(sw_off.y + sw_off.height) {
+            for x in sw_off.x..(sw_off.x + sw_off.width) {
+                let px = if x < sw_off.x + 80 {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([205, 205, 210])
+                };
+                rgb.put_pixel(x as u32, y as u32, px);
+            }
+        }
+
+        let mut els = vec![
+            UiElement::new(
+                "@e1",
+                "Auto-Capitalization",
+                Bounds { x: 100, y: 1700, width: 420, height: 52 },
+                "text",
+                Some(97.0),
+                "rapidocr",
+            ),
+            UiElement::new("@e2", "ICON", sw_on, "button", Some(88.0), "aether-ui"),
+            UiElement::new(
+                "@e3",
+                "Auto-Correction",
+                Bounds { x: 100, y: 1870, width: 360, height: 52 },
+                "text",
+                Some(97.0),
+                "rapidocr",
+            ),
+            UiElement::new("@e4", "ICON", sw_off, "button", Some(86.0), "aether-ui"),
+        ];
+
+        annotate_switch_states(&mut els, &rgb);
+        assert_eq!(els[1].role, "switch");
+        assert_eq!(els[1].value.as_deref(), Some("on"));
+        assert_eq!(els[1].label, "Auto-Capitalization (ON)");
+        assert_eq!(els[1].bounds, sw_on, "switch tap box must stay on right pill");
+
+        assert_eq!(els[3].role, "switch");
+        assert_eq!(els[3].value.as_deref(), Some("off"));
+        assert_eq!(els[3].label, "Auto-Correction (OFF)");
+        assert_eq!(els[3].bounds, sw_off, "switch tap box must stay on right pill");
     }
 }

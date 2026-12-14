@@ -506,9 +506,9 @@ enum Commands {
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Inspect or download local ONNX vision/OCR models (`status` | `download`).
+    /// Inspect, download, or install local ONNX vision/OCR models (`status` | `download` | `download-aether` | `install-aether`).
     Models {
-        /// Operation: `status` (default) or `download`.
+        /// Operation: `status` (default), `download`, `download-aether`, or `install-aether`.
         #[arg(default_value = "status")]
         action: String,
         /// Optional local model cache directory override.
@@ -520,6 +520,12 @@ enum Commands {
         /// Skip built-in SHA-256 verification (only effective when combined with `--base-url`).
         #[arg(long)]
         skip_sha256: bool,
+        /// Local `.onnx` file path to install when running `models install-aether`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Install into the secondary `aether_ui_omega_detect.onnx` slot instead of primary `aether_ui_detect.onnx`.
+        #[arg(long)]
+        omega: bool,
     },
     /// Pure-Rust WebDriverAgent Mach-O/IPA code signing (BYO cert/profile or self-signed), verification, and sideloading.
     Wda(Box<WdaArgs>),
@@ -3418,27 +3424,58 @@ async fn run_subcommand_inner(
             dir,
             base_url,
             skip_sha256,
+            file,
+            omega,
         } => match action.trim().to_ascii_lowercase().as_str() {
             "status" => {
                 let cache = agent_iphone_vision::inspect_model_cache(dir.as_deref());
+                let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                let cache_path = std::path::Path::new(&vision.cache_dir);
+                let active_detector_file =
+                    agent_iphone_vision::active_icon_detector_file(cache_path).map(|(f, _)| f);
+                let aether_auto_routing_ready =
+                    agent_iphone_vision::aether_auto_routing_ready(cache_path);
                 Ok(serde_json::json!({
                     "ok": true,
                     "action": "status",
                     "cache": cache,
+                    "vision": vision,
+                    "active_detector_file": active_detector_file,
+                    "aether_auto_routing_ready": aether_auto_routing_ready,
                 }))
             }
             "download" => {
                 let dir_owned = dir.clone();
                 let base_owned = base_url.clone();
+                let has_custom_base = base_owned
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    || std::env::var(agent_iphone_vision::onnx_vision::VISION_MODEL_BASE_URL_ENV)
+                        .ok()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
                 let outcomes = tokio::task::spawn_blocking(move || {
                     // C2.3: Always keep built-in pinned SHA-256 hashes intact for default upstream
                     // URLs; honor explicit `--skip-sha256` cleanly for custom `--base-url` mirrors.
-                    agent_iphone_vision::download_vision_models_with_options(
+                    let mut all = agent_iphone_vision::download_vision_models_with_options(
                         dir_owned.as_deref(),
                         base_owned.as_deref(),
                         None,
                         skip_sha256,
-                    )
+                    )?;
+                    // On default upstream downloads, also fetch the commit-pinned `minpeter/aether`
+                    // dual-slot UI detector pair (`aether-nano-v1` + `aether-omega-s-v2`) with SHA-256 pins.
+                    if !has_custom_base {
+                        let aether = agent_iphone_vision::download_aether_models_with_options(
+                            dir_owned.as_deref(),
+                            None,
+                            None,
+                            false,
+                        )?;
+                        all.extend(aether);
+                    }
+                    Ok::<_, agent_iphone_vision::VisionError>(all)
                 })
                 .await
                 .map_err(|e| {
@@ -3460,9 +3497,84 @@ async fn run_subcommand_inner(
                     "outcomes": outcomes,
                 }))
             }
+            "download-aether" | "download_aether" => {
+                let dir_owned = dir.clone();
+                let base_owned = base_url.clone();
+                let outcomes = tokio::task::spawn_blocking(move || {
+                    agent_iphone_vision::download_aether_models_with_options(
+                        dir_owned.as_deref(),
+                        base_owned.as_deref(),
+                        None,
+                        skip_sha256,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "VISION_MODEL_DOWNLOAD_FAILED",
+                        format!("Aether download task join error: {e}"),
+                    )
+                })?
+                .map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "VISION_MODEL_DOWNLOAD_FAILED",
+                        e.to_string(),
+                    )
+                })?;
+                let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                let aether_auto_routing_ready = agent_iphone_vision::aether_auto_routing_ready(
+                    std::path::Path::new(&vision.cache_dir),
+                );
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "download-aether",
+                    "count": outcomes.len(),
+                    "outcomes": outcomes,
+                    "aether_auto_routing_ready": aether_auto_routing_ready,
+                    "vision": vision,
+                }))
+            }
+            "install-aether" | "install_aether" => {
+                let source_path = file.ok_or_else(|| {
+                    agent_iphone_core::CoreError::coded(
+                        "INVALID_PARAMS",
+                        "models install-aether requires --file <path/to/aether_ui_*.onnx>",
+                    )
+                })?;
+                let dir_owned = dir.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    agent_iphone_vision::install_aether_ui_model(
+                        &source_path,
+                        dir_owned.as_deref(),
+                        omega,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "VISION_MODEL_INSTALL_FAILED",
+                        format!("Model install task join error: {e}"),
+                    )
+                })?
+                .map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "VISION_MODEL_INSTALL_FAILED",
+                        e.to_string(),
+                    )
+                })?;
+                let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "install-aether",
+                    "outcome": outcome,
+                    "vision": vision,
+                }))
+            }
             other => Err(agent_iphone_core::CoreError::coded(
                 "INVALID_PARAMS",
-                format!("Unsupported models action {other:?}; expected 'status' or 'download'"),
+                format!(
+                    "Unsupported models action {other:?}; expected 'status', 'download', 'download-aether', or 'install-aether'"
+                ),
             )),
         },
         Commands::Wda(wda_args) => match wda_args.action {
@@ -6352,6 +6464,7 @@ mod cli_tests {
                 dir,
                 base_url,
                 skip_sha256,
+                ..
             } => {
                 assert_eq!(action, "download");
                 assert_eq!(dir, Some(PathBuf::from("/tmp/models")));
@@ -6719,6 +6832,8 @@ mod cli_tests {
                 dir: Some(tmp.path().join("vision-cache")),
                 base_url: None,
                 skip_sha256: false,
+                file: None,
+                omega: false,
             },
         )
         .await
@@ -7793,6 +7908,8 @@ mod cli_tests {
                 dir: Some(strict_dir),
                 base_url: Some(base_url.clone()),
                 skip_sha256: false,
+                file: None,
+                omega: false,
             },
         )
         .await
@@ -7818,6 +7935,8 @@ mod cli_tests {
                 dir: Some(custom_dir.clone()),
                 base_url: Some(base_url),
                 skip_sha256: true,
+                file: None,
+                omega: false,
             },
         )
         .await
@@ -8010,5 +8129,83 @@ mod cli_tests {
             }
             other => panic!("expected Canvas, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cli_models_install_aether_and_status_reports_active_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_model = tmp.path().join("aether_ui_nano_v1.onnx");
+        std::fs::write(&src_model, b"fake-aether-ui-nano-v1-onnx").unwrap();
+        let cache_dir = tmp.path().join("cache");
+
+        let parsed = Cli::try_parse_from([
+            "agent-iphone",
+            "models",
+            "install-aether",
+            "--file",
+            src_model.to_str().unwrap(),
+            "--dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Models {
+                ref action,
+                omega: false,
+                ..
+            } if action == "install-aether"
+        ));
+
+        let client = Arc::new(PhoneClient::mock(false, false));
+        let installed = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: "install-aether".into(),
+                dir: Some(cache_dir.clone()),
+                base_url: None,
+                skip_sha256: false,
+                file: Some(src_model),
+                omega: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed["ok"], true);
+        assert_eq!(installed["action"], "install-aether");
+        assert_eq!(
+            installed["outcome"]["filename"],
+            agent_iphone_vision::AETHER_UI_DETECT_FILENAME
+        );
+        assert!(
+            cache_dir
+                .join(agent_iphone_vision::AETHER_UI_DETECT_FILENAME)
+                .is_file()
+        );
+
+        let status = run_subcommand(
+            client,
+            None,
+            None,
+            None,
+            Commands::Models {
+                action: "status".into(),
+                dir: Some(cache_dir),
+                base_url: None,
+                skip_sha256: false,
+                file: None,
+                omega: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(
+            status["active_detector_file"],
+            agent_iphone_vision::AETHER_UI_DETECT_FILENAME
+        );
     }
 }

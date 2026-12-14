@@ -3827,12 +3827,14 @@ impl PhoneClient {
             #[cfg(feature = "onnx")]
             maybe_prefetch_onnx_ocr_models_nonblocking(mode);
 
+            let prefer_semantic_roles = labeled_ax_count < 3;
             let (work_png, mut ocr_elements, ocr_engine, ocr_warnings, needs_bg_prefetch) =
                 tokio::task::spawn_blocking(move || -> CoreResult<_> {
                     let ocr_opts = OcrOptions {
                         lang: ocr_lang,
                         offset_x,
                         offset_y,
+                        prefer_semantic_roles,
                         ..Default::default()
                     };
                     let (els, eng, needs_prefetch) =

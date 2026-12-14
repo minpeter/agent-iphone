@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 - 2026-12-14
+
+### Features
+
+- **AetherUI ONNX UI detector & AX-aware dual-slot routing (`minpeter/aether`, Apache-2.0)**:
+  - Integrated commit- and SHA-256-pinned [`minpeter/aether`](https://huggingface.co/minpeter/aether) ONNX UI detection (`aether-nano-v1.onnx`, 12.3 MB default primary detector at `conf=0.60`, plus 10-role semantic `aether-omega-s-v2.onnx`, 31.5 MB secondary detector at `conf=0.48`) alongside existing ONNX OCR (`agent-iphone-vision`, `agent-iphone-core`).
+  - Automatically routes between the fast primary `aether-nano-v1` slot on AX-rich screens and the lazily loaded 10-role semantic `aether-omega-s-v2` slot on sparse/zero-AX screens (`labeled_ax_count < 3`, e.g. canvas/WebView/game UIs).
+  - Added CLI subcommands `agent-iphone models download-aether` and `agent-iphone models install-aether --file <path> [--omega]`, extended `agent-iphone models download` to fetch the pinned Aether dual-slot pair on default upstream runs, and extended `agent-iphone models status` with `active_detector_file` and `aether_auto_routing_ready`.
+- **Deterministic toggle-switch `[ON/OFF]` state tagging & SoM color badges**:
+  - Added sub-millisecond RGB pixel switch state classification (`classify_switch_state_rgb`, `annotate_switch_states`) using track chroma and white-thumb horizontal balance (Light & Dark mode compatible).
+  - Annotates toggle switches with `role = "switch"`, `value = Some("on" | "off")`, and paired same-row text labels (e.g. `"Auto-Correction (OFF)"`, keeping tap coordinates on the switch pill).
+  - Updated Set-of-Mark rendering (`draw_som_markup`) to draw non-occluding left-gutter switch badges in distinct emerald (`0016 ON`) and slate (`0018 OFF`) colors, eliminating VLM switch-state hallucination loops.
+- **Vision fusion deduplication & OCR symbol-soup toolbar guard**:
+  - Added `dedup_ui_boxes_with_roles` (`IoU >= 0.50` or concentric containment) so overlapping detector boxes no longer produce stacked duplicate badges.
+  - Added `is_symbol_soup_ocr_label` filtering during text+icon fusion to drop wide OCR hallucinations across icon rows (e.g. `"o Q 0 → A i :"`, `"0 □→A"`) whenever multiple smaller icon boxes sit inside, preserving individual icon refs while protecting Hangul/CJK, words, numbers, and keypads.
+
 ## 0.3.1 - 2026-12-14
 
 ### Features

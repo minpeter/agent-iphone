@@ -281,10 +281,7 @@ pub fn stabilize_element_refs(
         };
         let mut best: Option<(usize, f64)> = None;
         for (pi, pel) in prev.iter().enumerate() {
-            if used_prev[pi]
-                || pel.role != cel.role
-                || pel.identifier.as_deref() != Some(cid)
-            {
+            if used_prev[pi] || pel.role != cel.role || pel.identifier.as_deref() != Some(cid) {
                 continue;
             }
             let dist = center_dist_f64(&cel.center, &pel.center);
@@ -739,6 +736,10 @@ pub struct OcrOptions {
     pub offset_y: i32,
     pub auto_invert_dark: bool,
     pub multi_scale: bool,
+    /// When `true` (e.g., AX tree is absent or sparse `< 3` elements in games/WebViews/custom UIs),
+    /// prefer the 10-role semantic `aether_ui_omega_detect.onnx` detector when cached, falling back
+    /// cleanly to primary `aether_ui_detect.onnx` if absent.
+    pub prefer_semantic_roles: bool,
 }
 
 impl Default for OcrOptions {
@@ -750,6 +751,7 @@ impl Default for OcrOptions {
             offset_y: 0,
             auto_invert_dark: true,
             multi_scale: true,
+            prefer_semantic_roles: false,
         }
     }
 }
@@ -830,7 +832,10 @@ pub fn diagnose_ocr_backends(
     };
 
     let onnx_detail = if onnx_available {
-        format!("ONNX runtime enabled and models cached at {}", vision.cache_dir)
+        format!(
+            "ONNX runtime enabled and models cached at {}",
+            vision.cache_dir
+        )
     } else if !vision.onnx_feature_enabled {
         "built without `onnx` feature".to_string()
     } else {
@@ -1454,7 +1459,13 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         // 4. Reports None with actionable hint when all backends unavailable
         let d_none = diagnose_ocr_backends(&tess_missing, &vision_missing, false);
         assert_eq!(d_none.selected, OcrBackendKind::None);
-        assert!(d_none.hint.as_deref().unwrap().contains("AppleVision -> Onnx -> Tesseract"));
+        assert!(
+            d_none
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("AppleVision -> Onnx -> Tesseract")
+        );
 
         // 5. Icon-detector-only cache must NOT be reported as ONNX OCR
         let vision_icon_only = VisionRuntimeInfo {
@@ -1484,8 +1495,32 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     fn stabilize_refs_and_element_level_diff_work_across_updates() {
         let mut seq = 1u64;
         let mut frame1 = vec![
-            UiElement::new("@e1", "Wi-Fi", Bounds { x: 20, y: 100, width: 200, height: 40 }, "switch", Some(100.0), "ax"),
-            UiElement::new("@e2", "Bluetooth", Bounds { x: 20, y: 160, width: 200, height: 40 }, "switch", Some(100.0), "ax"),
+            UiElement::new(
+                "@e1",
+                "Wi-Fi",
+                Bounds {
+                    x: 20,
+                    y: 100,
+                    width: 200,
+                    height: 40,
+                },
+                "switch",
+                Some(100.0),
+                "ax",
+            ),
+            UiElement::new(
+                "@e2",
+                "Bluetooth",
+                Bounds {
+                    x: 20,
+                    y: 160,
+                    width: 200,
+                    height: 40,
+                },
+                "switch",
+                Some(100.0),
+                "ax",
+            ),
         ];
         frame1[0].value = Some("0".into());
         frame1[1].value = Some("1".into());
@@ -1495,9 +1530,45 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 
         // Frame 2: top banner inserted, Wi-Fi toggled 0 -> 1, Bluetooth unchanged
         let mut frame2 = vec![
-            UiElement::new("@e1", "Connected", Bounds { x: 20, y: 20, width: 300, height: 40 }, "text", Some(95.0), "rapidocr"),
-            UiElement::new("@e2", "Wi-Fi", Bounds { x: 20, y: 100, width: 200, height: 40 }, "switch", Some(100.0), "ax"),
-            UiElement::new("@e3", "Bluetooth", Bounds { x: 20, y: 160, width: 200, height: 40 }, "switch", Some(100.0), "ax"),
+            UiElement::new(
+                "@e1",
+                "Connected",
+                Bounds {
+                    x: 20,
+                    y: 20,
+                    width: 300,
+                    height: 40,
+                },
+                "text",
+                Some(95.0),
+                "rapidocr",
+            ),
+            UiElement::new(
+                "@e2",
+                "Wi-Fi",
+                Bounds {
+                    x: 20,
+                    y: 100,
+                    width: 200,
+                    height: 40,
+                },
+                "switch",
+                Some(100.0),
+                "ax",
+            ),
+            UiElement::new(
+                "@e3",
+                "Bluetooth",
+                Bounds {
+                    x: 20,
+                    y: 160,
+                    width: 200,
+                    height: 40,
+                },
+                "switch",
+                Some(100.0),
+                "ax",
+            ),
         ];
         frame2[1].value = Some("1".into());
         frame2[2].value = Some("1".into());
@@ -1540,15 +1611,66 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         // 1179x2556 portrait screen, 5-tab bar at y=2350 (slots centers ~118, 354, 590, 825, 1061)
         // Missing slot 2 (center ~590)
         let mut els = vec![
-            UiElement::new("@e1", "Home", Bounds { x: 68, y: 2320, width: 100, height: 80 }, "tab", Some(90.0), "omniparser+ax"),
-            UiElement::new("@e2", "Search", Bounds { x: 304, y: 2320, width: 100, height: 80 }, "tab", Some(90.0), "omniparser+ax"),
-            UiElement::new("@e3", "Bell", Bounds { x: 775, y: 2320, width: 100, height: 80 }, "tab", Some(90.0), "omniparser+ax"),
-            UiElement::new("@e4", "Chat", Bounds { x: 1011, y: 2320, width: 100, height: 80 }, "tab", Some(90.0), "omniparser+ax"),
+            UiElement::new(
+                "@e1",
+                "Home",
+                Bounds {
+                    x: 68,
+                    y: 2320,
+                    width: 100,
+                    height: 80,
+                },
+                "tab",
+                Some(90.0),
+                "omniparser+ax",
+            ),
+            UiElement::new(
+                "@e2",
+                "Search",
+                Bounds {
+                    x: 304,
+                    y: 2320,
+                    width: 100,
+                    height: 80,
+                },
+                "tab",
+                Some(90.0),
+                "omniparser+ax",
+            ),
+            UiElement::new(
+                "@e3",
+                "Bell",
+                Bounds {
+                    x: 775,
+                    y: 2320,
+                    width: 100,
+                    height: 80,
+                },
+                "tab",
+                Some(90.0),
+                "omniparser+ax",
+            ),
+            UiElement::new(
+                "@e4",
+                "Chat",
+                Bounds {
+                    x: 1011,
+                    y: 2320,
+                    width: 100,
+                    height: 80,
+                },
+                "tab",
+                Some(90.0),
+                "omniparser+ax",
+            ),
         ];
         let added = recover_bottom_tab_bar_slots(&mut els, 1179, 2556);
         assert_eq!(added, 1);
         assert_eq!(els.len(), 5);
-        let recovered = els.iter().find(|e| e.source == "tab_slot_recovery").unwrap();
+        let recovered = els
+            .iter()
+            .find(|e| e.source == "tab_slot_recovery")
+            .unwrap();
         assert_eq!(recovered.role, "tab");
         assert!((recovered.center.x - 590).abs() <= 15);
     }

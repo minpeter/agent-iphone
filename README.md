@@ -40,8 +40,9 @@ flowchart LR
 ## Features
 
 - **No-root USB & Wi-Fi CoreDevice**: Uses `idevice` userspace RSD tunnels (`CoreDeviceProxy` over USB and TLS-PSK `RemotePairing` + `jktcp` over Wi-Fi) with seamless reuse of cached `pymobiledevice3` RemotePairing records.
-- **Vision-first + Native Apple Vision / Tesseract / optional ONNX OCR (`@eN` refs)**:
-  - `observe` captures PNG screenshots via `ScreenCaptureService`, extracts `@eN` elements via native macOS Apple `Vision` (`VNRecognizeTextRequest`), local Tesseract OCR, or optional ONNX detection, and computes structured screen diffs.
+- **Vision-first + Native Apple Vision / Tesseract / AetherUI ONNX (`@eN` refs)**:
+  - `observe` captures PNG screenshots via `ScreenCaptureService`, extracts `@eN` elements via native macOS Apple `Vision` (`VNRecognizeTextRequest`), local Tesseract OCR, or optional ONNX OCR + [`minpeter/aether`](https://huggingface.co/minpeter/aether) UI detection (`aether-nano-v1` + AX-aware 10-role `aether-omega-s-v2`), and computes structured screen diffs.
+  - **Deterministic switch `[ON/OFF]` state badges & toolbar icon guards**: detects toggle switch ON/OFF state directly from RGB pixels (pairing each switch with its row label and rendering non-occluding emerald `ON` / slate `OFF` Set-of-Mark badges) and prevents wide symbol-soup OCR lines from swallowing dense icon toolbars.
   - Optional `--grid` pixel coordinate overlay and `point_coords=true` (logical-point 1:1 inline JPEG sizing matching `coord_space="point"`).
   - **Adaptive multi-scale OCR**: native pass plus a 2x sharpened pass merged by IoU (higher confidence wins). Runs automatically only on text-sparse screens (<12 native elements) to keep latency low; the 2x pass recovers small labels the native pass misses.
 - **Full Accessibility (AX) tree with frames + selector engine**:
@@ -275,6 +276,7 @@ The lock coordinates updated clients sharing the same user's runtime directory o
 | `AGENT_IPHONE_AUTO_DAEMON=1` | Automatically start the background daemon if stopped and replace older daemon `build_stamp` builds transparently |
 | `AGENT_IPHONE_CONFIG` | Path to `config.toml` (default `$XDG_CONFIG_HOME/agent-iphone/config.toml` or `~/.config/agent-iphone/config.toml`) |
 | `AGENT_IPHONE_LANG` | Override language (`ko` or `en`) for `--human` output and error hints (default: OS locale) |
+| `AGENT_IPHONE_AETHER_CONF` | Override AetherUI ONNX confidence threshold (defaults: `0.60` for `aether-nano-v1`, `0.48` for `aether-omega-s-v2`) |
 
 ---
 
@@ -309,6 +311,7 @@ The lock coordinates updated clients sharing the same user's runtime directory o
 | `agent-iphone unlock --passcode <handle>` | — *(CLI-only)* | Unlock a Home button (Touch ID) iPhone with an operator-held numeric passcode from an opaque secret handle (`env://VAR`, `keychain://...`); a rejected passcode is never retried |
 | `agent-iphone wait-ready` *(alias: `watch-ready`)* | `phone_wait_ready` | Wait without screenshots for lock free + unlocked + unpaused + foreground departure from specified apps (optional `--auto-acquire`) |
 | `agent-iphone pause` / `resume` | `phone_pause` *(resume is CLI-only)* | Pause/resume AI control for human takeover |
+| `agent-iphone models [status\|download\|download-aether\|install-aether]` | — | Inspect, SHA-256-verify download, or locally install ONNX OCR + `minpeter/aether` UI detector models |
 | `agent-iphone daemon start\|status\|sleep\|stop\|restart\|ensure` / `stop` | — | Persistent tunnel, keep-awake, build-stamp auto-replace, idle auto-exit, and optional localhost HTTP `/mcp` server |
 
 ---

@@ -51,15 +51,25 @@ pub use ocr::{
     sha256_hex, stabilize_element_refs,
 };
 pub use onnx_vision::{
-    DEFAULT_ICON_CLS_MIN_SIMILARITY, LocalOcrModelsStatus, MAX_MODEL_DOWNLOAD_BYTES,
-    ModelCacheInspection, ModelDownloadOutcome, ModelDownloadSpec, ModelFetchReport,
-    NO_MODEL_AUTO_FETCH_ENV, OFFLINE_ENV, VisionRuntimeInfo, are_onnx_ocr_models_verified_local,
-    candidate_vision_cache_dirs, classify_remaining_icons, default_vision_model_specs,
-    detect_vision_info, discover_vision_cache_dir_from, download_vision_models,
+    AETHER_UI_CONF_ENV, AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME,
+    DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED, DEFAULT_AETHER_UI_CONF,
+    DEFAULT_AETHER_UI_OMEGA_CONF, DEFAULT_DFINE_CONF, DEFAULT_ICON_CLS_MIN_SIMILARITY,
+    LocalOcrModelsStatus, MAX_MODEL_DOWNLOAD_BYTES, ModelCacheInspection, ModelDownloadOutcome,
+    ModelDownloadSpec, ModelFetchReport, NO_MODEL_AUTO_FETCH_ENV, OFFLINE_ENV,
+    PINNED_AETHER_COMMIT, PINNED_AETHER_NANO_SHA256, PINNED_AETHER_NANO_URL,
+    PINNED_AETHER_OMEGA_S_SHA256, PINNED_AETHER_OMEGA_S_URL, PINNED_AETHER_S_SHA256,
+    PINNED_AETHER_S_URL, UI_SEMANTIC_ROLES_10, VisionRuntimeInfo, active_icon_detector_file,
+    aether_auto_routing_ready, aether_model_specs, annotate_switch_states,
+    are_onnx_ocr_models_verified_local, candidate_vision_cache_dirs, classify_remaining_icons,
+    classify_switch_state_rgb, decode_dfine_outputs, decode_dfine_outputs_with_roles,
+    dedup_ui_boxes_with_roles, default_vision_model_specs, detect_vision_info,
+    discover_vision_cache_dir_from, download_aether_models_with_options, download_vision_models,
     download_vision_models_with_options, ensure_ocr_models, ensure_ocr_models_local_only,
-    ensure_ocr_models_with_options, fuse_text_and_icons, inspect_model_cache,
+    ensure_ocr_models_with_options, fuse_text_and_icons, fuse_text_and_icons_with_roles,
+    inspect_model_cache, install_aether_ui_model, is_symbol_soup_ocr_label,
     model_auto_fetch_disabled, nms_boxes_xyxy, recognize_with_onnx_local_only,
-    resolve_vision_cache_dir, verify_ocr_models_local_only, vision_model_specs_with_options,
+    resolve_aether_ui_min_conf, resolve_vision_cache_dir, select_aether_detector_slot,
+    semantic_role_for_class, verify_ocr_models_local_only, vision_model_specs_with_options,
 };
 pub use otp_redact::{
     DEFAULT_OTP_CONTEXT_RADIUS_PX, DEFAULT_OTP_REDACT_PADDING_PX, OTP_REDACTED_PLACEHOLDER,
@@ -69,7 +79,8 @@ pub use otp_redact::{
 };
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, SOM_COBALT, draw_coordinate_grid, draw_som_markup, encode_inline_image,
+    InlineImageBlock, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON, draw_coordinate_grid,
+    draw_som_markup, encode_inline_image,
 };
 pub use wireframe::{
     DEFAULT_WIREFRAME_IGNORE_TOP_RATIO, DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS, DrmBlankStatus,
@@ -364,9 +375,12 @@ mod tests {
     #[test]
     fn extract_elements_ax_mode_skips_ocr_engines() {
         // Invalid image bytes would fail decoding if Tesseract/ONNX/AppleVision ran.
-        let (els, engine) =
-            extract_elements(b"not-a-valid-image", ElementsMode::Ax, &OcrOptions::default())
-                .expect("ElementsMode::Ax must return immediately without invoking OCR");
+        let (els, engine) = extract_elements(
+            b"not-a-valid-image",
+            ElementsMode::Ax,
+            &OcrOptions::default(),
+        )
+        .expect("ElementsMode::Ax must return immediately without invoking OCR");
         assert!(els.is_empty());
         assert_eq!(engine, "ax");
     }

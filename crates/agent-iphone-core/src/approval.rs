@@ -88,10 +88,8 @@ const WEBAUTHN_FLAG_UV: u8 = 0x04;
 fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> = map
-                .iter()
-                .map(|(k, v)| (k, canonicalize_json(v)))
-                .collect();
+            let sorted: BTreeMap<&String, Value> =
+                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
             let mut out = Map::with_capacity(sorted.len());
             for (k, v) in sorted {
                 out.insert(k.clone(), v);
@@ -286,10 +284,7 @@ pub(crate) fn build_macos_security_stdin_command(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let safe_hex: String = hex_key
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
+    let safe_hex: String = hex_key.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     Zeroizing::new(format!(
         "add-generic-password -U -s {safe_service} -a {safe_account} -w {safe_hex}\n"
     ))
@@ -488,8 +483,8 @@ pub struct ApprovalOutcome {
 /// NIST P-256 (`prime256v1` / `secp256r1`) EC public key (`OID 1.2.840.10045.2.1`,
 /// `OID 1.2.840.10045.3.1.7`, `BIT STRING` len 66, 0 unused bits).
 const P256_SPKI_DER_PREFIX: [u8; 26] = [
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
 /// Validate a WebAuthn `clientDataJSON` `"origin"` string against an expected `rp_id`.
@@ -821,10 +816,7 @@ fn parse_cose_es256_p256_key(raw: &[u8]) -> CoreResult<([u8; 32], [u8; 32])> {
 
     for _ in 0..map_len {
         let peek = cur.data.get(cur.pos).copied().ok_or_else(|| {
-            CoreError::coded(
-                "INVALID_PASSKEY_PUBLIC_KEY",
-                "Truncated COSE_Key CBOR map.",
-            )
+            CoreError::coded("INVALID_PASSKEY_PUBLIC_KEY", "Truncated COSE_Key CBOR map.")
         })?;
         let key_major = peek >> 5;
         if key_major != 0 && key_major != 1 {
@@ -842,7 +834,10 @@ fn parse_cose_es256_p256_key(raw: &[u8]) -> CoreResult<([u8; 32], [u8; 32])> {
                 if bytes.len() != 32 {
                     return Err(CoreError::coded(
                         "INVALID_PASSKEY_PUBLIC_KEY",
-                        format!("COSE_Key X coordinate must be 32 bytes, got {}.", bytes.len()),
+                        format!(
+                            "COSE_Key X coordinate must be 32 bytes, got {}.",
+                            bytes.len()
+                        ),
                     ));
                 }
                 let mut arr = [0u8; 32];
@@ -854,7 +849,10 @@ fn parse_cose_es256_p256_key(raw: &[u8]) -> CoreResult<([u8; 32], [u8; 32])> {
                 if bytes.len() != 32 {
                     return Err(CoreError::coded(
                         "INVALID_PASSKEY_PUBLIC_KEY",
-                        format!("COSE_Key Y coordinate must be 32 bytes, got {}.", bytes.len()),
+                        format!(
+                            "COSE_Key Y coordinate must be 32 bytes, got {}.",
+                            bytes.len()
+                        ),
                     ));
                 }
                 let mut arr = [0u8; 32];
@@ -1525,13 +1523,15 @@ impl ApprovalBroker {
 
     /// Unconditionally enforce `requires_passkey = true` on all new approval cards (default: `false`).
     pub fn with_always_require_passkey(self, enabled: bool) -> Self {
-        self.always_require_passkey.store(enabled, Ordering::Relaxed);
+        self.always_require_passkey
+            .store(enabled, Ordering::Relaxed);
         self
     }
 
     /// Dynamically toggle unconditional passkey enforcement at runtime.
     pub fn set_always_require_passkey(&self, enabled: bool) {
-        self.always_require_passkey.store(enabled, Ordering::Relaxed);
+        self.always_require_passkey
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn always_require_passkey(&self) -> bool {
@@ -1771,7 +1771,8 @@ impl ApprovalBroker {
 
         #[cfg(not(test))]
         let account = {
-            let canonical_dir = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let canonical_dir =
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
             let digest = hex_encode(&Sha256::digest(canonical_dir.to_string_lossy().as_bytes()));
             digest[..16].to_string()
         };
@@ -1783,7 +1784,10 @@ impl ApprovalBroker {
             let bytes = std::fs::read(&key_path).map_err(|e| {
                 CoreError::coded(
                     "APPROVAL_PERSIST_FAILED",
-                    format!("Failed to read approval HMAC key {}: {e}", key_path.display()),
+                    format!(
+                        "Failed to read approval HMAC key {}: {e}",
+                        key_path.display()
+                    ),
                 )
             })?;
             if bytes.len() != 32 {
@@ -1834,7 +1838,10 @@ impl ApprovalBroker {
         std::fs::create_dir_all(parent).map_err(|e| {
             CoreError::coded(
                 "APPROVAL_PERSIST_FAILED",
-                format!("Failed to create approval runtime dir {}: {e}", parent.display()),
+                format!(
+                    "Failed to create approval runtime dir {}: {e}",
+                    parent.display()
+                ),
             )
         })?;
 
@@ -1911,7 +1918,10 @@ impl ApprovalBroker {
         std::fs::create_dir_all(parent).map_err(|e| {
             CoreError::coded(
                 "APPROVAL_PERSIST_FAILED",
-                format!("Failed to create approval runtime dir {}: {e}", parent.display()),
+                format!(
+                    "Failed to create approval runtime dir {}: {e}",
+                    parent.display()
+                ),
             )
         })?;
         let gate_path = parent.join(".approvals.gate");
@@ -1925,13 +1935,19 @@ impl ApprovalBroker {
         let gate_file = opts.open(&gate_path).map_err(|e| {
             CoreError::coded(
                 "APPROVAL_PERSIST_FAILED",
-                format!("Failed to open approval lock file {}: {e}", gate_path.display()),
+                format!(
+                    "Failed to open approval lock file {}: {e}",
+                    gate_path.display()
+                ),
             )
         })?;
         fs2::FileExt::lock_exclusive(&gate_file).map_err(|e| {
             CoreError::coded(
                 "APPROVAL_PERSIST_FAILED",
-                format!("Failed to lock approval lock file {}: {e}", gate_path.display()),
+                format!(
+                    "Failed to lock approval lock file {}: {e}",
+                    gate_path.display()
+                ),
             )
         })?;
         Ok(Some(gate_file))
@@ -2040,7 +2056,10 @@ impl ApprovalBroker {
         std::fs::create_dir_all(parent).map_err(|e| {
             CoreError::coded(
                 "APPROVAL_PERSIST_FAILED",
-                format!("Failed to create approval runtime dir {}: {e}", parent.display()),
+                format!(
+                    "Failed to create approval runtime dir {}: {e}",
+                    parent.display()
+                ),
             )
         })?;
         let seal_key = self.ensure_seal_key_for_parent(parent)?;
@@ -2085,14 +2104,20 @@ impl ApprovalBroker {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(CoreError::coded(
                     "APPROVAL_PERSIST_FAILED",
-                    format!("Failed to write temporary approvals file {}: {e}", tmp.display()),
+                    format!(
+                        "Failed to write temporary approvals file {}: {e}",
+                        tmp.display()
+                    ),
                 ));
             }
             if let Err(e) = std::fs::rename(&tmp, path) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(CoreError::coded(
                     "APPROVAL_PERSIST_FAILED",
-                    format!("Failed to atomically rename approvals file {}: {e}", path.display()),
+                    format!(
+                        "Failed to atomically rename approvals file {}: {e}",
+                        path.display()
+                    ),
                 ));
             }
         }
@@ -2102,14 +2127,20 @@ impl ApprovalBroker {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(CoreError::coded(
                     "APPROVAL_PERSIST_FAILED",
-                    format!("Failed to write temporary approvals file {}: {e}", tmp.display()),
+                    format!(
+                        "Failed to write temporary approvals file {}: {e}",
+                        tmp.display()
+                    ),
                 ));
             }
             if let Err(e) = std::fs::rename(&tmp, path) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(CoreError::coded(
                     "APPROVAL_PERSIST_FAILED",
-                    format!("Failed to atomically rename approvals file {}: {e}", path.display()),
+                    format!(
+                        "Failed to atomically rename approvals file {}: {e}",
+                        path.display()
+                    ),
                 ));
             }
         }
@@ -2184,9 +2215,9 @@ impl ApprovalBroker {
             )
         })?;
         // Strip all pre-existing Decided grants/cards and ephemeral challenges for safety.
-        legacy
-            .cards
-            .retain(|_, card| card.status != ApprovalCardStatus::Decided && card.decision.is_none());
+        legacy.cards.retain(|_, card| {
+            card.status != ApprovalCardStatus::Decided && card.decision.is_none()
+        });
         legacy.task_grants.clear();
         legacy.always_grants.clear();
         legacy.passkey_verified_task_grants.clear();
@@ -2284,11 +2315,13 @@ impl ApprovalBroker {
                 format!("Failed to decode passkey public key base64url: {e}"),
             )
         })?;
-        let cred = PasskeyCredential::from_public_key_bytes(cred_id, rp_trimmed, &raw_bytes, label)?;
+        let cred =
+            PasskeyCredential::from_public_key_bytes(cred_id, rp_trimmed, &raw_bytes, label)?;
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st)?;
-        st.credentials.insert(cred.credential_id.clone(), cred.clone());
+        st.credentials
+            .insert(cred.credential_id.clone(), cred.clone());
         self.persist_to_disk_locked(&st)?;
         Ok(cred)
     }
@@ -2446,7 +2479,8 @@ impl ApprovalBroker {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st)?;
 
-        let Some(invite_id) = Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
+        let Some(invite_id) =
+            Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
         else {
             return Err(CoreError::coded(
                 "PASSKEY_ENROLLMENT_INVITE_INVALID",
@@ -2543,7 +2577,8 @@ impl ApprovalBroker {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st)?;
-        let Some(invite_id) = Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
+        let Some(invite_id) =
+            Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
         else {
             return Err(CoreError::coded(
                 "PASSKEY_ENROLLMENT_INVITE_INVALID",
@@ -2613,7 +2648,8 @@ impl ApprovalBroker {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st)?;
-        let Some(invite_id) = Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
+        let Some(invite_id) =
+            Self::find_invite_id_by_token(&st.enrollment_invites, enrollment_token)
         else {
             return Err(CoreError::coded(
                 "PASSKEY_ENROLLMENT_INVITE_INVALID",
@@ -2684,7 +2720,9 @@ impl ApprovalBroker {
         let challenge_b64url =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_bytes);
         let challenge_id = uuid::Uuid::new_v4().to_string();
-        let ttl = ttl_secs.unwrap_or(DEFAULT_PASSKEY_CHALLENGE_TTL_SECS).max(1);
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_PASSKEY_CHALLENGE_TTL_SECS)
+            .max(1);
         let effective_rp_id = rp_id
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
@@ -2869,7 +2907,9 @@ impl ApprovalBroker {
         let challenge_b64url =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_bytes);
         let challenge_id = uuid::Uuid::new_v4().to_string();
-        let ttl = ttl_secs.unwrap_or(DEFAULT_PASSKEY_CHALLENGE_TTL_SECS).max(1);
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_PASSKEY_CHALLENGE_TTL_SECS)
+            .max(1);
         let effective_rp_id = rp_id
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
@@ -2883,7 +2923,8 @@ impl ApprovalBroker {
             expires_at_ms: now_ms.saturating_add(ttl * 1000),
             consumed: false,
         };
-        st.challenges.insert(challenge_id.clone(), challenge.clone());
+        st.challenges
+            .insert(challenge_id.clone(), challenge.clone());
         if let Some(ref cid) = card_id
             && let Some(card) = st.cards.get_mut(cid)
             && card.status == ApprovalCardStatus::Pending
@@ -2903,7 +2944,8 @@ impl ApprovalBroker {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let reload_ok = self.reload_from_disk_locked(&mut st).is_ok();
-        let challenge = self.issue_passkey_challenge_locked(&mut st, card_id, rp_id, ttl_secs, now_ms);
+        let challenge =
+            self.issue_passkey_challenge_locked(&mut st, card_id, rp_id, ttl_secs, now_ms);
         if reload_ok {
             let _ = self.persist_to_disk_locked(&st);
         }
@@ -3023,8 +3065,8 @@ impl ApprovalBroker {
         validate_webauthn_origin(cd_origin, &challenge.rp_id)?;
 
         // 2. Decode & validate authenticatorData
-        let auth_data = decode_b64url_flexible(&assertion.authenticator_data_b64url)
-            .map_err(|e| {
+        let auth_data =
+            decode_b64url_flexible(&assertion.authenticator_data_b64url).map_err(|e| {
                 CoreError::coded(
                     "PASSKEY_INVALID_AUTH_DATA",
                     format!("Failed to decode authenticatorData base64url: {e}"),
@@ -3079,13 +3121,12 @@ impl ApprovalBroker {
         signed_payload.extend_from_slice(&auth_data);
         signed_payload.extend_from_slice(&client_data_hash);
 
-        let signature = decode_b64url_flexible(&assertion.signature_b64url)
-            .map_err(|e| {
-                CoreError::coded(
-                    "PASSKEY_INVALID_SIGNATURE",
-                    format!("Failed to decode passkey signature base64url: {e}"),
-                )
-            })?;
+        let signature = decode_b64url_flexible(&assertion.signature_b64url).map_err(|e| {
+            CoreError::coded(
+                "PASSKEY_INVALID_SIGNATURE",
+                format!("Failed to decode passkey signature base64url: {e}"),
+            )
+        })?;
 
         self.verifier.verify_es256(
             &cred.public_key_x,
@@ -3177,12 +3218,16 @@ impl ApprovalBroker {
         if st.passkey_verified_always_grants.contains(&always_key) {
             return Some((ApprovalDecisionKind::AllowAlways, true));
         }
-        let task_key = (session_id.to_string(), device_id.to_string(), tool.to_string());
+        let task_key = (
+            session_id.to_string(),
+            device_id.to_string(),
+            tool.to_string(),
+        );
         if st.passkey_verified_task_grants.contains(&task_key) {
             return Some((ApprovalDecisionKind::AllowTask, true));
         }
-        let effective_strict =
-            strict_passkey_now || (self.require_passkey_when_enrolled && !st.credentials.is_empty());
+        let effective_strict = strict_passkey_now
+            || (self.require_passkey_when_enrolled && !st.credentials.is_empty());
         if effective_strict {
             return None;
         }
@@ -3290,10 +3335,9 @@ impl ApprovalBroker {
                 })
                 .map(|c| c.card_id.clone());
             if let Some(card_id) = existing_id {
-                let needs_upgrade = st
-                    .cards
-                    .get(&card_id)
-                    .is_some_and(|c| effective_passkey && (!c.requires_passkey || c.passkey_challenge_id.is_none()));
+                let needs_upgrade = st.cards.get(&card_id).is_some_and(|c| {
+                    effective_passkey && (!c.requires_passkey || c.passkey_challenge_id.is_none())
+                });
                 if needs_upgrade {
                     let remaining_secs = st
                         .cards
@@ -3472,9 +3516,8 @@ impl ApprovalBroker {
         let card_id = uuid::Uuid::new_v4().to_string();
         let ttl = ttl_secs.unwrap_or(self.default_ttl_secs).max(1);
         let creator_pid = Some(std::process::id());
-        let creator_ancestors = crate::anti_self_approval::collect_creator_agent_ancestors(
-            std::process::id(),
-        );
+        let creator_ancestors =
+            crate::anti_self_approval::collect_creator_agent_ancestors(std::process::id());
         let (card, persisted) = {
             let _gate = self.acquire_disk_gate().ok();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3558,7 +3601,13 @@ impl ApprovalBroker {
         decided_by: impl Into<String>,
         passkey_assertion: Option<&PasskeyAssertion>,
     ) -> CoreResult<ApprovalCard> {
-        self.decide_at(card_id, decision, decided_by, passkey_assertion, now_epoch_ms())
+        self.decide_at(
+            card_id,
+            decision,
+            decided_by,
+            passkey_assertion,
+            now_epoch_ms(),
+        )
     }
 
     pub fn decide_at(
@@ -3836,7 +3885,9 @@ impl ApprovalBroker {
             return Err(CoreError::with_details(
                 "APPROVAL_BINDING_MISMATCH",
                 "Approval card cryptographic binding does not match execution context/args.",
-                Some("Request a fresh approval card for the exact tool arguments and lease.".into()),
+                Some(
+                    "Request a fresh approval card for the exact tool arguments and lease.".into(),
+                ),
                 serde_json::json!({
                     "card_id": card_id,
                     "expected_digest": expected_digest,
@@ -4536,10 +4587,7 @@ impl BrokerSocketStream for std::os::unix::net::UnixStream {
     }
 }
 
-fn handle_broker_socket_stream<S: BrokerSocketStream>(
-    mut stream: S,
-    broker: &ApprovalBroker,
-) {
+fn handle_broker_socket_stream<S: BrokerSocketStream>(mut stream: S, broker: &ApprovalBroker) {
     let deadline = std::time::Instant::now() + MAX_BROKER_RPC_READ_DEADLINE;
     let mut line_bytes = Vec::with_capacity(512);
     let mut buf = [0u8; 1024];
@@ -5012,8 +5060,7 @@ impl ExternalApprovalBrokerClient {
             Ok(resp.result.unwrap_or(Value::Null))
         } else {
             Err(CoreError::coded(
-                resp.error
-                    .unwrap_or_else(|| "BROKER_RPC_ERROR".to_string()),
+                resp.error.unwrap_or_else(|| "BROKER_RPC_ERROR".to_string()),
                 resp.message
                     .unwrap_or_else(|| "External approval broker rejected request".to_string()),
             ))
@@ -5188,10 +5235,17 @@ impl Es256WebAuthnSigner {
         use aws_lc_rs::rand::SystemRandom;
         use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-            .map_err(|_| CoreError::coded("PASSKEY_KEYGEN_FAILED", "Failed to generate P-256 keypair"))?;
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_| {
+                CoreError::coded("PASSKEY_KEYGEN_FAILED", "Failed to generate P-256 keypair")
+            })?;
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
-            .map_err(|_| CoreError::coded("PASSKEY_KEYGEN_FAILED", "Failed to load P-256 PKCS8 keypair"))?;
+            .map_err(|_| {
+                CoreError::coded(
+                    "PASSKEY_KEYGEN_FAILED",
+                    "Failed to load P-256 PKCS8 keypair",
+                )
+            })?;
         Ok(Self { key_pair, rng })
     }
 
@@ -5427,22 +5481,45 @@ mod tests {
         let args = json!({"text": "hello"});
 
         let c1 = broker.request_approval_at(
-            "sess-A", "dev-1", "lease-1", "type_text", &args, "type", None, false, t0,
+            "sess-A",
+            "dev-1",
+            "lease-1",
+            "type_text",
+            &args,
+            "type",
+            None,
+            false,
+            t0,
         );
         broker
-            .decide_at(&c1.card_id, ApprovalDecisionKind::AllowTask, "op", None, t0 + 100)
+            .decide_at(
+                &c1.card_id,
+                ApprovalDecisionKind::AllowTask,
+                "op",
+                None,
+                t0 + 100,
+            )
             .unwrap();
         assert_eq!(
             broker.check_preapproved("sess-A", "dev-1", "type_text"),
             Some(ApprovalDecisionKind::AllowTask)
         );
-        assert_eq!(broker.check_preapproved("sess-B", "dev-1", "type_text"), None);
+        assert_eq!(
+            broker.check_preapproved("sess-B", "dev-1", "type_text"),
+            None
+        );
 
         let c2 = broker.request_approval_at(
             "sess-B", "dev-1", "lease-2", "tap", &args, "tap", None, false, t0,
         );
         broker
-            .decide_at(&c2.card_id, ApprovalDecisionKind::AllowAlways, "op", None, t0 + 100)
+            .decide_at(
+                &c2.card_id,
+                ApprovalDecisionKind::AllowAlways,
+                "op",
+                None,
+                t0 + 100,
+            )
             .unwrap();
         assert_eq!(
             broker.check_preapproved("sess-C", "dev-1", "tap"),
@@ -5453,10 +5530,24 @@ mod tests {
             "sess-A", "dev-1", "lease-3", "tap", &args, "takeover", None, false, t0,
         );
         broker
-            .decide_at(&c3.card_id, ApprovalDecisionKind::TakeOver, "op", None, t0 + 100)
+            .decide_at(
+                &c3.card_id,
+                ApprovalDecisionKind::TakeOver,
+                "op",
+                None,
+                t0 + 100,
+            )
             .unwrap();
         let err = broker
-            .enforce_approval_at(&c3.card_id, "sess-A", "dev-1", "lease-3", "tap", &args, t0 + 200)
+            .enforce_approval_at(
+                &c3.card_id,
+                "sess-A",
+                "dev-1",
+                "lease-3",
+                "tap",
+                &args,
+                t0 + 200,
+            )
             .unwrap_err();
         assert_eq!(err.code(), "APPROVAL_TAKEOVER");
     }
@@ -5584,16 +5675,15 @@ mod tests {
     fn real_aws_lc_es256_der_and_fixed_round_trip_and_tamper_rejection() {
         use aws_lc_rs::rand::SystemRandom;
         use aws_lc_rs::signature::{
-            ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair,
-            KeyPair,
+            ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
         };
 
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let asn1_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
-            .unwrap();
-        let fixed_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
-            .unwrap();
+        let asn1_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        let fixed_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let sec1 = asn1_kp.public_key().as_ref();
         assert_eq!(sec1.len(), 65);
         assert_eq!(sec1[0], 0x04);
@@ -5808,7 +5898,13 @@ mod tests {
 
         // Missing passkey assertion must fail
         let missing = broker
-            .decide_at(&card.card_id, ApprovalDecisionKind::AllowOnce, "op", None, t0 + 100)
+            .decide_at(
+                &card.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "op",
+                None,
+                t0 + 100,
+            )
             .unwrap_err();
         assert_eq!(missing.code(), "PASSKEY_REQUIRED");
 
@@ -5978,14 +6074,17 @@ mod tests {
         assert!(validate_webauthn_origin("http://localhost:8765", "localhost").is_ok());
         assert!(validate_webauthn_origin("http://127.0.0.1:8765", "127.0.0.1").is_ok());
         assert!(validate_webauthn_origin("http://[::1]:8765", "::1").is_ok());
-        assert!(validate_webauthn_origin("https://macbook.tailnet.ts.net:8765", "macbook.tailnet.ts.net").is_ok());
+        assert!(
+            validate_webauthn_origin(
+                "https://macbook.tailnet.ts.net:8765",
+                "macbook.tailnet.ts.net"
+            )
+            .is_ok()
+        );
 
         // 5. Registration challenge enforces webauthn.create, origin, and single-use consumption
-        let reg_ch = broker.issue_passkey_registration_challenge_at(
-            Some("localhost".into()),
-            Some(60),
-            t0,
-        );
+        let reg_ch =
+            broker.issue_passkey_registration_challenge_at(Some("localhost".into()), Some(60), t0);
         let wrong_type = b64.encode(
             serde_json::to_vec(&json!({
                 "type": "webauthn.get",
@@ -6079,18 +6178,34 @@ mod tests {
 
         // Both consume_decision/enforce_approval AND decide MUST fail closed with APPROVAL_STORE_TAMPERED!
         let err_enforce = broker
-            .enforce_approval(&card.card_id, "sess-r1", "udid-r1", "lease-r1", "tap", &args)
+            .enforce_approval(
+                &card.card_id,
+                "sess-r1",
+                "udid-r1",
+                "lease-r1",
+                "tap",
+                &args,
+            )
             .unwrap_err();
         assert_eq!(err_enforce.code(), "APPROVAL_STORE_TAMPERED");
 
         let err_decide = broker
-            .decide(&card.card_id, ApprovalDecisionKind::AllowOnce, "attacker", None)
+            .decide(
+                &card.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "attacker",
+                None,
+            )
             .unwrap_err();
         assert_eq!(err_decide.code(), "APPROVAL_STORE_TAMPERED");
 
         // Infallible helpers MUST NOT overwrite tampered file or leak grants.
         assert!(broker.list_pending().is_empty());
-        assert!(broker.check_preapproved("sess-r1", "udid-r1", "tap").is_none());
+        assert!(
+            broker
+                .check_preapproved("sess-r1", "udid-r1", "tap")
+                .is_none()
+        );
         let err_still_tampered = broker
             .decide(&card.card_id, ApprovalDecisionKind::Deny, "op", None)
             .unwrap_err();
@@ -6111,25 +6226,31 @@ mod tests {
         //    against the running broker whose seal_key is pinned in memory!
         let attacker_key = [0xAAu8; 32];
         std::fs::write(&key_path, attacker_key).unwrap();
-        let attacker_broker = ApprovalBroker::with_runtime_dir(tmp.path()).with_hmac_key(attacker_key);
+        let attacker_broker =
+            ApprovalBroker::with_runtime_dir(tmp.path()).with_hmac_key(attacker_key);
         // Reset file so attacker_broker writes a fresh file signed under attacker_key
         std::fs::remove_file(&approvals_path).unwrap();
         let forged = attacker_broker.request_approval(
-            "sess-r1",
-            "udid-r1",
-            "lease-r1",
-            "tap",
-            &args,
-            "Forged",
-            None,
-            false,
+            "sess-r1", "udid-r1", "lease-r1", "tap", &args, "Forged", None, false,
         );
         attacker_broker
-            .decide(&forged.card_id, ApprovalDecisionKind::AllowOnce, "attacker", None)
+            .decide(
+                &forged.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "attacker",
+                None,
+            )
             .unwrap();
         assert_eq!(
             broker
-                .enforce_approval(&forged.card_id, "sess-r1", "udid-r1", "lease-r1", "tap", &args)
+                .enforce_approval(
+                    &forged.card_id,
+                    "sess-r1",
+                    "udid-r1",
+                    "lease-r1",
+                    "tap",
+                    &args
+                )
                 .unwrap_err()
                 .code(),
             "APPROVAL_STORE_TAMPERED"
@@ -6146,7 +6267,14 @@ mod tests {
         );
         assert_eq!(
             broker
-                .consume_decision(&card.card_id, "sess-r1", "udid-r1", "lease-r1", "tap", &args)
+                .consume_decision(
+                    &card.card_id,
+                    "sess-r1",
+                    "udid-r1",
+                    "lease-r1",
+                    "tap",
+                    &args
+                )
                 .unwrap_err()
                 .code(),
             "APPROVAL_STORE_CORRUPT"
@@ -6177,7 +6305,11 @@ mod tests {
         // Wrong token rejected
         assert_eq!(
             broker
-                .authorize_remote_registration_options_at("bogus-token", "iphone.tailnet.ts.net", t0 + 1000)
+                .authorize_remote_registration_options_at(
+                    "bogus-token",
+                    "iphone.tailnet.ts.net",
+                    t0 + 1000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_INVALID"
@@ -6186,7 +6318,11 @@ mod tests {
         // Wrong rp_id against pinned invite rejected
         assert_eq!(
             broker
-                .authorize_remote_registration_options_at(&short.enrollment_token, "other.tailnet.ts.net", t0 + 1000)
+                .authorize_remote_registration_options_at(
+                    &short.enrollment_token,
+                    "other.tailnet.ts.net",
+                    t0 + 1000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_RP_ID_MISMATCH"
@@ -6195,7 +6331,11 @@ mod tests {
         // Expired invite rejected
         assert_eq!(
             broker
-                .authorize_remote_registration_options_at(&short.enrollment_token, "iphone.tailnet.ts.net", t0 + 30_001)
+                .authorize_remote_registration_options_at(
+                    &short.enrollment_token,
+                    "iphone.tailnet.ts.net",
+                    t0 + 30_001
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_EXPIRED"
@@ -6203,12 +6343,20 @@ mod tests {
 
         // Valid invite authorizes options once, then blocks second options request (already bound)
         let ch = broker
-            .authorize_remote_registration_options_at(&short.enrollment_token, "iphone.tailnet.ts.net", t0 + 1000)
+            .authorize_remote_registration_options_at(
+                &short.enrollment_token,
+                "iphone.tailnet.ts.net",
+                t0 + 1000,
+            )
             .unwrap();
         assert_eq!(ch.rp_id, "iphone.tailnet.ts.net");
         assert_eq!(
             broker
-                .authorize_remote_registration_options_at(&short.enrollment_token, "iphone.tailnet.ts.net", t0 + 2000)
+                .authorize_remote_registration_options_at(
+                    &short.enrollment_token,
+                    "iphone.tailnet.ts.net",
+                    t0 + 2000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_ALREADY_USED"
@@ -6217,7 +6365,12 @@ mod tests {
         // Wrong challenge_id rejected on consume
         assert_eq!(
             broker
-                .consume_remote_registration_invite_at(&short.enrollment_token, "wrong-challenge", "iphone.tailnet.ts.net", t0 + 3000)
+                .consume_remote_registration_invite_at(
+                    &short.enrollment_token,
+                    "wrong-challenge",
+                    "iphone.tailnet.ts.net",
+                    t0 + 3000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_INVALID"
@@ -6225,18 +6378,32 @@ mod tests {
 
         // Consume succeeds once, then replay fails with PASSKEY_ENROLLMENT_INVITE_CONSUMED
         broker
-            .consume_remote_registration_invite_at(&short.enrollment_token, &ch.challenge_id, "iphone.tailnet.ts.net", t0 + 3000)
+            .consume_remote_registration_invite_at(
+                &short.enrollment_token,
+                &ch.challenge_id,
+                "iphone.tailnet.ts.net",
+                t0 + 3000,
+            )
             .unwrap();
         assert_eq!(
             broker
-                .consume_remote_registration_invite_at(&short.enrollment_token, &ch.challenge_id, "iphone.tailnet.ts.net", t0 + 4000)
+                .consume_remote_registration_invite_at(
+                    &short.enrollment_token,
+                    &ch.challenge_id,
+                    "iphone.tailnet.ts.net",
+                    t0 + 4000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_CONSUMED"
         );
         assert_eq!(
             broker
-                .authorize_remote_registration_options_at(&short.enrollment_token, "iphone.tailnet.ts.net", t0 + 4000)
+                .authorize_remote_registration_options_at(
+                    &short.enrollment_token,
+                    "iphone.tailnet.ts.net",
+                    t0 + 4000
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_ENROLLMENT_INVITE_CONSUMED"
@@ -6259,7 +6426,10 @@ mod tests {
                 "sess-n3", "dev-1", "lease-1", "tap", &args, "Transfer", None, false,
             )
             .unwrap();
-        assert_eq!(b2.get_card_checked(&card.card_id).unwrap().unwrap().card_id, card.card_id);
+        assert_eq!(
+            b2.get_card_checked(&card.card_id).unwrap().unwrap().card_id,
+            card.card_id
+        );
 
         // macOS stdin command formats safely for `security -i` without argv exposure.
         let stdin_cmd = build_macos_security_stdin_command(
@@ -6267,7 +6437,9 @@ mod tests {
             "0123456789abcdef",
             &hex_encode(&disk_key),
         );
-        assert!(stdin_cmd.starts_with("add-generic-password -U -s agent-iphone.approval-seal -a 0123456789abcdef -w "));
+        assert!(stdin_cmd.starts_with(
+            "add-generic-password -U -s agent-iphone.approval-seal -a 0123456789abcdef -w "
+        ));
         assert!(stdin_cmd.ends_with('\n'));
     }
 
@@ -6332,7 +6504,14 @@ mod tests {
         // find_or_request_approval_checked MUST surface APPROVAL_STORE_LEGACY_UNSIGNED!
         let err = broker
             .find_or_request_approval_checked(
-                "s", "d", "l", "tap", &json!({"x": 2}), "tap", None, false,
+                "s",
+                "d",
+                "l",
+                "tap",
+                &json!({"x": 2}),
+                "tap",
+                None,
+                false,
             )
             .unwrap_err();
         assert_eq!(err.code(), "APPROVAL_STORE_LEGACY_UNSIGNED");
@@ -6341,20 +6520,36 @@ mod tests {
         let preserved = broker.migrate_legacy_unsigned_store().unwrap();
         assert_eq!(preserved, 1);
         assert_eq!(broker.list_passkeys().len(), 1);
-        assert!(broker.get_card_checked("forged-legacy-decided").unwrap().is_none());
+        assert!(
+            broker
+                .get_card_checked("forged-legacy-decided")
+                .unwrap()
+                .is_none()
+        );
         assert!(broker.check_preapproved("s", "d", "tap").is_none());
 
         // File on disk is now HMAC-sealed.
         let disk_val: Value =
             serde_json::from_slice(&std::fs::read(&approvals_path).unwrap()).unwrap();
-        assert!(disk_val["hmac_sha256"].as_str().is_some_and(|h| h.len() == 64));
+        assert!(
+            disk_val["hmac_sha256"]
+                .as_str()
+                .is_some_and(|h| h.len() == 64)
+        );
 
         // Corrupting the file causes find_or_request_approval_checked to fail visibly.
         std::fs::write(&approvals_path, b"{not-json").unwrap();
         assert_eq!(
             broker
                 .find_or_request_approval_checked(
-                    "s", "d", "l", "tap", &json!({"x": 3}), "tap", None, false,
+                    "s",
+                    "d",
+                    "l",
+                    "tap",
+                    &json!({"x": 3}),
+                    "tap",
+                    None,
+                    false,
                 )
                 .unwrap_err()
                 .code(),
@@ -6367,7 +6562,14 @@ mod tests {
         assert!(broker.list_pending_checked().unwrap().is_empty());
         let fresh = broker
             .find_or_request_approval_checked(
-                "s", "d", "l", "tap", &json!({"x": 4}), "tap", None, false,
+                "s",
+                "d",
+                "l",
+                "tap",
+                &json!({"x": 4}),
+                "tap",
+                None,
+                false,
             )
             .unwrap();
         assert_eq!(fresh.status, ApprovalCardStatus::Pending);
@@ -6382,7 +6584,14 @@ mod tests {
         // Without enrolled passkeys and always_require_passkey=false -> requires_passkey stays false.
         let c0 = broker
             .find_or_request_approval_checked(
-                "sess-1", "dev-1", "lease-1", "tap", &args, "Send Wire", None, false,
+                "sess-1",
+                "dev-1",
+                "lease-1",
+                "tap",
+                &args,
+                "Send Wire",
+                None,
+                false,
             )
             .unwrap();
         assert!(!c0.requires_passkey);
@@ -6391,7 +6600,14 @@ mod tests {
         broker.set_always_require_passkey(true);
         let c_always = broker
             .find_or_request_approval_checked(
-                "sess-2", "dev-1", "lease-2", "tap", &args, "Send Wire", None, false,
+                "sess-2",
+                "dev-1",
+                "lease-2",
+                "tap",
+                &args,
+                "Send Wire",
+                None,
+                false,
             )
             .unwrap();
         assert!(c_always.requires_passkey);
@@ -6411,7 +6627,14 @@ mod tests {
 
         let c_enrolled = broker
             .find_or_request_approval_checked(
-                "sess-3", "dev-1", "lease-3", "tap", &args, "Send Wire", None, false,
+                "sess-3",
+                "dev-1",
+                "lease-3",
+                "tap",
+                &args,
+                "Send Wire",
+                None,
+                false,
             )
             .unwrap();
         assert!(
@@ -6426,7 +6649,12 @@ mod tests {
         // Deciding without a passkey assertion MUST fail with PASSKEY_REQUIRED!
         assert_eq!(
             broker
-                .decide(&c_enrolled.card_id, ApprovalDecisionKind::AllowOnce, "pty-spoof", None)
+                .decide(
+                    &c_enrolled.card_id,
+                    ApprovalDecisionKind::AllowOnce,
+                    "pty-spoof",
+                    None
+                )
                 .unwrap_err()
                 .code(),
             "PASSKEY_REQUIRED"
@@ -6715,16 +6943,32 @@ mod tests {
 
         let c1 = broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args, "Pay $50", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Pay $50",
+                Some(60),
+                false,
             )
             .unwrap();
-        let pushed = rx.recv_timeout(Duration::from_secs(2)).expect("expected push for new card");
+        let pushed = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected push for new card");
         assert!(String::from_utf8_lossy(&pushed.body).contains(&c1.card_id));
 
         // Duplicate lookup for the same pending card MUST NOT dispatch a second push!
         let c2 = broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args, "Pay $50", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Pay $50",
+                Some(60),
+                false,
             )
             .unwrap();
         assert_eq!(c1.card_id, c2.card_id);
@@ -6743,7 +6987,14 @@ mod tests {
         // 1. Create pending card without passkey requirement.
         let c1 = broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "phone_act", &args, "Confirm", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "phone_act",
+                &args,
+                "Confirm",
+                Some(60),
+                false,
             )
             .unwrap();
         assert!(!c1.requires_passkey);
@@ -6754,13 +7005,23 @@ mod tests {
         let c2 = FORCE_REQUIRE_PASSKEY
             .scope(true, async {
                 broker.find_or_request_approval_checked(
-                    "s1", "d1", "l1", "phone_act", &args, "Confirm", Some(60), false,
+                    "s1",
+                    "d1",
+                    "l1",
+                    "phone_act",
+                    &args,
+                    "Confirm",
+                    Some(60),
+                    false,
                 )
             })
             .await
             .unwrap();
         assert_eq!(c1.card_id, c2.card_id);
-        assert!(c2.requires_passkey, "existing pending card must upgrade to requires_passkey=true");
+        assert!(
+            c2.requires_passkey,
+            "existing pending card must upgrade to requires_passkey=true"
+        );
         assert!(c2.passkey_challenge_id.is_some());
 
         // Deciding the upgraded card without a passkey assertion MUST fail closed!
@@ -6773,7 +7034,14 @@ mod tests {
         let args2 = json!({"action": "tap", "label": "Submit"});
         let c3 = broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "phone_act", &args2, "Submit", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "phone_act",
+                &args2,
+                "Submit",
+                Some(60),
+                false,
             )
             .unwrap();
         broker
@@ -6815,11 +7083,23 @@ mod tests {
         let args = json!({"action": "tap", "label": "Confirm"});
         let non_pk_card = server_broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args, "Confirm", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Confirm",
+                Some(60),
+                false,
             )
             .unwrap();
         let decided = server_broker
-            .decide(&non_pk_card.card_id, ApprovalDecisionKind::AllowOnce, "human", None)
+            .decide(
+                &non_pk_card.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "human",
+                None,
+            )
             .unwrap();
         assert!(!decided.passkey_verified);
 
@@ -6847,14 +7127,27 @@ mod tests {
         let args_pk = json!({"action": "tap", "label": "Wire Transfer"});
         let pk_card = strict_ext
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args_pk, "Wire", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args_pk,
+                "Wire",
+                Some(60),
+                false,
             )
             .unwrap();
         assert!(pk_card.requires_passkey);
         let ch_id = pk_card.passkey_challenge_id.as_deref().unwrap();
         let ch = server_broker.get_passkey_challenge(ch_id).unwrap();
         let assertion = signer
-            .sign_assertion("localhost", &ch.challenge_id, &ch.challenge_b64url, "cred-r7", 1)
+            .sign_assertion(
+                "localhost",
+                &ch.challenge_id,
+                &ch.challenge_b64url,
+                "cred-r7",
+                1,
+            )
             .unwrap();
         let decided_pk = server_broker
             .decide(
@@ -6889,7 +7182,14 @@ mod tests {
         let args = json!({"action": "tap", "label": "Confirm"});
         let seed_card = seed_broker
             .find_or_request_approval_checked(
-                "s-legacy", "d1", "l1", "tap", &args, "Confirm", Some(300), false,
+                "s-legacy",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Confirm",
+                Some(300),
+                false,
             )
             .unwrap();
         let raw_json = std::fs::read_to_string(&store_path).unwrap();
@@ -6918,7 +7218,8 @@ mod tests {
                 "\"requires_passkey\":false,\"passkey_verified\":false",
             );
         assert!(compact_c135020_state.contains("\"passkey_verified\":false"));
-        let c135020_tag = hex_encode(hmac::sign(&sign_key, compact_c135020_state.as_bytes()).as_ref());
+        let c135020_tag =
+            hex_encode(hmac::sign(&sign_key, compact_c135020_state.as_bytes()).as_ref());
         // Pretty-print outside string literals (mimicking `serde_json::to_vec_pretty`) so colons
         // inside string literals (e.g. `"sha256:..."`) remain byte-identical.
         let mut pretty_c135020_state = String::with_capacity(compact_c135020_state.len() + 64);
@@ -6971,7 +7272,11 @@ mod tests {
             "APPROVAL_STORE_TAMPERED"
         );
         // Restore valid c135020 file and verify 1-byte tamper still fails closed.
-        std::fs::write(&store_path, c135020_file.replace("\"Confirm\"", "\"Confirm!\"")).unwrap();
+        std::fs::write(
+            &store_path,
+            c135020_file.replace("\"Confirm\"", "\"Confirm!\""),
+        )
+        .unwrap();
         let tampered_broker = ApprovalBroker::new("localhost").with_disk_path(store_path.clone());
         assert_eq!(
             tampered_broker.list_pending_checked().unwrap_err().code(),
@@ -6992,20 +7297,44 @@ mod tests {
 
         let task_card = server_broker
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args, "Confirm", Some(300), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Confirm",
+                Some(300),
+                false,
             )
             .unwrap();
         server_broker
-            .decide(&task_card.card_id, ApprovalDecisionKind::AllowTask, "human", None)
+            .decide(
+                &task_card.card_id,
+                ApprovalDecisionKind::AllowTask,
+                "human",
+                None,
+            )
             .unwrap();
 
         let always_card = server_broker
             .find_or_request_approval_checked(
-                "s2", "d1", "l1", "fill_secret", &args, "Secret", Some(300), false,
+                "s2",
+                "d1",
+                "l1",
+                "fill_secret",
+                &args,
+                "Secret",
+                Some(300),
+                false,
             )
             .unwrap();
         server_broker
-            .decide(&always_card.card_id, ApprovalDecisionKind::AllowAlways, "human", None)
+            .decide(
+                &always_card.card_id,
+                ApprovalDecisionKind::AllowAlways,
+                "human",
+                None,
+            )
             .unwrap();
 
         // Permissive caller sees both standing grants.
@@ -7020,9 +7349,14 @@ mod tests {
 
         // Local strict caller (`FORCE_REQUIRE_PASSKEY`) MUST reject both non-passkey standing grants!
         let local_strict_task = FORCE_REQUIRE_PASSKEY
-            .scope(true, async { server_broker.check_preapproved("s1", "d1", "tap") })
+            .scope(true, async {
+                server_broker.check_preapproved("s1", "d1", "tap")
+            })
             .await;
-        assert_eq!(local_strict_task, None, "non-passkey AllowTask must not satisfy strict passkey");
+        assert_eq!(
+            local_strict_task, None,
+            "non-passkey AllowTask must not satisfy strict passkey"
+        );
         let local_strict_always = FORCE_REQUIRE_PASSKEY
             .scope(true, async {
                 server_broker.check_preapproved("s-other", "d1", "fill_secret")
@@ -7062,14 +7396,27 @@ mod tests {
 
         let pk_task_card = strict_ext
             .find_or_request_approval_checked(
-                "s-pk", "d1", "l1", "tap", &args, "PK Task", Some(300), false,
+                "s-pk",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "PK Task",
+                Some(300),
+                false,
             )
             .unwrap();
         let ch = server_broker
             .get_passkey_challenge(pk_task_card.passkey_challenge_id.as_deref().unwrap())
             .unwrap();
         let assertion = signer
-            .sign_assertion("localhost", &ch.challenge_id, &ch.challenge_b64url, "cred-r8", 1)
+            .sign_assertion(
+                "localhost",
+                &ch.challenge_id,
+                &ch.challenge_b64url,
+                "cred-r8",
+                1,
+            )
             .unwrap();
         let decided_pk = server_broker
             .decide(
@@ -7098,14 +7445,27 @@ mod tests {
         // A passkey-verified `AllowAlways` grant MUST satisfy strict external callers across sessions!
         let pk_always_card = strict_ext
             .find_or_request_approval_checked(
-                "s-pk2", "d1", "l1", "fill_secret", &args, "PK Always", Some(300), false,
+                "s-pk2",
+                "d1",
+                "l1",
+                "fill_secret",
+                &args,
+                "PK Always",
+                Some(300),
+                false,
             )
             .unwrap();
         let ch2 = server_broker
             .get_passkey_challenge(pk_always_card.passkey_challenge_id.as_deref().unwrap())
             .unwrap();
         let assertion2 = signer
-            .sign_assertion("localhost", &ch2.challenge_id, &ch2.challenge_b64url, "cred-r8", 2)
+            .sign_assertion(
+                "localhost",
+                &ch2.challenge_id,
+                &ch2.challenge_b64url,
+                "cred-r8",
+                2,
+            )
             .unwrap();
         let decided_pk2 = server_broker
             .decide(
@@ -7260,7 +7620,11 @@ mod tests {
             "shutting down old handle must NOT unlink replacement listener's socket"
         );
         let client_new = ExternalApprovalBrokerClient::new(sock_replace.clone());
-        assert!(client_new.call_raw("list_cards", serde_json::json!({})).is_ok());
+        assert!(
+            client_new
+                .call_raw("list_cards", serde_json::json!({}))
+                .is_ok()
+        );
         handle_new.shutdown();
         assert!(
             !sock_replace.exists(),
@@ -7307,7 +7671,14 @@ mod tests {
 
         let card = broker_a
             .find_or_request_approval_checked(
-                "s1", "d1", "l1", "tap", &args, "Confirm Wire", Some(60), false,
+                "s1",
+                "d1",
+                "l1",
+                "tap",
+                &args,
+                "Confirm Wire",
+                Some(60),
+                false,
             )
             .unwrap();
 

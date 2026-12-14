@@ -337,8 +337,9 @@ fn run_script_blocking(
     let mem_bytes = opts.memory_mb.unwrap_or(64).clamp(4, 512) * 1024 * 1024;
     let slice_duration = Duration::from_millis(sandbox.cpu_slice_ms.max(1));
 
-    let rt = Runtime::new()
-        .map_err(|e| CoreError::coded("SCRIPT_INIT", format!("QuickJS runtime init failed: {e}")))?;
+    let rt = Runtime::new().map_err(|e| {
+        CoreError::coded("SCRIPT_INIT", format!("QuickJS runtime init failed: {e}"))
+    })?;
     rt.set_memory_limit(mem_bytes);
     let deadline = Instant::now() + timeout;
 
@@ -407,8 +408,9 @@ fn run_script_blocking(
         false
     })));
 
-    let ctx = Context::full(&rt)
-        .map_err(|e| CoreError::coded("SCRIPT_INIT", format!("QuickJS context init failed: {e}")))?;
+    let ctx = Context::full(&rt).map_err(|e| {
+        CoreError::coded("SCRIPT_INIT", format!("QuickJS context init failed: {e}"))
+    })?;
 
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_refs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -502,9 +504,7 @@ fn run_script_blocking(
                 "observe" => {
                     let mut o: ObserveOptions = serde_json::from_value(parsed).unwrap_or_default();
                     o.include_image = false;
-                    if o.session_key.is_none() {
-                        o.session_key = sk_cb.clone();
-                    }
+                    o.session_key = sk_cb.clone();
                     let out = run_host_future(
                         &handle_cb,
                         &cancelled_cb,
@@ -579,9 +579,7 @@ fn run_script_blocking(
                             }
                         }
                     }
-                    if act.session_key.is_none() {
-                        act.session_key = sk_cb.clone();
-                    }
+                    act.session_key = sk_cb.clone();
                     let out = run_host_future(
                         &handle_cb,
                         &cancelled_cb,
@@ -591,9 +589,16 @@ fn run_script_blocking(
                         client_cb.act(&act),
                     );
                     if abort_on_taint && client_cb.is_tainted() {
-                        *taint_reason_cb.lock().unwrap() =
-                            Some("action left session tainted (ActionEffect::Unknown)".to_string());
+                        let reason =
+                            "action left session tainted (ActionEffect::Unknown)".to_string();
+                        *taint_reason_cb.lock().unwrap() = Some(reason.clone());
                         taint_aborted_cb.store(true, Ordering::Release);
+                        *slice_started_cb.lock().unwrap() = Instant::now();
+                        return serde_json::json!({
+                            "__taint_abort": true,
+                            "__err": reason,
+                        })
+                        .to_string();
                     }
                     out
                 }
@@ -604,6 +609,18 @@ fn run_script_blocking(
             };
             // Reset JS CPU slice timer after returning from host async work
             *slice_started_cb.lock().unwrap() = Instant::now();
+            if taint_aborted_cb.load(Ordering::Acquire) {
+                let reason = taint_reason_cb
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "script aborted due to taint/pause".to_string());
+                return serde_json::json!({
+                    "__taint_abort": true,
+                    "__err": reason,
+                })
+                .to_string();
+            }
             match res {
                 Ok(val) => serde_json::json!({ "__ok": val }).to_string(),
                 Err(err) => serde_json::json!({ "__err": err.to_string() }).to_string(),
@@ -615,60 +632,69 @@ fn run_script_blocking(
             .set("__host_call", host_call)
             .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
 
-        // Install ergonomic, platform-neutral `phone` Code Mode SDK shim with WeakSet handle registry
+        // Install ergonomic, platform-neutral `phone` Code Mode SDK shim with WeakSet handle
+        // registry inside an IIFE closure so `__host_call` is never exposed on `globalThis`.
         let shim = r#"
-        const __validHandles = new WeakSet();
-        function __mintHandles(obj) {
-            if (!obj || typeof obj !== "object") return obj;
-            if (Array.isArray(obj)) {
-                for (let i = 0; i < obj.length; i++) __mintHandles(obj[i]);
+        (() => {
+            const __hostCall = globalThis.__host_call;
+            delete globalThis.__host_call;
+            const __validHandles = new WeakSet();
+            function __mintHandles(obj) {
+                if (!obj || typeof obj !== "object") return obj;
+                if (Array.isArray(obj)) {
+                    for (let i = 0; i < obj.length; i++) __mintHandles(obj[i]);
+                    return obj;
+                }
+                if (typeof obj.ref === "string" || typeof obj.id === "string") {
+                    __validHandles.add(obj);
+                }
+                if (Array.isArray(obj.elements)) __mintHandles(obj.elements);
+                if (Array.isArray(obj.matches)) __mintHandles(obj.matches);
                 return obj;
             }
-            if (typeof obj.ref === "string" || typeof obj.id === "string") {
-                __validHandles.add(obj);
-            }
-            if (Array.isArray(obj.elements)) __mintHandles(obj.elements);
-            if (Array.isArray(obj.matches)) __mintHandles(obj.matches);
-            return obj;
-        }
-        function __unwrap(raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && parsed.__taint_abort) {
-                // Spin briefly so the QuickJS interrupt handler fires an uncatchable termination
-                for (let i = 0; i < 100000; i++) {}
-                throw new Error(parsed.__err || "SCRIPT_TAINT_ABORT");
-            }
-            if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
-                throw new Error(parsed.__err);
-            }
-            return parsed.__ok;
-        }
-        globalThis.phone = {
-            status() { return __unwrap(__host_call("status", "{}")); },
-            observe(opts) { return __mintHandles(__unwrap(__host_call("observe", JSON.stringify(opts || {})))); },
-            read(opts) { return __mintHandles(__unwrap(__host_call("read", JSON.stringify(opts || {})))); },
-            find(selector) { return __mintHandles(__unwrap(__host_call("find", JSON.stringify({ selector })))); },
-            isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
-            isValidRef(refStr) { return __unwrap(__host_call("is_valid_ref", JSON.stringify(String(refStr || "")))); },
-            act(req) { return __unwrap(__host_call("act", JSON.stringify(req || {}))); },
-            tap(target) {
-                if (target && typeof target === "object" && __validHandles.has(target)) {
-                    const handleRef = target.ref || target.id;
-                    return this.act({ action: "tap", ref: handleRef });
+            function __unwrap(raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.__taint_abort) {
+                    // Spin briefly so the QuickJS interrupt handler fires an uncatchable termination
+                    for (let i = 0; i < 100000; i++) {}
+                    throw new Error(parsed.__err || "SCRIPT_TAINT_ABORT");
                 }
-                const req = typeof target === "string" ? { action: "tap", selector: target } : Object.assign({ action: "tap" }, target || {});
-                return this.act(req);
-            },
-            type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
-            swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
-            key(key, count) { return this.act({ action: "press_key", key, count: count || 1 }); },
-            button(button) { return this.act({ action: "press_button", button }); },
-            home() { return this.act({ action: "home" }); },
-            launch(bundle_id) { return this.act({ action: "launch_app", bundle_id }); },
-            sleep(ms) { return __unwrap(__host_call("sleep", JSON.stringify(ms || 100))); },
-            log(...parts) { return __unwrap(__host_call("log", JSON.stringify(parts.map(String).join(" ")))); },
-        };
-        globalThis.console = { log: (...a) => phone.log(...a) };
+                if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
+                    throw new Error(parsed.__err);
+                }
+                return parsed.__ok;
+            }
+            globalThis.phone = {
+                status() { return __unwrap(__hostCall("status", "{}")); },
+                observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", JSON.stringify(opts || {})))); },
+                read(opts) { return __mintHandles(__unwrap(__hostCall("read", JSON.stringify(opts || {})))); },
+                find(selector) { return __mintHandles(__unwrap(__hostCall("find", JSON.stringify({ selector })))); },
+                isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
+                isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", JSON.stringify(String(refStr || "")))); },
+                act(req) { return __unwrap(__hostCall("act", JSON.stringify(req || {}))); },
+                tap(target) {
+                    if (target && typeof target === "object" && __validHandles.has(target)) {
+                        if (typeof target.ref === "string" && target.ref.trim() !== "") {
+                            return this.act({ action: "tap", ref: target.ref });
+                        }
+                        if (typeof target.id === "string" && target.id.trim() !== "") {
+                            return this.act({ action: "tap", selector: { id: target.id } });
+                        }
+                    }
+                    const req = typeof target === "string" ? { action: "tap", selector: target } : Object.assign({ action: "tap" }, target || {});
+                    return this.act(req);
+                },
+                type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
+                swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
+                key(key, count) { return this.act({ action: "press_key", key, count: count || 1 }); },
+                button(button) { return this.act({ action: "press_button", button }); },
+                home() { return this.act({ action: "home" }); },
+                launch(bundle_id) { return this.act({ action: "launch_app", bundle_id }); },
+                sleep(ms) { return __unwrap(__hostCall("sleep", JSON.stringify(ms || 100))); },
+                log(...parts) { return __unwrap(__hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
+            };
+            globalThis.console = { log: (...a) => phone.log(...a) };
+        })();
         "#;
         let _: rquickjs::Value<'_> = ctx.eval(shim).map_err(|e| {
             if taint_aborted.load(Ordering::Acquire) {
@@ -696,6 +722,18 @@ fn run_script_blocking(
                 return CoreError::coded(
                     "SCRIPT_TAINT_ABORT",
                     format!("Uncatchable script termination: {reason}"),
+                );
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return CoreError::coded(
+                    "SCRIPT_CANCELLED",
+                    "Script execution was cancelled.",
+                );
+            }
+            if Instant::now() > deadline {
+                return CoreError::coded(
+                    "SCRIPT_TIMEOUT",
+                    "Script exceeded wall-clock timeout.",
                 );
             }
             if cpu_budget_exceeded.load(Ordering::Acquire) {
@@ -847,9 +885,8 @@ mod tests {
     #[tokio::test]
     async fn sandbox_validates_refs_and_enforces_uncatchable_taint_abort() {
         let tmp = tempfile::tempdir().unwrap();
-        let client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()),
-        );
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
 
         // 1. Forged @e999 ref (never observed) is rejected
         let forged = run_script(
@@ -865,10 +902,17 @@ mod tests {
         )
         .await;
         assert!(forged.is_err());
-        assert!(forged.unwrap_err().to_string().contains("INVALID_ELEMENT_REF"));
+        assert!(
+            forged
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_ELEMENT_REF")
+        );
 
         // 2. Uncatchable taint_abort cannot be swallowed by try { ... } catch {}
-        client.taint_tracker().mark_tainted("simulated timeout", Some(1));
+        client
+            .taint_tracker()
+            .mark_tainted("simulated timeout", Some(1));
         let aborted = run_script(
             Arc::clone(&client),
             r#"
@@ -903,5 +947,78 @@ mod tests {
         )
         .await;
         assert_eq!(cpu_err.unwrap_err().code(), "SCRIPT_CPU_LIMIT");
+    }
+
+    #[tokio::test]
+    async fn script_taps_ax_handle_hides_host_call_pins_session_key_and_reports_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+
+        // 1. `phone.tap(f.elements[0])` routes AX handle `id` to `selector: { id }`,
+        //    and `globalThis.__host_call` is hidden inside the IIFE closure.
+        let ax_res = run_script(
+            Arc::clone(&client),
+            r#"
+            const hostCallHidden = typeof globalThis.__host_call === "undefined";
+            const f = phone.find("General");
+            const tapRes = phone.tap(f.elements[0]);
+            ({ hostCallHidden, tapOk: tapRes.ok });
+            "#
+            .to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(10.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ax_res.value["hostCallHidden"], true);
+        assert_eq!(ax_res.value["tapOk"], true);
+
+        // 2. Acquire control lock under `"owner-a"`, then run script with `session_key: "owner-b"`
+        //    trying to spoof `session_key: "owner-a"` -> MUST be pinned to `"owner-b"` and fail with CONTROL_LOCKED.
+        client
+            .control_lock(
+                "acquire",
+                Some("owner-a"),
+                Some("owner-a"),
+                Some("test"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+        let spoof_err = run_script(
+            Arc::clone(&client),
+            r#"
+            phone.act({ action: "home", session_key: "owner-a" });
+            "#
+            .to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(10.0),
+                session_key: Some("owner-b".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            spoof_err.to_string().contains("CONTROL_LOCKED"),
+            "spoofed session_key must be rejected with CONTROL_LOCKED, got: {spoof_err}"
+        );
+
+        // 3. `while (true) {}` with `timeout_s: Some(0.2)` -> `SCRIPT_TIMEOUT` (not `SCRIPT_ERROR`).
+        let timeout_err = run_script(
+            Arc::clone(&client),
+            "while (true) {}".to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(0.2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.code(), "SCRIPT_TIMEOUT");
     }
 }

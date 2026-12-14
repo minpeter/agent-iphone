@@ -162,8 +162,14 @@ impl fmt::Debug for PushApprovalConfig {
         f.debug_struct("PushApprovalConfig")
             .field("provider", &self.provider)
             .field("endpoint_url", &self.endpoint_url)
-            .field("token_or_secret", &self.token_or_secret.as_ref().map(|_| "<redacted>"))
-            .field("bark_device_key", &self.bark_device_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "token_or_secret",
+                &self.token_or_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "bark_device_key",
+                &self.bark_device_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("approve_public_url", &self.approve_public_url)
             .field(
                 "approve_mirror_token",
@@ -202,7 +208,10 @@ impl PushApprovalConfig {
     }
 
     /// Construct a `Pushcut` push configuration (`POST https://api.pushcut.io/v1/notifications/<name>`).
-    pub fn pushcut(notification_url_or_name: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn pushcut(
+        notification_url_or_name: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
         Self {
             provider: PushProviderKind::Pushcut,
             endpoint_url: notification_url_or_name.into(),
@@ -215,7 +224,10 @@ impl PushApprovalConfig {
     }
 
     /// Construct an HMAC-SHA256 signed webhook configuration.
-    pub fn webhook_hmac_sha256(webhook_url: impl Into<String>, hmac_secret: impl Into<String>) -> Self {
+    pub fn webhook_hmac_sha256(
+        webhook_url: impl Into<String>,
+        hmac_secret: impl Into<String>,
+    ) -> Self {
         Self {
             provider: PushProviderKind::WebhookHmacSha256,
             endpoint_url: webhook_url.into(),
@@ -522,7 +534,10 @@ impl PushApprovalNotifier {
         Self::with_transport(config, Arc::new(UreqPushHttpTransport))
     }
 
-    pub fn with_transport(config: PushApprovalConfig, transport: Arc<dyn PushHttpTransport>) -> Self {
+    pub fn with_transport(
+        config: PushApprovalConfig,
+        transport: Arc<dyn PushHttpTransport>,
+    ) -> Self {
         Self { config, transport }
     }
 
@@ -605,7 +620,10 @@ impl PushApprovalNotifier {
                 if let Some(ref tok) = self.config.token_or_secret
                     && !tok.trim().is_empty()
                 {
-                    headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
+                    headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", tok.trim()),
+                    ));
                 }
                 Ok(PushHttpRequest {
                     url,
@@ -649,12 +667,16 @@ impl PushApprovalNotifier {
                 if let Some(click) = approve_url {
                     payload.insert("url".into(), Value::String(click));
                 }
-                let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+                let mut headers =
+                    vec![("Content-Type".to_string(), "application/json".to_string())];
                 if self.config.bark_device_key.is_some()
                     && let Some(ref tok) = self.config.token_or_secret
                     && !tok.trim().is_empty()
                 {
-                    headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
+                    headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", tok.trim()),
+                    ));
                 }
                 Ok(PushHttpRequest {
                     url,
@@ -679,7 +701,8 @@ impl PushApprovalNotifier {
                         raw.trim_start_matches('/')
                     )
                 };
-                let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+                let mut headers =
+                    vec![("Content-Type".to_string(), "application/json".to_string())];
                 if let Some(ref api_key) = self.config.token_or_secret
                     && !api_key.trim().is_empty()
                 {
@@ -758,10 +781,7 @@ impl PushApprovalNotifier {
                         "approval.requested".to_string(),
                     ),
                     ("X-Agent-Iphone-Signature".to_string(), signature),
-                    (
-                        "X-Agent-Iphone-Delivery".to_string(),
-                        card.card_id.clone(),
-                    ),
+                    ("X-Agent-Iphone-Delivery".to_string(), card.card_id.clone()),
                 ];
                 Ok(PushHttpRequest {
                     url,
@@ -971,7 +991,12 @@ mod tests {
             json["url"],
             "https://mac.tailnet.ts.net:8765/approve?card_id=card-1234-abcd"
         );
-        assert!(!json["body"].as_str().unwrap().contains("4111-2222-3333-4444"));
+        assert!(
+            !json["body"]
+                .as_str()
+                .unwrap()
+                .contains("4111-2222-3333-4444")
+        );
     }
 
     #[test]
@@ -1129,7 +1154,8 @@ mod tests {
             Some("resolved-bark-key")
         );
         assert_eq!(
-            cfg.build_approve_url("card-99", Some("grant_xyz")).as_deref(),
+            cfg.build_approve_url("card-99", Some("grant_xyz"))
+                .as_deref(),
             Some("https://mac.tailnet.ts.net:8765/approve?card_id=card-99#grant=grant_xyz")
         );
 
@@ -1146,7 +1172,9 @@ mod tests {
                 &composite,
             )
             .await
-            .expect_err(&format!("malformed secret handle {bad_uri:?} must fail closed"));
+            .expect_err(&format!(
+                "malformed secret handle {bad_uri:?} must fail closed"
+            ));
             assert_eq!(err.code(), "INVALID_SECRET_HANDLE");
         }
 

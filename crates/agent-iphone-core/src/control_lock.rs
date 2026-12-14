@@ -320,12 +320,73 @@ impl ControlLock {
         &self.estop_path
     }
 
+    fn write_atomic_0600(&self, target: &Path, payload: &[u8]) -> CoreResult<()> {
+        use std::io::Write;
+        self.ensure_dir()?;
+        let fname = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state");
+        let staged = self.directory.join(format!(
+            ".{fname}.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&staged)?;
+            f.write_all(payload)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&staged);
+            return Err(CoreError::Io(e));
+        }
+        #[cfg(windows)]
+        {
+            if target.exists() {
+                let _ = std::fs::remove_file(target);
+            }
+        }
+        if let Err(e) = std::fs::rename(&staged, target) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(CoreError::Io(e));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn normalize_caller_hash(session_key: Option<&str>) -> Option<String> {
+        session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(hash_session_key)
+    }
+
     /// Current monotonic `control_epoch` for fencing stale commands.
+    ///
+    /// Fails closed with `CONTROL_EPOCH_CORRUPT` if `epoch.json` exists on disk but is corrupted.
     pub fn control_epoch(&self) -> CoreResult<u64> {
         match std::fs::read_to_string(&self.epoch_path) {
-            Ok(txt) => Ok(serde_json::from_str::<StoredEpoch>(&txt)
+            Ok(txt) => serde_json::from_str::<StoredEpoch>(&txt)
                 .map(|s| s.epoch)
-                .unwrap_or(0)),
+                .map_err(|e| {
+                    CoreError::coded(
+                        "CONTROL_EPOCH_CORRUPT",
+                        format!("Corrupted control epoch store on disk (failing closed): {e}"),
+                    )
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(CoreError::Io(e)),
         }
@@ -334,9 +395,8 @@ impl ControlLock {
     fn bump_epoch_unlocked(&self) -> CoreResult<u64> {
         self.ensure_dir()?;
         let next = self.control_epoch()?.saturating_add(1);
-        let staged = self.epoch_path.with_extension("tmp");
-        std::fs::write(&staged, serde_json::to_vec(&StoredEpoch { epoch: next })?)?;
-        std::fs::rename(&staged, &self.epoch_path)?;
+        let payload = serde_json::to_vec(&StoredEpoch { epoch: next })?;
+        self.write_atomic_0600(&self.epoch_path, &payload)?;
         Ok(next)
     }
 
@@ -371,9 +431,8 @@ impl ControlLock {
                 triggered_at_ms: Some(now_epoch_ms()),
                 control_epoch: epoch,
             };
-            let staged = self.estop_path.with_extension("tmp");
-            std::fs::write(&staged, serde_json::to_vec(&st)?)?;
-            std::fs::rename(&staged, &self.estop_path)?;
+            let payload = serde_json::to_vec(&st)?;
+            self.write_atomic_0600(&self.estop_path, &payload)?;
             Ok(st)
         })();
         let _ = FileExt::unlock(&gate);
@@ -405,14 +464,14 @@ impl ControlLock {
     pub fn estop_status(&self) -> CoreResult<LockEstopState> {
         let epoch = self.control_epoch()?;
         match std::fs::read_to_string(&self.estop_path) {
-            Ok(txt) => Ok(serde_json::from_str::<LockEstopState>(&txt).unwrap_or_else(|_| {
-                LockEstopState {
+            Ok(txt) => Ok(
+                serde_json::from_str::<LockEstopState>(&txt).unwrap_or_else(|_| LockEstopState {
                     active: true,
                     reason: Some("corrupted estop.json on disk (fail-closed)".to_string()),
                     triggered_at_ms: None,
                     control_epoch: epoch,
-                }
-            })),
+                }),
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LockEstopState {
                 active: false,
                 reason: None,
@@ -451,7 +510,14 @@ impl ControlLock {
 
     fn read_lease(&self) -> CoreResult<Option<StoredLease>> {
         match std::fs::read_to_string(&self.state_path) {
-            Ok(txt) => Ok(serde_json::from_str(&txt).ok()),
+            Ok(txt) => serde_json::from_str::<StoredLease>(&txt)
+                .map(Some)
+                .map_err(|e| {
+                    CoreError::coded(
+                        "CONTROL_LOCK_CORRUPT",
+                        format!("Corrupted control lease store on disk (failing closed): {e}"),
+                    )
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(CoreError::Io(e)),
         }
@@ -477,7 +543,7 @@ impl ControlLock {
     }
 
     pub fn status(&self, session_key: Option<&str>) -> CoreResult<Option<PublicLease>> {
-        let caller_hash = session_key.map(hash_session_key);
+        let caller_hash = Self::normalize_caller_hash(session_key);
         let mut lease = self.read_lease()?;
         let mut cleared = false;
         if lease
@@ -486,10 +552,26 @@ impl ControlLock {
         {
             if let Ok(gate) = self.open_gate() {
                 if gate.try_lock_exclusive().is_ok() {
-                    let _ = std::fs::remove_file(&self.state_path);
+                    // Re-read lease under exclusive lock to prevent TOCTOU deletion of a freshly acquired lease.
+                    let rechecked = self.read_lease();
+                    match rechecked {
+                        Ok(Some(fresh)) if fresh.expires_at > now_epoch_f64() => {
+                            lease = Some(fresh);
+                        }
+                        Ok(Some(_)) => {
+                            let _ = std::fs::remove_file(&self.state_path);
+                            lease = None;
+                            cleared = true;
+                        }
+                        Ok(None) => {
+                            lease = None;
+                        }
+                        Err(e) => {
+                            let _ = FileExt::unlock(&gate);
+                            return Err(e);
+                        }
+                    }
                     let _ = FileExt::unlock(&gate);
-                    lease = None;
-                    cleared = true;
                 }
             }
         }
@@ -645,9 +727,8 @@ impl ControlLock {
                 expires_at: now_epoch_f64() + ttl_val as f64,
                 control_epoch: epoch,
             };
-            let staged = self.state_path.with_extension("tmp");
-            std::fs::write(&staged, serde_json::to_vec(&new_lease)?)?;
-            std::fs::rename(&staged, &self.state_path)?;
+            let payload = serde_json::to_vec(&new_lease)?;
+            self.write_atomic_0600(&self.state_path, &payload)?;
             Ok(ControlLockResponse {
                 ok: true,
                 control_lock: Self::to_public(Some(&new_lease), Some(&caller_hash)),
@@ -929,7 +1010,7 @@ impl ControlLock {
                 serde_json::json!({ "estop": estop }),
             ));
         }
-        let caller_hash = session_key.map(hash_session_key);
+        let caller_hash = Self::normalize_caller_hash(session_key);
         let lease = self.read_lease()?;
         if let Some(ref existing) = lease {
             if existing.expires_at > now_epoch_f64()
@@ -1143,5 +1224,46 @@ mod tests {
         assert_eq!(exp.release_reason.as_deref(), Some("expired"));
         lock.change("release", Some("sess-B"), None, None, None)
             .unwrap();
+    }
+
+    #[test]
+    fn corrupt_lease_and_epoch_fail_closed_and_whitespace_session_key_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-hardening"));
+
+        // 1. Whitespace-padded session key matches consistently in status & check_admitted
+        lock.change(
+            "acquire",
+            Some(" key-1 "),
+            Some("agent"),
+            Some("work"),
+            Some(60),
+        )
+        .unwrap();
+        let st = lock.status(Some(" key-1 ")).unwrap();
+        assert!(st.expect("active lease").mine);
+        assert!(lock.check_admitted(Some(" key-1 ")).is_ok());
+        assert!(lock.check_admitted(Some("key-1")).is_ok());
+        lock.change("release", Some(" key-1 "), None, None, None)
+            .unwrap();
+
+        // 2. Corrupt lease.json fails closed
+        std::fs::write(&lock.state_path, b"{corrupt-lease").unwrap();
+        assert_eq!(
+            lock.check_admitted(Some("key-1")).unwrap_err().code(),
+            "CONTROL_LOCK_CORRUPT"
+        );
+        assert_eq!(
+            lock.status(Some("key-1")).unwrap_err().code(),
+            "CONTROL_LOCK_CORRUPT"
+        );
+        std::fs::remove_file(&lock.state_path).unwrap();
+
+        // 3. Corrupt epoch.json fails closed
+        std::fs::write(&lock.epoch_path, b"{corrupt-epoch").unwrap();
+        assert_eq!(
+            lock.control_epoch().unwrap_err().code(),
+            "CONTROL_EPOCH_CORRUPT"
+        );
     }
 }

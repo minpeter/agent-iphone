@@ -865,6 +865,16 @@ pub struct CanvasActionItem {
     pub submit: bool,
     #[serde(default)]
     pub confirm_risky: bool,
+    #[serde(default)]
+    pub coord_space: Option<String>,
+    #[serde(default)]
+    pub identifier: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub approval_card_id: Option<String>,
+    #[serde(default)]
+    pub require_human_approval: bool,
     pub request_id: Option<String>,
     pub observation_id: Option<String>,
     pub session_key: Option<String>,
@@ -1071,9 +1081,19 @@ fn ensure_private_dir_0700(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn write_private_file_0600(path: &Path, bytes: &[u8]) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir_0700(parent)?;
+fn write_private_file_0600_with_runtime(
+    path: &Path,
+    bytes: &[u8],
+    runtime_dir: Option<&Path>,
+) -> CoreResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if runtime_dir.is_some_and(|rt| parent.starts_with(rt)) {
+            ensure_private_dir_0700(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -1116,6 +1136,11 @@ fn write_private_file_0600(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_private_file_0600(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    write_private_file_0600_with_runtime(path, bytes, None)
 }
 
 fn resolve_canvas_output_path(
@@ -1208,12 +1233,11 @@ fn accent_color(platform: CanvasPlatform, status: CanvasTileStatus) -> Rgba<u8> 
     }
 }
 
-/// Composite all device tile screenshots into one auto-tiled PNG byte buffer.
-pub fn render_canvas_composite_png(
+fn render_canvas_composite_image(
     layout: &CanvasLayoutInfo,
     tiles: &[CanvasTile],
     tile_images: &[Option<RgbaImage>],
-) -> CoreResult<Vec<u8>> {
+) -> RgbaImage {
     let cw = layout.canvas_width.max(1);
     let ch = layout.canvas_height.max(1);
     let mut canvas = RgbaImage::from_pixel(cw, ch, Rgba([17, 19, 24, 255]));
@@ -1291,12 +1315,39 @@ pub fn render_canvas_composite_png(
         stroke_rect(&mut canvas, r.x, r.y, r.width, r.height, 2, accent);
     }
 
+    canvas
+}
+
+/// Composite all device tile screenshots into one auto-tiled PNG byte buffer.
+pub fn render_canvas_composite_png(
+    layout: &CanvasLayoutInfo,
+    tiles: &[CanvasTile],
+    tile_images: &[Option<RgbaImage>],
+) -> CoreResult<Vec<u8>> {
+    let canvas = render_canvas_composite_image(layout, tiles, tile_images);
     let mut png_bytes = Vec::new();
     let mut cursor = Cursor::new(&mut png_bytes);
     image::DynamicImage::ImageRgba8(canvas)
         .write_to(&mut cursor, ImageFormat::Png)
         .map_err(|e| CoreError::coded("CANVAS_ENCODE_FAILED", format!("PNG encode failed: {e}")))?;
     Ok(png_bytes)
+}
+
+fn rgba_to_rgb_image(img: &RgbaImage) -> image::RgbImage {
+    let mut rgb = image::RgbImage::new(img.width(), img.height());
+    for (x, y, px) in img.enumerate_pixels() {
+        rgb.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
+    }
+    rgb
+}
+
+fn encode_inline_jpeg_from_rgba(canvas: &RgbaImage) -> Option<Vec<u8>> {
+    let mut jpg = Vec::new();
+    let mut cursor = Cursor::new(&mut jpg);
+    rgba_to_rgb_image(canvas)
+        .write_to(&mut cursor, ImageFormat::Jpeg)
+        .ok()?;
+    if jpg.is_empty() { None } else { Some(jpg) }
 }
 
 fn load_observation_rgba(obs: &PhoneObservation) -> Option<RgbaImage> {
@@ -1324,28 +1375,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn encode_inline_jpeg_or_png(png_bytes: &[u8]) -> Option<InlineImageBlock> {
-    if let Ok(img) = image::load_from_memory(png_bytes) {
-        let mut jpg = Vec::new();
-        let mut cursor = Cursor::new(&mut jpg);
-        if img
-            .to_rgb8()
-            .write_to(&mut cursor, ImageFormat::Jpeg)
-            .is_ok()
-            && !jpg.is_empty()
-        {
-            return Some(InlineImageBlock {
-                block_type: "image".to_string(),
-                data: base64::engine::general_purpose::STANDARD.encode(&jpg),
-                mime_type: "image/jpeg".to_string(),
-            });
-        }
-    }
-    Some(InlineImageBlock {
-        block_type: "image".to_string(),
-        data: base64::engine::general_purpose::STANDARD.encode(png_bytes),
-        mime_type: "image/png".to_string(),
-    })
+fn is_canvas_hid_touch_or_key_action(action: &str) -> bool {
+    matches!(
+        crate::policy::normalize_action_name(action),
+        "tap"
+            | "double_tap"
+            | "long_press"
+            | "drag"
+            | "swipe"
+            | "slider"
+            | "scroll"
+            | "pinch"
+            | "press_key"
+            | "type_text"
+            | "fill"
+            | "fill_secret"
+            | "ax_press"
+    )
 }
 
 fn classify_error_outcome(err: &CoreError) -> &'static str {
@@ -1704,21 +1750,62 @@ impl CanvasOrchestrator {
         }
 
         let canvas_id = format!("canvas-{}", Uuid::new_v4().simple());
-        let png_bytes = render_canvas_composite_png(&layout, &tiles, &tile_images)?;
-        let screenshot_sha256 = sha256_hex(&png_bytes);
+        let include_image = opts.include_image;
+        let layout_for_render = layout.clone();
+        let tiles_for_render = tiles.clone();
+        let (png_bytes, screenshot_sha256, inline_image) = tokio::task::spawn_blocking(move || {
+            let canvas =
+                render_canvas_composite_image(&layout_for_render, &tiles_for_render, &tile_images);
+            let inline_jpg = if include_image {
+                encode_inline_jpeg_from_rgba(&canvas)
+            } else {
+                None
+            };
+            let mut png_bytes = Vec::new();
+            let mut cursor = Cursor::new(&mut png_bytes);
+            image::DynamicImage::ImageRgba8(canvas)
+                .write_to(&mut cursor, ImageFormat::Png)
+                .map_err(|e| {
+                    CoreError::coded("CANVAS_ENCODE_FAILED", format!("PNG encode failed: {e}"))
+                })?;
+            let sha = sha256_hex(&png_bytes);
+            let inline = if include_image {
+                Some(match inline_jpg {
+                    Some(jpg) => InlineImageBlock {
+                        block_type: "image".to_string(),
+                        data: base64::engine::general_purpose::STANDARD.encode(&jpg),
+                        mime_type: "image/jpeg".to_string(),
+                    },
+                    None => InlineImageBlock {
+                        block_type: "image".to_string(),
+                        data: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+                        mime_type: "image/png".to_string(),
+                    },
+                })
+            } else {
+                None
+            };
+            Ok::<_, CoreError>((png_bytes, sha, inline))
+        })
+        .await
+        .map_err(|e| {
+            CoreError::coded(
+                "CANVAS_ENCODE_FAILED",
+                format!("Canvas render task failed: {e}"),
+            )
+        })??;
+
         let out_path = resolve_canvas_output_path(
             self.fleet.base_runtime_dir(),
             &canvas_id,
             opts.output_path.as_deref(),
             opts.restrict_output_to_runtime,
         )?;
-        write_private_file_0600(&out_path, &png_bytes)?;
-
-        let inline_image = if opts.include_image {
-            encode_inline_jpeg_or_png(&png_bytes)
-        } else {
-            None
-        };
+        write_private_file_0600_with_runtime(
+            &out_path,
+            &png_bytes,
+            Some(self.fleet.base_runtime_dir()),
+        )?;
 
         let all_ok = failed_count == 0;
         let ok = succeeded_count > 0 || devices.is_empty();
@@ -1860,11 +1947,14 @@ impl CanvasOrchestrator {
                         element_ref: local_ref,
                         selector: item.selector.clone(),
                         label: item.label.clone(),
+                        identifier: item.identifier.clone(),
+                        role: item.role.clone(),
                         text: item.text.clone(),
                         x: item.x,
                         y: item.y,
                         x2: item.x2,
                         y2: item.y2,
+                        coord_space: item.coord_space.clone(),
                         direction: item.direction.clone(),
                         key: item.key.clone(),
                         button: item.button.clone(),
@@ -1874,6 +1964,8 @@ impl CanvasOrchestrator {
                         clear: item.clear,
                         submit: item.submit,
                         confirm_risky: item.confirm_risky,
+                        approval_card_id: item.approval_card_id.clone(),
+                        require_human_approval: item.require_human_approval,
                         request_id: item.request_id.clone(),
                         observation_id: item.observation_id.clone(),
                         session_key: item.session_key.clone().or_else(|| req.session_key.clone()),
@@ -1941,7 +2033,8 @@ impl CanvasOrchestrator {
                     return dev_out;
                 };
 
-                for item in queue {
+                let mut queue_iter = queue.into_iter();
+                while let Some(item) = queue_iter.next() {
                     let act_started = Instant::now();
                     let action_name = item.phone_action.action.clone().unwrap_or_default();
                     let target_udid = if item.spec.device_id == "default-device" {
@@ -1970,6 +2063,7 @@ impl CanvasOrchestrator {
                         }
                     };
 
+                    let mut abort_reason: Option<String> = None;
                     match tokio::time::timeout(
                         Duration::from_millis(timeout_ms),
                         client.act(&item.phone_action),
@@ -1983,12 +2077,18 @@ impl CanvasOrchestrator {
                                 .and_then(Value::as_str)
                                 .unwrap_or(if ok_val { "done" } else { "not_sent" })
                                 .to_string();
+                            if outcome_str == "unknown" {
+                                abort_reason = Some(format!(
+                                    "Canvas action '{}' on '{}' ended with outcome=unknown.",
+                                    action_name, item.spec.alias
+                                ));
+                            }
                             dev_out.push(CanvasActionResult {
                                 index: item.index,
-                                alias: item.spec.alias,
+                                alias: item.spec.alias.clone(),
                                 platform: item.spec.platform,
-                                device_id: item.spec.device_id,
-                                action: action_name,
+                                device_id: item.spec.device_id.clone(),
+                                action: action_name.clone(),
                                 canvas_ref: item.canvas_ref_raw,
                                 ok: ok_val,
                                 outcome: outcome_str,
@@ -1999,15 +2099,25 @@ impl CanvasOrchestrator {
                             });
                         }
                         Ok(Err(e)) => {
+                            let outcome_str = classify_error_outcome(&e);
+                            if outcome_str == "unknown" {
+                                abort_reason = Some(format!(
+                                    "Canvas action '{}' on '{}' failed with uncertain outcome ({}): {}",
+                                    action_name,
+                                    item.spec.alias,
+                                    e.code(),
+                                    e
+                                ));
+                            }
                             dev_out.push(CanvasActionResult {
                                 index: item.index,
-                                alias: item.spec.alias,
+                                alias: item.spec.alias.clone(),
                                 platform: item.spec.platform,
-                                device_id: item.spec.device_id,
-                                action: action_name,
+                                device_id: item.spec.device_id.clone(),
+                                action: action_name.clone(),
                                 canvas_ref: item.canvas_ref_raw,
                                 ok: false,
-                                outcome: classify_error_outcome(&e).to_string(),
+                                outcome: outcome_str.to_string(),
                                 duration_ms: act_started.elapsed().as_millis() as u64,
                                 result: None,
                                 error_code: Some(e.code().to_string()),
@@ -2015,17 +2125,19 @@ impl CanvasOrchestrator {
                             });
                         }
                         Err(_) => {
-                            // Mid-flight timeout on a mutating action MUST report `unknown`!
+                            // Mid-flight timeout on a mutating action MUST report `unknown`,
+                            // mark taint + HID quarantine, and abort all remaining queued items!
                             let msg = format!(
                                 "Device '{}' timed out after {}ms during canvas act.",
                                 item.spec.alias, timeout_ms
                             );
+                            abort_reason = Some(msg.clone());
                             dev_out.push(CanvasActionResult {
                                 index: item.index,
-                                alias: item.spec.alias,
+                                alias: item.spec.alias.clone(),
                                 platform: item.spec.platform,
-                                device_id: item.spec.device_id,
-                                action: action_name,
+                                device_id: item.spec.device_id.clone(),
+                                action: action_name.clone(),
                                 canvas_ref: item.canvas_ref_raw,
                                 ok: false,
                                 outcome: "unknown".to_string(),
@@ -2035,6 +2147,35 @@ impl CanvasOrchestrator {
                                 error_message: Some(msg),
                             });
                         }
+                    }
+
+                    if let Some(reason) = abort_reason {
+                        client.taint_tracker().mark_tainted(reason.clone(), None);
+                        if is_canvas_hid_touch_or_key_action(&action_name) {
+                            let _ = client
+                                .quarantine()
+                                .mark_quarantined(&item.spec.device_id, reason.clone());
+                        }
+                        for rem in queue_iter {
+                            dev_out.push(CanvasActionResult {
+                                index: rem.index,
+                                alias: rem.spec.alias,
+                                platform: rem.spec.platform,
+                                device_id: rem.spec.device_id,
+                                action: rem.phone_action.action.unwrap_or_default(),
+                                canvas_ref: rem.canvas_ref_raw,
+                                ok: false,
+                                outcome: "not_sent".to_string(),
+                                duration_ms: 0,
+                                result: None,
+                                error_code: Some("CANVAS_ABORTED_AFTER_UNKNOWN".to_string()),
+                                error_message: Some(format!(
+                                    "Aborted queued action after prior '{}' on '{}' ended with outcome=unknown.",
+                                    action_name, item.spec.alias
+                                )),
+                            });
+                        }
+                        break;
                     }
                 }
                 dev_out
@@ -2161,7 +2302,7 @@ impl CanvasOrchestrator {
                         );
                     }
                 };
-                let estopped = client.estop_status().map(|e| e.active).unwrap_or(false);
+                let estopped = client.estop_status().map_or(true, |e| e.active);
                 let tainted = client.taint_tracker().state().tainted;
                 let quarantined = client.quarantine().is_quarantined(&spec_owned.device_id);
                 let control_enabled = client.policy().allow_control;
@@ -2692,6 +2833,176 @@ mod tests {
         assert_eq!(
             report.results[0].error_code.as_deref(),
             Some("CONTROL_DISABLED")
+        );
+    }
+
+    #[tokio::test]
+    async fn canvas_midflight_timeout_taints_quarantines_and_aborts_remaining_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let default_client = make_mock_client(base.join("default"), true);
+
+        let mut slow_policy = ControlPolicy::new(true, false);
+        slow_policy.min_action_interval_ms = 0.0;
+        let slow_rt = device_runtime_dir_for(&base, "00008140-HANG").unwrap();
+        let slow_client = Arc::new(
+            PhoneClient::new(
+                Arc::new(HangingBackend {
+                    inner: MockPhoneBackend::default(),
+                    delay: Duration::from_secs(5),
+                }),
+                slow_policy,
+            )
+            .with_runtime_dir(slow_rt),
+        );
+
+        let router =
+            Arc::new(DeviceFleetRouter::new(default_client, None).with_base_runtime_dir(base));
+        router.register_client("00008140-HANG", Arc::clone(&slow_client));
+        let orch = CanvasOrchestrator::new(router);
+        let devices =
+            parse_canvas_device_specs(&["slow=ios:00008140-HANG".into()], CanvasPlatform::Ios)
+                .unwrap();
+
+        let report = orch
+            .act(&CanvasActRequest {
+                devices,
+                actions: vec![
+                    CanvasActionItem {
+                        target: Some("slow".into()),
+                        action: "tap".into(),
+                        x: Some(0.5),
+                        y: Some(0.5),
+                        coord_space: Some("normalized".into()),
+                        ..Default::default()
+                    },
+                    CanvasActionItem {
+                        target: Some("slow".into()),
+                        action: "tap".into(),
+                        x: Some(0.2),
+                        y: Some(0.2),
+                        coord_space: Some("normalized".into()),
+                        ..Default::default()
+                    },
+                ],
+                per_device_timeout_ms: Some(120),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0].outcome, "unknown");
+        assert_eq!(
+            report.results[0].error_code.as_deref(),
+            Some("CANVAS_DEVICE_TIMEOUT")
+        );
+        assert_eq!(report.results[1].outcome, "not_sent");
+        assert_eq!(
+            report.results[1].error_code.as_deref(),
+            Some("CANVAS_ABORTED_AFTER_UNKNOWN")
+        );
+        assert!(
+            slow_client.taint_tracker().state().tainted,
+            "timed-out device must be marked tainted"
+        );
+        assert!(
+            slow_client.quarantine().is_quarantined("00008140-HANG"),
+            "timed-out HID touch action must quarantine device"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_0600_preserves_external_parent_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ext_dir = tmp.path().join("external");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::set_permissions(&ext_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_file = ext_dir.join("canvas.png");
+        write_private_file_0600(&out_file, b"png-bytes").unwrap();
+
+        let file_mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&ext_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(
+            dir_mode, 0o755,
+            "external parent dir must NOT be chmod 0700"
+        );
+    }
+
+    #[tokio::test]
+    async fn canvas_status_fails_closed_on_corrupt_estop_and_forwards_action_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let dev_rt = device_runtime_dir_for(&base, "00008140-FIELD").unwrap();
+        let client = make_mock_client(dev_rt.clone(), true);
+        let default_client = make_mock_client(base.join("default"), true);
+
+        let router = Arc::new(
+            DeviceFleetRouter::new(default_client, None).with_base_runtime_dir(base.clone()),
+        );
+        router.register_client("00008140-FIELD", Arc::clone(&client));
+        let orch = CanvasOrchestrator::new(router);
+        let devices =
+            parse_canvas_device_specs(&["dev=ios:00008140-FIELD".into()], CanvasPlatform::Ios)
+                .unwrap();
+
+        // 1. Forward coord_space + require_human_approval + approval_card_id + identifier/role.
+        let report = orch
+            .act(&CanvasActRequest {
+                devices: devices.clone(),
+                actions: vec![
+                    CanvasActionItem {
+                        target: Some("dev".into()),
+                        action: "tap".into(),
+                        x: Some(0.5),
+                        y: Some(0.5),
+                        coord_space: Some("normalized".into()),
+                        ..Default::default()
+                    },
+                    CanvasActionItem {
+                        target: Some("dev".into()),
+                        action: "tap".into(),
+                        x: Some(0.5),
+                        y: Some(0.5),
+                        label: Some("Delete Account".into()),
+                        confirm_risky: true,
+                        coord_space: Some("normalized".into()),
+                        require_human_approval: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(report.results[0].ok, "normalized tap should succeed");
+        assert!(
+            !report.results[1].ok
+                && report.results[1].error_code.as_deref() == Some("APPROVAL_REQUIRED"),
+            "require_human_approval must be forwarded into PhoneAction: {:?}",
+            report.results[1]
+        );
+
+        // 2. Corrupt estop.json (and corrupt epoch.json -> Err) must fail closed (`estopped == true`).
+        let mock_ctrl_dir = dev_rt.join("mock-control");
+        fs::create_dir_all(&mock_ctrl_dir).unwrap();
+        fs::write(mock_ctrl_dir.join("estop.json"), b"{not valid json").unwrap();
+        let status = orch.status(&devices, Some(2000), false).await.unwrap();
+        assert_eq!(status.devices.len(), 1);
+        assert!(
+            status.devices[0].estopped,
+            "corrupt estop.json must fail closed as estopped=true"
+        );
+        let _ = fs::remove_file(mock_ctrl_dir.join("estop.json"));
+        fs::write(mock_ctrl_dir.join("epoch.json"), b"{corrupt epoch").unwrap();
+        let status_corrupt_epoch = orch.status(&devices, Some(2000), false).await.unwrap();
+        assert!(
+            status_corrupt_epoch.devices[0].estopped,
+            "unreadable/corrupt epoch.json error must also fail closed as estopped=true"
         );
     }
 }

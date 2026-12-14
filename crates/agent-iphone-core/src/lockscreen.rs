@@ -116,7 +116,10 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = CoreResult<Vec<u8>>>,
 {
-    let png = tokio::time::timeout(budget, screenshot()).await.ok()?.ok()?;
+    let png = tokio::time::timeout(budget, screenshot())
+        .await
+        .ok()?
+        .ok()?;
     tokio::task::spawn_blocking(move || screenshot_looks_locked(&png))
         .await
         .ok()
@@ -161,7 +164,11 @@ mod tests {
 
     #[test]
     fn a_disabled_phone_is_recognised() {
-        assert!(text_looks_locked("iPhone을(를) 사용할 수 없음\n5분 후에 다시 시도하십시오"));
-        assert!(text_looks_locked("iPhone is Disabled\nTry Again in 5 Minutes"));
+        assert!(text_looks_locked(
+            "iPhone을(를) 사용할 수 없음\n5분 후에 다시 시도하십시오"
+        ));
+        assert!(text_looks_locked(
+            "iPhone is Disabled\nTry Again in 5 Minutes"
+        ));
     }
 }

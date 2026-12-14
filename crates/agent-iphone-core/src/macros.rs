@@ -312,7 +312,11 @@ impl<'a> MacroReplayer<'a> {
         let mut observed_bundle: Option<String> = None;
         let mut labels: Vec<String> = Vec::new();
 
-        if let Ok(read_val) = self.client.read(false, false, false, false, Some(1500)).await {
+        if let Ok(read_val) = self
+            .client
+            .read(false, false, false, false, Some(1500))
+            .await
+        {
             observed_bundle = extract_bundle_id_from_read(&read_val);
             if let Some(arr) = read_val.get("elements").and_then(Value::as_array) {
                 labels = arr
@@ -387,11 +391,7 @@ fn extract_bundle_id_from_read(read_val: &Value) -> Option<String> {
         return Some(bid.to_string());
     }
     if let Some(app_val) = read_val.get("app") {
-        if let Some(bid) = app_val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(bid) = app_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return Some(bid.to_string());
         }
         if let Some(bid) = app_val

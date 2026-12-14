@@ -127,7 +127,15 @@ fn is_unlabeled_icon(el: &UiElement) -> bool {
 fn is_interactive_pred(el: &UiElement) -> bool {
     matches!(
         el.role.as_str(),
-        "button" | "link" | "tab" | "switch" | "toggle" | "checkbox" | "textfield" | "slider" | "icon"
+        "button"
+            | "link"
+            | "tab"
+            | "switch"
+            | "toggle"
+            | "checkbox"
+            | "textfield"
+            | "slider"
+            | "icon"
     )
 }
 
@@ -161,10 +169,8 @@ fn eval_predictions(gt: &[GtElement], preds: &[UiElement]) -> ModeMetrics {
                 // Also count when a predicted box's center is cleanly inside GT and covers >= 20%
                 let pcx = (pb[0] + pb[2]) * 0.5;
                 let pcy = (pb[1] + pb[3]) * 0.5;
-                let center_hit = pcx >= g.box_[0]
-                    && pcx <= g.box_[2]
-                    && pcy >= g.box_[1]
-                    && pcy <= g.box_[3];
+                let center_hit =
+                    pcx >= g.box_[0] && pcx <= g.box_[2] && pcy >= g.box_[1] && pcy <= g.box_[3];
                 let score = if center_hit && thresh <= 0.30 {
                     iou.max(0.30)
                 } else {
@@ -233,17 +239,25 @@ fn summarize(rows: &[&SampleEval]) -> GroupSummary {
     let v_m30: usize = rows.iter().map(|r| r.vision_only.matched_iou30).sum();
     let v_m50: usize = rows.iter().map(|r| r.vision_only.matched_iou50).sum();
     let v_pred: usize = rows.iter().map(|r| r.vision_only.pred_total).sum();
-    let v_unlab: usize = rows.iter().map(|r| r.vision_only.unlabeled_icon_count).sum();
+    let v_unlab: usize = rows
+        .iter()
+        .map(|r| r.vision_only.unlabeled_icon_count)
+        .sum();
 
     let f_m30: usize = rows.iter().map(|r| r.vision_plus_ax.matched_iou30).sum();
     let f_m50: usize = rows.iter().map(|r| r.vision_plus_ax.matched_iou50).sum();
     let f_pred: usize = rows.iter().map(|r| r.vision_plus_ax.pred_total).sum();
-    let f_unlab: usize = rows.iter().map(|r| r.vision_plus_ax.unlabeled_icon_count).sum();
+    let f_unlab: usize = rows
+        .iter()
+        .map(|r| r.vision_plus_ax.unlabeled_icon_count)
+        .sum();
 
     let mut lats: Vec<f64> = rows.iter().map(|r| r.vision_ms).collect();
     lats.sort_by(|a, b| a.total_cmp(b));
     let p50 = lats[lats.len() / 2];
-    let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(lats.len() - 1)];
+    let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(lats.len() - 1)];
 
     let pct = |num: usize, den: usize| -> f64 {
         if den == 0 {
@@ -363,20 +377,27 @@ fn main() {
             .and_then(|s| serde_json::from_str(&s).ok());
 
         let t0 = Instant::now();
-        let (vision_els, engine) = match extract_elements(&png_bytes, ElementsMode::Vision, &ocr_opts) {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!("[error] {}: {e}", meta.sample_id);
-                continue;
-            }
-        };
+        let (vision_els, engine) =
+            match extract_elements(&png_bytes, ElementsMode::Vision, &ocr_opts) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("[error] {}: {e}", meta.sample_id);
+                    continue;
+                }
+            };
         let vision_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let vision_only = eval_predictions(&gt.elements, &vision_els);
 
         let mut fused_els = vision_els;
         if let Some(ref ax) = ax_screen {
-            enrich_vision_elements_with_ax(&mut fused_els, ax, gt.image_width, gt.image_height, None);
+            enrich_vision_elements_with_ax(
+                &mut fused_els,
+                ax,
+                gt.image_width,
+                gt.image_height,
+                None,
+            );
         }
         let vision_plus_ax = eval_predictions(&gt.elements, &fused_els);
 
@@ -442,7 +463,10 @@ fn main() {
     std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
         .expect("failed to write eval_baseline.json");
 
-    println!("\n=== OFFLINE EVAL SUMMARY ({} samples) ===", report.total_samples);
+    println!(
+        "\n=== OFFLINE EVAL SUMMARY ({} samples) ===",
+        report.total_samples
+    );
     println!(
         "OVERALL | gt={} | Vision-only R@30={:.1}% R@50={:.1}% (unlab={}) | +AX R@30={:.1}% R@50={:.1}% (unlab={}) | p50={:.0}ms p95={:.0}ms",
         report.overall.gt_total,
@@ -458,13 +482,25 @@ fn main() {
     for (k, g) in &report.by_form_factor {
         println!(
             "  form={:<6} (n={:<2}) | Vision R@30={:.1}% R@50={:.1}% | +AX R@30={:.1}% R@50={:.1}% | p50={:.0}ms",
-            k, g.samples, g.vision_recall_iou30, g.vision_recall_iou50, g.fused_recall_iou30, g.fused_recall_iou50, g.latency_p50_ms
+            k,
+            g.samples,
+            g.vision_recall_iou30,
+            g.vision_recall_iou50,
+            g.fused_recall_iou30,
+            g.fused_recall_iou50,
+            g.latency_p50_ms
         );
     }
     for (k, g) in &report.by_theme {
         println!(
             "  theme={:<5} (n={:<2}) | Vision R@30={:.1}% R@50={:.1}% | +AX R@30={:.1}% R@50={:.1}% | p50={:.0}ms",
-            k, g.samples, g.vision_recall_iou30, g.vision_recall_iou50, g.fused_recall_iou30, g.fused_recall_iou50, g.latency_p50_ms
+            k,
+            g.samples,
+            g.vision_recall_iou30,
+            g.vision_recall_iou50,
+            g.fused_recall_iou30,
+            g.fused_recall_iou50,
+            g.latency_p50_ms
         );
     }
     println!("Saved report: {}", out_path.display());

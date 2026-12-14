@@ -39,8 +39,8 @@ fn append_steering_line(path: &Path, msg: &SteeringMessage) -> std::io::Result<(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_string(msg)
-        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    let mut line =
+        serde_json::to_string(msg).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
     line.push('\n');
 
     let mut opts = OpenOptions::new();
@@ -167,11 +167,7 @@ impl SteeringQueue {
     }
 
     /// Push a live steering message with an explicit sender identifier.
-    pub fn say_from(
-        &self,
-        sender: impl Into<String>,
-        text: impl Into<String>,
-    ) -> SteeringMessage {
+    pub fn say_from(&self, sender: impl Into<String>, text: impl Into<String>) -> SteeringMessage {
         let msg = SteeringMessage {
             id: uuid::Uuid::new_v4().to_string(),
             sender: sender.into(),
@@ -214,7 +210,11 @@ impl SteeringQueue {
 
     /// Number of currently queued (undrained) steering messages.
     pub fn pending_count(&self) -> usize {
-        let mem = self.messages.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mem = self
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let disk = self
             .disk_path
             .as_deref()

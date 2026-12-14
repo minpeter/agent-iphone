@@ -427,8 +427,13 @@ impl ControlEpochFence {
         if command_epoch < cur {
             return Err(CoreError::with_details(
                 "STALE_CONTROL_EPOCH",
-                format!("Stale command rejected: command_epoch={command_epoch} < current_epoch={cur}"),
-                Some("Re-acquire control or refresh status to obtain the latest control_epoch.".into()),
+                format!(
+                    "Stale command rejected: command_epoch={command_epoch} < current_epoch={cur}"
+                ),
+                Some(
+                    "Re-acquire control or refresh status to obtain the latest control_epoch."
+                        .into(),
+                ),
                 serde_json::json!({
                     "command_epoch": command_epoch,
                     "current_epoch": cur,
@@ -577,7 +582,9 @@ impl ResumeTokenStore {
         let token_id = parts[1];
         let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(parts[2])
-            .map_err(|_| CoreError::coded("INVALID_RESUME_TOKEN", "Invalid resume token encoding."))?;
+            .map_err(|_| {
+                CoreError::coded("INVALID_RESUME_TOKEN", "Invalid resume token encoding.")
+            })?;
 
         let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = map.get_mut(token_id) else {
@@ -637,6 +644,7 @@ struct PersistedKillSwitch {
 #[derive(Debug, Clone)]
 pub struct HardwareKillSwitch {
     tripped: Arc<AtomicBool>,
+    persisted_on_disk: Arc<AtomicBool>,
     trip_count: Arc<AtomicU64>,
     reason: Arc<StdMutex<Option<String>>>,
     disk_path: Option<std::path::PathBuf>,
@@ -652,29 +660,40 @@ impl HardwareKillSwitch {
     pub fn new() -> Self {
         Self {
             tripped: Arc::new(AtomicBool::new(false)),
+            persisted_on_disk: Arc::new(AtomicBool::new(false)),
             trip_count: Arc::new(AtomicU64::new(0)),
             reason: Arc::new(StdMutex::new(None)),
             disk_path: None,
         }
     }
 
+    fn path_present_or_suspicious(path: &std::path::Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    }
+
     /// Attach a `0600` cross-process persistence file (`<runtime_dir>/kill_switch.json`) so trips
     /// in any process (MCP, daemon, CLI) propagate across processes and survive restarts.
     pub fn with_disk_path(mut self, path: std::path::PathBuf) -> Self {
-        if path.exists() {
+        if Self::path_present_or_suspicious(&path) {
             match std::fs::read(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<PersistedKillSwitch>(&b).ok())
             {
                 Some(p) if p.tripped => {
                     self.tripped.store(true, Ordering::Release);
+                    self.persisted_on_disk.store(true, Ordering::Release);
                     self.trip_count
                         .store(p.trip_count.max(1), Ordering::Release);
                     *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = p.reason;
                 }
                 None => {
-                    // Corrupt marker file fails closed as tripped!
+                    // Corrupt / unreadable / dangling symlink marker fails closed as tripped!
                     self.tripped.store(true, Ordering::Release);
+                    self.persisted_on_disk.store(true, Ordering::Release);
                     self.trip_count.store(1, Ordering::Release);
                     *self.reason.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some("corrupted kill_switch.json on disk (fail-closed)".into());
@@ -690,7 +709,7 @@ impl HardwareKillSwitch {
         let Some(ref path) = self.disk_path else {
             return self.tripped.load(Ordering::Acquire);
         };
-        if path.exists() {
+        if Self::path_present_or_suspicious(path) {
             if !self.tripped.load(Ordering::Acquire) {
                 if let Some(p) = std::fs::read(path)
                     .ok()
@@ -700,21 +719,28 @@ impl HardwareKillSwitch {
                         *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = p.reason;
                         self.trip_count
                             .fetch_max(p.trip_count.max(1), Ordering::AcqRel);
+                        self.persisted_on_disk.store(true, Ordering::Release);
                         self.tripped.store(true, Ordering::Release);
                     }
                 } else {
                     *self.reason.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some("corrupted kill_switch.json on disk (fail-closed)".into());
+                    self.persisted_on_disk.store(true, Ordering::Release);
                     self.tripped.store(true, Ordering::Release);
                 }
             }
             self.tripped.load(Ordering::Acquire)
         } else {
-            if self.tripped.load(Ordering::Acquire) {
+            // Only clear in-memory trip when the marker had actually been persisted to disk
+            // (so a failed disk write during `trip()` never silently disarms the kill switch!).
+            if self.tripped.load(Ordering::Acquire)
+                && self.persisted_on_disk.load(Ordering::Acquire)
+            {
                 self.tripped.store(false, Ordering::Release);
+                self.persisted_on_disk.store(false, Ordering::Release);
                 *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-            false
+            self.tripped.load(Ordering::Acquire)
         }
     }
 
@@ -743,7 +769,9 @@ impl HardwareKillSwitch {
         Err(CoreError::with_details(
             "HARDWARE_KILL_SWITCH_TRIPPED",
             format!("Action aborted by hardware kill-switch: {reason}"),
-            Some("Human operator must reset the kill-switch and re-observe before resuming.".into()),
+            Some(
+                "Human operator must reset the kill-switch and re-observe before resuming.".into(),
+            ),
             serde_json::json!({
                 "reason": reason,
                 "trip_count": self.trip_count.load(Ordering::Acquire),
@@ -785,16 +813,17 @@ impl HardwareKillSwitch {
                         f.sync_all()
                     })
                     .is_ok()
+                    && std::fs::rename(&tmp, path).is_ok()
                 {
-                    let _ = std::fs::rename(&tmp, path);
+                    self.persisted_on_disk.store(true, Ordering::Release);
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
             #[cfg(not(unix))]
             {
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                    self.persisted_on_disk.store(true, Ordering::Release);
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -812,13 +841,17 @@ impl HardwareKillSwitch {
         if let Some(ref path) = self.disk_path {
             let _ = std::fs::remove_file(path);
         }
+        self.persisted_on_disk.store(false, Ordering::Release);
         self.tripped.store(false, Ordering::Release);
         *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Current trip reason, if tripped.
     pub fn reason(&self) -> Option<String> {
-        self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Total number of times this kill-switch has been tripped.
@@ -946,13 +979,19 @@ mod tests {
         let tok = store.issue("dev-1", "FaceID auth", 60);
         // Wrong device fails
         assert_eq!(
-            store.verify_and_consume(&tok.token, "dev-2").unwrap_err().code(),
+            store
+                .verify_and_consume(&tok.token, "dev-2")
+                .unwrap_err()
+                .code(),
             "INVALID_RESUME_TOKEN"
         );
         // Tampered signature fails
         let tampered = format!("{}X", tok.token);
         assert_eq!(
-            store.verify_and_consume(&tampered, "dev-1").unwrap_err().code(),
+            store
+                .verify_and_consume(&tampered, "dev-1")
+                .unwrap_err()
+                .code(),
             "INVALID_RESUME_TOKEN"
         );
         // Valid consumption succeeds once
@@ -960,7 +999,10 @@ mod tests {
         assert_eq!(reason, "FaceID auth");
         // Replay fails
         assert_eq!(
-            store.verify_and_consume(&tok.token, "dev-1").unwrap_err().code(),
+            store
+                .verify_and_consume(&tok.token, "dev-1")
+                .unwrap_err()
+                .code(),
             "RESUME_TOKEN_ALREADY_USED"
         );
     }
@@ -993,7 +1035,10 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
-        assert!(!ran, "action must not run when kill-switch is already tripped");
+        assert!(
+            !ran,
+            "action must not run when kill-switch is already tripped"
+        );
 
         // Post-action trip fails closed if unlock happens mid-action
         ks.reset();
@@ -1006,5 +1051,35 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(post_err.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
+    }
+
+    #[test]
+    fn kill_switch_stays_tripped_when_disk_persist_fails_and_dangling_symlink_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Regular file as parent -> persisting kill_switch.json fails, yet memory trip MUST hold!
+        let blocking_file = tmp.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        let unwritable_path = blocking_file.join("kill_switch.json");
+        let ks = HardwareKillSwitch::new().with_disk_path(unwritable_path);
+        ks.trip("locked");
+        assert!(
+            ks.is_tripped(),
+            "failed disk persistence must never clear an in-memory kill-switch trip"
+        );
+        assert_eq!(
+            ks.check_fast().unwrap_err().code(),
+            "HARDWARE_KILL_SWITCH_TRIPPED"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("dangling_kill_switch.json");
+            std::os::unix::fs::symlink(tmp.path().join("missing-target.json"), &link_path).unwrap();
+            let ks_sym = HardwareKillSwitch::new().with_disk_path(link_path);
+            assert!(
+                ks_sym.is_tripped(),
+                "dangling symlink at kill_switch.json must fail closed"
+            );
+        }
     }
 }

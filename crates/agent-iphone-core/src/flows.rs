@@ -252,9 +252,8 @@ pub fn parse_flow(raw: &str) -> CoreResult<FlowDefinition> {
 
 /// Parse a JSON flow specification.
 pub fn parse_flow_json(raw: &str) -> CoreResult<FlowDefinition> {
-    let val: Value = serde_json::from_str(raw).map_err(|e| {
-        CoreError::coded("FLOW_PARSE_ERROR", format!("Invalid flow JSON: {e}"))
-    })?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| CoreError::coded("FLOW_PARSE_ERROR", format!("Invalid flow JSON: {e}")))?;
     parse_flow_value(&val)
 }
 
@@ -498,7 +497,10 @@ pub fn parse_flow_yaml(raw: &str) -> CoreResult<FlowDefinition> {
 
 fn parse_yaml_step_item(first_line: &str, child_lines: &[&str]) -> CoreResult<Value> {
     if first_line.is_empty() && child_lines.is_empty() {
-        return Err(CoreError::coded("FLOW_PARSE_ERROR", "Empty YAML step item."));
+        return Err(CoreError::coded(
+            "FLOW_PARSE_ERROR",
+            "Empty YAML step item.",
+        ));
     }
 
     // Inline JSON object as step value, e.g. `- { tapOn: "General" }`
@@ -1076,7 +1078,38 @@ fn parse_step_value(val: &Value, idx: usize) -> CoreResult<FlowStep> {
     }
 }
 
-/// Interpolate `{{VAR}}` placeholders using `args`, then `flow_env`, then process env.
+/// Maximum total backspaces permitted in a single `eraseText` flow step.
+const MAX_ERASE_TEXT_COUNT: usize = 500;
+/// Maximum backspaces sent per `press_key` chunk (matching `policy.rs` `1..=50` cap).
+const ERASE_TEXT_CHUNK_SIZE: usize = 50;
+
+/// Hard safety/policy/control halt codes that `optional: true` MUST NEVER swallow.
+const HARD_SAFETY_HALT_CODES: &[&str] = &[
+    "PAUSED_BY_HUMAN",
+    "TAKEOVER_ACTIVE",
+    "OBSERVATION_INVALIDATED",
+    "CONTROL_DISABLED",
+    "DEVICE_ESTOPPED",
+    "HARDWARE_KILL_SWITCH_TRIPPED",
+    "HID_INPUT_QUARANTINED",
+    "SESSION_TAINTED",
+    "APPROVAL_REQUIRED",
+    "DEVICE_LOCKED",
+    "CONTROL_LOCKED",
+    "HIDDEN_SECURE_KEYPAD",
+    "BLOCKED_SENSITIVE_APP",
+    "BLOCKED_SYSTEM_APP",
+    "OUT_OF_SCOPE_APP",
+];
+
+fn is_hard_safety_halt(code: &str) -> bool {
+    HARD_SAFETY_HALT_CODES.contains(&code)
+}
+
+/// Interpolate `{{VAR}}` placeholders using explicit `args`, then `flow_env`.
+///
+/// Host process environment variables are intentionally NOT read here so untrusted
+/// flow files cannot exfiltrate host secrets (e.g. `{{OPENAI_API_KEY}}`).
 pub fn interpolate_template(
     input: &str,
     args: &HashMap<String, String>,
@@ -1092,13 +1125,8 @@ pub fn interpolate_template(
         let after_open = &rest[open + 2..];
         if let Some(close) = after_open.find("}}") {
             let key = after_open[..close].trim();
-            if let Some(val) = args
-                .get(key)
-                .or_else(|| flow_env.get(key))
-                .cloned()
-                .or_else(|| std::env::var(key).ok())
-            {
-                out.push_str(&val);
+            if let Some(val) = args.get(key).or_else(|| flow_env.get(key)) {
+                out.push_str(val);
             } else {
                 out.push_str("{{");
                 out.push_str(&after_open[..close]);
@@ -1125,18 +1153,34 @@ fn parse_point_spec(raw: &str) -> CoreResult<(f64, f64, &'static str)> {
     let ys = ys.trim();
     if let (Some(xp), Some(yp)) = (xs.strip_suffix('%'), ys.strip_suffix('%')) {
         let x: f64 = xp.trim().parse().map_err(|_| {
-            CoreError::coded("FLOW_INVALID_POINT", format!("Invalid X percentage in {raw:?}"))
+            CoreError::coded(
+                "FLOW_INVALID_POINT",
+                format!("Invalid X percentage in {raw:?}"),
+            )
         })?;
         let y: f64 = yp.trim().parse().map_err(|_| {
-            CoreError::coded("FLOW_INVALID_POINT", format!("Invalid Y percentage in {raw:?}"))
+            CoreError::coded(
+                "FLOW_INVALID_POINT",
+                format!("Invalid Y percentage in {raw:?}"),
+            )
         })?;
-        return Ok(((x / 100.0).clamp(0.0, 1.0), (y / 100.0).clamp(0.0, 1.0), "normalized"));
+        return Ok((
+            (x / 100.0).clamp(0.0, 1.0),
+            (y / 100.0).clamp(0.0, 1.0),
+            "normalized",
+        ));
     }
     let x: f64 = xs.parse().map_err(|_| {
-        CoreError::coded("FLOW_INVALID_POINT", format!("Invalid X coordinate in {raw:?}"))
+        CoreError::coded(
+            "FLOW_INVALID_POINT",
+            format!("Invalid X coordinate in {raw:?}"),
+        )
     })?;
     let y: f64 = ys.parse().map_err(|_| {
-        CoreError::coded("FLOW_INVALID_POINT", format!("Invalid Y coordinate in {raw:?}"))
+        CoreError::coded(
+            "FLOW_INVALID_POINT",
+            format!("Invalid Y coordinate in {raw:?}"),
+        )
     })?;
     Ok((x, y, "point"))
 }
@@ -1188,7 +1232,8 @@ impl<'a> FlowRunner<'a> {
                     });
                 }
                 Err(err) => {
-                    if optional {
+                    let hard_halt = is_hard_safety_halt(err.code());
+                    if optional && !hard_halt {
                         completed_steps += 1;
                         step_results.push(FlowStepResult {
                             index: idx,
@@ -1207,14 +1252,14 @@ impl<'a> FlowRunner<'a> {
                             index: idx,
                             step: step.name().to_string(),
                             ok: false,
-                            optional: false,
+                            optional,
                             skipped: false,
                             elapsed_ms: step_start.elapsed().as_millis() as u64,
                             error: Some(err.to_string()),
                             error_code: Some(err.code().to_string()),
                             output: None,
                         });
-                        if opts.stop_on_error {
+                        if opts.stop_on_error || hard_halt {
                             break;
                         }
                     }
@@ -1294,9 +1339,8 @@ impl<'a> FlowRunner<'a> {
             }
             FlowStep::OpenLink { url, .. } => {
                 let resolved_url = interp(url);
-                let mut act = base_action("launch_app");
-                act.bundle_id = Some(resolved_url.clone());
-                act.arguments = Some(vec![resolved_url]);
+                let mut act = base_action("open_url");
+                act.uri = Some(resolved_url);
                 self.client.act(&act).await
             }
             FlowStep::TapOn(target) => {
@@ -1327,10 +1371,18 @@ impl<'a> FlowRunner<'a> {
                 self.client.act(&act).await
             }
             FlowStep::EraseText { count, .. } => {
-                let mut act = base_action("press_key");
-                act.key = Some("backspace".to_string());
-                act.count = Some((*count).max(1));
-                self.client.act(&act).await
+                let total = (*count).clamp(1, MAX_ERASE_TEXT_COUNT);
+                let mut remaining = total;
+                let mut last_res = serde_json::json!({ "ok": true, "erased": 0 });
+                while remaining > 0 {
+                    let chunk = remaining.min(ERASE_TEXT_CHUNK_SIZE);
+                    let mut act = base_action("press_key");
+                    act.key = Some("backspace".to_string());
+                    act.count = Some(chunk);
+                    last_res = self.client.act(&act).await?;
+                    remaining -= chunk;
+                }
+                Ok(last_res)
             }
             FlowStep::PressKey { key, count, .. } => {
                 let resolved = interp(key);
@@ -1426,37 +1478,15 @@ impl<'a> FlowRunner<'a> {
                 Ok(res)
             }
             FlowStep::AssertNotVisible(target) => {
-                let gone = target
-                    .text
-                    .as_deref()
-                    .or(target.id.as_deref())
-                    .map(interp)
-                    .ok_or_else(|| {
-                        CoreError::coded(
-                            "FLOW_PARSE_ERROR",
-                            "assertNotVisible requires `text` or `id`.",
-                        )
-                    })?;
-                let timeout_s = target
-                    .timeout_ms
-                    .map(|ms| (ms as f64 / 1000.0).clamp(0.1, 120.0))
-                    .unwrap_or(5.0);
-                let res = self
-                    .client
-                    .wait(&WaitOptions {
-                        gone_text: Some(gone.clone()),
-                        timeout: Some(timeout_s),
-                        interval: Some(0.1),
-                        include_image: false,
-                        session_key: opts.session_key.clone(),
-                        ..Default::default()
-                    })
-                    .await?;
+                let wait_opts = Self::build_assert_not_visible_wait_options(target, flow, opts)?;
+                let timeout_s = wait_opts.timeout.unwrap_or(5.0);
+                let res = self.client.wait(&wait_opts).await?;
                 if res.get("matched").and_then(Value::as_bool) != Some(true) {
                     return Err(CoreError::with_details(
                         "FLOW_ASSERTION_FAILED",
                         format!(
-                            "assertNotVisible failed: {gone:?} remained visible for {timeout_s:.2}s"
+                            "assertNotVisible failed: {:?} / {:?} remained visible for {timeout_s:.2}s",
+                            wait_opts.gone_text, wait_opts.gone_identifier
                         ),
                         None,
                         res,
@@ -1487,6 +1517,35 @@ impl<'a> FlowRunner<'a> {
                 }))
             }
         }
+    }
+
+    fn build_assert_not_visible_wait_options(
+        target: &FlowTarget,
+        flow: &FlowDefinition,
+        opts: &FlowRunOptions,
+    ) -> CoreResult<WaitOptions> {
+        let interp = |s: &str| interpolate_template(s, &opts.args, &flow.env);
+        let gone_text = target.text.as_deref().map(interp);
+        let gone_identifier = target.id.as_deref().map(interp);
+        if gone_text.is_none() && gone_identifier.is_none() {
+            return Err(CoreError::coded(
+                "FLOW_PARSE_ERROR",
+                "assertNotVisible requires `text` or `id`.",
+            ));
+        }
+        let timeout_s = target
+            .timeout_ms
+            .map(|ms| (ms as f64 / 1000.0).clamp(0.1, 120.0))
+            .unwrap_or(5.0);
+        Ok(WaitOptions {
+            gone_text,
+            gone_identifier,
+            timeout: Some(timeout_s),
+            interval: Some(0.1),
+            include_image: false,
+            session_key: opts.session_key.clone(),
+            ..Default::default()
+        })
     }
 
     fn build_target_action(
@@ -1583,7 +1642,10 @@ env:
         let flow = parse_flow(yaml).unwrap();
         assert_eq!(flow.name.as_deref(), Some("settings-smoke"));
         assert_eq!(flow.app_id.as_deref(), Some("com.apple.Preferences"));
-        assert_eq!(flow.env.get("DEFAULT_TAB").map(String::as_str), Some("General"));
+        assert_eq!(
+            flow.env.get("DEFAULT_TAB").map(String::as_str),
+            Some("General")
+        );
         assert_eq!(flow.steps.len(), 14);
         assert!(matches!(
             flow.steps[0],
@@ -1592,7 +1654,10 @@ env:
                 ..
             }
         ));
-        assert!(matches!(flow.steps[4], FlowStep::EraseText { count: 3, .. }));
+        assert!(matches!(
+            flow.steps[4],
+            FlowStep::EraseText { count: 3, .. }
+        ));
     }
 
     #[tokio::test]
@@ -1601,8 +1666,8 @@ env:
         let backend = Arc::new(MockPhoneBackend::default());
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend.clone(), policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
 
         let yaml = r#"
 appId: com.apple.Preferences
@@ -1653,11 +1718,12 @@ name: search-wifi
 
         let recorded = backend.actions.lock().await.clone();
         assert!(recorded.iter().any(|a| {
-            a.kind == "type_text" && a.detail.get("text").and_then(Value::as_str) == Some("Bluetooth")
+            a.kind == "type_text"
+                && a.detail.get("text").and_then(Value::as_str) == Some("Bluetooth")
         }));
         assert!(recorded.iter().any(|a| {
-            a.kind == "launch_app"
-                && a.detail.get("bundle_id").and_then(Value::as_str)
+            a.kind == "open_url"
+                && a.detail.get("url").and_then(Value::as_str)
                     == Some("https://example.com/search?q=Bluetooth")
         }));
     }
@@ -1668,8 +1734,7 @@ name: search-wifi
         let backend = Arc::new(MockPhoneBackend::default());
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend, policy)
-            .with_runtime_dir(dir.path().to_path_buf());
+        let client = PhoneClient::new(backend, policy).with_runtime_dir(dir.path().to_path_buf());
 
         let json_flow = r#"{
             "name": "json-fail-check",
@@ -1692,5 +1757,147 @@ name: search-wifi
             report.step_results[1].error_code.as_deref(),
             Some("FLOW_ASSERTION_FAILED")
         );
+    }
+
+    #[tokio::test]
+    async fn open_link_dispatches_open_url_and_enforces_call_scheme_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
+
+        // 1. tel: scheme must be gated by call-scheme guard (APPROVAL_REQUIRED)
+        let tel_yaml = r#"
+- openLink: "tel:+15551234567"
+"#;
+        let report = FlowRunner::new(&client)
+            .run_str(tel_yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(!report.ok);
+        assert_eq!(
+            report.step_results[0].error_code.as_deref(),
+            Some("APPROVAL_REQUIRED")
+        );
+
+        // 2. https: scheme succeeds via open_url
+        let https_yaml = r#"
+- openLink: "https://example.com"
+"#;
+        let report_ok = FlowRunner::new(&client)
+            .run_str(https_yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            report_ok.ok,
+            "https openLink failed: {:?}",
+            report_ok.step_results
+        );
+        let recorded = backend.actions.lock().await.clone();
+        assert!(recorded.iter().any(|a| {
+            a.kind == "open_url"
+                && a.detail.get("url").and_then(Value::as_str) == Some("https://example.com")
+        }));
+    }
+
+    #[tokio::test]
+    async fn flow_blocks_process_env_exfil_optional_safety_swallow_id_not_visible_and_chunks_erase()
+    {
+        // 1. interpolate_template MUST NOT read arbitrary process env vars (e.g. PATH/HOME).
+        let args = HashMap::new();
+        let flow_env = HashMap::from([("ALLOWED".to_string(), "ok-val".to_string())]);
+        assert_eq!(
+            interpolate_template("{{PATH}}-{{ALLOWED}}", &args, &flow_env),
+            "{{PATH}}-ok-val"
+        );
+
+        // 2. optional: true MUST NOT swallow PAUSED_BY_HUMAN or CONTROL_DISABLED.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client =
+            PhoneClient::new(backend.clone(), policy).with_runtime_dir(dir.path().to_path_buf());
+        client
+            .pause(Some("operator test pause".into()))
+            .await
+            .unwrap();
+
+        let opt_yaml = r#"
+- tapOn:
+    text: "General"
+    optional: true
+- home
+"#;
+        let paused_report = FlowRunner::new(&client)
+            .run_str(opt_yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(!paused_report.ok);
+        assert_eq!(paused_report.failed_step, Some(0));
+        assert!(
+            matches!(
+                paused_report.step_results[0].error_code.as_deref(),
+                Some("PAUSED_BY_HUMAN" | "TAKEOVER_ACTIVE")
+            ),
+            "expected pause/takeover halt, got {:?}",
+            paused_report.step_results[0].error_code
+        );
+        assert!(
+            !paused_report.step_results[0].skipped,
+            "PAUSED_BY_HUMAN / TAKEOVER_ACTIVE must not be marked skipped"
+        );
+        assert_eq!(paused_report.step_results.len(), 1);
+
+        // 3. AssertNotVisible with `id` populates `gone_identifier` (NOT `gone_text`).
+        let target = FlowTarget {
+            id: Some("spinner_id".into()),
+            timeout_ms: Some(300),
+            ..Default::default()
+        };
+        let empty_flow = FlowDefinition {
+            app_id: None,
+            name: None,
+            env: HashMap::new(),
+            steps: Vec::new(),
+        };
+        let wait_opts = FlowRunner::build_assert_not_visible_wait_options(
+            &target,
+            &empty_flow,
+            &FlowRunOptions::default(),
+        )
+        .unwrap();
+        assert!(wait_opts.gone_text.is_none());
+        assert_eq!(wait_opts.gone_identifier.as_deref(), Some("spinner_id"));
+
+        // 4. EraseText > 50 chunks into batches of <= 50 (e.g. 75 -> 50 + 25).
+        let backend2 = Arc::new(MockPhoneBackend::default());
+        let mut policy2 = ControlPolicy::new(true, false);
+        policy2.min_action_interval_ms = 0.0;
+        let client2 = PhoneClient::new(backend2.clone(), policy2)
+            .with_runtime_dir(dir.path().join("erase-rt"));
+        let erase_yaml = r#"
+- eraseText: 75
+"#;
+        let erase_report = FlowRunner::new(&client2)
+            .run_str(erase_yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            erase_report.ok,
+            "eraseText: 75 failed: {:?}",
+            erase_report.step_results
+        );
+        let counts: Vec<u64> = backend2
+            .actions
+            .lock()
+            .await
+            .iter()
+            .filter(|a| a.kind == "press_key")
+            .filter_map(|a| a.detail.get("count").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(counts, vec![50, 25]);
     }
 }

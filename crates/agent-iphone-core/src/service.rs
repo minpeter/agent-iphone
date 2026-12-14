@@ -1168,9 +1168,11 @@ impl PhoneClient {
     }
 
     /// Reset the [`HardwareKillSwitch`] after verifying the caller is NOT an agent descendant.
+    /// Also clears any lingering session taint so an operator never needs two separate reset commands.
     pub fn reset_kill_switch_operator(&self) -> CoreResult<Value> {
         verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
         self.kill_switch.reset();
+        let _ = self.taint.clear_taint(true);
         Ok(self.kill_switch_status())
     }
 
@@ -1709,10 +1711,6 @@ impl PhoneClient {
                     );
                 }
                 Err(err) => {
-                    if err.code() == "DEVICE_LOCKED" {
-                        self.kill_switch
-                            .trip(format!("device locked during fill_secret: {err}"));
-                    }
                     let effect = classify_error_effect(&err, true);
                     let entry = self.journal.record(
                         "fill_secret",
@@ -1726,10 +1724,6 @@ impl PhoneClient {
                         self.taint.mark_tainted(
                             format!("fill_secret failed: {}", err.code()),
                             Some(entry.id),
-                        );
-                        let _ = self.quarantine.mark_quarantined(
-                            &udid,
-                            format!("fill_secret failed with uncertain HID key cleanup: {err}"),
                         );
                     }
                     return Err(err);
@@ -1877,10 +1871,6 @@ impl PhoneClient {
                 if effect.is_unknown() {
                     self.taint
                         .mark_tainted(format!("unlock failed: {}", err.code()), Some(entry.id));
-                    let _ = self.quarantine.mark_quarantined(
-                        &udid,
-                        format!("unlock failed with uncertain HID tap cleanup: {err}"),
-                    );
                 }
                 return Err(err);
             }
@@ -4524,7 +4514,9 @@ impl PhoneClient {
             )?;
         }
 
-        if !self.policy.dry_run && is_hid_touch_or_key_action(action) {
+        if !self.policy.dry_run
+            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
+        {
             if let Err(err) = self
                 .ensure_input_unlocked(action, req.allow_while_locked)
                 .await
@@ -5588,15 +5580,6 @@ impl PhoneClient {
             .await;
 
             if let Err(err) = dispatch_res {
-                // Once an action has been dispatched to the backend, a `DEVICE_LOCKED`
-                // failure means the device locked mid-flight (e.g. launch/open_url timed
-                // out and was classified as locked, or HID input hit a locked device).
-                // Latch the hardware kill switch and classify as `ActionEffect::Unknown`
-                // so the session is tainted (and HID quarantined for touch/key actions).
-                if err.code() == "DEVICE_LOCKED" {
-                    self.kill_switch
-                        .trip(format!("device locked mid-session during {action}: {err}"));
-                }
                 let effect = classify_error_effect(&err, true);
                 let entry = self.journal.record(
                     action,
@@ -5611,12 +5594,6 @@ impl PhoneClient {
                         format!("{action} ended in unknown state: {err}"),
                         Some(entry.id),
                     );
-                    if is_hid_touch_or_key_action(action) {
-                        let _ = self.quarantine.mark_quarantined(
-                            &udid,
-                            format!("{action} failed with uncertain HID touch/key cleanup: {err}"),
-                        );
-                    }
                 }
                 return Err(err);
             }
@@ -10945,6 +10922,7 @@ impl RpcDispatcher for PhoneClient {
         {
             self.verify_ipc_peer_is_operator(peer)?;
             self.kill_switch.reset();
+            let _ = self.taint.clear_taint(true);
             return Ok(serde_json::json!({
                 "ok": true,
                 "kill_switch": self.kill_switch_status(),
@@ -14187,7 +14165,8 @@ mod wait_ready_tests {
             .unwrap_err();
         assert_eq!(err.code(), "TIMEOUT");
 
-        // Must record ActionEffect::Unknown in ExecutionJournal, taint session, and quarantine HID
+        // Must record ActionEffect::Unknown in ExecutionJournal and taint session,
+        // without auto-quarantining HID input across restarts.
         let last = client
             .journal()
             .last_unknown()
@@ -14196,12 +14175,12 @@ mod wait_ready_tests {
         assert!(last.effect.is_unknown());
         assert!(client.is_tainted());
         assert!(
-            client
+            !client
                 .quarantine()
                 .is_quarantined("MOCK-00008140-0000000000000001")
         );
 
-        // Next action is blocked by quarantine first, then by taint after quarantine clear
+        // Next action is blocked by SESSION_TAINTED until a fresh observe (or operator force-clear).
         let err2 = client
             .act(&PhoneAction {
                 action: Some("home".into()),
@@ -14209,21 +14188,9 @@ mod wait_ready_tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err2.code(), "HID_INPUT_QUARANTINED");
+        assert_eq!(err2.code(), "SESSION_TAINTED");
 
-        client
-            .clear_quarantine_operator("MOCK-00008140-0000000000000001")
-            .unwrap();
-        let err3 = client
-            .act(&PhoneAction {
-                action: Some("home".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err3.code(), "SESSION_TAINTED");
-
-        // Operator can clear taint with force
+        // Operator can still clear taint with force.
         client.clear_taint_operator(true).unwrap();
         assert!(!client.is_tainted());
     }
@@ -15665,8 +15632,8 @@ mod wait_ready_tests {
             .unwrap();
         assert_eq!(wake["ok"], true);
 
-        // 3. Post-dispatch DEVICE_LOCKED (returned by backend after dispatch) MUST latch the
-        //    hardware kill switch, record ActionEffect::Unknown, and taint the session!
+        // 3. Post-dispatch DEVICE_LOCKED (returned by backend after dispatch) must NOT
+        //    trip the hardware kill switch or taint the session; once unlocked, actions resume.
         mock.ax_screen.lock().await.elements.clear();
         *mock.locked.lock().await = Some(true);
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -15679,20 +15646,34 @@ mod wait_ready_tests {
             .unwrap_err();
         assert_eq!(post_dispatch_err.code(), "DEVICE_LOCKED");
         assert!(
-            client.kill_switch().is_tripped(),
-            "post-dispatch DEVICE_LOCKED must trip the hardware kill switch"
+            !client.kill_switch().is_tripped(),
+            "DEVICE_LOCKED must never auto-trip the hardware kill switch"
         );
         assert!(
-            client.taint_tracker().is_tainted(),
-            "post-dispatch DEVICE_LOCKED must taint the session"
+            !client.taint_tracker().is_tainted(),
+            "DEVICE_LOCKED must never taint the session"
         );
         assert_eq!(
             client.journal().last().unwrap().effect,
-            ActionEffect::Unknown
+            ActionEffect::NotSent
         );
 
-        // Subsequent action is blocked by HARDWARE_KILL_SWITCH_TRIPPED until operator resets.
+        // Once unlocked, subsequent action succeeds without manual kill-switch/taint resets.
         *mock.locked.lock().await = Some(false);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ok_res = client
+            .act(&PhoneAction {
+                action: Some("home".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok_res["ok"], true);
+
+        // Explicit operator kill-switch trip blocks mutations, and a single operator reset
+        // clears both the kill-switch and any lingering session taint.
+        client.kill_switch().trip("manual operator emergency stop");
+        client.taint_tracker().mark_tainted("lingering taint", None);
         tokio::time::sleep(Duration::from_millis(60)).await;
         let blocked = client
             .act(&PhoneAction {
@@ -15703,25 +15684,18 @@ mod wait_ready_tests {
             .unwrap_err();
         assert_eq!(blocked.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
 
-        // Operator resets kill switch + observes + clears taint -> mutations resume.
         client.reset_kill_switch_operator().unwrap();
-        client
-            .observe(&ObserveOptions {
-                include_image: false,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        client.clear_taint(false).unwrap();
+        assert!(!client.kill_switch().is_tripped());
+        assert!(!client.taint_tracker().is_tainted());
         tokio::time::sleep(Duration::from_millis(60)).await;
-        let ok_res = client
+        let ok_after_reset = client
             .act(&PhoneAction {
                 action: Some("home".into()),
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_after_reset["ok"], true);
     }
 
     #[tokio::test]
@@ -17170,8 +17144,30 @@ mod wait_ready_tests {
             ActionEffect::NotSent
         );
 
-        // B. Post-dispatch DEVICE_LOCKED (e.g. tap/launch timed out mid-flight after dispatch) ->
-        //    LATCHES kill switch, records ActionEffect::Unknown, taints session, and quarantines HID!
+        // A2. Locked `launch_app` is also refused in preflight without latching anything.
+        let err_launch_pre = client
+            .act(&PhoneAction {
+                action: Some("launch_app".into()),
+                bundle_id: Some("com.apple.Preferences".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_launch_pre.code(), "DEVICE_LOCKED");
+        assert!(!client.kill_switch().is_tripped());
+        assert!(!client.taint_tracker().is_tainted());
+        assert!(
+            !client
+                .quarantine()
+                .is_quarantined("MOCK-00008140-0000000000000001")
+        );
+        assert_eq!(
+            client.journal().last().unwrap().effect,
+            ActionEffect::NotSent
+        );
+
+        // B. Post-dispatch DEVICE_LOCKED (returned by backend) also classifies as NotSent
+        //    and NEVER auto-latches kill switch, session taint, or HID quarantine.
         mock.ax_screen.lock().await.elements.clear();
         *mock.locked.lock().await = Some(true);
         let err_post = client
@@ -17184,16 +17180,16 @@ mod wait_ready_tests {
             .await
             .unwrap_err();
         assert_eq!(err_post.code(), "DEVICE_LOCKED");
-        assert!(client.kill_switch().is_tripped());
-        assert!(client.taint_tracker().is_tainted());
+        assert!(!client.kill_switch().is_tripped());
+        assert!(!client.taint_tracker().is_tainted());
         assert!(
-            client
+            !client
                 .quarantine()
                 .is_quarantined("MOCK-00008140-0000000000000001")
         );
         assert_eq!(
             client.journal().last().unwrap().effect,
-            ActionEffect::Unknown
+            ActionEffect::NotSent
         );
     }
 
@@ -18143,7 +18139,7 @@ mod wait_ready_tests {
         assert_eq!(unauth_err.code(), "CLEAR_TAINT_LOCAL_CLI_ONLY");
         assert!(mcp_or_daemon.is_tainted());
 
-        // 3. After fresh observe, external CLI (disk sync) clears taint -> MCP/daemon immediately unblocks!
+        // 3. Fresh observe automatically clears taint across shared runtime_dir without manual CLI!
         mcp_or_daemon
             .observe(&ObserveOptions {
                 include_image: false,
@@ -18151,13 +18147,10 @@ mod wait_ready_tests {
             })
             .await
             .unwrap();
-        assert!(external_cli.taint_tracker().state().observed_since_taint);
-
-        let cleared = external_cli.clear_taint_operator(false).unwrap();
-        assert!(!cleared.tainted);
+        assert!(!mcp_or_daemon.is_tainted());
         assert!(
-            !mcp_or_daemon.is_tainted(),
-            "running MCP/daemon must immediately observe operator clear-taint via session_taint.json"
+            !external_cli.is_tainted(),
+            "external CLI must immediately observe auto-cleared taint via session_taint.json"
         );
         let ok = mcp_or_daemon
             .act(&PhoneAction {

@@ -23,7 +23,10 @@ fn escape_html(input: &str) -> String {
 
 /// Render a self-contained interactive HTML visual replay report from a diagnose JSON payload
 /// and execution journal entries.
-pub fn render_html_replay_report(diagnose_json: &Value, journal_entries: &[JournalEntry]) -> String {
+pub fn render_html_replay_report(
+    diagnose_json: &Value,
+    journal_entries: &[JournalEntry],
+) -> String {
     let pretty_diag =
         serde_json::to_string_pretty(diagnose_json).unwrap_or_else(|_| "{}".to_string());
     let mut rows = String::new();
@@ -31,10 +34,8 @@ pub fn render_html_replay_report(diagnose_json: &Value, journal_entries: &[Journ
         let ok = entry.effect.is_done() && entry.error_code.is_none();
         let status_cls = if ok { "ok" } else { "err" };
         let status_label = if ok { "OK" } else { "ERR" };
-        let err_text = entry
-            .error_code
-            .as_deref()
-            .unwrap_or("-");
+        let err_text = entry.error_code.as_deref().unwrap_or("-");
+        let obs_id = entry.observation_id.as_deref().unwrap_or("-");
         rows.push_str(&format!(
             "<tr class=\"{status_cls}\" data-action=\"{}\">\
              <td>#{}</td>\
@@ -43,6 +44,8 @@ pub fn render_html_replay_report(diagnose_json: &Value, journal_entries: &[Journ
              <td>{:?}</td>\
              <td>{}</td>\
              <td>{}</td>\
+             <td>{}</td>\
+             <td><code>{}</code></td>\
              </tr>\n",
             escape_html(&entry.action),
             entry.id,
@@ -51,10 +54,12 @@ pub fn render_html_replay_report(diagnose_json: &Value, journal_entries: &[Journ
             entry.effect,
             status_label,
             escape_html(err_text),
+            escape_html(&entry.summary),
+            escape_html(obs_id),
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"6\">No execution journal entries recorded in this session.</td></tr>");
+        rows.push_str("<tr><td colspan=\"8\">No execution journal entries recorded in this session.</td></tr>");
     }
 
     format!(
@@ -89,7 +94,7 @@ pub fn render_html_replay_report(diagnose_json: &Value, journal_entries: &[Journ
   <h2>Action Timeline</h2>
   <input id="filter" placeholder="Filter by action name…" oninput="filterRows()" />
   <table id="timeline">
-    <thead><tr><th>Seq</th><th>Timestamp (ms)</th><th>Action</th><th>Effect</th><th>Status</th><th>Error</th></tr></thead>
+    <thead><tr><th>Seq</th><th>Timestamp (ms)</th><th>Action</th><th>Effect</th><th>Status</th><th>Error</th><th>Summary</th><th>Observation</th></tr></thead>
     <tbody>
       {}
     </tbody>
@@ -116,7 +121,7 @@ function filterRows() {{
         diagnose_json
             .get("ok")
             .and_then(Value::as_bool)
-            .unwrap_or(true),
+            .unwrap_or(false),
         rows,
         escape_html(&pretty_diag),
     )
@@ -125,17 +130,28 @@ function filterRows() {{
 /// Build an OpenTelemetry OTLP/JSON (`resourceSpans`) trace document from a diagnose snapshot
 /// and execution journal entries.
 pub fn build_otel_trace_json(diagnose_json: &Value, journal_entries: &[JournalEntry]) -> Value {
-    let trace_id = format!("{:032x}", 0xA6E1_71F0_0000_0001u128);
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
     let spans: Vec<Value> = journal_entries
         .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(idx, entry)| {
             let start_ns = u128::from(entry.timestamp_ms) * 1_000_000;
-            let end_ns = start_ns + 1_000_000;
+            let next_start_ns = journal_entries
+                .get(idx + 1)
+                .map(|n| u128::from(n.timestamp_ms) * 1_000_000)
+                .filter(|&ns| ns > start_ns && ns.saturating_sub(start_ns) <= 60_000_000_000);
+            let end_ns = next_start_ns.unwrap_or(start_ns + 1_000_000);
             let span_id = format!("{:016x}", entry.id.max(1));
             let mut attrs = vec![
                 serde_json::json!({ "key": "agent_iphone.action", "value": { "stringValue": entry.action } }),
                 serde_json::json!({ "key": "agent_iphone.effect", "value": { "stringValue": format!("{:?}", entry.effect) } }),
             ];
+            if !entry.summary.is_empty() {
+                attrs.push(serde_json::json!({ "key": "agent_iphone.summary", "value": { "stringValue": entry.summary } }));
+            }
+            if let Some(ref obs_id) = entry.observation_id {
+                attrs.push(serde_json::json!({ "key": "agent_iphone.observation_id", "value": { "stringValue": obs_id } }));
+            }
             if let Some(ref req_id) = entry.request_id {
                 attrs.push(serde_json::json!({ "key": "agent_iphone.request_id", "value": { "stringValue": req_id } }));
             }
@@ -164,7 +180,7 @@ pub fn build_otel_trace_json(diagnose_json: &Value, journal_entries: &[JournalEn
                 "attributes": [
                     { "key": "service.name", "value": { "stringValue": "agent-iphone" } },
                     { "key": "service.version", "value": { "stringValue": env!("CARGO_PKG_VERSION") } },
-                    { "key": "diagnose.ok", "value": { "boolValue": diagnose_json.get("ok").and_then(Value::as_bool).unwrap_or(true) } },
+                    { "key": "diagnose.ok", "value": { "boolValue": diagnose_json.get("ok").and_then(Value::as_bool).unwrap_or(false) } },
                 ]
             },
             "scopeSpans": [{
@@ -178,36 +194,85 @@ pub fn build_otel_trace_json(diagnose_json: &Value, journal_entries: &[JournalEn
     })
 }
 
-/// Write the HTML replay report to `path`.
+fn write_private_atomic_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "Refusing to write diagnostic report through symlink {}",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("report");
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::rename(&tmp_path, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Write the HTML replay report to `path` with `0600` private permissions (rejecting symlinks).
 pub fn write_html_replay_report(
     path: &Path,
     diagnose_json: &Value,
     journal_entries: &[JournalEntry],
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let html = render_html_replay_report(diagnose_json, journal_entries);
-    std::fs::write(path, html)?;
-    Ok(())
+    write_private_atomic_file_0600(path, html.as_bytes())
 }
 
-/// Write the OTel OTLP/JSON trace document to `path`.
+/// Write the OTel OTLP/JSON trace document to `path` with `0600` private permissions (rejecting symlinks).
 pub fn write_otel_trace_json(
     path: &Path,
     diagnose_json: &Value,
     journal_entries: &[JournalEntry],
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let otel = build_otel_trace_json(diagnose_json, journal_entries);
-    std::fs::write(path, serde_json::to_string_pretty(&otel)?)?;
-    Ok(())
+    let bytes = serde_json::to_string_pretty(&otel)?;
+    write_private_atomic_file_0600(path, bytes.as_bytes())
 }
 
 #[cfg(test)]
@@ -241,5 +306,85 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0]["name"], "phone.tap");
         assert_eq!(spans[0]["status"]["code"], 1);
+    }
+
+    #[test]
+    fn otel_exports_generate_unique_trace_ids_include_summary_and_fail_closed_on_missing_ok() {
+        let entries = vec![JournalEntry {
+            id: 7,
+            timestamp_ms: 1_700_000_000_000,
+            action: "tap".into(),
+            request_id: None,
+            effect: ActionEffect::Done,
+            summary: "tapped <General>".into(),
+            error_code: None,
+            observation_id: Some("obs_7".into()),
+        }];
+        let empty = serde_json::json!({});
+        let html = render_html_replay_report(&empty, &entries);
+        assert!(html.contains("tapped &lt;General&gt;"));
+        assert!(html.contains("obs_7"));
+        assert!(
+            html.contains("<div class=\"label\">Diagnose OK</div><div class=\"val\">false</div>")
+        );
+
+        let t1 = build_otel_trace_json(&empty, &entries);
+        let t2 = build_otel_trace_json(&empty, &entries);
+        let id1 = t1["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]
+            .as_str()
+            .unwrap();
+        let id2 = t2["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]
+            .as_str()
+            .unwrap();
+        assert_eq!(id1.len(), 32);
+        assert_ne!(id1, id2);
+        let res_attrs = t1["resourceSpans"][0]["resource"]["attributes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            res_attrs
+                .iter()
+                .any(|a| a["key"] == "diagnose.ok" && a["value"]["boolValue"] == false)
+        );
+        let span_attrs = t1["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            span_attrs
+                .iter()
+                .any(|a| a["key"] == "agent_iphone.summary")
+        );
+        assert!(
+            span_attrs
+                .iter()
+                .any(|a| a["key"] == "agent_iphone.observation_id")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_report_writers_enforce_0600_and_reject_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let html_path = tmp.path().join("replay.html");
+        let otel_path = tmp.path().join("trace.json");
+        let diag = serde_json::json!({ "ok": true });
+        write_html_replay_report(&html_path, &diag, &[]).unwrap();
+        write_otel_trace_json(&otel_path, &diag, &[]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&html_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&otel_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let sym = tmp.path().join("evil.html");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        assert!(write_html_replay_report(&sym, &diag, &[]).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
     }
 }

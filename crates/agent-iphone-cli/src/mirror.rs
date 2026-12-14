@@ -235,7 +235,8 @@ impl PrivacyCurtainGate {
         }
         if self.is_active() {
             flags = (flags & !PFWS_FLAG_KEYFRAME) | PFWS_FLAG_CURTAIN;
-            let notice = br#"{"curtain":true,"message":"Privacy Curtain Active -- Screen Redacted"}"#;
+            let notice =
+                br#"{"curtain":true,"message":"Privacy Curtain Active -- Screen Redacted"}"#;
             encode_pfws_frame(PFWS_TYPE_CURTAIN, flags, seq, notice)
         } else {
             encode_pfws_frame(PFWS_TYPE_IMAGE, flags, seq, raw_image_bytes)
@@ -256,7 +257,8 @@ impl PrivacyCurtainGate {
         }
         if self.is_active() {
             flags |= PFWS_FLAG_CURTAIN;
-            let notice = br#"{"curtain":true,"message":"Privacy Curtain Active -- Screen Redacted"}"#;
+            let notice =
+                br#"{"curtain":true,"message":"Privacy Curtain Active -- Screen Redacted"}"#;
             encode_pfws_frame(PFWS_TYPE_CURTAIN, flags, seq, notice)
         } else {
             if is_keyframe {
@@ -293,7 +295,8 @@ pub struct MirrorState {
     pub client: Arc<PhoneClient>,
     pub curtain: PrivacyCurtainGate,
     pub backpressure: Arc<VideoBackpressure>,
-    viewer_backpressure: std::sync::Mutex<std::collections::HashMap<String, Arc<VideoBackpressure>>>,
+    viewer_backpressure:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<VideoBackpressure>>>,
     scoped_approve_sessions: std::sync::Mutex<std::collections::HashMap<String, (String, Instant)>>,
     pub paused: AtomicBool,
     pub seq: AtomicU32,
@@ -466,9 +469,14 @@ pub async fn serve_mirror_with_options(
 ) -> Result<()> {
     agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
         None,
-        Some(client.runtime_dir()),
+        Some(client.base_runtime_dir()),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if !allow_remote_approval && !bind_addr.ip().is_loopback() {
+        anyhow::bail!(
+            "Refusing to bind Web Live Mirror on non-loopback address {bind_addr} without `--allow-remote-approval`."
+        );
+    }
     let external_sock = agent_iphone_core::ApprovalBroker::external_socket_from_env()
         .map(|p| p.display().to_string());
     validate_mirror_remote_approval_env(allow_remote_approval, external_sock.as_deref())?;
@@ -561,9 +569,7 @@ pub fn is_loopback_host(host_header: &str) -> bool {
     if host_only.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host_only
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    host_only.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validate that an HTTP `Origin` header refers strictly to `http://` or `https://` on a loopback host.
@@ -615,9 +621,9 @@ fn extract_bearer_token(auth_header: &str) -> Option<&str> {
 pub fn extract_host_hostname(host_header: &str) -> Option<String> {
     let trimmed = host_header.trim();
     if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'@' || b == b'\\')
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'@' || b == b'\\'
+        })
     {
         return None;
     }
@@ -720,7 +726,13 @@ fn check_mirror_token(
     false
 }
 
-fn coord_to_hid(x: f64, y: f64, coord_space: &str, width_pt: f64, height_pt: f64) -> Result<(u16, u16), String> {
+fn coord_to_hid(
+    x: f64,
+    y: f64,
+    coord_space: &str,
+    width_pt: f64,
+    height_pt: f64,
+) -> Result<(u16, u16), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("coordinates must be finite numbers".into());
     }
@@ -771,9 +783,33 @@ async fn handle_mirror_conn(
     peer: SocketAddr,
     state: Arc<MirrorState>,
 ) -> Result<()> {
+    const MAX_HEADER_LINES: usize = 64;
+    const MAX_HEADER_LINE_BYTES: usize = 8192;
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+    const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
+    let req_read = tokio::time::timeout(
+        READ_TIMEOUT,
+        tokio::io::AsyncReadExt::take(&mut reader, (MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut req_line),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("mirror request line read timed out"))??;
+    if req_read == 0 {
+        return Ok(());
+    }
+    if req_line.len() > MAX_HEADER_LINE_BYTES {
+        let mut s = reader.into_inner();
+        write_http(
+            &mut s,
+            431,
+            "Request Header Fields Too Large",
+            "text/plain",
+            b"Request line exceeds 8 KiB limit",
+        )
+        .await?;
         return Ok(());
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -784,7 +820,7 @@ async fn handle_mirror_conn(
     let raw_target = parts[1];
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut ws_key: Option<String> = None;
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
@@ -795,17 +831,65 @@ async fn handle_mirror_conn(
     let mut cookie_header: Option<String> = None;
     let mut x_forwarded_proto: Option<String> = None;
 
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
+        let n = tokio::time::timeout(
+            READ_TIMEOUT,
+            tokio::io::AsyncReadExt::take(&mut reader, (MAX_HEADER_LINE_BYTES + 1) as u64)
+                .read_line(&mut line),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("mirror header read timed out"))??;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES || line.len() > MAX_HEADER_LINE_BYTES {
+            let mut s = reader.into_inner();
+            write_http(
+                &mut s,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Too many or oversized HTTP headers",
+            )
+            .await?;
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                match val.parse::<usize>() {
+                    Ok(parsed) => {
+                        if content_length.is_some_and(|prev| prev != parsed) {
+                            let mut s = reader.into_inner();
+                            write_http(
+                                &mut s,
+                                400,
+                                "Bad Request",
+                                "text/plain",
+                                b"Conflicting Content-Length headers",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        content_length = Some(parsed);
+                    }
+                    Err(_) => {
+                        let mut s = reader.into_inner();
+                        write_http(
+                            &mut s,
+                            400,
+                            "Bad Request",
+                            "text/plain",
+                            b"Invalid Content-Length header",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
             } else if key.eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("host") {
@@ -828,9 +912,24 @@ async fn handle_mirror_conn(
         }
     }
 
-    let mut body = vec![0u8; content_length.min(64 * 1024)];
+    let body_len = content_length.unwrap_or(0);
+    if body_len > MAX_BODY_BYTES {
+        let mut s = reader.into_inner();
+        write_http(
+            &mut s,
+            413,
+            "Payload Too Large",
+            "text/plain",
+            b"Request body exceeds 64 KiB limit",
+        )
+        .await?;
+        return Ok(());
+    }
+    let mut body = vec![0u8; body_len];
     if !body.is_empty() {
-        reader.read_exact(&mut body).await?;
+        tokio::time::timeout(READ_TIMEOUT, reader.read_exact(&mut body))
+            .await
+            .map_err(|_| anyhow::anyhow!("mirror body read timed out"))??;
     }
     let mut stream = reader.into_inner();
 
@@ -1593,11 +1692,7 @@ async fn handle_mirror_conn(
                 && let Err(err) = state
                     .client
                     .approval_broker()
-                    .check_remote_registration_invite(
-                        enrollment_token,
-                        challenge_id,
-                        &effective_rp,
-                    )
+                    .check_remote_registration_invite(enrollment_token, challenge_id, &effective_rp)
             {
                 let payload = serde_json::json!({
                     "ok": false,
@@ -1617,15 +1712,19 @@ async fn handle_mirror_conn(
             // N4: Validate Base64URL + P-256 public key bytes BEFORE consuming either the
             // one-time registration challenge or the one-time remote enrollment invite.
             let pk_trimmed = public_key_b64url.trim().trim_end_matches('=');
-            let pk_validation_err: Option<String> = match base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(pk_trimmed)
-                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(pk_trimmed))
-            {
-                Ok(pk_bytes) => agent_iphone_core::parse_p256_public_key_bytes(&pk_bytes)
-                    .err()
-                    .map(|e| e.to_string()),
-                Err(e) => Some(format!("Failed to decode passkey public key base64url: {e}")),
-            };
+            let pk_validation_err: Option<String> =
+                match base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(pk_trimmed)
+                    .or_else(|_| {
+                        base64::engine::general_purpose::STANDARD_NO_PAD.decode(pk_trimmed)
+                    }) {
+                    Ok(pk_bytes) => agent_iphone_core::parse_p256_public_key_bytes(&pk_bytes)
+                        .err()
+                        .map(|e| e.to_string()),
+                    Err(e) => Some(format!(
+                        "Failed to decode passkey public key base64url: {e}"
+                    )),
+                };
             if let Some(err_msg) = pk_validation_err {
                 let payload = serde_json::json!({
                     "ok": false,
@@ -1697,12 +1796,15 @@ async fn handle_mirror_conn(
                 .await?;
                 return Ok(());
             }
-            match state.client.approval_broker().register_passkey_encoded_for_rp(
-                credential_id.to_string(),
-                effective_rp,
-                label,
-                public_key_b64url,
-            ) {
+            match state
+                .client
+                .approval_broker()
+                .register_passkey_encoded_for_rp(
+                    credential_id.to_string(),
+                    effective_rp,
+                    label,
+                    public_key_b64url,
+                ) {
                 Ok(passkey) => {
                     let payload = serde_json::json!({
                         "ok": true,
@@ -1896,11 +1998,10 @@ async fn handle_mirror_conn(
                 return Ok(());
             }
             let effective_rp = requested_rp.unwrap_or_else(|| request_hostname.clone());
-            let challenge = state.client.approval_broker().issue_passkey_challenge_for_rp(
-                card_id,
-                Some(effective_rp),
-                None,
-            );
+            let challenge = state
+                .client
+                .approval_broker()
+                .issue_passkey_challenge_for_rp(card_id, Some(effective_rp), None);
             let allow_credential_ids: Vec<String> = state
                 .client
                 .approval_broker()
@@ -1985,13 +2086,20 @@ async fn handle_mirror_conn(
             let backend = state.client.backend();
 
             // Dispatch concrete Human Takeover input directly to `client.backend()`.
-            let dispatch_result: Result<Value, (u16, &'static str, String)> = match action.as_str() {
+            let dispatch_result: Result<Value, (u16, &'static str, String)> = match action.as_str()
+            {
                 "tap" => {
                     let coords = v
                         .get("x")
                         .and_then(Value::as_f64)
                         .zip(v.get("y").and_then(Value::as_f64))
-                        .ok_or_else(|| (400, "Bad Request", "missing numeric 'x' and 'y'".to_string()))
+                        .ok_or_else(|| {
+                            (
+                                400,
+                                "Bad Request",
+                                "missing numeric 'x' and 'y'".to_string(),
+                            )
+                        })
                         .and_then(|(x, y)| {
                             coord_to_hid(x, y, &coord_space, width_pt, height_pt)
                                 .map_err(|e| (400, "Bad Request", e))
@@ -2010,7 +2118,13 @@ async fn handle_mirror_conn(
                         .get("x")
                         .and_then(Value::as_f64)
                         .zip(v.get("y").and_then(Value::as_f64))
-                        .ok_or_else(|| (400, "Bad Request", "missing numeric 'x' and 'y'".to_string()))
+                        .ok_or_else(|| {
+                            (
+                                400,
+                                "Bad Request",
+                                "missing numeric 'x' and 'y'".to_string(),
+                            )
+                        })
                         .and_then(|(x, y)| {
                             coord_to_hid(x, y, &coord_space, width_pt, height_pt)
                                 .map_err(|e| (400, "Bad Request", e))
@@ -2035,7 +2149,13 @@ async fn handle_mirror_conn(
                         .get("x")
                         .and_then(Value::as_f64)
                         .zip(v.get("y").and_then(Value::as_f64))
-                        .ok_or_else(|| (400, "Bad Request", "missing numeric 'x' and 'y'".to_string()))
+                        .ok_or_else(|| {
+                            (
+                                400,
+                                "Bad Request",
+                                "missing numeric 'x' and 'y'".to_string(),
+                            )
+                        })
                         .and_then(|(x, y)| {
                             coord_to_hid(x, y, &coord_space, width_pt, height_pt)
                                 .map_err(|e| (400, "Bad Request", e))
@@ -2064,7 +2184,13 @@ async fn handle_mirror_conn(
                         .get("x")
                         .and_then(Value::as_f64)
                         .zip(v.get("y").and_then(Value::as_f64))
-                        .ok_or_else(|| (400, "Bad Request", "missing numeric 'x' and 'y'".to_string()))
+                        .ok_or_else(|| {
+                            (
+                                400,
+                                "Bad Request",
+                                "missing numeric 'x' and 'y'".to_string(),
+                            )
+                        })
                         .and_then(|(x, y)| {
                             coord_to_hid(x, y, &coord_space, width_pt, height_pt)
                                 .map_err(|e| (400, "Bad Request", e))
@@ -2073,7 +2199,13 @@ async fn handle_mirror_conn(
                         .get("x2")
                         .and_then(Value::as_f64)
                         .zip(v.get("y2").and_then(Value::as_f64))
-                        .ok_or_else(|| (400, "Bad Request", "missing numeric 'x2' and 'y2'".to_string()))
+                        .ok_or_else(|| {
+                            (
+                                400,
+                                "Bad Request",
+                                "missing numeric 'x2' and 'y2'".to_string(),
+                            )
+                        })
                         .and_then(|(x2, y2)| {
                             coord_to_hid(x2, y2, &coord_space, width_pt, height_pt)
                                 .map_err(|e| (400, "Bad Request", e))
@@ -2093,61 +2225,78 @@ async fn handle_mirror_conn(
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_else(|| "down".to_string());
-                    let (cx, cy) = match (
-                        v.get("x").and_then(Value::as_f64),
-                        v.get("y").and_then(Value::as_f64),
-                    ) {
-                        (Some(x), Some(y)) => coord_to_hid(x, y, &coord_space, width_pt, height_pt)
-                            .unwrap_or((32767, 32767)),
-                        _ => (32767, 32767),
-                    };
-                    let delta = 12000i32;
-                    let (x1, y1, x2, y2) = match dir.as_str() {
-                        "up" => (
-                            cx,
-                            (i32::from(cy) - delta).clamp(1000, 64535) as u16,
-                            cx,
-                            (i32::from(cy) + delta).clamp(1000, 64535) as u16,
-                        ),
-                        "down" => (
-                            cx,
-                            (i32::from(cy) + delta).clamp(1000, 64535) as u16,
-                            cx,
-                            (i32::from(cy) - delta).clamp(1000, 64535) as u16,
-                        ),
-                        "left" => (
-                            (i32::from(cx) - delta).clamp(1000, 64535) as u16,
-                            cy,
-                            (i32::from(cx) + delta).clamp(1000, 64535) as u16,
-                            cy,
-                        ),
-                        "right" => (
-                            (i32::from(cx) + delta).clamp(1000, 64535) as u16,
-                            cy,
-                            (i32::from(cx) - delta).clamp(1000, 64535) as u16,
-                            cy,
-                        ),
-                        other => {
-                            let payload = serde_json::json!({
-                                "ok": false,
-                                "error": format!("unsupported scroll direction {other:?}; expected up, down, left, or right")
-                            });
-                            write_http(
-                                &mut stream,
+                    let center_res: Result<(u16, u16), (u16, &'static str, String)> =
+                        match (v.get("x"), v.get("y")) {
+                            (None, None) => Ok((32767, 32767)),
+                            (Some(xv), Some(yv)) => match (xv.as_f64(), yv.as_f64()) {
+                                (Some(x), Some(y)) => {
+                                    coord_to_hid(x, y, &coord_space, width_pt, height_pt)
+                                        .map_err(|e| (400, "Bad Request", e))
+                                }
+                                _ => Err((
+                                    400,
+                                    "Bad Request",
+                                    "scroll x and y must be finite numbers".into(),
+                                )),
+                            },
+                            _ => Err((
                                 400,
                                 "Bad Request",
-                                "application/json",
-                                serde_json::to_string(&payload)?.as_bytes(),
-                            )
-                            .await?;
-                            return Ok(());
+                                "scroll requires both x and y when specifying coordinates".into(),
+                            )),
+                        };
+                    match center_res {
+                        Err(e) => Err(e),
+                        Ok((cx, cy)) => {
+                            let delta = 12000i32;
+                            let (x1, y1, x2, y2) = match dir.as_str() {
+                                "up" => (
+                                    cx,
+                                    (i32::from(cy) - delta).clamp(1000, 64535) as u16,
+                                    cx,
+                                    (i32::from(cy) + delta).clamp(1000, 64535) as u16,
+                                ),
+                                "down" => (
+                                    cx,
+                                    (i32::from(cy) + delta).clamp(1000, 64535) as u16,
+                                    cx,
+                                    (i32::from(cy) - delta).clamp(1000, 64535) as u16,
+                                ),
+                                "left" => (
+                                    (i32::from(cx) - delta).clamp(1000, 64535) as u16,
+                                    cy,
+                                    (i32::from(cx) + delta).clamp(1000, 64535) as u16,
+                                    cy,
+                                ),
+                                "right" => (
+                                    (i32::from(cx) + delta).clamp(1000, 64535) as u16,
+                                    cy,
+                                    (i32::from(cx) - delta).clamp(1000, 64535) as u16,
+                                    cy,
+                                ),
+                                other => {
+                                    let payload = serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("unsupported scroll direction {other:?}; expected up, down, left, or right")
+                                    });
+                                    write_http(
+                                        &mut stream,
+                                        400,
+                                        "Bad Request",
+                                        "application/json",
+                                        serde_json::to_string(&payload)?.as_bytes(),
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                            };
+                            backend
+                                .drag(x1, y1, x2, y2, 0.22, 10)
+                                .await
+                                .map(|()| serde_json::json!({ "ok": true, "action": "scroll", "direction": dir }))
+                                .map_err(|e| (500, "Internal Server Error", e.to_string()))
                         }
-                    };
-                    backend
-                        .drag(x1, y1, x2, y2, 0.22, 10)
-                        .await
-                        .map(|()| serde_json::json!({ "ok": true, "action": "scroll", "direction": dir }))
-                        .map_err(|e| (500, "Internal Server Error", e.to_string()))
+                    }
                 }
                 "type_text" => {
                     let text = v.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -2194,10 +2343,7 @@ async fn handle_mirror_conn(
                     } else if action == "lock" {
                         Ok(HardwareButton::Lock)
                     } else {
-                        let raw = v
-                            .get("button")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let raw = v.get("button").and_then(Value::as_str).unwrap_or_default();
                         HardwareButton::parse(raw).map_err(|e| (400, "Bad Request", e.to_string()))
                     };
                     match btn_res {
@@ -2588,10 +2734,12 @@ async fn handle_mirror_conn(
             }
 
             if is_remote_request || !token_valid {
-                if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(state.client.base_runtime_dir()),
-                ) {
+                if let Err(err) =
+                    agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
+                        None,
+                        Some(state.client.base_runtime_dir()),
+                    )
+                {
                     let payload = serde_json::json!({
                         "ok": false,
                         "code": err.code(),
@@ -2707,26 +2855,46 @@ async fn handle_mirror_conn(
         ("POST", "/api/pause") => {
             state.paused.store(true, Ordering::Release);
             let epoch = state.client.takeover_guard().on_takeover();
-            let res = state
+            match state
                 .client
                 .pause(Some("web-mirror one-click takeover".into()))
                 .await
-                .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }));
-            let payload = serde_json::json!({
-                "ok": true,
-                "paused": true,
-                "takeover": true,
-                "observation_epoch": epoch,
-                "device_response": res,
-            });
-            write_http(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                serde_json::to_string(&payload)?.as_bytes(),
-            )
-            .await?;
+            {
+                Ok(res) => {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "paused": true,
+                        "takeover": true,
+                        "observation_epoch": epoch,
+                        "device_response": res,
+                    });
+                    write_http(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        serde_json::to_string(&payload)?.as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "paused": true,
+                        "takeover": true,
+                        "observation_epoch": epoch,
+                        "error": err.to_string(),
+                    });
+                    write_http(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "application/json",
+                        serde_json::to_string(&payload)?.as_bytes(),
+                    )
+                    .await?;
+                }
+            }
         }
         ("POST", "/api/resume") => match state.client.resume_local_operator().await {
             Ok(res) => {
@@ -2800,8 +2968,8 @@ async fn handle_mirror_conn(
                 .await?;
                 return Ok(());
             };
-            let force_jpeg = extract_query_param(query, "mode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("jpeg"));
+            let force_jpeg =
+                extract_query_param(query, "mode").is_some_and(|m| m.eq_ignore_ascii_case("jpeg"));
             let viewer_id = extract_query_param(query, "viewer")
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 64)
@@ -2849,7 +3017,9 @@ async fn stream_pfws_frames(
             if let Some(kf) = initial_keyframe {
                 let seq = state.seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let paused = state.paused.load(Ordering::Acquire);
-                let frame = state.curtain.gate_hevc_frame(paused, true, seq, &kf.annex_b);
+                let frame = state
+                    .curtain
+                    .gate_hevc_frame(paused, true, seq, &kf.annex_b);
                 if write_ws_binary_frame(&mut stream, &frame).await.is_err() {
                     return Ok(());
                 }
@@ -2928,7 +3098,10 @@ async fn stream_pfws_frames(
 }
 
 async fn capture_mirror_frame_bytes(client: &PhoneClient) -> Vec<u8> {
-    client.fast_screenshot_jpeg(720, 75).await.unwrap_or_default()
+    client
+        .fast_screenshot_jpeg(720, 75)
+        .await
+        .unwrap_or_default()
 }
 
 async fn write_http(
@@ -3017,12 +3190,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         let mut w = [0u32; 80];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let off = i * 4;
-            *word = u32::from_be_bytes([
-                chunk[off],
-                chunk[off + 1],
-                chunk[off + 2],
-                chunk[off + 3],
-            ]);
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -4193,11 +4362,8 @@ mod tests {
         assert!(bad_origin.starts_with("HTTP/1.1 403 "), "got: {bad_origin}");
 
         // 4. Non-loopback Host (DNS rebinding) -> 403 Forbidden
-        let bad_host = send_raw_http(
-            addr,
-            "GET / HTTP/1.1\r\nHost: rebind.evil.example\r\n\r\n",
-        )
-        .await;
+        let bad_host =
+            send_raw_http(addr, "GET / HTTP/1.1\r\nHost: rebind.evil.example\r\n\r\n").await;
         assert!(bad_host.starts_with("HTTP/1.1 403 "), "got: {bad_host}");
 
         // 5. Cross-site Sec-Fetch-Site -> 403 Forbidden
@@ -4368,9 +4534,11 @@ mod tests {
             false,
         );
         // Simulate card originating from an external agent PID (distinct from mirror server process).
-        client
-            .approval_broker()
-            .set_card_creator_for_test(&card.card_id, Some(999_993), Vec::new());
+        client.approval_broker().set_card_creator_for_test(
+            &card.card_id,
+            Some(999_993),
+            Vec::new(),
+        );
         let list = send_raw_http(
             addr,
             &format!(
@@ -4396,7 +4564,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(decided.contains("\"decision\":\"allow_once\""), "got: {decided}");
+        assert!(
+            decided.contains("\"decision\":\"allow_once\""),
+            "got: {decided}"
+        );
 
         // Verify the decision is reflected in the core ApprovalBroker and passes single-use enforcement
         let outcome = client
@@ -4533,7 +4704,11 @@ mod tests {
         let f2 = read_ws_binary_payload(&mut reader).await;
         let (h2, b2) = decode_pfws_frame(&f2).unwrap();
         assert_eq!(h2.frame_type, PFWS_TYPE_HEVC);
-        assert_ne!(h2.flags & PFWS_FLAG_KEYFRAME, 0, "must resume on IDR keyframe");
+        assert_ne!(
+            h2.flags & PFWS_FLAG_KEYFRAME,
+            0,
+            "must resume on IDR keyframe"
+        );
         assert_eq!(b2, &[0, 0, 0, 1, 0x26, 0x01, 0xAA]);
         assert!(state.backpressure.dropped_pframes() >= 1);
         drop(reader);
@@ -4571,7 +4746,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r4_claude_b1_mirror_blocks_agent_startup_and_decide_self_approval_and_isolates_viewer_backpressure() {
+    async fn r4_claude_b1_mirror_blocks_agent_startup_and_decide_self_approval_and_isolates_viewer_backpressure()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let client =
             Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
@@ -4631,7 +4807,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(resp.starts_with("HTTP/1.1 403 "), "expected 403 Forbidden: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403 "),
+            "expected 403 Forbidden: {resp}"
+        );
         assert!(resp.contains("SELF_APPROVAL_BLOCKED"), "got: {resp}");
         assert_eq!(
             client.approval_broker().list_pending().len(),
@@ -4721,7 +4900,10 @@ mod tests {
             &format!("GET /approve?token={tok} HTTP/1.1\r\nHost: {remote_host}\r\n\r\n"),
         )
         .await;
-        assert!(mobile_page.starts_with("HTTP/1.1 200 "), "got: {mobile_page}");
+        assert!(
+            mobile_page.starts_with("HTTP/1.1 200 "),
+            "got: {mobile_page}"
+        );
         assert!(
             mobile_page.contains("Set-Cookie: agent_iphone_mirror_token=")
                 && mobile_page.contains("HttpOnly; SameSite=Strict"),
@@ -4742,10 +4924,16 @@ mod tests {
             ("GET /", None),
             ("GET /stream", None),
             ("POST /api/passkeys/enroll-invite", Some("{}")),
-            ("POST /api/passkeys/revoke", Some(r#"{"credential_id":"cred-remote-iphone"}"#)),
+            (
+                "POST /api/passkeys/revoke",
+                Some(r#"{"credential_id":"cred-remote-iphone"}"#),
+            ),
             ("POST /api/pause", Some("{}")),
             ("POST /api/resume", Some("{}")),
-            ("POST /api/input", Some(r#"{"action":"tap","x":100,"y":200}"#)),
+            (
+                "POST /api/input",
+                Some(r#"{"action":"tap","x":100,"y":200}"#),
+            ),
             ("POST /api/curtain", Some("{}")),
             ("POST /api/say", Some(r#"{"text":"hi"}"#)),
         ] {
@@ -4762,7 +4950,8 @@ mod tests {
             };
             let forbidden = send_raw_http(addr, &raw_req).await;
             assert!(
-                forbidden.starts_with("HTTP/1.1 403 ") && forbidden.contains("REMOTE_ENDPOINT_FORBIDDEN"),
+                forbidden.starts_with("HTTP/1.1 403 ")
+                    && forbidden.contains("REMOTE_ENDPOINT_FORBIDDEN"),
                 "expected 403 REMOTE_ENDPOINT_FORBIDDEN for remote {method_path}, got: {forbidden}"
             );
         }
@@ -4783,7 +4972,8 @@ mod tests {
             )
             .await;
             assert!(
-                no_tok.starts_with("HTTP/1.1 403 ") && no_tok.contains("REMOTE_ENROLLMENT_TOKEN_REQUIRED"),
+                no_tok.starts_with("HTTP/1.1 403 ")
+                    && no_tok.contains("REMOTE_ENROLLMENT_TOKEN_REQUIRED"),
                 "expected 403 REMOTE_ENROLLMENT_TOKEN_REQUIRED for remote {method_path}, got: {no_tok}"
             );
         }
@@ -4799,14 +4989,16 @@ mod tests {
         )
         .await;
         assert!(
-            loopback_no_ch.starts_with("HTTP/1.1 400 ") && loopback_no_ch.contains("PASSKEY_CHALLENGE_REQUIRED"),
+            loopback_no_ch.starts_with("HTTP/1.1 400 ")
+                && loopback_no_ch.contains("PASSKEY_CHALLENGE_REQUIRED"),
             "got: {loopback_no_ch}"
         );
 
         // 3c. Mint one-time enrollment invite on loopback POST /api/passkeys/enroll-invite,
         //     then execute BOTH register/options AND register over the real non-loopback
         //     Host + Origin (browser-compatible WebAuthn remote enrollment!).
-        let invite_req_body = serde_json::json!({ "rp_id": remote_rp, "ttl_secs": 300 }).to_string();
+        let invite_req_body =
+            serde_json::json!({ "rp_id": remote_rp, "ttl_secs": 300 }).to_string();
         let invite_resp = send_raw_http(
             addr,
             &format!(
@@ -4816,9 +5008,15 @@ mod tests {
             ),
         )
         .await;
-        assert!(invite_resp.starts_with("HTTP/1.1 200 "), "got: {invite_resp}");
+        assert!(
+            invite_resp.starts_with("HTTP/1.1 200 "),
+            "got: {invite_resp}"
+        );
         let invite_json = http_json_body(&invite_resp);
-        let enrollment_token = invite_json["enrollment_token"].as_str().unwrap().to_string();
+        let enrollment_token = invite_json["enrollment_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(!enrollment_token.is_empty());
 
         let opt_body = serde_json::json!({
@@ -4879,7 +5077,8 @@ mod tests {
         )
         .await;
         assert!(
-            replay_opt.starts_with("HTTP/1.1 403 ") && replay_opt.contains("PASSKEY_ENROLLMENT_INVITE_CONSUMED"),
+            replay_opt.starts_with("HTTP/1.1 403 ")
+                && replay_opt.contains("PASSKEY_ENROLLMENT_INVITE_CONSUMED"),
             "got: {replay_opt}"
         );
 
@@ -4893,7 +5092,8 @@ mod tests {
         )
         .await;
         assert!(
-            replay_reg.starts_with("HTTP/1.1 403 ") && replay_reg.contains("PASSKEY_ENROLLMENT_INVITE_CONSUMED"),
+            replay_reg.starts_with("HTTP/1.1 403 ")
+                && replay_reg.contains("PASSKEY_ENROLLMENT_INVITE_CONSUMED"),
             "got: {replay_reg}"
         );
 
@@ -4921,9 +5121,11 @@ mod tests {
             false,
         );
         // Simulate card originating from an external agent PID (distinct from mirror server process).
-        client
-            .approval_broker()
-            .set_card_creator_for_test(&card.card_id, Some(999_994), Vec::new());
+        client.approval_broker().set_card_creator_for_test(
+            &card.card_id,
+            Some(999_994),
+            Vec::new(),
+        );
 
         // 4. Non-loopback POST /api/approvals/decide WITHOUT passkey_assertion -> 403 REMOTE_PASSKEY_REQUIRED
         let no_pk_body = serde_json::json!({
@@ -4941,7 +5143,10 @@ mod tests {
         )
         .await;
         assert!(no_pk_resp.starts_with("HTTP/1.1 403 "), "got: {no_pk_resp}");
-        assert!(no_pk_resp.contains("REMOTE_PASSKEY_REQUIRED"), "got: {no_pk_resp}");
+        assert!(
+            no_pk_resp.contains("REMOTE_PASSKEY_REQUIRED"),
+            "got: {no_pk_resp}"
+        );
 
         // 5. Issue challenge via POST /api/approvals/challenge
         let ch_req_body = serde_json::json!({
@@ -4989,12 +5194,22 @@ mod tests {
             ),
         )
         .await;
-        assert!(ok_dec_resp.starts_with("HTTP/1.1 200 "), "got: {ok_dec_resp}");
+        assert!(
+            ok_dec_resp.starts_with("HTTP/1.1 200 "),
+            "got: {ok_dec_resp}"
+        );
         assert!(ok_dec_resp.contains("\"decision\":\"allow_once\""));
 
         let outcome = client
             .approval_broker()
-            .enforce_approval(&card.card_id, "sess-remote", "dev-remote", "lease-remote", "tap", &args)
+            .enforce_approval(
+                &card.card_id,
+                "sess-remote",
+                "dev-remote",
+                "lease-remote",
+                "tap",
+                &args,
+            )
             .unwrap();
         assert_eq!(outcome.decision, ApprovalDecisionKind::AllowOnce);
 
@@ -5069,7 +5284,10 @@ mod tests {
                 ),
             )
             .await;
-            assert!(resp.starts_with("HTTP/1.1 200 "), "payload={payload} got: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 "),
+                "payload={payload} got: {resp}"
+            );
         }
         assert_eq!(backend.actions.lock().await.len(), baseline_actions + 7);
 
@@ -5092,7 +5310,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(blocked_again.starts_with("HTTP/1.1 409 "), "got: {blocked_again}");
+        assert!(
+            blocked_again.starts_with("HTTP/1.1 409 "),
+            "got: {blocked_again}"
+        );
         assert!(blocked_again.contains("TAKEOVER_REQUIRED"));
 
         task.abort();
@@ -5101,9 +5322,8 @@ mod tests {
     #[tokio::test]
     async fn n4_malformed_public_key_does_not_burn_remote_enrollment_invite() {
         let tmp = tempfile::tempdir().unwrap();
-        let client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()),
-        );
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
         let tok = "n4-remote-secret-token";
         let state = Arc::new(MirrorState::with_options(
             Arc::clone(&client),
@@ -5120,7 +5340,8 @@ mod tests {
         let signer = agent_iphone_core::Es256WebAuthnSigner::generate().unwrap();
 
         // 1. Mint one-time remote enrollment invite from loopback.
-        let invite_req_body = serde_json::json!({ "rp_id": remote_rp, "ttl_secs": 300 }).to_string();
+        let invite_req_body =
+            serde_json::json!({ "rp_id": remote_rp, "ttl_secs": 300 }).to_string();
         let invite_resp = send_raw_http(
             addr,
             &format!(
@@ -5130,7 +5351,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(invite_resp.starts_with("HTTP/1.1 200 "), "got: {invite_resp}");
+        assert!(
+            invite_resp.starts_with("HTTP/1.1 200 "),
+            "got: {invite_resp}"
+        );
         let enrollment_token = http_json_body(&invite_resp)["enrollment_token"]
             .as_str()
             .unwrap()
@@ -5277,7 +5501,8 @@ mod tests {
             "APPROVE_HTML_TEMPLATE must probe GET /api/approvals with existing scoped cookie on re-tapped grant before showing error"
         );
         assert!(
-            APPROVE_HTML_TEMPLATE.contains("const focusedCardId = (sp.get('card_id') || '').trim();")
+            APPROVE_HTML_TEMPLATE
+                .contains("const focusedCardId = (sp.get('card_id') || '').trim();")
                 && APPROVE_HTML_TEMPLATE.contains("const code = (hp.get('enroll') || '').trim();"),
             "APPROVE_HTML_TEMPLATE must preserve card_id focus and #enroll= handling"
         );
@@ -5320,9 +5545,11 @@ mod tests {
             None,
             false,
         );
-        client
-            .approval_broker()
-            .set_card_creator_for_test(&card1.card_id, Some(999_991), Vec::new());
+        client.approval_broker().set_card_creator_for_test(
+            &card1.card_id,
+            Some(999_991),
+            Vec::new(),
+        );
 
         let args2 = serde_json::json!({ "label": "Confirm Wire #2" });
         let card2 = client.approval_broker().request_approval(
@@ -5335,9 +5562,11 @@ mod tests {
             None,
             false,
         );
-        client
-            .approval_broker()
-            .set_card_creator_for_test(&card2.card_id, Some(999_992), Vec::new());
+        client.approval_broker().set_card_creator_for_test(
+            &card2.card_id,
+            Some(999_992),
+            Vec::new(),
+        );
 
         let grant1 = client
             .approval_broker()
@@ -5429,7 +5658,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(replay.starts_with("HTTP/1.1 403 "), "replay must fail: {replay}");
+        assert!(
+            replay.starts_with("HTTP/1.1 403 "),
+            "replay must fail: {replay}"
+        );
 
         // 5. Card-scoped cookie lists ONLY `card1` (NEVER `card2`) and cannot access mirror/passkeys/status!
         let list_resp = send_raw_http(
@@ -5446,9 +5678,15 @@ mod tests {
 
         for forbidden_req in [
             format!("GET / HTTP/1.1\r\nHost: {remote_host}\r\nCookie: {scoped_cookie}\r\n\r\n"),
-            format!("GET /api/status HTTP/1.1\r\nHost: {remote_host}\r\nCookie: {scoped_cookie}\r\n\r\n"),
-            format!("GET /api/passkeys HTTP/1.1\r\nHost: {remote_host}\r\nCookie: {scoped_cookie}\r\n\r\n"),
-            format!("POST /api/input HTTP/1.1\r\nHost: {remote_host}\r\nOrigin: https://{remote_host}\r\nCookie: {scoped_cookie}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"),
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: {remote_host}\r\nCookie: {scoped_cookie}\r\n\r\n"
+            ),
+            format!(
+                "GET /api/passkeys HTTP/1.1\r\nHost: {remote_host}\r\nCookie: {scoped_cookie}\r\n\r\n"
+            ),
+            format!(
+                "POST /api/input HTTP/1.1\r\nHost: {remote_host}\r\nOrigin: https://{remote_host}\r\nCookie: {scoped_cookie}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
         ] {
             let resp = send_raw_http(addr, &forbidden_req).await;
             assert!(
@@ -5458,7 +5696,8 @@ mod tests {
         }
 
         // 6. Card-scoped cookie CANNOT request challenge or decide `card2` (`403 SCOPED_CARD_MISMATCH`).
-        let ch2_body = serde_json::json!({ "card_id": card2.card_id, "rp_id": remote_rp }).to_string();
+        let ch2_body =
+            serde_json::json!({ "card_id": card2.card_id, "rp_id": remote_rp }).to_string();
         let ch2_resp = send_raw_http(
             addr,
             &format!(
@@ -5473,7 +5712,8 @@ mod tests {
             "got: {ch2_resp}"
         );
 
-        let dec2_body = serde_json::json!({ "card_id": card2.card_id, "decision": "allow_once" }).to_string();
+        let dec2_body =
+            serde_json::json!({ "card_id": card2.card_id, "decision": "allow_once" }).to_string();
         let dec2_resp = send_raw_http(
             addr,
             &format!(
@@ -5489,7 +5729,8 @@ mod tests {
         );
 
         // 7. Deciding `card1` WITHOUT WebAuthn passkey assertion is still rejected (`REMOTE_PASSKEY_REQUIRED`).
-        let dec1_no_pk_body = serde_json::json!({ "card_id": card1.card_id, "decision": "allow_once" }).to_string();
+        let dec1_no_pk_body =
+            serde_json::json!({ "card_id": card1.card_id, "decision": "allow_once" }).to_string();
         let dec1_no_pk = send_raw_http(
             addr,
             &format!(
@@ -5500,12 +5741,14 @@ mod tests {
         )
         .await;
         assert!(
-            dec1_no_pk.starts_with("HTTP/1.1 403 ") && dec1_no_pk.contains("REMOTE_PASSKEY_REQUIRED"),
+            dec1_no_pk.starts_with("HTTP/1.1 403 ")
+                && dec1_no_pk.contains("REMOTE_PASSKEY_REQUIRED"),
             "got: {dec1_no_pk}"
         );
 
         // 8. Deciding `card1` WITH a valid WebAuthn ES256 passkey assertion SUCCEEDS (`200 OK`)!
-        let ch1_body = serde_json::json!({ "card_id": card1.card_id, "rp_id": remote_rp }).to_string();
+        let ch1_body =
+            serde_json::json!({ "card_id": card1.card_id, "rp_id": remote_rp }).to_string();
         let ch1_resp = send_raw_http(
             addr,
             &format!(
@@ -5623,7 +5866,8 @@ mod tests {
             }
         });
 
-        let body_http = serde_json::json!({ "grant": grant_http, "card_id": card1.card_id }).to_string();
+        let body_http =
+            serde_json::json!({ "grant": grant_http, "card_id": card1.card_id }).to_string();
         let resp_http = send_raw_http(
             addr,
             &format!(
@@ -5641,7 +5885,8 @@ mod tests {
             "plain HTTP loopback exchange should NOT set `; Secure`: {resp_http}"
         );
 
-        let body_https = serde_json::json!({ "grant": grant_https, "card_id": card1.card_id }).to_string();
+        let body_https =
+            serde_json::json!({ "grant": grant_https, "card_id": card1.card_id }).to_string();
         let resp_https = send_raw_http(
             addr,
             &format!(
@@ -5657,6 +5902,99 @@ mod tests {
             resp_https.contains("; Secure"),
             "X-Forwarded-Proto: https MUST set `; Secure`: {resp_https}"
         );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_refuses_non_loopback_oversized_body_excess_headers_and_bad_scroll_coords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+
+        // 1. Non-loopback bind without allow_remote_approval is refused
+        let bind_err = serve_mirror_with_options(
+            Arc::clone(&client),
+            "0.0.0.0:0".parse().unwrap(),
+            2,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(bind_err.to_string().contains("non-loopback"));
+
+        // 2. Fleet device anti-self-approval checks base_runtime_dir (not only per-device runtime_dir)
+        let dev_dir =
+            agent_iphone_core::device_runtime_dir_for(tmp.path(), "00008140-FLEET-A").unwrap();
+        let fleet_client = Arc::new(client.for_fleet_device(client.backend().clone(), dev_dir));
+        agent_iphone_core::register_active_agent_pids_in_dir(tmp.path(), std::process::id())
+            .unwrap();
+        let self_err =
+            serve_mirror_with_options(fleet_client, "127.0.0.1:0".parse().unwrap(), 2, None, false)
+                .await
+                .unwrap_err();
+        assert!(self_err.to_string().contains("SELF_APPROVAL_BLOCKED"));
+
+        // 3. Oversized Content-Length (>64 KiB) returns 413, >64 headers returns 431, bad scroll returns 400
+        let tmp_http = tempfile::tempdir().unwrap();
+        let http_client = Arc::new(
+            PhoneClient::mock(true, false).with_runtime_dir(tmp_http.path().to_path_buf()),
+        );
+        let state = Arc::new(MirrorState::with_options(
+            http_client,
+            2,
+            Some("mirror-secret-tok".into()),
+            false,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let s = Arc::clone(&state_bg);
+                    tokio::spawn(async move {
+                        let _ = handle_mirror_conn(stream, peer, s).await;
+                    });
+                }
+            }
+        });
+
+        let resp_413 = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/input HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Mirror-Token: mirror-secret-tok\r\nContent-Length: 70000\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(resp_413.starts_with("HTTP/1.1 413 "), "got: {resp_413}");
+
+        let mut many_headers = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", addr.port());
+        for i in 0..70 {
+            many_headers.push_str(&format!("X-Pad-{i}: val\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        let resp_431 = send_raw_http(addr, &many_headers).await;
+        assert!(resp_431.starts_with("HTTP/1.1 431 "), "got: {resp_431}");
+
+        // Pause first so `/api/input` is permitted (human takeover active), then send out-of-range scroll
+        state.paused.store(true, Ordering::Release);
+        let bad_scroll =
+            r#"{"action":"scroll","direction":"down","coord_space":"normalized","x":5.0,"y":0.5}"#;
+        let resp_400 = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/input HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Mirror-Token: mirror-secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                addr.port(),
+                bad_scroll.len(),
+                bad_scroll
+            ),
+        )
+        .await;
+        assert!(resp_400.starts_with("HTTP/1.1 400 "), "got: {resp_400}");
 
         task.abort();
     }

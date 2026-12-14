@@ -60,8 +60,9 @@ where
                 let output = execute_repl_command(&client, &cmd, rest).await;
                 let rendered = match output {
                     Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
-                    Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() })
-                        .to_string(),
+                    Err(err) => {
+                        serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()
+                    }
                 };
                 writer.write_all(rendered.as_bytes()).await?;
                 writer.write_all(b"\n").await?;
@@ -73,13 +74,63 @@ where
 }
 
 async fn execute_repl_command(client: &PhoneClient, cmd: &str, rest: &str) -> Result<Value> {
-    execute_repl_command_with_tty(
-        client,
-        cmd,
-        rest,
-        agent_iphone_core::has_controlling_tty(),
-    )
-    .await
+    execute_repl_command_with_tty(client, cmd, rest, agent_iphone_core::has_controlling_tty()).await
+}
+
+pub(crate) fn parse_repl_action(rest: &str) -> Result<PhoneAction> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Usage: act <verb|json>");
+    }
+    if trimmed.starts_with('{') {
+        return Ok(serde_json::from_str(trimmed)?);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().trim();
+    let tail = parts.next().unwrap_or_default().trim();
+    let mut act = PhoneAction {
+        action: Some(verb.to_string()),
+        ..Default::default()
+    };
+    if tail.is_empty() {
+        return Ok(act);
+    }
+    match verb.to_ascii_lowercase().as_str() {
+        "tap" | "double_tap" | "long_press" => {
+            let tokens: Vec<&str> = tail.split_whitespace().collect();
+            if tokens.len() == 2
+                && let (Ok(x), Ok(y)) = (tokens[0].parse::<f64>(), tokens[1].parse::<f64>())
+                && x.is_finite()
+                && y.is_finite()
+            {
+                act.x = Some(x);
+                act.y = Some(y);
+            } else if tail.starts_with("@e") {
+                act.element_ref = Some(tail.to_string());
+            } else {
+                act.label = Some(tail.to_string());
+            }
+        }
+        "type" | "type_text" => {
+            act.action = Some("type_text".to_string());
+            act.text = Some(tail.to_string());
+        }
+        "swipe" | "scroll" => {
+            act.direction = Some(tail.to_string());
+        }
+        "key" | "press_key" => {
+            act.action = Some("press_key".to_string());
+            act.key = Some(tail.to_string());
+        }
+        "launch" | "launch_app" => {
+            act.action = Some("launch_app".to_string());
+            act.bundle_id = Some(tail.to_string());
+        }
+        _ => {
+            act.text = Some(tail.to_string());
+        }
+    }
+    Ok(act)
 }
 
 async fn execute_repl_command_with_tty(
@@ -106,17 +157,7 @@ async fn execute_repl_command_with_tty(
             Ok(serde_json::to_value(obs)?)
         }
         "act" => {
-            if rest.is_empty() {
-                anyhow::bail!("Usage: act <verb|json>");
-            }
-            let action: PhoneAction = if rest.starts_with('{') {
-                serde_json::from_str(rest)?
-            } else {
-                PhoneAction {
-                    action: Some(rest.to_string()),
-                    ..Default::default()
-                }
-            };
+            let action = parse_repl_action(rest)?;
             Ok(client.act(&action).await?)
         }
         "estop" => {
@@ -128,6 +169,10 @@ async fn execute_repl_command_with_tty(
             let state = match sub.to_ascii_lowercase().as_str() {
                 "trigger" | "set" | "on" => client.trigger_estop("repl estop")?,
                 "clear" | "reset" | "off" => {
+                    agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
+                        None,
+                        Some(client.base_runtime_dir()),
+                    )?;
                     agent_iphone_core::verify_interactive_operator_tty_with(false, has_tty)?;
                     client.clear_estop_operator()?
                 }
@@ -145,29 +190,7 @@ async fn execute_repl_command_with_tty(
                     process = Some(rest);
                 }
             }
-            let mut res = client.crashes(limit).await?;
-            if let Some(proc_filter) = process {
-                let needle = proc_filter.to_ascii_lowercase();
-                if let Some(reports) = res.get_mut("reports").and_then(Value::as_array_mut) {
-                    reports.retain(|r| {
-                        let name = r
-                            .get("process_name")
-                            .or_else(|| r.get("name"))
-                            .or_else(|| r.get("filename"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        name.contains(&needle)
-                    });
-                    let count = reports.len();
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("count".into(), serde_json::json!(count));
-                    }
-                }
-            }
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("process_filter".into(), serde_json::json!(process));
-            }
+            let res = client.crashes_filtered(limit, process, false).await?;
             Ok(res)
         }
         other => anyhow::bail!("Unknown command {other:?}. Type 'help' for available commands."),
@@ -207,10 +230,7 @@ mod tests {
         assert_eq!(out["count"], 2);
         assert_eq!(out["source"], "mock_afc");
         assert!(
-            !out["reports"]
-                .as_array()
-                .expect("reports array")
-                .is_empty(),
+            !out["reports"].as_array().expect("reports array").is_empty(),
             "REPL must return the client's reports, not a hardcoded empty list"
         );
     }
@@ -238,5 +258,48 @@ mod tests {
             .unwrap();
         assert_eq!(res["active"], false);
         assert!(!client.estop_status().unwrap().active);
+    }
+
+    #[tokio::test]
+    async fn repl_estop_clear_blocks_agent_descendant_even_with_tty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+        client.trigger_estop("test agent block").unwrap();
+        agent_iphone_core::register_active_agent_pids_in_dir(
+            client.base_runtime_dir(),
+            std::process::id(),
+        )
+        .unwrap();
+
+        let err = execute_repl_command_with_tty(&client, "estop", "clear", true)
+            .await
+            .unwrap_err();
+        let core_err = err
+            .downcast_ref::<agent_iphone_core::CoreError>()
+            .expect("expected CoreError");
+        assert_eq!(core_err.code(), "SELF_APPROVAL_BLOCKED");
+        assert!(client.estop_status().unwrap().active);
+    }
+
+    #[test]
+    fn repl_act_parses_shorthand_tap_and_type() {
+        let tap_xy = parse_repl_action("tap 120 340").unwrap();
+        assert_eq!(tap_xy.action.as_deref(), Some("tap"));
+        assert_eq!(tap_xy.x, Some(120.0));
+        assert_eq!(tap_xy.y, Some(340.0));
+
+        let tap_ref = parse_repl_action("tap @e5").unwrap();
+        assert_eq!(tap_ref.element_ref.as_deref(), Some("@e5"));
+
+        let tap_lbl = parse_repl_action("tap General").unwrap();
+        assert_eq!(tap_lbl.label.as_deref(), Some("General"));
+
+        let typed = parse_repl_action("type hello world").unwrap();
+        assert_eq!(typed.action.as_deref(), Some("type_text"));
+        assert_eq!(typed.text.as_deref(), Some("hello world"));
+
+        let swiped = parse_repl_action("swipe up").unwrap();
+        assert_eq!(swiped.action.as_deref(), Some("swipe"));
+        assert_eq!(swiped.direction.as_deref(), Some("up"));
     }
 }

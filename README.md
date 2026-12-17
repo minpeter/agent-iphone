@@ -314,7 +314,7 @@ The lock coordinates updated clients sharing the same user's runtime directory o
 | `agent-iphone fill-secret --handle <URI>` | `phone_fill_secret` | Zero-touch secret injection via opaque handle (`env://`, `vault://`, `keychain://`) over HID only |
 | `agent-iphone unlock --passcode <handle>` | — *(CLI-only)* | Unlock a Home button (Touch ID) iPhone with an operator-held numeric passcode from an opaque secret handle (`env://VAR`, `keychain://...`); a rejected passcode is never retried |
 | `agent-iphone wait-ready` *(alias: `watch-ready`)* | `phone_wait_ready` | Wait without screenshots for lock free + unlocked + unpaused + foreground departure from specified apps (optional `--auto-acquire`) |
-| `agent-iphone pause` / `resume` | `phone_pause` *(resume is CLI-only)* | Pause/resume AI control for human takeover |
+| `agent-iphone stop` / `resume` | `phone_pause` *(releases HID only; `stop`/`resume` are CLI-only)* | Manually stop/resume AI control for human takeover (`resume` clears all legacy locks) |
 | `agent-iphone serve-mirror [--bind 127.0.0.1:8765] [--allow-remote-approval]` | — | Loopback Web Live Mirror with One-Click Take Over, Privacy Curtain & optional Passkey approvals |
 | `agent-iphone models [status\|download\|download-aether\|install-aether\|verify\|clear]` | — | Inspect, SHA-256-verify, download (`--variant dual\|nano\|s\|pro\|omega-s\|omega-pro`), install, or clear ONNX OCR + `minpeter/aether` UI detector models |
 | `agent-iphone daemon start\|status\|sleep\|stop [--detach]` | — | Persistent tunnel, keep-awake, and cross-platform IPC daemon |

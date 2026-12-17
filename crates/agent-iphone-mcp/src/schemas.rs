@@ -1022,7 +1022,7 @@ fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_pause".into(),
-            description: "Pause AI control mutations and immediately release virtual HID so a human owner can safely take over and type on the iPhone.".into(),
+            description: "Release virtual HID so the human owner can safely type on the iPhone (without latching a persistent lock; persistent halts require `agent-iphone stop`).".into(),
             input_schema: schema_json::<PauseParams>(),
         },
         McpToolDefinition {

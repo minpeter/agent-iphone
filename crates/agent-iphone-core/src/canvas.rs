@@ -1375,25 +1375,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn is_canvas_hid_touch_or_key_action(action: &str) -> bool {
-    matches!(
-        crate::policy::normalize_action_name(action),
-        "tap"
-            | "double_tap"
-            | "long_press"
-            | "drag"
-            | "swipe"
-            | "slider"
-            | "scroll"
-            | "pinch"
-            | "press_key"
-            | "type_text"
-            | "fill"
-            | "fill_secret"
-            | "ax_press"
-    )
-}
-
 fn classify_error_outcome(err: &CoreError) -> &'static str {
     match err.code() {
         "TIMEOUT" | "AX_TIMEOUT" | "PROTOCOL_ERROR" | "IO_ERROR" => "unknown",
@@ -2151,11 +2132,6 @@ impl CanvasOrchestrator {
 
                     if let Some(reason) = abort_reason {
                         client.taint_tracker().mark_tainted(reason.clone(), None);
-                        if is_canvas_hid_touch_or_key_action(&action_name) {
-                            let _ = client
-                                .quarantine()
-                                .mark_quarantined(&item.spec.device_id, reason.clone());
-                        }
                         for rem in queue_iter {
                             dev_out.push(CanvasActionResult {
                                 index: rem.index,
@@ -2907,8 +2883,8 @@ mod tests {
             "timed-out device must be marked tainted"
         );
         assert!(
-            slow_client.quarantine().is_quarantined("00008140-HANG"),
-            "timed-out HID touch action must quarantine device"
+            !slow_client.quarantine().is_quarantined("00008140-HANG"),
+            "timed-out HID touch action must not latch persistent manual quarantine"
         );
     }
 

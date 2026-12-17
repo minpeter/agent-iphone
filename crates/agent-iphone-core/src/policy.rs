@@ -1074,7 +1074,7 @@ impl ControlPolicy {
                 format!(
                     "Agent control is paused for human takeover{suffix}. Only a local human operator CLI can resume control."
                 ),
-                Some("Run `agent-iphone resume` from a local human operator terminal (or supply a human-issued one-time resume token).".into()),
+                Some("Run `agent-iphone resume` (or `agent-iphone stop --clear`) from a local terminal to resume.".into()),
                 serde_json::json!({ "action": action, "pause_reason": pause_reason }),
             ));
         }

@@ -92,7 +92,7 @@ Via MCP: `phone_ax()` and `phone_act(action="ax_press", label=..., labels=[...],
   agent-iphone wait-auth --timeout 120
   ```
 - **Real-device guards**: Pass `banner_guard: true` in `act` JSON before top-of-screen taps (`y < 25%`), `call_guard: true` to abort cleanly on incoming calls, and `--wait-stable` on `observe` when waiting for spinners/transitions.
-- **Emergency human takeover**: `agent-iphone pause` (`phone_pause`) detaches the virtual HID keyboard and freezes AI mutations. Resuming (`agent-iphone resume`) is operator-only from the terminal.
+- **Emergency human takeover**: `agent-iphone stop` (or `agent-iphone pause`) detaches the virtual HID keyboard and halts AI mutations until the operator runs `agent-iphone resume` (or `agent-iphone stop --clear`). Calling `phone_pause` over MCP only releases virtual HID so the user can type without latching a persistent lock.
 
 ## AetherUI ONNX Models & Multi-Device `--canvas`
 

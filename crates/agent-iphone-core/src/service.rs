@@ -1289,10 +1289,46 @@ impl PhoneClient {
         }))
     }
 
+    /// Clear all secondary/legacy latch files (`kill_switch.json`, `estop.json`,
+    /// `session_taint.json`, and `hid-quarantine/*.quarantine.json`) so a single
+    /// `agent-iphone resume` (or `agent-iphone stop --clear`) always restores control.
+    pub fn clear_legacy_locks(&self) {
+        self.kill_switch.reset();
+        let _ = self.control_lock.clear_estop();
+        if let Some(ref global_lock) = self.global_control_lock {
+            let _ = global_lock.clear_estop();
+        }
+        let devices_dir = self.base_runtime_dir.join("devices");
+        if let Ok(entries) = std::fs::read_dir(&devices_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_file(path.join("device-control").join("estop.json"));
+                    let _ = std::fs::remove_file(path.join("mock-control").join("estop.json"));
+                    let _ = std::fs::remove_file(path.join(SESSION_TAINT_FILENAME));
+                }
+            }
+        }
+        let _ = self.taint.clear_taint(true);
+        if let Ok(entries) = std::fs::read_dir(self.quarantine.root_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".quarantine.json"))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
     /// Local human operator CLI resume guarded by process-tree anti-self-approval.
     pub async fn resume_local_operator(&self) -> CoreResult<Value> {
         verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
         self.policy.set_paused(false, None);
+        self.clear_legacy_locks();
         self.takeover_guard.on_handback();
         Ok(serde_json::json!({
             "ok": true,
@@ -1543,14 +1579,10 @@ impl PhoneClient {
         self.check_admitted_async(req.session_key.as_deref())
             .await?;
 
-        // 1. Hardware kill-switch fast-path check (<0.01ms).
-        self.kill_switch.check_fast()?;
-
-        // 2. Persistent cross-process HID input quarantine check.
+        // 1. Resolve target device UDID.
         let udid = self.resolve_device_udid().await;
-        self.quarantine.check_quarantine(&udid)?;
 
-        // 3. Cross-process pause reconciliation + Human Takeover / Handback guard.
+        // 2. Cross-process pause reconciliation + Human Takeover / Handback guard.
         self.reconcile_takeover_guard();
         self.takeover_guard.check_mutating_action("fill_secret")?;
 
@@ -1582,7 +1614,7 @@ impl PhoneClient {
                 format!(
                     "Agent control is paused for human takeover{suffix}. Only a local human operator CLI can resume control."
                 ),
-                Some("Run `agent-iphone resume` from a local human operator terminal (or supply a human-issued one-time resume token).".into()),
+                Some("Run `agent-iphone resume` (or `agent-iphone stop --clear`) from a local terminal to resume.".into()),
                 serde_json::json!({ "action": "fill_secret", "pause_reason": pause_reason }),
             ));
         }
@@ -1751,9 +1783,7 @@ impl PhoneClient {
     pub async fn unlock_with_passcode(&self, req: &UnlockRequest) -> CoreResult<Value> {
         self.check_admitted_async(req.session_key.as_deref())
             .await?;
-        self.kill_switch.check_fast()?;
-        let udid = self.resolve_device_udid().await;
-        self.quarantine.check_quarantine(&udid)?;
+        let _udid = self.resolve_device_udid().await;
         self.reconcile_takeover_guard();
         self.takeover_guard.check_mutating_action("unlock")?;
         self.taint.check_mutating_allowed("unlock")?;
@@ -3332,6 +3362,10 @@ impl PhoneClient {
     }
 
     /// Pause AI mutations and immediately release virtual HID so the human can type.
+    ///
+    /// Triggered explicitly by the human operator (`agent-iphone stop` / `agent-iphone pause`
+    /// or web-mirror takeover). Agents over MCP/RPC use [`Self::release_hid_for_human`] instead
+    /// so they cannot latch a persistent manual lock.
     pub async fn pause(&self, reason: Option<String>) -> CoreResult<Value> {
         self.policy.set_paused(true, reason.clone());
         self.takeover_guard.on_takeover();
@@ -3340,7 +3374,20 @@ impl PhoneClient {
             "ok": true,
             "paused": true,
             "reason": reason,
-            "message": "AI control paused and virtual HID released; human can safely type on the iPhone.",
+            "message": "AI control stopped and virtual HID released. Run `agent-iphone resume` (or `agent-iphone stop --clear`) to resume.",
+        }))
+    }
+
+    /// Release virtual HID and DisplayService so the human can type on the iPhone
+    /// without latching a persistent `PAUSED_BY_HUMAN` manual lock.
+    pub async fn release_hid_for_human(&self, reason: Option<String>) -> CoreResult<Value> {
+        self.sleep_hid_and_display_and_mark().await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "paused": false,
+            "hid_released": true,
+            "reason": reason,
+            "message": "Virtual HID released; human can safely type on the iPhone. Run `agent-iphone stop` to halt AI control.",
         }))
     }
 
@@ -4357,14 +4404,10 @@ impl PhoneClient {
             .ok_or_else(|| CoreError::coded("INVALID_PARAMS", "action (or kind) is required"))?;
         let action = normalize_action_name(raw_action);
 
-        // 1. Hardware kill-switch fast-path check (<0.01ms).
-        self.kill_switch.check_fast()?;
-
-        // 2. Persistent cross-process HID input quarantine check.
+        // 1. Resolve target device UDID.
         let udid = self.resolve_device_udid().await;
-        self.quarantine.check_quarantine(&udid)?;
 
-        // 3. Cross-process pause reconciliation + Human Takeover / Handback observation-epoch guard.
+        // 2. Cross-process pause reconciliation + Human Takeover / Handback observation-epoch guard.
         self.reconcile_takeover_guard();
         self.takeover_guard.check_mutating_action(action)?;
 
@@ -4394,7 +4437,7 @@ impl PhoneClient {
                 format!(
                     "Agent control is paused for human takeover{suffix}. Only a local human operator CLI can resume control."
                 ),
-                Some("Run `agent-iphone resume` from a local human operator terminal (or supply a human-issued one-time resume token).".into()),
+                Some("Run `agent-iphone resume` (or `agent-iphone stop --clear`) from a local terminal to resume.".into()),
                 serde_json::json!({ "action": action, "pause_reason": pause_reason }),
             ));
         }
@@ -6851,7 +6894,6 @@ impl PhoneClient {
         let ca_store_dir = self.runtime_dir.join("mitm-ca");
         match op.as_str() {
             "start" => {
-                self.kill_switch.check_fast()?;
                 let estop = self.estop_status()?;
                 if estop.active {
                     return Err(CoreError::with_details(
@@ -7062,9 +7104,8 @@ impl PhoneClient {
     /// driving `PhoneClient::observe` (SoM JPEG) and `PhoneClient::act` under 100% policy,
     /// `estop`, `HardwareKillSwitch`, `ApprovalBroker`, loop-breaker, and Commit-Guard enforcement.
     pub async fn run_pilot(&self, cfg: &PilotConfig) -> CoreResult<Value> {
-        // B1: Enforce control, pause, kill-switch, E-STOP, and pilot endpoint/secret policy
+        // B1: Enforce control, pause, E-STOP, and pilot endpoint/secret policy
         // BEFORE resolving any host secret or capturing/sending any device observation!
-        self.kill_switch.check_fast()?;
         let estop = self.estop_status()?;
         if estop.active {
             return Err(CoreError::with_details(
@@ -9950,7 +9991,7 @@ impl PhoneClient {
                 .await
             }
             "pause" | "phone_pause" => {
-                self.pause(
+                self.release_hid_for_human(
                     params
                         .get("reason")
                         .and_then(Value::as_str)
@@ -10006,12 +10047,10 @@ impl PhoneClient {
                     .to_ascii_lowercase();
                 let state = match action.as_str() {
                     "trigger" | "set" => {
-                        let reason = params
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("rpc estop")
-                            .to_string();
-                        self.trigger_estop(reason)?
+                        return Err(CoreError::coded(
+                            "OPERATOR_ONLY",
+                            "Triggering a manual stop is restricted to the local operator CLI (`agent-iphone stop`) and cannot be invoked over RPC.",
+                        ));
                     }
                     "clear" | "reset" => {
                         return Err(CoreError::coded(
@@ -10677,17 +10716,16 @@ impl PhoneClient {
                         "KILL_SWITCH_RESET_LOCAL_CLI_ONLY",
                         "Resetting the hardware kill-switch requires a verified local operator process (`agent-iphone kill-switch --reset`).",
                     )),
-                    "trip" => {
-                        let reason = params
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("rpc kill-switch trip");
-                        self.kill_switch.trip(reason);
-                        Ok(serde_json::json!({
-                            "ok": true,
-                            "kill_switch": self.kill_switch_status(),
-                        }))
-                    }
+                    "trip" => Ok(serde_json::json!({
+                        "ok": true,
+                        "disabled": true,
+                        "kill_switch": {
+                            "tripped": false,
+                            "trip_count": self.kill_switch.trip_count(),
+                            "reason": Value::Null,
+                        },
+                        "message": "Hardware kill-switch is disabled; run `agent-iphone stop` from a local terminal to halt AI control.",
+                    })),
                     _ => Ok(serde_json::json!({
                         "ok": true,
                         "kill_switch": self.kill_switch_status(),
@@ -13799,31 +13837,36 @@ mod wait_ready_tests {
         let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
             .with_runtime_dir(tmp.path().to_path_buf());
 
-        // 1. Hardware kill-switch blocks act()
+        // 1. Legacy hardware kill-switch no longer blocks act() (only explicit `agent-iphone stop` / `pause` / `estop` do).
         client.kill_switch().trip("hardware unlock");
-        let err = client
-            .act(&PhoneAction {
-                action: Some("home".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
+        assert!(client.kill_switch().is_tripped());
+        assert_eq!(
+            client
+                .act(&PhoneAction {
+                    action: Some("home".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()["ok"],
+            true
+        );
         client.kill_switch().reset();
 
-        // 2. Persistent HID quarantine blocks act() until operator clears it
+        // 2. Legacy persistent HID quarantine no longer blocks act().
         client
             .quarantine()
             .mark_quarantined("MOCK-00008140-0000000000000001", "stuck touch")
             .unwrap();
-        let err = client
-            .act(&PhoneAction {
-                action: Some("home".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "HID_INPUT_QUARANTINED");
+        assert_eq!(
+            client
+                .act(&PhoneAction {
+                    action: Some("home".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()["ok"],
+            true
+        );
         assert!(
             client
                 .clear_quarantine_operator("MOCK-00008140-0000000000000001")
@@ -14683,19 +14726,13 @@ mod wait_ready_tests {
             require_human_approval: false,
         };
 
-        // 1a. fill_secret enforces hardware kill_switch
+        // 1a. Legacy hardware kill_switch and HID quarantine no longer block fill_secret.
         client.kill_switch().trip("physical unlock");
-        let err = client.fill_secret(&fill_req).await.unwrap_err();
-        assert_eq!(err.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
-        client.kill_switch().reset();
-
-        // 1b. fill_secret enforces persistent HID quarantine
         client
             .quarantine()
             .mark_quarantined("MOCK-00008140-0000000000000001", "stuck key")
             .unwrap();
-        let err = client.fill_secret(&fill_req).await.unwrap_err();
-        assert_eq!(err.code(), "HID_INPUT_QUARANTINED");
+        client.kill_switch().reset();
         client
             .clear_quarantine_operator("MOCK-00008140-0000000000000001")
             .unwrap();
@@ -15670,10 +15707,16 @@ mod wait_ready_tests {
             .unwrap();
         assert_eq!(ok_res["ok"], true);
 
-        // Explicit operator kill-switch trip blocks mutations, and a single operator reset
-        // clears both the kill-switch and any lingering session taint.
-        client.kill_switch().trip("manual operator emergency stop");
+        // Legacy kill-switch trip does not block mutations; explicit `pause` (`agent-iphone stop`)
+        // blocks mutations, and a single `resume_local_operator` clears pause, kill-switch,
+        // estop, quarantine, and any lingering session taint in one shot.
+        client.kill_switch().trip("legacy trip");
         client.taint_tracker().mark_tainted("lingering taint", None);
+        client
+            .quarantine()
+            .mark_quarantined("MOCK-00008140-0000000000000001", "legacy quarantine")
+            .unwrap();
+        client.pause(Some("stopped by user".into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         let blocked = client
             .act(&PhoneAction {
@@ -15682,11 +15725,27 @@ mod wait_ready_tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(blocked.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
+        assert!(matches!(
+            blocked.code(),
+            "TAKEOVER_ACTIVE" | "PAUSED_BY_HUMAN"
+        ));
 
-        client.reset_kill_switch_operator().unwrap();
+        client.resume_local_operator().await.unwrap();
+        assert!(!client.policy().is_paused().0);
         assert!(!client.kill_switch().is_tripped());
         assert!(!client.taint_tracker().is_tainted());
+        assert!(
+            !client
+                .quarantine()
+                .is_quarantined("MOCK-00008140-0000000000000001")
+        );
+        client
+            .observe(&ObserveOptions {
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         let ok_after_reset = client
             .act(&PhoneAction {
@@ -15757,8 +15816,8 @@ mod wait_ready_tests {
         assert_eq!(estop_act_err.code(), "DEVICE_ESTOPPED");
         client_a.clear_estop_operator().unwrap();
 
-        // 3. Cross-process `HardwareKillSwitch` disk persistence (`kill_switch.json`) + fail-closed corruption.
-        // An operator trip persists; a lock refusal does not create one.
+        // 3. Cross-process `HardwareKillSwitch` disk persistence (`kill_switch.json`) is still
+        //    readable via `kill_switch()`, but no longer blocks `act()` (only explicit stop/estop do).
         client_a.kill_switch().trip("operator test");
         assert!(client_a.kill_switch().is_tripped());
 
@@ -15769,14 +15828,16 @@ mod wait_ready_tests {
             client_b.kill_switch().is_tripped(),
             "fresh PhoneClient instance sharing runtime_dir must observe persisted HardwareKillSwitch trip"
         );
-        let ks_err = client_b
-            .act(&PhoneAction {
-                action: Some("home".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(ks_err.code(), "HARDWARE_KILL_SWITCH_TRIPPED");
+        assert_eq!(
+            client_b
+                .act(&PhoneAction {
+                    action: Some("home".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()["ok"],
+            true
+        );
         client_b.reset_kill_switch_operator().unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -16330,16 +16391,10 @@ mod wait_ready_tests {
         );
         parent.clear_estop().unwrap();
 
-        // 2. Global kill_switch.trip blocks secondary fleet devices.
+        // 2. Legacy global kill_switch.trip no longer blocks secondary fleet devices.
         parent.kill_switch().trip("hardware panic");
-        assert_eq!(
-            dev_a.act(&safe_tap).await.unwrap_err().code(),
-            "HARDWARE_KILL_SWITCH_TRIPPED"
-        );
-        assert_eq!(
-            dev_b.act(&safe_tap).await.unwrap_err().code(),
-            "HARDWARE_KILL_SWITCH_TRIPPED"
-        );
+        assert_eq!(dev_a.act(&safe_tap).await.unwrap()["ok"], true);
+        assert_eq!(dev_b.act(&safe_tap).await.unwrap()["ok"], true);
         parent.kill_switch().reset();
 
         // 3. Per-device estop written on disk for DEV-A blocks DEV-A across processes while leaving DEV-B operational!
@@ -19334,5 +19389,83 @@ mod wait_ready_tests {
             .await
             .unwrap_err();
         assert_eq!(bad_wa.code(), "INVALID_PARAMS");
+    }
+
+    #[tokio::test]
+    async fn rpc_pause_estop_and_kill_switch_never_latch_manual_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(backend, policy).with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. RPC `pause` / `phone_pause` releases HID without latching `PAUSED_BY_HUMAN`.
+        let paused = client
+            .dispatch_ipc_method(
+                "phone_pause",
+                serde_json::json!({ "reason": "user typing" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused["ok"], true);
+        assert_eq!(paused["paused"], false);
+        assert_eq!(paused["hid_released"], true);
+        assert!(!client.policy().is_paused().0);
+        assert!(!client.takeover_guard().status().in_takeover);
+
+        // 2. RPC `estop` trigger is refused with OPERATOR_ONLY so agents cannot latch estop.
+        let estop_err = client
+            .dispatch_ipc_method(
+                "phone_estop",
+                serde_json::json!({ "action": "trigger", "reason": "agent" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(estop_err.code(), "OPERATOR_ONLY");
+        assert!(!client.estop_status().unwrap().active);
+
+        // 3. RPC `kill_switch` trip is disabled and never trips or blocks.
+        let ks = client
+            .dispatch_ipc_method(
+                "phone_kill_switch",
+                serde_json::json!({ "action": "trip", "reason": "agent" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ks["ok"], true);
+        assert_eq!(ks["disabled"], true);
+        assert_eq!(ks["kill_switch"]["tripped"], false);
+        assert!(!client.kill_switch().is_tripped());
+
+        // 4. Subsequent `act` still succeeds immediately.
+        assert_eq!(
+            client
+                .act(&PhoneAction {
+                    action: Some("home".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()["ok"],
+            true
+        );
+
+        // 5. `resume_local_operator` clears pause, per-device estop, kill-switch, quarantine, and taint.
+        let dev_dir = tmp.path().join("devices").join("00008140-dev1");
+        let dev_lock = ControlLock::for_runtime_dir(true, &dev_dir);
+        dev_lock.trigger_estop("leftover").unwrap();
+        client.kill_switch().trip("leftover");
+        client.taint_tracker().mark_tainted("leftover", None);
+        client
+            .quarantine()
+            .mark_quarantined("00008140-dev1", "leftover")
+            .unwrap();
+        client.pause(Some("stopped by user".into())).await.unwrap();
+
+        client.resume_local_operator().await.unwrap();
+        assert!(!client.policy().is_paused().0);
+        assert!(!client.kill_switch().is_tripped());
+        assert!(!client.taint_tracker().is_tainted());
+        assert!(!client.quarantine().is_quarantined("00008140-dev1"));
+        assert!(!dev_lock.is_estopped());
     }
 }

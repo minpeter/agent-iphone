@@ -158,6 +158,7 @@ export const safetyAndCanvasModel = test<SafetyAct, SafetyState, { app: typeof s
       w.state.observedSinceTaint = false;
     } else if (a.op === "taint_observe") {
       if (w.state.tainted) {
+        w.state.tainted = false;
         w.state.observedSinceTaint = true;
       }
       w.state.obsCounter += 1;

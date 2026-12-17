@@ -277,12 +277,21 @@ enum Commands {
     WaitReady(Box<WaitReadyArgs>),
     /// Acquire, wait for, release, or inspect the exclusive control lock.
     Lock(Box<LockArgs>),
-    /// Pause AI mutations and release virtual HID for human takeover.
+    /// Manually stop AI control mutations and release virtual HID (run `agent-iphone resume` or `stop --clear` to resume).
+    Stop {
+        /// Optional reason recorded with the manual stop.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Clear an active manual stop (and any legacy locks), equivalent to `agent-iphone resume`.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Pause AI mutations and release virtual HID for human takeover (alias for `stop`).
     Pause {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Resume AI control mutations.
+    /// Resume AI control mutations (clears manual stop and any legacy locks).
     Resume,
     /// Upload a local file onto the device.
     Push(Box<PushArgs>),
@@ -1655,6 +1664,8 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
         cmd,
         Commands::Approve { .. }
             | Commands::Approvals(_)
+            | Commands::Stop { .. }
+            | Commands::Pause { .. }
             | Commands::Resume
             | Commands::ServeMirror { .. }
             | Commands::Passkey { .. }
@@ -1853,6 +1864,7 @@ fn enforce_cli_operator_security_gate(
             verify_interactive_operator_tty_with(has_passkey, has_tty)?;
         }
         Commands::Resume
+        | Commands::Stop { clear: true, .. }
         | Commands::Estop { clear: true, .. }
         | Commands::KillSwitch { reset: true, .. }
         | Commands::ClearTaint { .. }
@@ -2819,6 +2831,18 @@ async fn async_main() -> Result<()> {
                 }
                 other => other,
             };
+            let release_daemon_hid_reason = match &cmd {
+                Commands::Stop {
+                    clear: false,
+                    reason,
+                }
+                | Commands::Pause { reason }
+                    if !cli.no_daemon && !cli.mock =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            };
             let (outcome, used_in_process) =
                 if let Some(ipc_res) = Box::pin(try_dispatch_via_daemon(&daemon_ctx, &cmd)).await {
                     (ipc_res, false)
@@ -2837,6 +2861,14 @@ async fn async_main() -> Result<()> {
                             std::process::exit(130);
                         }
                     };
+                    if let (Ok(_), Some(reason)) = (&in_proc_res, release_daemon_hid_reason) {
+                        let _ = call_ipc(
+                            &default_ipc_endpoint(),
+                            "pause",
+                            serde_json::json!({ "reason": reason }),
+                        )
+                        .await;
+                    }
                     (in_proc_res, true)
                 };
             if used_in_process {
@@ -3635,6 +3667,25 @@ async fn run_subcommand_inner(
                 Ok(serde_json::to_value(resp)?)
             }
         }
+        Commands::Stop { reason, clear } => {
+            if clear {
+                verify_current_process_not_agent_descendant_in_dir(
+                    None,
+                    Some(client.base_runtime_dir()),
+                )?;
+                let res = if let Some(ref target_udid) = udid {
+                    let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), target_udid)?;
+                    let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
+                    dev_client.resume_local_operator().await?
+                } else {
+                    client.resume_local_operator().await?
+                };
+                Ok(res)
+            } else {
+                let r = reason.or_else(|| Some("stopped by user".to_string()));
+                client.pause(r).await
+            }
+        }
         Commands::Pause { reason } => client.pause(reason).await,
         Commands::Resume => {
             verify_current_process_not_agent_descendant_in_dir(
@@ -4094,7 +4145,9 @@ async fn run_subcommand_inner(
                 }))
             } else {
                 let lock_state = if clear {
-                    client.clear_estop_operator()?
+                    let st = client.clear_estop_operator()?;
+                    client.clear_legacy_locks();
+                    st
                 } else if let Some(ref r) = reason {
                     client.trigger_estop(r.clone())?
                 } else {
@@ -4142,9 +4195,14 @@ async fn run_subcommand_inner(
                     Some(client.base_runtime_dir()),
                 )?;
                 client.reset_kill_switch_operator()?
-            } else if let Some(reason) = trip {
-                client.kill_switch().trip(reason);
-                client.kill_switch_status()
+            } else if trip.is_some() {
+                serde_json::json!({
+                    "tripped": false,
+                    "disabled": true,
+                    "trip_count": client.kill_switch().trip_count(),
+                    "reason": Value::Null,
+                    "message": "Hardware kill-switch is disabled; run `agent-iphone stop` from a local terminal to halt AI control.",
+                })
             } else {
                 client.kill_switch_status()
             };
@@ -6305,7 +6363,6 @@ async fn try_dispatch_via_daemon_at(
                 }),
             )
         }
-        Commands::Pause { reason } => ("pause", serde_json::json!({ "reason": reason })),
         Commands::Dnd { action, focus } => {
             if !action.trim().eq_ignore_ascii_case("status") && !cli.allow_control {
                 return Some(Err(control_disabled_error(
@@ -6858,6 +6915,8 @@ async fn try_dispatch_via_daemon_at(
         }
         Commands::Schema
         | Commands::Scripts
+        | Commands::Stop { .. }
+        | Commands::Pause { .. }
         | Commands::Resume
         | Commands::Approvals(_)
         | Commands::Approve { .. }
@@ -7653,7 +7712,8 @@ mod cli_tests {
         )
         .await
         .unwrap();
-        assert_eq!(ks_trip["kill_switch"]["tripped"], true);
+        assert_eq!(ks_trip["kill_switch"]["tripped"], false);
+        assert_eq!(ks_trip["kill_switch"]["disabled"], true);
 
         let ks_reset = run_subcommand(
             Arc::clone(&ro_client),
@@ -8323,9 +8383,10 @@ mod cli_tests {
 
         // 2. Unconditional operator TTY gate blocks ALL privileged commands when `has_tty == false`
         //    (and CANNOT be bypassed by env vars like AGENT_IPHONE_OPERATOR_UID).
-        let privileged_argvs: [&[&str]; 8] = [
+        let privileged_argvs: [&[&str]; 9] = [
             &["agent-iphone", "approve", "card-1"],
             &["agent-iphone", "resume"],
+            &["agent-iphone", "stop", "--clear"],
             &["agent-iphone", "estop", "--clear"],
             &["agent-iphone", "kill-switch", "--reset"],
             &["agent-iphone", "passkey", "revoke", "cred-1"],
@@ -9916,7 +9977,7 @@ mod cli_tests {
             .is_err()
         );
 
-        // 10. `resume` with `--udid` clears per-device pause_state.json
+        // 10. `stop`, `stop --clear`, and `resume` with `--udid` control pause_state.json
         let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), "00008140-DEV-A").unwrap();
         let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
         dev_client.pause(Some("test pause".into())).await.unwrap();
@@ -9932,6 +9993,35 @@ mod cli_tests {
         .unwrap();
         assert_eq!(resumed["paused"], false);
         assert!(!dev_client.policy().is_paused().0);
+
+        let stopped = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Stop {
+                reason: Some("manual".into()),
+                clear: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped["paused"], true);
+        assert!(client.policy().is_paused().0);
+        let cleared = run_subcommand(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            Commands::Stop {
+                reason: None,
+                clear: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared["paused"], false);
+        assert!(!client.policy().is_paused().0);
 
         // 11. WDA signing error references `app install`, never non-existent `install-app`
         let wda_err =

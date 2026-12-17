@@ -1450,7 +1450,13 @@ impl McpServer {
                         if matches!(action.as_str(), "clear" | "reset") {
                             return Err(CoreError::coded(
                                 "ESTOP_CLEAR_LOCAL_CLI_ONLY",
-                                "Clearing an emergency stop is restricted to the local operator CLI (`agent-iphone estop --clear`) and cannot be invoked over MCP",
+                                "Clearing an emergency stop is restricted to the local operator CLI (`agent-iphone resume` or `agent-iphone estop --clear`) and cannot be invoked over MCP.",
+                            ));
+                        }
+                        if matches!(action.as_str(), "trigger" | "set") {
+                            return Err(CoreError::coded(
+                                "OPERATOR_ONLY",
+                                "Triggering a manual stop is restricted to the local operator CLI (`agent-iphone stop`) and cannot be invoked over MCP.",
                             ));
                         }
                         if let Some(ref endpoint) = self.daemon_endpoint {
@@ -1467,17 +1473,7 @@ impl McpServer {
                         let target_client = self
                             .fleet
                             .resolve(inner.get("udid").and_then(Value::as_str))?;
-                        let state = match action.as_str() {
-                            "trigger" | "set" => {
-                                let reason = inner
-                                    .get("reason")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("mcp estop")
-                                    .to_string();
-                                target_client.trigger_estop(reason)?
-                            }
-                            _ => target_client.estop_status()?,
-                        };
+                        let state = target_client.estop_status()?;
                         Ok((serde_json::to_value(state)?, None))
                     }
                     other => Err(CoreError::coded(
@@ -2702,7 +2698,7 @@ impl McpServer {
             }
             "phone_pause" => {
                 let p: PauseParams = serde_json::from_value(args)?;
-                Ok((client.pause(p.reason).await?, None))
+                Ok((client.release_hid_for_human(p.reason).await?, None))
             }
             "phone_wait" => {
                 let p: WaitParams = serde_json::from_value(args)?;
@@ -5017,17 +5013,17 @@ mod tests {
             serde_json::from_str(resumed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(resumed_body["error"], "RESUME_LOCAL_CLI_ONLY");
 
-        // Triggering estop is allowed over MCP
+        // Triggering estop over MCP is rejected (OPERATOR_ONLY) so agents cannot latch manual locks
         let triggered = server
             .call_tool(
                 "phone_control",
                 serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "safety" } }),
             )
             .await;
-        assert_eq!(
-            triggered["isError"], false,
-            "estop trigger failed: {triggered}"
-        );
+        assert_eq!(triggered["isError"], true);
+        let triggered_body: Value =
+            serde_json::from_str(triggered["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(triggered_body["error"], "OPERATOR_ONLY");
 
         // Clearing or resetting estop MUST be rejected with ESTOP_CLEAR_LOCAL_CLI_ONLY
         for action in ["clear", "reset"] {
@@ -5145,17 +5141,29 @@ mod tests {
             "phone_control(lock) failed: {ctrl_lock}"
         );
 
-        let ctrl_estop = server
+        let ctrl_estop_trigger = server
             .call_tool(
                 "phone_control",
                 serde_json::json!({ "op": "estop", "params": { "action": "trigger", "reason": "daemon-ipc-test" } }),
             )
             .await;
+        assert_eq!(ctrl_estop_trigger["isError"], true);
         assert_eq!(
-            ctrl_estop["isError"], false,
-            "phone_control(estop) failed: {ctrl_estop}"
+            parse_tool_json(&ctrl_estop_trigger)["error"],
+            "OPERATOR_ONLY"
         );
-        assert!(daemon_client.estop_status().unwrap().active);
+        assert!(!daemon_client.estop_status().unwrap().active);
+
+        let ctrl_estop_status = server
+            .call_tool(
+                "phone_control",
+                serde_json::json!({ "op": "estop", "params": { "action": "status" } }),
+            )
+            .await;
+        assert_eq!(
+            ctrl_estop_status["isError"], false,
+            "phone_control(estop status) failed: {ctrl_estop_status}"
+        );
 
         let eval_list = server
             .call_tool("phone_eval", serde_json::json!({ "list_only": true }))
@@ -5646,7 +5654,8 @@ mod tests {
         assert_eq!(parse_tool_json(&desc_app1)["appearance"], "dark");
         assert_eq!(parse_tool_json(&desc_app2)["appearance"], "light");
 
-        let estop1 = compact
+        // Triggering estop over MCP is rejected (OPERATOR_ONLY); only local CLI `agent-iphone stop` / `estop` can halt a device.
+        let estop1_mcp = compact
             .call_tool(
                 "phone_control",
                 serde_json::json!({
@@ -5656,9 +5665,16 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(estop1["isError"], false, "estop1 failed: {estop1}");
+        assert_eq!(estop1_mcp["isError"], true);
+        assert_eq!(parse_tool_json(&estop1_mcp)["error"], "OPERATOR_ONLY");
 
-        // DEV1 is blocked by E-STOP while DEV2 keeps running actions concurrently!
+        // Triggering estop locally on DEV1's client blocks DEV1 while DEV2 keeps running actions concurrently!
+        server
+            .fleet
+            .resolve(Some("00008140-DEV1"))
+            .unwrap()
+            .trigger_estop("dev1-halt")
+            .unwrap();
         let act_dev1 = server
             .call_tool(
                 "phone_act",

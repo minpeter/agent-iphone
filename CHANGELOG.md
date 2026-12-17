@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1 - 2026-12-17
+
+### Fixes & Operator UX
+
+- **Remove automatic and overlapping manual lock latches**:
+  - Added `agent-iphone stop [--reason ...] [--clear]` as the single explicit manual halt command, with `agent-iphone resume` (and `stop --clear`) clearing `pause_state.json` plus any legacy `kill_switch.json`, `estop.json` (global and per-device), `session_taint.json`, and `hid-quarantine/*.quarantine.json` markers in one command.
+  - Stopped `HardwareKillSwitch` and `HIDInputQuarantine` from blocking `act`, `fill_secret`, `unlock`, `mitm`, and `pilot`, and removed automatic `HIDInputQuarantine` latching on multi-device canvas timeouts (`canvas.rs`).
+  - Made MCP/RPC `phone_pause` release virtual HID/DisplayService so the user can type without latching a persistent `PAUSED_BY_HUMAN` lock, rejected MCP/RPC `estop` triggers (`OPERATOR_ONLY`), and disabled RPC/CLI `kill-switch --trip` latching.
+  - Updated `DEVICE_LOCKED` / session-taint handling (from #8) and fixed the `tests/tear/safety_canvas.tear.ts` MBT model to match auto-clearing taint on fresh `observe`.
+
 ## 0.4.0 - 2026-12-14
 
 ### Features

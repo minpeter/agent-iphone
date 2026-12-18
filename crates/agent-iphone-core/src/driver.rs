@@ -1263,6 +1263,8 @@ pub struct IosSimulatorDriver {
     wda: Option<Arc<WdaHttpBackend>>,
     runner: Arc<dyn SubprocessRunner>,
     use_runner_for_recording: bool,
+    /// When `true` on macOS, try native `AXUIElement`/`CGEvent` C FFI before falling back to JXA.
+    use_native_ffi: bool,
     screen_dims: Mutex<(u32, u32, f64)>,
     ax_seq: AtomicU64,
     recording: Mutex<Option<SimulatorRecordingSession>>,
@@ -1273,6 +1275,8 @@ impl IosSimulatorDriver {
     pub fn new(udid: impl Into<String>) -> Self {
         let mut drv = Self::with_runner(udid, Arc::new(TokioSubprocessRunner));
         drv.use_runner_for_recording = false;
+        drv.use_native_ffi = crate::macos_sim_ffi::native_macos_ffi_compiled()
+            && !crate::macos_sim_ffi::sim_force_jxa_from_env();
         drv
     }
 
@@ -1298,10 +1302,17 @@ impl IosSimulatorDriver {
             wda: None,
             runner,
             use_runner_for_recording: true,
+            use_native_ffi: false,
             screen_dims: Mutex::new((1179, 2556, 3.0)),
             ax_seq: AtomicU64::new(1),
             recording: Mutex::new(None),
         }
+    }
+
+    /// Explicitly enable or disable the native macOS `AXUIElement`/`CGEvent` FFI fast path.
+    pub fn with_native_ffi(mut self, enabled: bool) -> Self {
+        self.use_native_ffi = enabled && crate::macos_sim_ffi::native_macos_ffi_compiled();
+        self
     }
 
     /// Override the `xcrun` binary path.
@@ -1416,6 +1427,91 @@ impl IosSimulatorDriver {
             ));
         }
         Ok(out)
+    }
+
+    async fn try_native_pointer(&self, action: crate::macos_sim_ffi::SimPointerAction) -> bool {
+        if !self.use_native_ffi {
+            return false;
+        }
+        let hint = self.jxa_target_hint();
+        match tokio::task::spawn_blocking(move || {
+            crate::macos_sim_ffi::native_perform_pointer_action(&hint, action)
+        })
+        .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    "macOS native Simulator pointer FFI failed ({err}); falling back to JXA osascript"
+                );
+                false
+            }
+            Err(join_err) => {
+                tracing::debug!(
+                    "macOS native Simulator pointer FFI task panicked ({join_err}); falling back to JXA osascript"
+                );
+                false
+            }
+        }
+    }
+
+    async fn try_native_keys(&self, events: &[crate::macos_sim_ffi::SimKeyEvent]) -> bool {
+        if !self.use_native_ffi {
+            return false;
+        }
+        let owned = events.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            crate::macos_sim_ffi::native_send_key_events(&owned)
+        })
+        .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    "macOS native Simulator keyboard FFI failed ({err}); falling back to JXA osascript"
+                );
+                false
+            }
+            Err(join_err) => {
+                tracing::debug!(
+                    "macOS native Simulator keyboard FFI task panicked ({join_err}); falling back to JXA osascript"
+                );
+                false
+            }
+        }
+    }
+
+    async fn try_native_ax_dump(
+        &self,
+        default_width: f64,
+        default_height: f64,
+        include_offscreen: bool,
+    ) -> Option<AxScreen> {
+        if !self.use_native_ffi {
+            return None;
+        }
+        let hint = self.jxa_target_hint();
+        match tokio::task::spawn_blocking(move || {
+            crate::macos_sim_ffi::native_dump_simulator_ax(&hint)
+        })
+        .await
+        {
+            Ok(Ok(dump)) => {
+                Some(dump.into_ax_screen(default_width, default_height, include_offscreen))
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    "macOS native Simulator AXUIElement FFI failed ({err}); falling back to JXA osascript"
+                );
+                None
+            }
+            Err(join_err) => {
+                tracing::debug!(
+                    "macOS native Simulator AXUIElement FFI task panicked ({join_err}); falling back to JXA osascript"
+                );
+                None
+            }
+        }
     }
 
     async fn run_jxa(&self, script: &str, script_args: &[String]) -> CoreResult<SubprocessOutput> {
@@ -2003,6 +2099,12 @@ impl PhoneBackend for IosSimulatorDriver {
         if let Some(ref wda) = self.wda {
             return wda.tap(hx, hy).await;
         }
+        if self
+            .try_native_pointer(crate::macos_sim_ffi::SimPointerAction::Tap { hx, hy })
+            .await
+        {
+            return Ok(());
+        }
         let _ = self
             .run_jxa(
                 SIM_JXA_POINTER_SCRIPT,
@@ -2020,6 +2122,12 @@ impl PhoneBackend for IosSimulatorDriver {
     async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
         if let Some(ref wda) = self.wda {
             return wda.double_tap(hx, hy).await;
+        }
+        if self
+            .try_native_pointer(crate::macos_sim_ffi::SimPointerAction::DoubleTap { hx, hy })
+            .await
+        {
+            return Ok(());
         }
         let _ = self
             .run_jxa(
@@ -2040,6 +2148,16 @@ impl PhoneBackend for IosSimulatorDriver {
             return wda.long_press(hx, hy, hold_secs).await;
         }
         let hold = hold_secs.clamp(0.1, 15.0);
+        if self
+            .try_native_pointer(crate::macos_sim_ffi::SimPointerAction::LongPress {
+                hx,
+                hy,
+                hold_secs: hold,
+            })
+            .await
+        {
+            return Ok(());
+        }
         let _ = self
             .run_jxa(
                 SIM_JXA_POINTER_SCRIPT,
@@ -2069,6 +2187,19 @@ impl PhoneBackend for IosSimulatorDriver {
         }
         let dur = duration_secs.clamp(0.05, 10.0);
         let clamped_steps = steps.clamp(2, 60);
+        if self
+            .try_native_pointer(crate::macos_sim_ffi::SimPointerAction::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_secs: dur,
+                steps: clamped_steps,
+            })
+            .await
+        {
+            return Ok(());
+        }
         let _ = self
             .run_jxa(
                 SIM_JXA_POINTER_SCRIPT,
@@ -2103,6 +2234,20 @@ impl PhoneBackend for IosSimulatorDriver {
         }
         let dur = duration_secs.clamp(0.05, 10.0);
         let clamped_steps = steps.clamp(4, 40);
+        let clamped_scale = scale.clamp(0.15, 4.0);
+        if self
+            .try_native_pointer(crate::macos_sim_ffi::SimPointerAction::Pinch {
+                cx,
+                cy,
+                scale: clamped_scale,
+                rotate_deg,
+                duration_secs: dur,
+                steps: clamped_steps,
+            })
+            .await
+        {
+            return Ok(());
+        }
         let _ = self
             .run_jxa(
                 SIM_JXA_POINTER_SCRIPT,
@@ -2111,7 +2256,7 @@ impl PhoneBackend for IosSimulatorDriver {
                     self.jxa_target_hint(),
                     cx.to_string(),
                     cy.to_string(),
-                    format!("{:.4}", scale.clamp(0.15, 4.0)),
+                    format!("{clamped_scale:.4}"),
                     format!("{rotate_deg:.2}"),
                     format!("{dur:.3}"),
                     clamped_steps.to_string(),
@@ -2128,6 +2273,8 @@ impl PhoneBackend for IosSimulatorDriver {
         clear: bool,
         submit: bool,
     ) -> CoreResult<String> {
+        use crate::macos_sim_ffi::SimKeyEvent;
+
         if let Some(ref wda) = self.wda {
             return wda.type_text(text, type_method, clear, submit).await;
         }
@@ -2138,25 +2285,37 @@ impl PhoneBackend for IosSimulatorDriver {
                 .simctl_with_stdin(&["pbcopy", &self.udid], text.as_bytes())
                 .await?;
         }
-        let mut events = Vec::new();
+        let mut events: Vec<SimKeyEvent> = Vec::new();
         if clear {
             // Cmd+A (0) then Delete (51)
-            events.push(serde_json::json!({ "keycode": 0, "cmd": true }));
-            events.push(serde_json::json!({ "keycode": 51 }));
+            events.push(SimKeyEvent {
+                keycode: 0,
+                cmd: true,
+                ..SimKeyEvent::key(0)
+            });
+            events.push(SimKeyEvent::key(51));
         }
         if !text.is_empty() {
             // Cmd+V (9)
-            events.push(serde_json::json!({ "keycode": 9, "cmd": true }));
+            events.push(SimKeyEvent {
+                keycode: 9,
+                cmd: true,
+                ..SimKeyEvent::key(9)
+            });
         }
         if submit {
             // Return (36)
-            events.push(serde_json::json!({ "keycode": 36 }));
+            events.push(SimKeyEvent::key(36));
         }
-        let jxa_res = if !events.is_empty() {
-            let payload = serde_json::to_string(&events)?;
-            self.run_jxa(SIM_JXA_KEY_SCRIPT, &[payload]).await
+        let (used_native, jxa_res) = if events.is_empty() {
+            (false, Ok(SubprocessOutput::ok("ok")))
+        } else if self.try_native_keys(&events).await {
+            (true, Ok(SubprocessOutput::ok("ok")))
         } else {
-            Ok(SubprocessOutput::ok("ok"))
+            let json_events: Vec<Value> =
+                events.iter().map(SimKeyEvent::to_jxa_json_value).collect();
+            let payload = serde_json::to_string(&json_events)?;
+            (false, self.run_jxa(SIM_JXA_KEY_SCRIPT, &[payload]).await)
         };
         if let Some(prior) = prior_pb {
             let _ = self
@@ -2164,10 +2323,16 @@ impl PhoneBackend for IosSimulatorDriver {
                 .await;
         }
         let _ = jxa_res?;
-        Ok("simctl_pbcopy_jxa".to_string())
+        Ok(if used_native {
+            "simctl_pbcopy_cgevent".to_string()
+        } else {
+            "simctl_pbcopy_jxa".to_string()
+        })
     }
 
     async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        use crate::macos_sim_ffi::SimKeyEvent;
+
         if let Some(ref wda) = self.wda {
             return wda.press_key(key_spec, count).await;
         }
@@ -2177,37 +2342,74 @@ impl PhoneBackend for IosSimulatorDriver {
                 format!("Unsupported macOS Simulator key specification {key_spec:?}"),
             )
         })?;
-        let mut events = Vec::with_capacity(count.max(1));
-        for _ in 0..count.max(1) {
-            events.push(serde_json::json!({
-                "keycode": keycode,
-                "shift": shift,
-            }));
+        let events: Vec<SimKeyEvent> = (0..count.max(1))
+            .map(|_| SimKeyEvent {
+                keycode,
+                shift,
+                ..SimKeyEvent::key(keycode)
+            })
+            .collect();
+        if self.try_native_keys(&events).await {
+            return Ok(());
         }
-        let payload = serde_json::to_string(&events)?;
+        let json_events: Vec<Value> = events.iter().map(SimKeyEvent::to_jxa_json_value).collect();
+        let payload = serde_json::to_string(&json_events)?;
         let _ = self.run_jxa(SIM_JXA_KEY_SCRIPT, &[payload]).await?;
         Ok(())
     }
 
     async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+        use crate::macos_sim_ffi::SimKeyEvent;
+
         if let Some(ref wda) = self.wda {
             return wda.press_button(button, hold_ms).await;
         }
         let event = match button {
-            HardwareButton::Home => serde_json::json!({ "keycode": 4, "cmd": true, "shift": true }),
-            HardwareButton::Lock => serde_json::json!({ "keycode": 37, "cmd": true }),
-            HardwareButton::VolumeUp => serde_json::json!({ "keycode": 126, "cmd": true }),
-            HardwareButton::VolumeDown => serde_json::json!({ "keycode": 125, "cmd": true }),
-            HardwareButton::Mute => {
-                serde_json::json!({ "keycode": 46, "cmd": true, "shift": true })
-            }
-            HardwareButton::Siri => serde_json::json!({ "keycode": 1, "cmd": true, "shift": true }),
-            HardwareButton::Action => {
-                serde_json::json!({ "keycode": 0, "cmd": true, "shift": true })
-            }
-            HardwareButton::CameraControl => {
-                serde_json::json!({ "keycode": 8, "cmd": true, "shift": true })
-            }
+            HardwareButton::Home => SimKeyEvent {
+                keycode: 4,
+                cmd: true,
+                shift: true,
+                ..SimKeyEvent::key(4)
+            },
+            HardwareButton::Lock => SimKeyEvent {
+                keycode: 37,
+                cmd: true,
+                ..SimKeyEvent::key(37)
+            },
+            HardwareButton::VolumeUp => SimKeyEvent {
+                keycode: 126,
+                cmd: true,
+                ..SimKeyEvent::key(126)
+            },
+            HardwareButton::VolumeDown => SimKeyEvent {
+                keycode: 125,
+                cmd: true,
+                ..SimKeyEvent::key(125)
+            },
+            HardwareButton::Mute => SimKeyEvent {
+                keycode: 46,
+                cmd: true,
+                shift: true,
+                ..SimKeyEvent::key(46)
+            },
+            HardwareButton::Siri => SimKeyEvent {
+                keycode: 1,
+                cmd: true,
+                shift: true,
+                ..SimKeyEvent::key(1)
+            },
+            HardwareButton::Action => SimKeyEvent {
+                keycode: 0,
+                cmd: true,
+                shift: true,
+                ..SimKeyEvent::key(0)
+            },
+            HardwareButton::CameraControl => SimKeyEvent {
+                keycode: 8,
+                cmd: true,
+                shift: true,
+                ..SimKeyEvent::key(8)
+            },
             HardwareButton::Custom { usage_page, usage } => {
                 return Err(CoreError::coded(
                     "UNSUPPORTED",
@@ -2217,7 +2419,10 @@ impl PhoneBackend for IosSimulatorDriver {
                 ));
             }
         };
-        let payload = serde_json::to_string(&vec![event])?;
+        if self.try_native_keys(&[event]).await {
+            return Ok(());
+        }
+        let payload = serde_json::to_string(&vec![event.to_jxa_json_value()])?;
         let _ = self.run_jxa(SIM_JXA_KEY_SCRIPT, &[payload]).await?;
         Ok(())
     }
@@ -2252,12 +2457,16 @@ impl PhoneBackend for IosSimulatorDriver {
         if let Some(ref wda) = self.wda {
             return wda.read_ax(max_age, full, include_offscreen, raw).await;
         }
-        let out = self
-            .run_jxa(SIM_JXA_AX_DUMP_SCRIPT, &[self.jxa_target_hint()])
-            .await?;
         let (w, h, scale) = *self.screen_dims.lock().await;
         let pw = f64::from(w) / scale.max(1.0);
         let ph = f64::from(h) / scale.max(1.0);
+        if let Some(screen) = self.try_native_ax_dump(pw, ph, include_offscreen).await {
+            let seq = self.ax_seq.fetch_add(1, Ordering::Relaxed);
+            return Ok((seq, screen));
+        }
+        let out = self
+            .run_jxa(SIM_JXA_AX_DUMP_SCRIPT, &[self.jxa_target_hint()])
+            .await?;
         let screen = parse_simulator_jxa_ax_json(&out.stdout_string(), pw, ph, include_offscreen)?;
         let seq = self.ax_seq.fetch_add(1, Ordering::Relaxed);
         Ok((seq, screen))

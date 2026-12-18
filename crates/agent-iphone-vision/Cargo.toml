@@ -11,7 +11,7 @@ categories.workspace = true
 description = "OCR engine trait (macOS Apple Vision, Tesseract, optional ONNX), Cobalt Set-of-Mark overlays, coordinate transforms, visual diff, and banner/call guards."
 
 [features]
-default = []
+default = ["onnx"]
 onnx = ["dep:ort", "dep:ndarray"]
 
 [dependencies]

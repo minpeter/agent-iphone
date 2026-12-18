@@ -16,8 +16,9 @@ pub mod workflows;
 pub use audio::{
     AudioError, AudioTranscriber, AudioTranscriberConfig, AudioTranscriptResult,
     DEFAULT_SILENCE_GATE_DBFS, compute_rms_dbfs, compute_rms_dbfs_f32, confine_audio_path,
-    encode_wav_pcm16, is_below_silence_gate, parse_wav_pcm16, server_whisper_bin_from_env,
-    server_whisper_model_from_env,
+    discover_whisper_server_binary, discover_whisper_server_url, encode_wav_pcm16,
+    is_below_silence_gate, parse_wav_pcm16, server_whisper_bin_from_env,
+    server_whisper_model_from_env, shutdown_resident_whisper_servers,
 };
 pub use http_server::{
     BoundedSessionManager, HttpMcpConfig, HttpSession, serve_http, serve_http_on_listener,

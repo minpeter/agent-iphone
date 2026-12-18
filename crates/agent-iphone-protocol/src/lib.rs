@@ -48,10 +48,10 @@ pub use app_package::{
 pub use audio_codec::{
     AudioDecodeReport, DecodedPcmAudio, RTP_PT_DVI4_8K, RTP_PT_DVI4_11K, RTP_PT_DVI4_16K,
     RTP_PT_DVI4_22K, RTP_PT_L16_MONO, RTP_PT_L16_STEREO, RTP_PT_PCMA, RTP_PT_PCMU,
-    adts_sampling_frequency_index, build_adts_header, decode_alaw_sample, decode_dvi4_packet,
-    decode_rtp_audio_packets, decode_ulaw_sample, downmix_stereo_to_mono, encode_pcm16_wav,
-    extract_rtp_aac_access_units, pack_rtp_aac_to_adts, resample_pcm16_mono,
-    transcode_dynamic_rtp_to_wav_0600,
+    adts_sampling_frequency_index, build_adts_header, decode_adts_aac_in_memory,
+    decode_alaw_sample, decode_dvi4_packet, decode_opus_rtp_in_memory, decode_rtp_audio_packets,
+    decode_ulaw_sample, downmix_stereo_to_mono, encode_pcm16_wav, extract_rtp_aac_access_units,
+    pack_rtp_aac_to_adts, resample_pcm16_mono, transcode_dynamic_rtp_to_wav_0600,
 };
 pub use ax_archive::{DEFAULT_BUDGET, KaKey, KaObject, KaValue, MAX_DEPTH};
 pub use ax_tree::{

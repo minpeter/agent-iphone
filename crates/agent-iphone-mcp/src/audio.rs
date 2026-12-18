@@ -1,13 +1,21 @@
 //! System audio perception (`phone_audio` / `agent-iphone audio`):
-//! `-50 dB` RMS silence gate (`compute_rms_dbfs`, `is_below_silence_gate`) and
-//! local `whisper.cpp` CLI adapter (`AudioTranscriber`).
+//! `-50 dB` RMS silence gate (`compute_rms_dbfs`, `is_below_silence_gate`),
+//! resident local `whisper-server` worker pool (eliminating per-utterance GGUF cold reloads
+//! and temp WAV files), and graceful `whisper.cpp` CLI fallback (`AudioTranscriber`).
 
+use std::collections::HashMap;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Default RMS silence gate threshold in dBFS (`-50.0 dBFS`).
@@ -16,6 +24,8 @@ pub const DEFAULT_SILENCE_GATE_DBFS: f64 = -50.0;
 pub const SILENCE_FLOOR_DBFS: f64 = -120.0;
 /// Maximum WAV file size read into memory for silence gating / transcription (64 MiB).
 pub const MAX_WAV_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default timeout waiting for a freshly spawned resident `whisper-server` to become ready.
+pub const DEFAULT_WHISPER_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -31,6 +41,8 @@ pub enum AudioError {
     WhisperModelMissing,
     #[error("whisper.cpp exited with status {code}: {stderr}")]
     WhisperFailed { code: i32, stderr: String },
+    #[error("resident whisper-server error: {0}")]
+    WhisperServerFailed(String),
     #[error("whisper.cpp timed out after {0:?}")]
     Timeout(Duration),
 }
@@ -324,17 +336,50 @@ pub struct AudioTranscriberConfig {
     pub silence_gate_dbfs: f64,
     pub language: Option<String>,
     pub timeout: Duration,
+    /// Optional explicit loopback `whisper-server` HTTP URL (e.g. `http://127.0.0.1:8080`).
+    /// When set, audio is posted in-memory to `POST /inference` with zero GGUF reloads.
+    pub server_url: Option<String>,
+    /// Optional explicit `whisper-server` executable used to auto-spawn a process-resident
+    /// loopback worker so GGUF weights stay loaded across utterances.
+    pub server_bin: Option<PathBuf>,
+    /// Enable resident `whisper-server` fast path (falls back to `whisper_bin` CLI on error).
+    pub use_resident_server: bool,
 }
 
 impl Default for AudioTranscriberConfig {
     fn default() -> Self {
+        let whisper_bin = discover_whisper_binary();
+        let server_bin = discover_whisper_server_binary(whisper_bin.as_deref());
         Self {
-            whisper_bin: discover_whisper_binary(),
+            whisper_bin,
             model_path: std::env::var_os("WHISPER_CPP_MODEL").map(PathBuf::from),
             silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
             language: None,
             timeout: Duration::from_secs(30),
+            server_url: discover_whisper_server_url(),
+            server_bin,
+            use_resident_server: !resident_server_disabled_by_env(),
         }
+    }
+}
+
+impl AudioTranscriberConfig {
+    pub fn with_server_url(mut self, url: impl Into<String>) -> Self {
+        let trimmed = url.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.server_url = Some(trimmed);
+        }
+        self
+    }
+
+    pub fn with_server_bin(mut self, bin: PathBuf) -> Self {
+        self.server_bin = Some(bin);
+        self
+    }
+
+    pub fn with_resident_server(mut self, enabled: bool) -> Self {
+        self.use_resident_server = enabled;
+        self
     }
 }
 
@@ -555,7 +600,373 @@ pub fn discover_whisper_binary() -> Option<PathBuf> {
     None
 }
 
-/// Local `whisper.cpp` CLI adapter gated by a `-50 dB` RMS silence gate.
+/// Returns `true` when `AGENT_IPHONE_WHISPER_NO_SERVER` explicitly disables resident server mode.
+pub fn resident_server_disabled_by_env() -> bool {
+    std::env::var("AGENT_IPHONE_WHISPER_NO_SERVER")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Read an explicit loopback `whisper-server` HTTP URL from
+/// `AGENT_IPHONE_WHISPER_SERVER_URL` or `WHISPER_SERVER_URL`.
+///
+/// Only loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`) are accepted from env to prevent
+/// accidental audio exfiltration to remote hosts.
+pub fn discover_whisper_server_url() -> Option<String> {
+    for var in ["AGENT_IPHONE_WHISPER_SERVER_URL", "WHISPER_SERVER_URL"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && is_loopback_http_url(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Discover a local `whisper-server` executable via `AGENT_IPHONE_WHISPER_SERVER_BIN`,
+/// `WHISPER_SERVER_BIN`, sibling of `whisper_bin`, or `PATH`.
+pub fn discover_whisper_server_binary(whisper_bin: Option<&Path>) -> Option<PathBuf> {
+    for var in ["AGENT_IPHONE_WHISPER_SERVER_BIN", "WHISPER_SERVER_BIN"] {
+        if let Some(env_bin) = std::env::var_os(var) {
+            let path = PathBuf::from(env_bin);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    if let Some(cli) = whisper_bin {
+        if let Some(parent) = cli.parent() {
+            for candidate in ["whisper-server", "whisper-cpp-server", "whisper-server.exe"] {
+                let sibling = parent.join(candidate);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for candidate in ["whisper-server", "whisper-cpp-server", "whisper-server.exe"] {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResidentServerKey {
+    server_bin: PathBuf,
+    model_path: Option<PathBuf>,
+}
+
+struct ResidentWhisperWorker {
+    child: tokio::process::Child,
+    addr: SocketAddr,
+}
+
+fn resident_whisper_pool() -> &'static Mutex<HashMap<ResidentServerKey, ResidentWhisperWorker>> {
+    static POOL: OnceLock<Mutex<HashMap<ResidentServerKey, ResidentWhisperWorker>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Shut down all process-resident `whisper-server` child workers managed by this process.
+pub async fn shutdown_resident_whisper_servers() {
+    let mut guard = resident_whisper_pool().lock().await;
+    for (_, mut worker) in guard.drain() {
+        let _ = worker.child.kill().await;
+        let _ = worker.child.wait().await;
+    }
+}
+
+/// Ensure a resident local `whisper-server` process is running for `(server_bin, model_path)`
+/// and return its loopback base URL (`http://127.0.0.1:<port>`).
+///
+/// Reuses the live process across utterances so GGUF weights stay resident in memory instead of
+/// being reloaded from disk on every transcription call.
+async fn ensure_resident_whisper_server(
+    server_bin: &Path,
+    model_path: Option<&Path>,
+    startup_timeout: Duration,
+) -> Result<String, AudioError> {
+    let key = ResidentServerKey {
+        server_bin: server_bin.to_path_buf(),
+        model_path: model_path.map(Path::to_path_buf),
+    };
+
+    let mut guard = resident_whisper_pool().lock().await;
+    if let Some(worker) = guard.get_mut(&key) {
+        match worker.child.try_wait() {
+            Ok(None) => {
+                return Ok(format!("http://{}", worker.addr));
+            }
+            Ok(Some(_)) | Err(_) => {
+                guard.remove(&key);
+            }
+        }
+    }
+
+    // Reserve an ephemeral loopback port, then immediately hand it to `whisper-server`.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = probe_listener.local_addr()?;
+    drop(probe_listener);
+
+    let mut cmd = tokio::process::Command::new(server_bin);
+    cmd.arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(addr.port().to_string());
+    if let Some(model) = model_path {
+        cmd.arg("-m").arg(model);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        AudioError::WhisperServerFailed(format!(
+            "failed to spawn resident whisper-server '{}': {e}",
+            server_bin.display()
+        ))
+    })?;
+
+    let deadline = Instant::now() + startup_timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(AudioError::WhisperServerFailed(format!(
+                "resident whisper-server exited prematurely with status {status}"
+            )));
+        }
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AudioError::WhisperServerFailed(format!(
+                "resident whisper-server failed to listen on {addr} within {startup_timeout:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    guard.insert(key, ResidentWhisperWorker { child, addr });
+    Ok(format!("http://{addr}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHttpEndpoint {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_http_endpoint(raw_url: &str) -> Result<ParsedHttpEndpoint, AudioError> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        AudioError::WhisperServerFailed(format!(
+            "unsupported whisper-server URL {raw_url:?} (expected http://host:port)"
+        ))
+    })?;
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed.find(']').ok_or_else(|| {
+            AudioError::WhisperServerFailed(format!("invalid IPv6 host in {raw_url:?}"))
+        })?;
+        let h = &bracketed[..end];
+        let after = &bracketed[end + 1..];
+        let p = if let Some(port_str) = after.strip_prefix(':') {
+            port_str.parse::<u16>().map_err(|_| {
+                AudioError::WhisperServerFailed(format!("invalid port in {raw_url:?}"))
+            })?
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let p = port_str
+            .parse::<u16>()
+            .map_err(|_| AudioError::WhisperServerFailed(format!("invalid port in {raw_url:?}")))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(AudioError::WhisperServerFailed(format!(
+            "empty host in whisper-server URL {raw_url:?}"
+        )));
+    }
+    let path = if raw_path.is_empty() || raw_path == "/" {
+        "/inference".to_string()
+    } else if raw_path.ends_with("/inference") {
+        raw_path.to_string()
+    } else {
+        format!("{}/inference", raw_path.trim_end_matches('/'))
+    };
+    Ok(ParsedHttpEndpoint { host, port, path })
+}
+
+fn is_loopback_http_url(raw_url: &str) -> bool {
+    let Ok(ep) = parse_http_endpoint(raw_url) else {
+        return false;
+    };
+    matches!(
+        ep.host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&raw[pos..pos + line_end])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16).ok()?;
+        pos += line_end + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    Some(out)
+}
+
+fn extract_whisper_server_text(body: &[u8]) -> String {
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(text) = json.get("text").and_then(|v| v.as_str()) {
+            return text.trim().to_string();
+        }
+    }
+    String::from_utf8_lossy(body).trim().to_string()
+}
+
+/// Submit in-memory WAV bytes directly to a resident `whisper-server` HTTP `/inference` endpoint
+/// using pure async `tokio::net::TcpStream` (`multipart/form-data`, zero temp files).
+async fn post_whisper_inference(
+    base_url: &str,
+    wav_bytes: &[u8],
+    language: Option<&str>,
+    timeout: Duration,
+) -> Result<String, AudioError> {
+    let endpoint = parse_http_endpoint(base_url)?;
+    let boundary = format!("----agent-iphone-whisper-{}", uuid::Uuid::new_v4().simple());
+
+    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+    // Field 1: response_format=json
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+    );
+    // Field 2: temperature=0.0
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n");
+    // Optional Field 3: language
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n")
+                .as_bytes(),
+        );
+    }
+    // Field 4: file=@audio.wav
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let host_header = if endpoint.host.contains(':') {
+        format!("[{}]:{}", endpoint.host, endpoint.port)
+    } else {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    };
+    let req_head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: multipart/form-data; boundary={}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.path,
+        host_header,
+        boundary,
+        body.len()
+    );
+
+    let io_future = async {
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|e| {
+                AudioError::WhisperServerFailed(format!(
+                    "failed to connect to whisper-server at {host_header}: {e}"
+                ))
+            })?;
+        stream.write_all(req_head.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await?;
+
+        let mut raw_resp = Vec::new();
+        stream.read_to_end(&mut raw_resp).await?;
+
+        let header_end = raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| {
+                AudioError::WhisperServerFailed(
+                    "malformed HTTP response from whisper-server".into(),
+                )
+            })?;
+        let header_str = String::from_utf8_lossy(&raw_resp[..header_end]);
+        let status_code = header_str
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let raw_body = &raw_resp[header_end + 4..];
+        let is_chunked = header_str.lines().any(|line| {
+            line.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && line.to_ascii_lowercase().contains("chunked")
+        });
+        let decoded_body = if is_chunked {
+            decode_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
+        } else {
+            raw_body.to_vec()
+        };
+
+        if !(200..300).contains(&status_code) {
+            return Err(AudioError::WhisperServerFailed(format!(
+                "whisper-server HTTP {status_code}: {}",
+                String::from_utf8_lossy(&decoded_body).trim()
+            )));
+        }
+        Ok(extract_whisper_server_text(&decoded_body))
+    };
+
+    tokio::time::timeout(timeout, io_future)
+        .await
+        .map_err(|_| AudioError::Timeout(timeout))?
+}
+
+/// Local Whisper transcriber gated by a `-50 dB` RMS silence gate.
+///
+/// Prefers a persistent resident `whisper-server` (keeping GGUF weights hot in memory with
+/// zero per-utterance process spawns or temp WAV files) and falls back cleanly to the
+/// `whisper.cpp` CLI when no resident server is configured or available.
 #[derive(Debug, Clone)]
 pub struct AudioTranscriber {
     config: AudioTranscriberConfig,
@@ -570,7 +981,7 @@ impl AudioTranscriber {
         &self.config
     }
 
-    /// Inspect silence level of a local WAV file without invoking `whisper.cpp`.
+    /// Inspect silence level of a local WAV file without invoking Whisper.
     pub fn check_wav_silence(&self, wav_path: &Path) -> Result<AudioTranscriptResult, AudioError> {
         let gate = validate_silence_gate_dbfs(self.config.silence_gate_dbfs)
             .map_err(AudioError::InvalidConfig)?;
@@ -598,11 +1009,81 @@ impl AudioTranscriber {
         })
     }
 
-    /// Transcribe a local WAV file via `whisper.cpp`, short-circuiting immediately when the
-    /// audio RMS level is below the configured silence gate (`-50 dB` by default).
-    pub async fn transcribe_wav_file(
+    /// Try the resident `whisper-server` fast path (either explicit `server_url` or an
+    /// auto-spawned process-resident `whisper-server` worker). Returns `Ok(Some(text))` on
+    /// success, `Ok(None)` when no resident server is configured/discovered, or `Err` on failure.
+    async fn try_resident_server_inference(
+        &self,
+        wav_bytes: &[u8],
+        validated_lang: Option<&str>,
+    ) -> Result<Option<String>, AudioError> {
+        if !self.config.use_resident_server {
+            return Ok(None);
+        }
+
+        let target_url = if let Some(ref url) = self.config.server_url {
+            url.clone()
+        } else if let Some(ref server_bin) = self.config.server_bin {
+            let startup_timeout = self
+                .config
+                .timeout
+                .min(DEFAULT_WHISPER_SERVER_STARTUP_TIMEOUT);
+            ensure_resident_whisper_server(
+                server_bin,
+                self.config.model_path.as_deref(),
+                startup_timeout,
+            )
+            .await?
+        } else {
+            return Ok(None);
+        };
+
+        let text =
+            post_whisper_inference(&target_url, wav_bytes, validated_lang, self.config.timeout)
+                .await?;
+        Ok(Some(text))
+    }
+
+    /// Run the cold-start `whisper.cpp` CLI fallback on `wav_path`.
+    async fn run_whisper_cli(
         &self,
         wav_path: &Path,
+        validated_lang: Option<&str>,
+    ) -> Result<String, AudioError> {
+        let bin = self
+            .config
+            .whisper_bin
+            .as_ref()
+            .ok_or(AudioError::WhisperBinaryNotFound)?;
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.kill_on_drop(true);
+        if let Some(ref model) = self.config.model_path {
+            cmd.arg("-m").arg(model);
+        }
+        cmd.arg("-f").arg(wav_path).arg("--no-timestamps");
+        if let Some(lang) = validated_lang {
+            cmd.arg("-l").arg(lang);
+        }
+
+        let output = tokio::time::timeout(self.config.timeout, cmd.output())
+            .await
+            .map_err(|_| AudioError::Timeout(self.config.timeout))??;
+
+        if !output.status.success() {
+            return Err(AudioError::WhisperFailed {
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Shared core for transcribing in-memory WAV bytes (with optional on-disk path for CLI fallback).
+    async fn transcribe_wav_bytes(
+        &self,
+        wav_bytes: &[u8],
+        existing_wav_path: Option<&Path>,
     ) -> Result<AudioTranscriptResult, AudioError> {
         let gate = validate_silence_gate_dbfs(self.config.silence_gate_dbfs)
             .map_err(AudioError::InvalidConfig)?;
@@ -616,16 +1097,7 @@ impl AudioTranscriber {
             Some(lang) => Some(validate_whisper_language(lang).map_err(AudioError::InvalidConfig)?),
             None => None,
         };
-        let meta = tokio::fs::metadata(wav_path).await?;
-        if meta.len() > MAX_WAV_FILE_BYTES {
-            return Err(AudioError::InvalidWav(format!(
-                "WAV file size {} bytes exceeds maximum limit of {} bytes",
-                meta.len(),
-                MAX_WAV_FILE_BYTES
-            )));
-        }
-        let bytes = tokio::fs::read(wav_path).await?;
-        let wav = parse_wav_pcm16(&bytes)?;
+        let wav = parse_wav_pcm16(wav_bytes)?;
         let rms = compute_rms_dbfs(&wav.samples);
         let duration_secs = (wav.duration_secs() * 1000.0).round() / 1000.0;
 
@@ -642,33 +1114,46 @@ impl AudioTranscriber {
             });
         }
 
-        let bin = self
-            .config
-            .whisper_bin
-            .as_ref()
-            .ok_or(AudioError::WhisperBinaryNotFound)?;
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.kill_on_drop(true);
-        if let Some(ref model) = self.config.model_path {
-            cmd.arg("-m").arg(model);
-        }
-        cmd.arg("-f").arg(wav_path).arg("--no-timestamps");
-        if let Some(ref lang) = validated_lang {
-            cmd.arg("-l").arg(lang);
-        }
-
-        let output = tokio::time::timeout(self.config.timeout, cmd.output())
+        // 1. Fast path: resident `whisper-server` (in-memory WAV POST, zero GGUF reload).
+        match self
+            .try_resident_server_inference(wav_bytes, validated_lang.as_deref())
             .await
-            .map_err(|_| AudioError::Timeout(self.config.timeout))??;
-
-        if !output.status.success() {
-            return Err(AudioError::WhisperFailed {
-                code: output.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
+        {
+            Ok(Some(text)) => {
+                return Ok(AudioTranscriptResult {
+                    ok: true,
+                    silent: false,
+                    rms_dbfs: sanitize_dbfs_for_json(rms),
+                    silence_gate_dbfs: gate,
+                    text,
+                    sample_rate: Some(wav.sample_rate),
+                    duration_secs: Some(duration_secs),
+                    backend: "whisper-server".to_string(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if self.config.whisper_bin.is_some() {
+                    tracing::warn!(
+                        "resident whisper-server failed ({err}); falling back to whisper.cpp CLI"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
         }
 
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // 2. Graceful fallback: `whisper.cpp` CLI subprocess (private `0600` temp WAV in `0700` dir
+        //    when transcribing raw PCM16 samples).
+        let text = if let Some(path) = existing_wav_path {
+            self.run_whisper_cli(path, validated_lang.as_deref())
+                .await?
+        } else {
+            let tmp_guard = create_private_temp_wav(wav_bytes)?;
+            self.run_whisper_cli(&tmp_guard.file_path, validated_lang.as_deref())
+                .await?
+        };
+
         Ok(AudioTranscriptResult {
             ok: true,
             silent: false,
@@ -681,9 +1166,29 @@ impl AudioTranscriber {
         })
     }
 
-    /// Transcribe raw 16-bit PCM samples by checking the silence gate first and invoking
-    /// `whisper.cpp` on a private `0600` temporary WAV file inside a `0700` directory (cleaned
-    /// up deterministically on drop/cancellation) only when above the threshold.
+    /// Transcribe a local WAV file via resident `whisper-server` (with graceful `whisper.cpp`
+    /// CLI fallback), short-circuiting immediately when the audio RMS level is below the
+    /// configured silence gate (`-50 dB` by default).
+    pub async fn transcribe_wav_file(
+        &self,
+        wav_path: &Path,
+    ) -> Result<AudioTranscriptResult, AudioError> {
+        let meta = tokio::fs::metadata(wav_path).await?;
+        if meta.len() > MAX_WAV_FILE_BYTES {
+            return Err(AudioError::InvalidWav(format!(
+                "WAV file size {} bytes exceeds maximum limit of {} bytes",
+                meta.len(),
+                MAX_WAV_FILE_BYTES
+            )));
+        }
+        let bytes = tokio::fs::read(wav_path).await?;
+        self.transcribe_wav_bytes(&bytes, Some(wav_path)).await
+    }
+
+    /// Transcribe raw 16-bit PCM samples by checking the silence gate first, then posting
+    /// in-memory WAV bytes to a resident `whisper-server` (zero temp files) or falling back
+    /// to `whisper.cpp` CLI on a private `0600` temporary WAV file inside a `0700` directory
+    /// (cleaned up deterministically on drop/cancellation).
     pub async fn transcribe_pcm16(
         &self,
         sample_rate: u32,
@@ -713,8 +1218,7 @@ impl AudioTranscriber {
         }
 
         let wav_bytes = try_encode_wav_pcm16(sample_rate, channels, samples)?;
-        let tmp_guard = create_private_temp_wav(&wav_bytes)?;
-        self.transcribe_wav_file(&tmp_guard.file_path).await
+        self.transcribe_wav_bytes(&wav_bytes, None).await
     }
 }
 
@@ -808,6 +1312,9 @@ mod tests {
             silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
             language: None,
             timeout: Duration::from_secs(5),
+            server_url: None,
+            server_bin: None,
+            use_resident_server: false,
         });
         let silent_samples = vec![5i16; 16_000]; // ~ -76 dBFS
         let res = transcriber
@@ -842,6 +1349,9 @@ mod tests {
             silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
             language: Some("en".into()),
             timeout: Duration::from_secs(5),
+            server_url: None,
+            server_bin: None,
+            use_resident_server: false,
         });
         let res = transcriber.transcribe_wav_file(&wav_path).await.unwrap();
         assert!(res.ok);
@@ -931,6 +1441,9 @@ mod tests {
             silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
             language: Some("en".into()),
             timeout: Duration::from_millis(120),
+            server_url: None,
+            server_bin: None,
+            use_resident_server: false,
         });
         let err = transcriber
             .transcribe_wav_file(&wav_path)
@@ -984,6 +1497,9 @@ mod tests {
             silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
             language: Some("en".into()),
             timeout: Duration::from_secs(5),
+            server_url: None,
+            server_bin: None,
+            use_resident_server: false,
         });
         let loud = vec![12_000i16; 8_000];
         let res = transcriber
@@ -1035,5 +1551,208 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(outside.path(), rt.path().join("symdir")).unwrap();
         assert!(confine_audio_path("symdir/ext.wav", rt.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn resident_whisper_server_reuses_hot_endpoint_across_utterances_without_cli() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let read = sock.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let h = String::from_utf8_lossy(&buf[..pos]);
+                            for line in h.lines() {
+                                if let Some(val) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = val.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len) {
+                        if buf.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let body = format!(r#"{{"text":"utterance #{n}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let transcriber = AudioTranscriber::new(AudioTranscriberConfig {
+            whisper_bin: None,
+            model_path: None,
+            silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
+            language: Some("ko".into()),
+            timeout: Duration::from_secs(5),
+            server_url: Some(format!("http://{addr}")),
+            server_bin: None,
+            use_resident_server: true,
+        });
+
+        let loud = vec![12_000i16; 1600];
+        for expected in 1..=3 {
+            let res = transcriber
+                .transcribe_pcm16(16_000, 1, &loud)
+                .await
+                .unwrap();
+            assert!(res.ok);
+            assert!(!res.silent);
+            assert_eq!(res.backend, "whisper-server");
+            assert_eq!(res.text, format!("utterance #{expected}"));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resident_whisper_server_failure_falls_back_gracefully_to_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_whisper = tmp.path().join("fake-whisper-cli.sh");
+        std::fs::write(&fake_whisper, "#!/bin/sh\necho 'CLI fallback transcript'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_whisper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_whisper, perms).unwrap();
+
+        // Bind then drop a port so connecting to server_url fails immediately.
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let transcriber = AudioTranscriber::new(AudioTranscriberConfig {
+            whisper_bin: Some(fake_whisper),
+            model_path: None,
+            silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
+            language: None,
+            timeout: Duration::from_secs(5),
+            server_url: Some(format!("http://127.0.0.1:{dead_port}")),
+            server_bin: None,
+            use_resident_server: true,
+        });
+
+        let loud = vec![12_000i16; 1600];
+        let res = transcriber
+            .transcribe_pcm16(16_000, 1, &loud)
+            .await
+            .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.backend, "whisper.cpp");
+        assert_eq!(res.text, "CLI fallback transcript");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resident_whisper_server_auto_spawns_once_and_reuses_same_pid_across_utterances() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Only run if python3 is present on the host (standard on Linux/macOS CI).
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_server = tmp.path().join("fake-whisper-server.py");
+        let script = r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+port = 0
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--port" and i + 1 < len(args):
+        port = int(args[i + 1])
+pid = os.getpid()
+count = 0
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        global count
+        count += 1
+        cl = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(cl)
+        body = json.dumps({"text": f"pid={pid} count={count}"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#;
+        std::fs::write(&fake_server, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_server).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_server, perms).unwrap();
+
+        let transcriber = AudioTranscriber::new(AudioTranscriberConfig {
+            whisper_bin: None,
+            model_path: Some(tmp.path().join("fake-model.gguf")),
+            silence_gate_dbfs: DEFAULT_SILENCE_GATE_DBFS,
+            language: Some("en".into()),
+            timeout: Duration::from_secs(5),
+            server_url: None,
+            server_bin: Some(fake_server),
+            use_resident_server: true,
+        });
+
+        let loud = vec![12_000i16; 1600];
+        let r1 = transcriber
+            .transcribe_pcm16(16_000, 1, &loud)
+            .await
+            .unwrap();
+        let r2 = transcriber
+            .transcribe_pcm16(16_000, 1, &loud)
+            .await
+            .unwrap();
+        let r3 = transcriber
+            .transcribe_pcm16(16_000, 1, &loud)
+            .await
+            .unwrap();
+
+        assert_eq!(r1.backend, "whisper-server");
+        assert_eq!(r2.backend, "whisper-server");
+        assert_eq!(r3.backend, "whisper-server");
+        // Verify all 3 utterances hit the exact same resident PID with incrementing counter (0 reloads).
+        let pid1 = r1.text.split_whitespace().next().unwrap();
+        assert_eq!(r1.text, format!("{pid1} count=1"));
+        assert_eq!(r2.text, format!("{pid1} count=2"));
+        assert_eq!(r3.text, format!("{pid1} count=3"));
+
+        shutdown_resident_whisper_servers().await;
     }
 }

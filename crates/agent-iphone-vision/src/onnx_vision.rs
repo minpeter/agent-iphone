@@ -1472,6 +1472,104 @@ pub fn recognize_with_onnx_local_only(
     }
 }
 
+/// Extract numeric version components from a shared-library filename so newer ONNX Runtime
+/// dylibs sort ahead of older ones (e.g. `libonnxruntime.so.1.23.2` > `libonnxruntime.so.1.19.0`).
+fn parse_ort_dylib_version_key(name: &str) -> Vec<u32> {
+    name.split('.')
+        .filter_map(|part| part.parse::<u32>().ok())
+        .collect()
+}
+
+/// Discover candidate ONNX Runtime shared-library paths inside `search_dirs` when
+/// `ORT_DYLIB_PATH` is unset (handles Linux distros that install versioned
+/// `libonnxruntime.so.1.x.y` without an unversioned `.so` symlink).
+pub fn discover_ort_dylib_candidates_in_dirs(search_dirs: &[PathBuf]) -> Vec<String> {
+    let default_name = format!(
+        "{}onnxruntime{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |s: String| {
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
+
+    let mut found: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    for dir in search_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_match = if cfg!(target_os = "linux") {
+                name == "libonnxruntime.so" || name.starts_with("libonnxruntime.so.")
+            } else if cfg!(target_os = "macos") {
+                name == "libonnxruntime.dylib"
+                    || (name.starts_with("libonnxruntime.") && name.ends_with(".dylib"))
+            } else {
+                name.eq_ignore_ascii_case("onnxruntime.dll")
+            };
+            if is_match {
+                found.push((parse_ort_dylib_version_key(name), path));
+            }
+        }
+    }
+    found.sort_by(|(va, pa), (vb, pb)| vb.cmp(va).then_with(|| pa.cmp(pb)));
+    for (_, path) in found {
+        push_unique(path.to_string_lossy().into_owned());
+    }
+    push_unique(default_name);
+    out
+}
+
+#[cfg(feature = "onnx")]
+fn default_ort_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("lib"));
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        dirs.push(cache.join("agent-iphone").join("lib"));
+        dirs.push(cache.join("agent-android").join("lib"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/local/lib"));
+        dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+        dirs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
+        dirs.push(PathBuf::from("/usr/lib64"));
+        dirs.push(PathBuf::from("/usr/lib"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/lib"));
+        dirs.push(PathBuf::from("/usr/local/lib"));
+    }
+    dirs
+}
+
+/// Returns `true` when this binary was compiled with `--features onnx` **and** a compatible
+/// `libonnxruntime` shared library can be dynamically loaded at runtime.
+pub fn ort_runtime_available() -> bool {
+    #[cfg(feature = "onnx")]
+    {
+        onnx_runtime::shared_ort_env().is_ok()
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        false
+    }
+}
+
 fn detect_vision_info_for_runtime(
     dir: &Path,
     onnx_enabled: bool,
@@ -3674,13 +3772,50 @@ pub mod onnx_runtime {
     use ort::session::builder::GraphOptimizationLevel;
     use ort::value::Tensor;
 
-    static SHARED_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    static SHARED_ORT_ENV: OnceLock<Result<std::sync::Arc<Environment>, String>> = OnceLock::new();
 
-    fn shared_ort_env() -> VisionResult<&'static Environment> {
-        let res = SHARED_ORT_ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()));
+    /// Process-wide dynamically loaded ONNX Runtime environment initializer.
+    ///
+    /// Uses `ort::init_from` (never panicking `ort::init()`) across `ORT_DYLIB_PATH` or standard
+    /// versioned library search paths so binaries built with default `onnx` gracefully fall back
+    /// to Tesseract when `libonnxruntime` is absent on the host.
+    pub(crate) fn shared_ort_env() -> VisionResult<&'static Environment> {
+        let res = SHARED_ORT_ENV.get_or_init(|| {
+            let candidates: Vec<String> = match std::env::var("ORT_DYLIB_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => vec![explicit],
+                None => {
+                    super::discover_ort_dylib_candidates_in_dirs(&super::default_ort_search_dirs())
+                }
+            };
+
+            let mut last_err = String::from("no ONNX Runtime shared library candidates found");
+            for dylib_path in &candidates {
+                let builder = match ort::init_from(dylib_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = format!("failed to load ONNX Runtime dylib '{dylib_path}': {e}");
+                        continue;
+                    }
+                };
+                builder.with_name("agent-iphone-vision").commit();
+                match Environment::current() {
+                    Ok(env) => return Ok(env),
+                    Err(e) => {
+                        last_err = format!(
+                            "failed to initialize ONNX Runtime environment from '{dylib_path}': {e}"
+                        );
+                    }
+                }
+            }
+            Err(last_err)
+        });
         match res {
-            Ok(env) => Ok(env),
-            Err(msg) => Err(VisionError::Execution(msg.clone())),
+            Ok(env) => Ok(env.as_ref()),
+            Err(msg) => Err(VisionError::Unavailable(msg.clone())),
         }
     }
 
@@ -3697,12 +3832,12 @@ pub mod onnx_runtime {
         dict: Vec<String>,
     }
 
-    fn load_ort_session(env: &Environment, cache_dir: &Path, filename: &str) -> Option<Session> {
+    fn load_ort_session(_env: &Environment, cache_dir: &Path, filename: &str) -> Option<Session> {
         let p = cache_dir.join(filename);
         if !p.is_file() {
             return None;
         }
-        let builder = match Session::builder(env) {
+        let builder = match Session::builder() {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(
@@ -4390,6 +4525,9 @@ pub mod onnx_runtime {
         }
 
         fn is_available(&self) -> bool {
+            if shared_ort_env().is_err() {
+                return false;
+            }
             let info = detect_vision_info(Some(&self.cache_dir));
             info.omniparser_cached
                 || (info.korean_rec_cached && self.cache_dir.join(OCR_DET_FILENAME).is_file())
@@ -6817,5 +6955,35 @@ mod tests {
             "heading must stay distinct from smaller subtitle"
         );
         assert!(misc.iter().any(|e| e.label == "Small subtitle caption"));
+    }
+
+    #[test]
+    fn discover_ort_dylib_candidates_prefers_newest_versioned_so_and_falls_back_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let fallback_only = discover_ort_dylib_candidates_in_dirs(&[empty.path().to_path_buf()]);
+        assert_eq!(fallback_only.len(), 1);
+        assert!(fallback_only[0].contains("onnxruntime"));
+
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(dir.path().join("libonnxruntime.so.1.19.0"), b"old").unwrap();
+            std::fs::write(dir.path().join("libonnxruntime.so.1.23.2"), b"new").unwrap();
+            std::fs::write(dir.path().join("libonnxruntime.so"), b"unversioned").unwrap();
+            std::fs::write(dir.path().join("libother.so"), b"ignore").unwrap();
+
+            let cands = discover_ort_dylib_candidates_in_dirs(&[dir.path().to_path_buf()]);
+            assert!(
+                cands[0].ends_with("libonnxruntime.so.1.23.2"),
+                "got {cands:?}"
+            );
+            assert!(
+                cands[1].ends_with("libonnxruntime.so.1.19.0"),
+                "got {cands:?}"
+            );
+            assert!(cands[2].ends_with("libonnxruntime.so"), "got {cands:?}");
+            assert_eq!(cands.last().map(String::as_str), Some("libonnxruntime.so"));
+            assert!(!cands.iter().any(|c| c.contains("libother")));
+        }
     }
 }

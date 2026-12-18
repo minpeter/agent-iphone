@@ -62,7 +62,10 @@ fn summarize_lockstate_error(raw: &str) -> String {
         }
     }
     if raw.len() > 240 {
-        let end = raw.floor_char_boundary(240);
+        let mut end = 240;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
         format!("{}...", &raw[..end])
     } else {
         raw.to_string()

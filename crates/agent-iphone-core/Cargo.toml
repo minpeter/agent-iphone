@@ -11,7 +11,7 @@ categories.workspace = true
 description = "Embeddable async SoT crate for physical iOS 27+ control: PhoneClient, control locks, safety policy, AX selectors, flows, QuickJS scripting, and cross-platform daemon IPC."
 
 [features]
-default = ["scripting"]
+default = ["scripting", "onnx"]
 scripting = ["dep:rquickjs"]
 onnx = ["agent-iphone-vision/onnx"]
 test-util = []

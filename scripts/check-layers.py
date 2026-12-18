@@ -65,6 +65,10 @@ UNSAFE_ALLOWLIST: dict[str, dict[str, Any]] = {
         "max_occurrences": 8,
         "reason": "macOS Apple Vision Objective-C FFI via objc2-vision",
     },
+    "crates/agent-iphone-core/src/macos_sim_ffi.rs": {
+        "max_occurrences": 28,
+        "reason": "macOS CoreFoundation / ApplicationServices AXUIElement & CoreGraphics CGEvent C FFI for Simulator",
+    },
 }
 
 UNSAFE_TOKEN_RE = re.compile(

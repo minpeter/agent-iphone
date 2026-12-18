@@ -4360,8 +4360,8 @@ async fn run_subcommand_inner(
                 } => {
                     let vision = agent_iphone_vision::detect_vision_info(dir.as_deref());
                     let cache_dir = PathBuf::from(&vision.cache_dir);
-                    let clear_aether = aether_only || all || (!aether_only && !ocr_only);
-                    let clear_ocr = ocr_only || all || (!aether_only && !ocr_only);
+                    let clear_aether = aether_only || all || !ocr_only;
+                    let clear_ocr = ocr_only || all || !aether_only;
                     let mut targets: Vec<&str> = Vec::new();
                     if clear_ocr {
                         targets.extend(["ocr_det.onnx", "korean_rec.onnx", "korean_dict.txt"]);

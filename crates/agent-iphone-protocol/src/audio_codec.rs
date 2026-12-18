@@ -948,14 +948,218 @@ pub fn has_corroborated_opus_evidence(packets: &[LiveAudioPacket]) -> bool {
     first.payload_type == 111 || matched_standard_cadence
 }
 
+/// Decode ADTS-framed AAC-LC bytes entirely in-process using pure-Rust `symphonia`
+/// (zero temporary files, zero `ffmpeg`/`afconvert` subprocesses), downmixing to mono and
+/// resampling to `target_sample_rate` (pass `0` to keep the native sample rate).
+pub fn decode_adts_aac_in_memory(
+    adts_bytes: &[u8],
+    target_sample_rate: u32,
+) -> Option<DecodedPcmAudio> {
+    use std::io::Cursor;
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    if adts_bytes.len() < 7 {
+        return None;
+    }
+
+    let cursor = Cursor::new(adts_bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("aac");
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .ok()?;
+
+    let mut native_rate = track.codec_params.sample_rate.unwrap_or(48_000);
+    let mut mono_samples: Vec<i16> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<i16>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                native_rate = spec.rate;
+                let channels = spec.channels.count().max(1);
+                let frames = decoded.frames();
+                if frames == 0 {
+                    continue;
+                }
+                let needed_cap = decoded.capacity() as u64;
+                let buf = match sample_buf.as_mut() {
+                    Some(existing) if existing.capacity() >= needed_cap as usize => existing,
+                    _ => {
+                        sample_buf = Some(SampleBuffer::<i16>::new(needed_cap, spec));
+                        sample_buf.as_mut().unwrap()
+                    }
+                };
+                buf.copy_interleaved_ref(decoded);
+                let interleaved = buf.samples();
+                if channels == 1 {
+                    mono_samples.extend_from_slice(interleaved);
+                } else if channels == 2 {
+                    mono_samples.extend(downmix_stereo_to_mono(interleaved));
+                } else {
+                    for frame in interleaved.chunks_exact(channels) {
+                        let sum: i64 = frame.iter().map(|&s| i64::from(s)).sum();
+                        let avg =
+                            (sum / channels as i64).clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+                        mono_samples.push(avg as i16);
+                    }
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    if mono_samples.is_empty() {
+        return None;
+    }
+
+    let (final_rate, final_samples) = if target_sample_rate > 0 && target_sample_rate != native_rate
+    {
+        (
+            target_sample_rate,
+            resample_pcm16_mono(&mono_samples, native_rate, target_sample_rate),
+        )
+    } else {
+        (native_rate, mono_samples)
+    };
+
+    Some(DecodedPcmAudio {
+        codec: "aac_adts".to_owned(),
+        sample_rate: final_rate,
+        channels: 1,
+        samples: final_samples,
+    })
+}
+
+/// Decode RFC 7587 / RFC 6716 Opus RTP packets directly in-process using pure-Rust `opus-pure`
+/// (zero Ogg wrapping, zero temporary files, zero `ffmpeg` subprocesses), producing mono PCM16
+/// at `target_sample_rate` (default 16 kHz; pass `0` to preserve 48 kHz).
+pub fn decode_opus_rtp_in_memory(
+    packets: &[LiveAudioPacket],
+    channels_hint: Option<u8>,
+    target_sample_rate: u32,
+) -> Option<DecodedPcmAudio> {
+    use opus_pure::OpusDecoder;
+
+    let ordered = order_rtp_packets(packets);
+    if ordered.iter().all(|p| p.payload.is_empty()) {
+        return None;
+    }
+
+    // Decode at Opus's native rate when supported (16 kHz directly avoids resampling; otherwise 48 kHz),
+    // and match channel layout so mono/stereo CELT/SILK/Hybrid streams decode identically.
+    let decode_rate: u32 = match target_sample_rate {
+        8_000 | 12_000 | 16_000 | 24_000 | 48_000 => target_sample_rate,
+        _ => 48_000,
+    };
+    let detected_stereo = ordered
+        .iter()
+        .filter_map(|p| opus_packet_toc_info(&p.payload))
+        .any(|(_, ch)| ch == 2);
+    let decode_channels: usize = match channels_hint {
+        Some(1) if !detected_stereo => 1,
+        Some(2) => 2,
+        _ if detected_stereo => 2,
+        _ => 1,
+    };
+
+    let mut decoder = OpusDecoder::new(decode_rate as i32, decode_channels).ok()?;
+    // RFC 6716 max frame duration is 120 ms (`decode_rate * 120 / 1000` samples/channel).
+    let max_frame_per_ch = ((decode_rate as usize) * 120 / 1000).max(960);
+    let mut scratch = vec![0i16; max_frame_per_ch * decode_channels];
+    let mut raw_samples: Vec<i16> = Vec::new();
+    let mut decoded_packets = 0usize;
+
+    for pkt in ordered {
+        if pkt.payload.is_empty() {
+            continue;
+        }
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.decode_s16(&pkt.payload, max_frame_per_ch, &mut scratch)
+        }));
+        match decoded {
+            Ok(Ok(n)) if n > 0 => {
+                raw_samples.extend_from_slice(&scratch[..n * decode_channels]);
+                decoded_packets += 1;
+            }
+            _ => continue,
+        }
+    }
+
+    if decoded_packets == 0 || raw_samples.is_empty() {
+        return None;
+    }
+
+    let mono_samples = if decode_channels == 2 {
+        downmix_stereo_to_mono(&raw_samples)
+    } else {
+        raw_samples
+    };
+
+    let (final_rate, final_samples) = if target_sample_rate > 0 && target_sample_rate != decode_rate
+    {
+        (
+            target_sample_rate,
+            resample_pcm16_mono(&mono_samples, decode_rate, target_sample_rate),
+        )
+    } else {
+        (decode_rate, mono_samples)
+    };
+
+    Some(DecodedPcmAudio {
+        codec: "opus".to_owned(),
+        sample_rate: final_rate,
+        channels: 1,
+        samples: final_samples,
+    })
+}
+
 /// Decode or transcode RTP audio packets into an owner-only `0600` 16-bit 16 kHz mono WAV file:
 ///
 /// 1. Pure-Rust [`decode_rtp_audio_packets`] (zero external binaries) for static RTP codecs,
 /// 2. Honest dynamic RTP codec detection ([`detect_dynamic_rtp_audio_codec`]):
 ///    - Rejects AAC-ELD (`480`/`512` samples/frame) cleanly without falsely prepending AAC-LC ADTS headers,
-///    - Passes ADTS-framed AAC and RFC 3640 AAC-LC to macOS `/usr/bin/afconvert` or `ffmpeg -f aac`,
-///    - Wraps Opus RTP packets in a valid RFC 7845 / RFC 3533 OggOpus container (`OpusHead` +
-///      `OpusTags` + CRC-32 verified Ogg pages) before feeding `ffmpeg -f ogg`.
+///    - Decodes ADTS-framed AAC and RFC 3640 AAC-LC in-process via pure-Rust `symphonia` (zero temp files,
+///      zero subprocesses), falling back to macOS `/usr/bin/afconvert` or `ffmpeg -f aac` only on failure,
+///    - Decodes RFC 7587 Opus RTP packets in-process via pure-Rust `opus-decoder` (zero temp files,
+///      zero subprocesses), falling back to OggOpus + `ffmpeg -f ogg` only on failure.
 pub async fn transcode_dynamic_rtp_to_wav_0600(
     packets: &[LiveAudioPacket],
     work_dir: &Path,
@@ -986,7 +1190,7 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
         });
     }
 
-    // 2. Inspect dynamic RTP payload framing honestly before selecting container/transcoder.
+    // 2. Inspect dynamic RTP payload framing honestly before selecting decoder/transcoder.
     let detected = detect_dynamic_rtp_audio_codec(packets);
     let pt = packets
         .iter()
@@ -1002,30 +1206,66 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             sample_rate,
             channels,
         } => {
-            std::fs::create_dir_all(work_dir)?;
-            let unique_id = uuid::Uuid::new_v4();
             let mut adts_bytes = Vec::new();
             for pkt in order_rtp_packets(packets) {
                 if !pkt.payload.is_empty() {
                     adts_bytes.extend_from_slice(&pkt.payload);
                 }
             }
+            let codec_label = format!("aac_adts_{sample_rate}hz_{channels}ch");
+
+            // Fast path: in-process pure-Rust Symphonia ADTS/AAC-LC decoder (0 temp files, 0 subprocesses).
+            if let Some(decoded) = decode_adts_aac_in_memory(&adts_bytes, 16_000) {
+                let wav_bytes =
+                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
+                write_owner_only_file(wav_out, &wav_bytes)?;
+                return Ok(AudioDecodeReport {
+                    decoder: "pure_rust_symphonia_aac".to_owned(),
+                    codec: codec_label,
+                    sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
+                    sample_count: decoded.samples.len(),
+                    wav_bytes: wav_bytes.len(),
+                    wav_path: wav_out.display().to_string(),
+                });
+            }
+
+            // Subprocess fallback only if in-process decoder cannot handle the bitstream.
+            std::fs::create_dir_all(work_dir)?;
+            let unique_id = uuid::Uuid::new_v4();
             let adts_path = work_dir.join(format!("rtp_audio_{unique_id}.adts.aac"));
             write_owner_only_file(&adts_path, &adts_bytes)?;
-            let codec_label = format!("aac_adts_{sample_rate}hz_{channels}ch");
             let result = transcode_adts_file_to_wav(&adts_path, wav_out, &codec_label).await;
             let _ = std::fs::remove_file(&adts_path);
             if let Some(report) = result {
                 return Ok(report);
             }
             Err(ProtocolError::Unsupported(format!(
-                "unable to decode ADTS-framed AAC RTP audio (PT={pt}, {sample_rate}Hz, {channels}ch): neither afconvert nor ffmpeg succeeded"
+                "unable to decode ADTS-framed AAC RTP audio (PT={pt}, {sample_rate}Hz, {channels}ch): neither in-process decoder, afconvert, nor ffmpeg succeeded"
             )))
         }
         DynamicRtpAudioKind::AacLcRfc3640 => {
+            let adts_bytes = pack_rtp_aac_to_adts(packets, 48_000, 2);
+
+            // Fast path: in-process pure-Rust Symphonia ADTS/AAC-LC decoder (0 temp files, 0 subprocesses).
+            if let Some(decoded) = decode_adts_aac_in_memory(&adts_bytes, 16_000) {
+                let wav_bytes =
+                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
+                write_owner_only_file(wav_out, &wav_bytes)?;
+                return Ok(AudioDecodeReport {
+                    decoder: "pure_rust_symphonia_aac".to_owned(),
+                    codec: "aac_adts".to_owned(),
+                    sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
+                    sample_count: decoded.samples.len(),
+                    wav_bytes: wav_bytes.len(),
+                    wav_path: wav_out.display().to_string(),
+                });
+            }
+
+            // Subprocess fallback only if in-process decoder fails.
             std::fs::create_dir_all(work_dir)?;
             let unique_id = uuid::Uuid::new_v4();
-            let adts_bytes = pack_rtp_aac_to_adts(packets, 48_000, 2);
             let adts_path = work_dir.join(format!("rtp_audio_{unique_id}.adts.aac"));
             write_owner_only_file(&adts_path, &adts_bytes)?;
             let result = transcode_adts_file_to_wav(&adts_path, wav_out, "aac_adts").await;
@@ -1034,10 +1274,27 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                 return Ok(report);
             }
             Err(ProtocolError::Unsupported(format!(
-                "unable to decode RFC 3640 AAC-LC RTP audio (PT={pt}): neither afconvert nor ffmpeg succeeded"
+                "unable to decode RFC 3640 AAC-LC RTP audio (PT={pt}): neither in-process decoder, afconvert, nor ffmpeg succeeded"
             )))
         }
         DynamicRtpAudioKind::Opus { channels } => {
+            // Fast path: in-process pure-Rust Opus decoder (0 temp files, 0 subprocesses).
+            if let Some(decoded) = decode_opus_rtp_in_memory(packets, Some(channels), 16_000) {
+                let wav_bytes =
+                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
+                write_owner_only_file(wav_out, &wav_bytes)?;
+                return Ok(AudioDecodeReport {
+                    decoder: "pure_rust_opus".to_owned(),
+                    codec: decoded.codec,
+                    sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
+                    sample_count: decoded.samples.len(),
+                    wav_bytes: wav_bytes.len(),
+                    wav_path: wav_out.display().to_string(),
+                });
+            }
+
+            // Subprocess fallback via OggOpus container + ffmpeg.
             std::fs::create_dir_all(work_dir)?;
             let unique_id = uuid::Uuid::new_v4();
             let serial = u32::from_le_bytes([
@@ -1072,15 +1329,30 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                 }
             }
             Err(ProtocolError::Unsupported(format!(
-                "unable to decode OggOpus-framed RTP audio (PT={pt}, {channels}ch): ffmpeg failed or is unavailable"
+                "unable to decode OggOpus-framed RTP audio (PT={pt}, {channels}ch): in-process Opus decoder and ffmpeg both failed"
             )))
         }
         DynamicRtpAudioKind::Unknown { payload_type } => {
             // Never blindly prepend AAC-LC 48kHz stereo ADTS headers OR wrap arbitrary unknown
             // bytes as OggOpus merely because byte 0 looks like an Opus TOC. Require explicit
             // corroborating evidence (PT 111 or multi-packet 960/1920/2880 48 kHz Opus RTP
-            // timestamp cadence) before piping to `ffmpeg -f ogg`.
+            // timestamp cadence) before attempting Opus decoding.
             if has_corroborated_opus_evidence(packets) {
+                if let Some(decoded) = decode_opus_rtp_in_memory(packets, None, 16_000) {
+                    let wav_bytes =
+                        encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
+                    write_owner_only_file(wav_out, &wav_bytes)?;
+                    return Ok(AudioDecodeReport {
+                        decoder: "pure_rust_opus".to_owned(),
+                        codec: decoded.codec,
+                        sample_rate: decoded.sample_rate,
+                        channels: decoded.channels,
+                        sample_count: decoded.samples.len(),
+                        wav_bytes: wav_bytes.len(),
+                        wav_path: wav_out.display().to_string(),
+                    });
+                }
+
                 std::fs::create_dir_all(work_dir)?;
                 let unique_id = uuid::Uuid::new_v4();
                 let serial = u32::from_le_bytes([
@@ -1590,5 +1862,81 @@ mod tests {
             detect_dynamic_rtp_audio_codec(&wrong_cadence),
             DynamicRtpAudioKind::Unknown { payload_type: 98 }
         );
+    }
+
+    fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+        let b = hex.as_bytes();
+        (0..b.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn decodes_real_adts_aac_in_process_without_temp_files_or_subprocesses() {
+        // 3 real 48kHz stereo ADTS AAC-LC frames encoding a 440Hz sine tone.
+        let adts = decode_hex_bytes(
+            "fff14c80117ffcde02004c61766336322e31312e3130300042501fffffe00a4b4a3b4c41d13eb278d4f5f56d54b91722392249f1700c2bb9d2d5059eb28c5bf01bb6157e7a28c7845a1b4b037c18181819103031b060606448911b366c181912206366cd9b448914b29b8a28a28a28a2a41be9bc3a27d64f1a9ebeadaa9722e44724491700000000000070\
+             fff14c801cfffc214a6cfe1f87e1f84c592bb2c97564bab29d37fbf9d5b6f5739ffe3f7f3ad71abd7edffc7efe75ae357af7ffe9f8f3ad6b5ab1b53b36eb9e798091b4a4f4b5ace54cfcee7fd092d6d4060dd03e942be940fa7d35980fa7d3e9401f4fa7d3581f4fa7d35d06007d3e9f4d666c00451a021b7a64120a279dd75a6239aac4421899f2899f2899f2f9444c1f2f9718983e5f2e24c1f2f97ca288801f2f97cb8c51000950e584fc079c59c0909090909090909090909090939303b60ef83be0ef8dfefe756dad5ce7ff8fdfceb415ffc7efe75a0e3ffa7e3ceb400000000000000038\
+             fff14c800fbffc2178cffffff0009667127502427dbfbff3c5ebae27522e5cd48e2b92d57ed4036a719a0b7163cf1f0c719a666427ae491dc0d99a666477dfde13fc7c363dfde11f1f1987bfbc27c9f0da5d44d9fc3b268c04c913c1d4abaf3b2586faaf113edfdff9e2f5d713a9172e6a4715c96ab400000000000070",
+        );
+        let pkts = vec![rtp_pkt_ts(1, 0, 96, adts)];
+        let tmp = tempfile::tempdir().unwrap();
+        let untouched_work_dir = tmp.path().join("scratch_must_not_exist");
+        let wav_out = tmp.path().join("aac_inproc.wav");
+
+        let report = transcode_dynamic_rtp_to_wav_0600(&pkts, &untouched_work_dir, &wav_out)
+            .await
+            .unwrap();
+        assert_eq!(report.decoder, "pure_rust_symphonia_aac");
+        assert_eq!(report.sample_rate, 16_000);
+        assert_eq!(report.channels, 1);
+        assert!(
+            report.sample_count > 500,
+            "got {} samples",
+            report.sample_count
+        );
+        assert!(
+            !untouched_work_dir.exists(),
+            "in-process AAC decode must not create temp scratch directory"
+        );
+        assert!(wav_out.exists());
+    }
+
+    #[tokio::test]
+    async fn decodes_real_opus_rtp_in_process_without_temp_files_or_subprocesses() {
+        // 3 real 20ms stereo Opus RTP frames encoding a 440Hz sine tone.
+        let p0 = decode_hex_bytes(
+            "7c87fcb4b5637b83f5b00029aa3022dd42762d8fe6c9f63506f0ba3127f8178c1ffc904fbf8070a747096349e93e91313b97a82991ced610dd94edc2a2f08e26c19988ab119e4ce78ed37893d0f34672b4660ed0",
+        );
+        let p1 = decode_hex_bytes(
+            "7c87ff32bf1542d650efb73b6c26830cd3e58080dfcfc30135f7a37e577e153c41d0df7437b2fe419bd8247939caf27f2cca7ab56abbe744d9aa491dbd8a66a2db244da2312d3de2e33b299d247e45",
+        );
+        let p2 = decode_hex_bytes(
+            "7c880261fb077865ec87053528ffe7a212dc035e6b6cb66748b0a76414c0ba1d4a4cdf4475f078dc327b60a299bd488999b14d66e36ffa65bf4203c55a0bdd063a184f0c9a",
+        );
+        let pkts = vec![
+            rtp_pkt_ts(2, 960, 111, p1),
+            rtp_pkt_ts(1, 0, 111, p0),
+            rtp_pkt_ts(3, 1920, 111, p2),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let untouched_work_dir = tmp.path().join("scratch_must_not_exist");
+        let wav_out = tmp.path().join("opus_inproc.wav");
+
+        let report = transcode_dynamic_rtp_to_wav_0600(&pkts, &untouched_work_dir, &wav_out)
+            .await
+            .unwrap();
+        assert_eq!(report.decoder, "pure_rust_opus");
+        assert_eq!(report.codec, "opus");
+        assert_eq!(report.sample_rate, 16_000);
+        assert_eq!(report.channels, 1);
+        // 3 * 20ms @ 16 kHz = 960 samples
+        assert_eq!(report.sample_count, 960);
+        assert!(
+            !untouched_work_dir.exists(),
+            "in-process Opus decode must not create temp scratch directory"
+        );
+        assert!(wav_out.exists());
     }
 }

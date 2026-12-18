@@ -2,7 +2,7 @@
 //! with platform-neutral interfaces designed for external Rust host embedders
 //! and future `agent-android` unification.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod anti_self_approval;
 pub mod approval;
@@ -18,6 +18,7 @@ pub mod ipc;
 pub mod journal;
 pub mod lifecycle;
 pub mod lockscreen;
+pub mod macos_sim_ffi;
 pub mod macros;
 pub mod pilot;
 pub mod policy;

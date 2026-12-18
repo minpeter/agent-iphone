@@ -11,7 +11,7 @@ categories.workspace = true
 description = "Single-binary drop-in CLI (`agent-iphone`) and MCP server (`agent-iphone-mcp`) for physical iPhone automation."
 
 [features]
-default = []
+default = ["onnx"]
 onnx = ["agent-iphone-core/onnx", "agent-iphone-vision/onnx"]
 
 [[bin]]

@@ -6959,7 +6959,6 @@ mod tests {
 
     #[test]
     fn discover_ort_dylib_candidates_prefers_newest_versioned_so_and_falls_back_to_default() {
-        let dir = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
         let fallback_only = discover_ort_dylib_candidates_in_dirs(&[empty.path().to_path_buf()]);
         assert_eq!(fallback_only.len(), 1);
@@ -6967,6 +6966,7 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("libonnxruntime.so.1.19.0"), b"old").unwrap();
             std::fs::write(dir.path().join("libonnxruntime.so.1.23.2"), b"new").unwrap();
             std::fs::write(dir.path().join("libonnxruntime.so"), b"unversioned").unwrap();

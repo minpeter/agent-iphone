@@ -32,28 +32,27 @@ use agent_iphone_protocol::{
     transcode_dynamic_rtp_to_wav_0600, validate_url, verify_wifi_endpoint,
 };
 use agent_iphone_vision::{
-    AppleVisionEngine, Bounds, CoordinateSpace, DEFAULT_ICON_CLS_MIN_SIMILARITY,
-    DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    DEFAULT_WAIT_AUTH_IGNORE_TOP_RATIO, DEFAULT_WAIT_AUTH_SETTLE, DEFAULT_WAIT_AUTH_THRESHOLD,
-    DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO, DEFAULT_WAIT_STABLE_POLL_INTERVAL,
-    DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD, DEFAULT_WAIT_STABLE_TIMEOUT,
-    ElementsMode, InlineImageBlock, ObservationDiff, ObservationGeometry, ObservationRecord,
-    OcrEngine, OcrOptions, ScreenGeometry, UiElement, active_ocr_engine_name,
+    AppleVisionEngine, Bounds, CoordinateSpace, DEFAULT_INLINE_IMAGE_FORMAT,
+    DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY, DEFAULT_WAIT_AUTH_IGNORE_TOP_RATIO,
+    DEFAULT_WAIT_AUTH_SETTLE, DEFAULT_WAIT_AUTH_THRESHOLD, DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO,
+    DEFAULT_WAIT_STABLE_POLL_INTERVAL, DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD,
+    DEFAULT_WAIT_STABLE_TIMEOUT, ElementsMode, InlineImageBlock, ObservationDiff,
+    ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry, UiElement,
+    active_ocr_engine_name,
     budget::{
-        MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat,
-        enforce_screenshot_budget,
+        MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat, enforce_image_budget,
     },
-    classify_remaining_icons, compute_visual_diff, crop_region, decode_rgb, detect_incoming_call,
-    detect_tesseract_info, detect_top_push_banner, detect_vision_info, diff_observations,
-    draw_coordinate_grid, draw_som_markup, extract_elements,
+    compute_visual_diff, crop_region, decode_rgb, detect_incoming_call, detect_tesseract_info,
+    detect_top_push_banner, detect_vision_info, diff_observations, draw_coordinate_grid_rgba,
+    draw_som_markup_rgba, extract_elements,
     fusion::{FusionOptions, fuse_ax_and_ocr},
-    make_observation_id, ocr_degraded_warning, ocr_unavailable_hint,
+    is_high_bit_depth_image, make_observation_id, ocr_degraded_warning, ocr_unavailable_hint,
     otp_redact::{
-        OtpRedactionConfig, contains_otp_keyword, detect_otp_elements, redact_otp_in_png,
+        OtpRedactionConfig, contains_otp_keyword, detect_otp_elements, redact_otp_boxes_in_rgb,
         scrub_otp_text,
     },
     recover_bottom_tab_bar_slots, resolve_element_target, stabilize_element_refs, to_hid_point,
-    wireframe::{WireframeConfig, synthesize_ax_wireframe_png},
+    wireframe::{WireframeConfig, detect_drm_blank_screen, render_ax_wireframe_rgba},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -108,6 +107,15 @@ use crate::unlock::{
 /// `SIGKILL` or panic while holding the stream, the next `PhoneClient` detects the dead PID and
 /// automatically calls `reset_display_stream()` so iOS Camera/Face ID/software keyboard recover.
 pub const ACTIVE_DISPLAY_STREAM_FILENAME: &str = "active_display_stream.json";
+
+/// Bound of the read-only foreground settle verification when `launch_app` (`openApp`) ends
+/// in an uncertain transport/timeout state (`#6349`). Never re-dispatches the launch.
+pub const OPEN_APP_VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
+const OPEN_APP_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Bound of the lightweight daemon `status()` lock check on the single non-batch `Home`
+/// escape path when the foreground app's AX tree is unresponsive (`#6367`).
+pub const HOME_ESCAPE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveDisplayStreamMarker {
@@ -2380,6 +2388,11 @@ impl PhoneClient {
     /// Messenger Enter-to-send guard and hidden secure keypad detection run on
     /// every live `act()` call.
     async fn resolve_foreground_context(&self) -> (Option<String>, Vec<AxElement>) {
+        let (fg, els, _) = self.resolve_foreground_context_detailed().await;
+        (fg, els)
+    }
+
+    async fn resolve_foreground_context_detailed(&self) -> (Option<String>, Vec<AxElement>, bool) {
         if let Ok(Ok((_, screen))) = tokio::time::timeout(
             Duration::from_millis(400),
             self.backend
@@ -2456,14 +2469,88 @@ impl PhoneClient {
                     st.last_foreground_bundle = fg_bundle.clone();
                 }
             }
-            return (fg_bundle, elements);
+            return (fg_bundle, elements, true);
         }
 
         let st = self.state.lock().await;
         (
             st.last_foreground_bundle.clone(),
             st.last_ax_elements.clone(),
+            false,
         )
+    }
+
+    /// Read-only foreground settle verification after an uncertain `launch_app` (`openApp`)
+    /// transport/timeout failure (`#6349`).
+    ///
+    /// Strictly read-only: NEVER re-dispatches `launch_app`. Confirms recovery only when the
+    /// requested `target_bundle` is in front AND the device explicitly reports unlocked
+    /// (`locked == Some(false)`).
+    async fn verify_app_foreground_after_uncertain_launch(
+        &self,
+        target_bundle: &str,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Option<(String, Option<u32>)> {
+        let target = target_bundle.trim();
+        if target.is_empty() || timeout.is_zero() {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let probe_budget = remaining.min(Duration::from_secs(2));
+            if let Ok((apps, ax_locked, _)) =
+                tokio::time::timeout(probe_budget, self.inspect_foreground_apps()).await
+            {
+                if ax_locked == Some(true) {
+                    return None;
+                }
+                let matched = apps.iter().find_map(|entry| {
+                    let bid = entry.get("bundle_id").and_then(Value::as_str)?.trim();
+                    if bid.eq_ignore_ascii_case(target) {
+                        let pid = entry
+                            .get("pid")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u32::try_from(p).ok());
+                        Some((bid.to_string(), pid))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(found) = matched {
+                    // Require explicit unlocked confirmation (either AX lock classifier or backend status).
+                    let unlocked = if ax_locked == Some(false) {
+                        true
+                    } else {
+                        let status_budget = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(1));
+                        if status_budget.is_zero() {
+                            false
+                        } else {
+                            matches!(
+                                tokio::time::timeout(status_budget, self.backend.status()).await,
+                                Ok(Ok(info)) if info.locked == Some(false)
+                            )
+                        }
+                    };
+                    if unlocked {
+                        return Some(found);
+                    }
+                }
+            }
+            let sleep_for = deadline
+                .saturating_duration_since(Instant::now())
+                .min(poll_interval);
+            if sleep_for.is_zero() {
+                return None;
+            }
+            tokio::time::sleep(sleep_for).await;
+        }
     }
 
     async fn inspect_foreground_apps(&self) -> (Vec<Value>, Option<bool>, Option<String>) {
@@ -3428,7 +3515,9 @@ impl PhoneClient {
             .await?;
         if app_only {
             if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
-                screen.elements.retain(|e| e.pid == front_pid);
+                screen
+                    .elements
+                    .retain(|e| e.app_pid.unwrap_or(e.pid) == front_pid);
                 screen.element_count = screen.elements.len();
             }
         }
@@ -3877,59 +3966,65 @@ impl PhoneClient {
         };
 
         // Phase 1: Overlap CPU image decode + blank-frame detection with bounded RemoteAX fetch
-        // now that the session mutex is free (`C2.6` zero-contention overlap).
+        // Single-decode pipeline (`W1-4`): decode the captured PNG ONCE into an 8-bit `RgbImage`
+        // (normalizing 16-bit Display P3 PNGs automatically), reuse that buffer across blank-frame
+        // detection, ROI cropping, ONNX Vision/OCR, OTP redaction, AX wireframe synthesis, grid,
+        // SoM markup, and inline budget encoding without redundant PNG encode/decode roundtrips.
         let shot_done_at = Instant::now();
-        let decode_fut = tokio::task::spawn_blocking(
-            move || -> CoreResult<(u32, u32, Vec<u8>, i32, i32, bool)> {
-                let img =
-                    image::load_from_memory(&raw_png).map_err(|e| CoreError::Vision(e.into()))?;
-                let (full_w, full_h) = (img.width(), img.height());
-                let is_blank_real_frame = if full_w >= 64 && full_h >= 64 {
-                    let rgb = img.to_rgb8();
-                    let step_x = (full_w / 16).max(1);
-                    let step_y = (full_h / 16).max(1);
-                    let mut min_luma = 255u8;
-                    let mut max_luma = 0u8;
-                    let mut y = 0;
-                    while y < full_h {
-                        let mut x = 0;
-                        while x < full_w {
-                            let p = rgb.get_pixel(x, y).0;
-                            let luma = ((u16::from(p[0]) * 77
-                                + u16::from(p[1]) * 150
-                                + u16::from(p[2]) * 29)
+        type DecodedObserveTuple = (u32, u32, image::RgbImage, Option<Vec<u8>>, i32, i32, bool);
+        let decode_fut = tokio::task::spawn_blocking(move || -> CoreResult<DecodedObserveTuple> {
+            let img = image::load_from_memory(&raw_png).map_err(|e| CoreError::Vision(e.into()))?;
+            let (full_w, full_h) = (img.width(), img.height());
+            let is_high_bit_depth = is_high_bit_depth_image(&img);
+            let full_rgb = img.into_rgb8();
+            let is_blank_real_frame = if full_w >= 64 && full_h >= 64 {
+                let step_x = (full_w / 16).max(1);
+                let step_y = (full_h / 16).max(1);
+                let mut min_luma = 255u8;
+                let mut max_luma = 0u8;
+                let mut y = 0;
+                while y < full_h {
+                    let mut x = 0;
+                    while x < full_w {
+                        let p = full_rgb.get_pixel(x, y).0;
+                        let luma =
+                            ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29)
                                 >> 8) as u8;
-                            min_luma = min_luma.min(luma);
-                            max_luma = max_luma.max(luma);
-                            x += step_x;
-                        }
-                        y += step_y;
+                        min_luma = min_luma.min(luma);
+                        max_luma = max_luma.max(luma);
+                        x += step_x;
                     }
-                    max_luma.saturating_sub(min_luma) <= 6
-                } else {
-                    false
-                };
-                let (work_png, offset_x, offset_y) = if let Some(reg) = region_opt {
-                    let (cropped, [cx, cy, _, _]) =
-                        crop_region(&img, reg.x, reg.y, reg.width, reg.height)?;
-                    let mut buf = std::io::Cursor::new(Vec::new());
-                    cropped
-                        .write_to(&mut buf, image::ImageFormat::Png)
-                        .map_err(|e| CoreError::Vision(e.into()))?;
-                    (buf.into_inner(), cx as i32, cy as i32)
-                } else {
-                    (raw_png, 0, 0)
-                };
-                Ok((
-                    full_w,
-                    full_h,
-                    work_png,
-                    offset_x,
-                    offset_y,
-                    is_blank_real_frame,
-                ))
-            },
-        );
+                    y += step_y;
+                }
+                max_luma.saturating_sub(min_luma) <= 6
+            } else {
+                false
+            };
+            let (work_rgb, reusable_raw_png, offset_x, offset_y) = if let Some(reg) = region_opt {
+                let (cropped, [cx, cy, _, _]) = crop_region(
+                    &image::DynamicImage::ImageRgb8(full_rgb),
+                    reg.x,
+                    reg.y,
+                    reg.width,
+                    reg.height,
+                )?;
+                (cropped.into_rgb8(), None, cx as i32, cy as i32)
+            } else {
+                // Reuse the original bytes when unmutated ONLY if already 8-bit so
+                // 16-bit Display P3 screenshots are always normalized down to 8-bit.
+                let reusable = (!is_high_bit_depth).then_some(raw_png);
+                (full_rgb, reusable, 0, 0)
+            };
+            Ok((
+                full_w,
+                full_h,
+                work_rgb,
+                reusable_raw_png,
+                offset_x,
+                offset_y,
+                is_blank_real_frame,
+            ))
+        });
         let ax_fut = async {
             if matches!(
                 mode,
@@ -3952,8 +4047,8 @@ impl PhoneClient {
             }
         };
         let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
-        let (full_w, full_h, work_png, offset_x, offset_y, is_blank_real_frame) = decode_res
-            .map_err(|e| {
+        let (full_w, full_h, work_rgb, reusable_raw_png, offset_x, offset_y, is_blank_real_frame) =
+            decode_res.map_err(|e| {
                 CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
             })??;
 
@@ -4014,7 +4109,8 @@ impl PhoneClient {
         //   the screenshot is a solid blank/sleeping/DRM frame where CPU OCR would waste 2–30s
         //   scanning solid black pixels), skip full-screen CPU `extract_elements` completely.
         // - `Hybrid` / `Vision` / `Ocr` (or `Auto` with sparse AX `< 3` on a non-blank frame):
-        //   run `extract_elements` (and fuse with AX only for `Auto`/`Hybrid`).
+        //   run `extract_elements_nonblocking_local_rgb` directly on the decoded `RgbImage`
+        //   (and fuse with AX only for `Auto`/`Hybrid`).
         let status_bar_cutoff = if region_opt.is_none() {
             (f64::from(full_h) * 0.045) as i32
         } else {
@@ -4032,54 +4128,87 @@ impl PhoneClient {
         let skip_blank_auto_ocr =
             mode == ElementsMode::Auto && region_opt.is_none() && is_blank_real_frame;
 
-        let (work_png, mut elements, engine_name) = if mode == ElementsMode::None {
-            (work_png, Vec::new(), "none".to_string())
+        let (work_rgb, reusable_raw_png, mut elements, engine_name) = if mode == ElementsMode::None
+        {
+            (work_rgb, reusable_raw_png, Vec::new(), "none".to_string())
         } else if mode == ElementsMode::Ax {
-            (work_png, ax_ui_elements.clone(), "ax".to_string())
+            (
+                work_rgb,
+                reusable_raw_png,
+                ax_ui_elements.clone(),
+                "ax".to_string(),
+            )
         } else if use_ax_fast_path {
-            (work_png, ax_ui_elements.clone(), "ax_fast".to_string())
+            (
+                work_rgb,
+                reusable_raw_png,
+                ax_ui_elements.clone(),
+                "ax_fast".to_string(),
+            )
         } else if skip_blank_auto_ocr {
-            (work_png, ax_ui_elements.clone(), "blank_screen".to_string())
+            (
+                work_rgb,
+                reusable_raw_png,
+                ax_ui_elements.clone(),
+                "blank_screen".to_string(),
+            )
         } else {
-            // Non-blocking local-only ONNX OCR path (`C2.6` / GPT P1 #3):
-            // - Uses strictly local ONNX verification (`are_onnx_ocr_models_verified_local`) and
-            //   zero-network-I/O recognition (`recognize_with_onnx_local_only`).
+            // Non-blocking local-only ONNX OCR path (`C2.6` / `W1-4` / `W1-5`):
+            // - Passes the already-decoded `RgbImage` straight to `recognize_with_onnx_local_only_rgb`
+            //   (zero PNG re-decode, parallel OCR + AetherUI on per-model session locks).
             // - If weights are missing or corrupt, spawns a single-flight background prefetch
             //   (`tokio::spawn`) and falls back immediately without blocking `observe()`.
             #[cfg(feature = "onnx")]
             maybe_prefetch_onnx_ocr_models_nonblocking(mode);
 
             let prefer_semantic_roles = mode == ElementsMode::Vision || labeled_ax_count < 3;
-            let (work_png, mut ocr_elements, ocr_engine, ocr_warnings, needs_bg_prefetch) =
-                tokio::task::spawn_blocking(move || -> CoreResult<_> {
-                    let ocr_opts = OcrOptions {
-                        lang: ocr_lang,
-                        offset_x,
-                        offset_y,
-                        prefer_semantic_roles,
-                        ..Default::default()
-                    };
-                    let (els, eng, needs_prefetch) =
-                        extract_elements_nonblocking_local(&work_png, mode, &ocr_opts)?;
-                    let mut warns = Vec::new();
-                    if eng == "none" {
-                        let tess = detect_tesseract_info(None);
-                        let vision = detect_vision_info(None);
-                        if let Some(hint) = ocr_unavailable_hint(&tess, &vision) {
-                            warns.push(hint);
-                        }
-                    } else if eng == "tesseract" {
-                        let tess = detect_tesseract_info(None);
-                        let vision = detect_vision_info(None);
-                        if let Some(warn) = ocr_degraded_warning(&tess, &vision) {
-                            tracing::warn!("{warn}");
-                            warns.push(warn);
-                        }
+            let (
+                work_rgb,
+                reusable_raw_png,
+                mut ocr_elements,
+                ocr_engine,
+                ocr_warnings,
+                needs_bg_prefetch,
+            ) = tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                let ocr_opts = OcrOptions {
+                    lang: ocr_lang,
+                    offset_x,
+                    offset_y,
+                    prefer_semantic_roles,
+                    ..Default::default()
+                };
+                let (els, eng, needs_prefetch) = extract_elements_nonblocking_local_rgb(
+                    &work_rgb,
+                    reusable_raw_png.as_deref(),
+                    mode,
+                    &ocr_opts,
+                )?;
+                let mut warns = Vec::new();
+                if eng == "none" {
+                    let tess = detect_tesseract_info(None);
+                    let vision = detect_vision_info(None);
+                    if let Some(hint) = ocr_unavailable_hint(&tess, &vision) {
+                        warns.push(hint);
                     }
-                    Ok((work_png, els, eng.to_string(), warns, needs_prefetch))
-                })
-                .await
-                .map_err(|e| CoreError::coded("INTERNAL", format!("OCR task panicked: {e}")))??;
+                } else if eng == "tesseract" {
+                    let tess = detect_tesseract_info(None);
+                    let vision = detect_vision_info(None);
+                    if let Some(warn) = ocr_degraded_warning(&tess, &vision) {
+                        tracing::warn!("{warn}");
+                        warns.push(warn);
+                    }
+                }
+                Ok((
+                    work_rgb,
+                    reusable_raw_png,
+                    els,
+                    eng.to_string(),
+                    warns,
+                    needs_prefetch,
+                ))
+            })
+            .await
+            .map_err(|e| CoreError::coded("INTERNAL", format!("OCR task panicked: {e}")))??;
             #[cfg(feature = "onnx")]
             if needs_bg_prefetch {
                 maybe_prefetch_onnx_ocr_models_nonblocking(mode);
@@ -4120,11 +4249,11 @@ impl PhoneClient {
                     );
                 }
             }
-            (work_png, ocr_elements, ocr_engine)
+            (work_rgb, reusable_raw_png, ocr_elements, ocr_engine)
         };
 
         // Phase 2.2: Recover 1–2 missing bottom tab-bar slots on full-screen portrait frames
-        // before MobileCLIP2 classification and SoM badge rendering.
+        // before SoM badge rendering.
         if region_opt.is_none()
             && mode != ElementsMode::None
             && !elements.is_empty()
@@ -4141,96 +4270,116 @@ impl PhoneClient {
             stabilize_element_refs(prev_els.as_deref(), &mut elements, &mut st.next_ref_seq);
         }
 
-        // Phase 2.5 + Phase 3: MobileCLIP icon classification for remaining textless icons,
-        // CJK + English OTP redaction BEFORE saving or encoding, DRM blank-screen AX wireframe
-        // synthesis (`>= 3` labeled AX elements), and optional grid + Cobalt SoM markup.
-        let has_remaining_icons = elements.iter().any(|el| {
-            el.label.trim().is_empty()
-                || el.label.eq_ignore_ascii_case("ICON")
-                || !el.label.chars().any(char::is_alphanumeric)
-        });
-        let (elements, rendered_png, otp_redacted_count, wireframe_synthesized) =
-            tokio::task::spawn_blocking(
-                move || -> CoreResult<(Vec<UiElement>, Vec<u8>, usize, bool)> {
-                    if has_remaining_icons {
-                        let _ = classify_remaining_icons(
-                            &work_png,
-                            &mut elements,
-                            offset_x,
-                            offset_y,
-                            None,
-                            DEFAULT_ICON_CLS_MIN_SIMILARITY,
-                        );
-                    }
-                    let mut png = work_png;
+        // Phase 3: In-memory CJK + English OTP redaction, DRM blank-screen AX wireframe
+        // synthesis (`>= 3` labeled AX elements), optional grid + Cobalt SoM markup, and
+        // single final PNG encode (zero re-encode when unmutated 8-bit full-screen).
+        type RenderedObserveTuple = (Vec<UiElement>, Vec<u8>, image::DynamicImage, usize, bool);
+        let (elements, rendered_png, final_img, otp_redacted_count, wireframe_synthesized) =
+            tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
+                let mut rgb = work_rgb;
+                let mut mutated = false;
 
-                    // 1. Redact OTP digits on screenshot pixels AND scrub OTP text from elements
-                    //    BEFORE saving to disk or encoding inline image.
-                    let otp_cfg = OtpRedactionConfig::default();
-                    let otp_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
-                        elements
+                // 1. Redact OTP digits directly on the in-memory RGB pixels AND scrub OTP
+                //    text from elements BEFORE saving to disk or encoding inline image.
+                let otp_cfg = OtpRedactionConfig::default();
+                let otp_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
+                    elements
+                        .iter()
+                        .map(|el| el.clone().with_offset(-offset_x, -offset_y))
+                        .collect()
+                } else {
+                    elements.clone()
+                };
+                let otp_report = redact_otp_boxes_in_rgb(&mut rgb, &otp_local_elements, &otp_cfg);
+                if otp_report.redacted_count > 0 {
+                    mutated = true;
+                }
+                scrub_otp_in_elements(&mut elements, &otp_cfg);
+                if !ax_ui_elements.is_empty() {
+                    scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
+                }
+
+                // 2. Detect DRM/blank screen on `&rgb` and lazily promote to `RgbaImage`
+                //    only when wireframe, grid, or SoM overlays actually draw.
+                let mut wireframe_synthesized = false;
+                let mut rgba_opt: Option<image::RgbaImage> = None;
+                if !ax_ui_elements.is_empty() {
+                    let wf_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
+                        ax_ui_elements
                             .iter()
                             .map(|el| el.clone().with_offset(-offset_x, -offset_y))
                             .collect()
                     } else {
-                        elements.clone()
+                        ax_ui_elements
                     };
-                    let (redacted_png, otp_report) =
-                        redact_otp_in_png(&png, &otp_local_elements, &otp_cfg)?;
-                    png = redacted_png;
-                    scrub_otp_in_elements(&mut elements, &otp_cfg);
-                    if !ax_ui_elements.is_empty() {
-                        scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
+                    let wf_cfg = WireframeConfig::default();
+                    let status = detect_drm_blank_screen(&rgb, &wf_local_elements, &wf_cfg)?;
+                    if status.should_synthesize {
+                        let mut rgba = image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8();
+                        render_ax_wireframe_rgba(&mut rgba, &wf_local_elements, &wf_cfg);
+                        rgba_opt = Some(rgba);
+                        wireframe_synthesized = true;
+                        mutated = true;
                     }
+                }
 
-                    // 2. Synthesize AX wireframe overlay if the screen is a DRM/blank frame
-                    //    with >= 3 labeled AX elements.
-                    let mut wireframe_synthesized = false;
-                    if !ax_ui_elements.is_empty() {
-                        let wf_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
-                            ax_ui_elements
-                                .iter()
-                                .map(|el| el.clone().with_offset(-offset_x, -offset_y))
-                                .collect()
-                        } else {
-                            ax_ui_elements
-                        };
-                        let (wf_png, wf_report) = synthesize_ax_wireframe_png(
-                            &png,
-                            &wf_local_elements,
-                            &WireframeConfig::default(),
-                        )?;
-                        if wf_report.synthesized {
-                            png = wf_png;
-                            wireframe_synthesized = true;
-                        }
+                // 3. Optional coordinate grid and Cobalt SoM markup directly in RGBA memory.
+                if draw_grid {
+                    let rgba = rgba_opt.get_or_insert_with(|| {
+                        image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
+                    });
+                    draw_coordinate_grid_rgba(rgba, grid_step)?;
+                    mutated = true;
+                }
+                if draw_som && !elements.is_empty() {
+                    let rgba = rgba_opt.get_or_insert_with(|| {
+                        image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
+                    });
+                    // `elements` hold global screen coordinates for tapping; convert to crop-local
+                    // coordinates before drawing overlays onto a cropped ROI canvas.
+                    if offset_x != 0 || offset_y != 0 {
+                        let local_elements: Vec<_> = elements
+                            .iter()
+                            .map(|el| el.clone().with_offset(-offset_x, -offset_y))
+                            .collect();
+                        draw_som_markup_rgba(rgba, &local_elements);
+                    } else {
+                        draw_som_markup_rgba(rgba, &elements);
                     }
+                    mutated = true;
+                }
 
-                    // 3. Optional coordinate grid and Cobalt SoM markup.
-                    if draw_grid {
-                        png = draw_coordinate_grid(&png, grid_step)?;
+                let final_img = match rgba_opt {
+                    Some(rgba) => image::DynamicImage::ImageRgba8(rgba),
+                    None => image::DynamicImage::ImageRgb8(rgb),
+                };
+
+                let png = if !mutated {
+                    if let Some(raw) = reusable_raw_png {
+                        raw
+                    } else {
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        final_img
+                            .write_to(&mut buf, image::ImageFormat::Png)
+                            .map_err(|e| CoreError::Vision(e.into()))?;
+                        buf.into_inner()
                     }
-                    if draw_som && !elements.is_empty() {
-                        // `elements` hold global screen coordinates for tapping; convert to crop-local
-                        // coordinates before drawing overlays onto a cropped ROI canvas.
-                        if offset_x != 0 || offset_y != 0 {
-                            let local_elements: Vec<_> = elements
-                                .iter()
-                                .map(|el| el.clone().with_offset(-offset_x, -offset_y))
-                                .collect();
-                            png = draw_som_markup(&png, &local_elements)?;
-                        } else {
-                            png = draw_som_markup(&png, &elements)?;
-                        }
-                    }
-                    Ok((
-                        elements,
-                        png,
-                        otp_report.redacted_count,
-                        wireframe_synthesized,
-                    ))
-                },
-            )
+                } else {
+                    let mut buf = std::io::Cursor::new(Vec::new());
+                    final_img
+                        .write_to(&mut buf, image::ImageFormat::Png)
+                        .map_err(|e| CoreError::Vision(e.into()))?;
+                    buf.into_inner()
+                };
+
+                Ok((
+                    elements,
+                    png,
+                    final_img,
+                    otp_report.redacted_count,
+                    wireframe_synthesized,
+                ))
+            })
             .await
             .map_err(|e| {
                 CoreError::coded("INTERNAL", format!("Vision render task panicked: {e}"))
@@ -4356,7 +4505,7 @@ impl PhoneClient {
                 initial_jpeg_quality: quality,
                 fast_filter: true,
             };
-            let encoded = enforce_screenshot_budget(&rendered_png, &budget_cfg)?;
+            let encoded = enforce_image_budget(&final_img, &budget_cfg)?;
             Some(encoded.to_inline_image_block())
         } else {
             None
@@ -4394,6 +4543,10 @@ impl PhoneClient {
     /// Execute a single input or lifecycle action with full policy, stale-screen,
     /// banner/call guards, target resolution, and optional `observe_after`.
     pub async fn act(&self, req: &PhoneAction) -> CoreResult<Value> {
+        self.act_inner(req, false).await
+    }
+
+    async fn act_inner(&self, req: &PhoneAction, in_batch: bool) -> CoreResult<Value> {
         self.check_admitted_async(req.session_key.as_deref())
             .await?;
 
@@ -4513,7 +4666,100 @@ impl PhoneClient {
         let require_human = self.policy.require_human_approval || req.require_human_approval;
         let lease_id = self.current_lease_binding_id(req.session_key.as_deref());
 
-        let (foreground_bundle, cached_ax_elements) = self.resolve_foreground_context().await;
+        let (foreground_bundle, cached_ax_elements, live_ax_ok) =
+            self.resolve_foreground_context_detailed().await;
+
+        // Single non-batch `Home` 3s escape (`#6367`): when a hung foreground app prevents live
+        // AX reads, allow a single non-batch `home` press ONLY if the cached observation did not
+        // show a lock screen and lightweight daemon `status()` (no app AX read) explicitly
+        // confirms unlocked within `HOME_ESCAPE_LOCK_TIMEOUT` (3s). Batch `home` stays refused.
+        let mut home_escape_verified = false;
+        if action == "home" && !live_ax_ok && !self.policy.dry_run {
+            if in_batch {
+                let err = CoreError::with_hint(
+                    "FOREGROUND_UNREADABLE",
+                    "Batched `home` refused: foreground app accessibility tree is unresponsive.",
+                    "Issue a standalone single `home` press outside a batch to escape a hung app.",
+                );
+                self.journal.record(
+                    action,
+                    req.request_id.clone(),
+                    ActionEffect::NotSent,
+                    err.to_string(),
+                    Some(err.code().to_string()),
+                    None,
+                );
+                return Err(err);
+            }
+            if !req.allow_while_locked {
+                let cached_locked = if cached_ax_elements.is_empty() {
+                    None
+                } else {
+                    classify_lock_from_ax(&AxScreen {
+                        width: 0.0,
+                        height: 0.0,
+                        apps: Vec::new(),
+                        elements: cached_ax_elements.clone(),
+                        element_count: cached_ax_elements.len(),
+                    })
+                };
+                if cached_locked == Some(true) {
+                    let err = CoreError::with_hint(
+                        "DEVICE_LOCKED",
+                        "home escape refused: last observation showed the lock screen",
+                        "Unlock the iPhone or pass allow_while_locked=true.",
+                    );
+                    self.journal.record(
+                        action,
+                        req.request_id.clone(),
+                        ActionEffect::NotSent,
+                        err.to_string(),
+                        Some(err.code().to_string()),
+                        None,
+                    );
+                    return Err(err);
+                }
+                match tokio::time::timeout(HOME_ESCAPE_LOCK_TIMEOUT, self.backend.status()).await {
+                    Ok(Ok(info)) if info.locked == Some(false) => {
+                        home_escape_verified = true;
+                    }
+                    Ok(Ok(info)) if info.locked == Some(true) => {
+                        let err = CoreError::with_hint(
+                            "DEVICE_LOCKED",
+                            "home escape refused: the iPhone is locked",
+                            "Unlock the iPhone (Face ID or passcode) or pass allow_while_locked=true.",
+                        );
+                        self.journal.record(
+                            action,
+                            req.request_id.clone(),
+                            ActionEffect::NotSent,
+                            err.to_string(),
+                            Some(err.code().to_string()),
+                            None,
+                        );
+                        return Err(err);
+                    }
+                    _ => {
+                        let err = CoreError::with_hint(
+                            "DEVICE_LOCK_UNKNOWN",
+                            "home escape refused: foreground app is unresponsive and device lock state could not be confirmed unlocked within 3s.",
+                            "Ensure the iPhone is unlocked and reachable, or pass allow_while_locked=true.",
+                        );
+                        self.journal.record(
+                            action,
+                            req.request_id.clone(),
+                            ActionEffect::NotSent,
+                            err.to_string(),
+                            Some(err.code().to_string()),
+                            None,
+                        );
+                        return Err(err);
+                    }
+                }
+            } else {
+                home_escape_verified = true;
+            }
+        }
 
         // 6. Hidden secure keypad guard (blocks automation when >= 9 capture-proof digit keys are present).
         if !cached_ax_elements.is_empty() && !ControlPolicy::is_nav_escape_action(action, &req_val)
@@ -4683,6 +4929,9 @@ impl PhoneClient {
                 "home" => {
                     let hold = resolve_button_hold_ms(req.hold, HardwareButton::Home)?;
                     self.backend.press_button(HardwareButton::Home, hold).await?;
+                    if home_escape_verified {
+                        extra.insert("home_escape".into(), Value::Bool(true));
+                    }
                 }
                 "press_button" => {
                     let btn = HardwareButton::parse(req.button.as_deref().unwrap_or(""))?;
@@ -4714,11 +4963,56 @@ impl PhoneClient {
                         args.push(loc.to_string());
                         extra.insert("locale".into(), Value::String(loc.to_string()));
                     }
-                    let pid = self
+                    let launch_started = Instant::now();
+                    match self
                         .backend
                         .launch_app(bid, &args, req.kill_existing, req.environment.as_ref())
-                        .await?;
-                    extra.insert("pid".into(), Value::Number(pid.into()));
+                        .await
+                    {
+                        Ok(pid) => {
+                            extra.insert("pid".into(), Value::Number(pid.into()));
+                            extra.insert(
+                                "activation_ms".into(),
+                                serde_json::json!(launch_started.elapsed().as_millis() as u64),
+                            );
+                        }
+                        Err(err) => {
+                            // Read-only 8s foreground settle on uncertain launch outcome (`#6349`).
+                            // NEVER re-dispatches `launch_app`!
+                            if classify_error_effect(&err, true).is_unknown()
+                                && !bid.trim().is_empty()
+                                && let Some((fg_bundle, pid_opt)) = self
+                                    .verify_app_foreground_after_uncertain_launch(
+                                        bid,
+                                        OPEN_APP_VERIFY_TIMEOUT,
+                                        OPEN_APP_VERIFY_POLL_INTERVAL,
+                                    )
+                                    .await
+                            {
+                                if let Some(pid) = pid_opt {
+                                    extra.insert("pid".into(), Value::Number(pid.into()));
+                                }
+                                extra.insert(
+                                    "foreground_bundle".into(),
+                                    Value::String(fg_bundle),
+                                );
+                                extra.insert(
+                                    "verified_by".into(),
+                                    Value::String("foreground".to_string()),
+                                );
+                                extra.insert(
+                                    "recovered_from".into(),
+                                    Value::String(err.to_string()),
+                                );
+                                extra.insert(
+                                    "activation_ms".into(),
+                                    serde_json::json!(launch_started.elapsed().as_millis() as u64),
+                                );
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
                 "open_url" => {
                     let url = req
@@ -4953,7 +5247,7 @@ impl PhoneClient {
                                 pre_meta = FillTargetMeta::from_element(&el);
                                 pre_screen_sig = Some(ax_screen_signature(&resolved_scr));
                                 if el.frame.is_some() {
-                                    let (cx, cy) = select_safe_tap_point(&el, &resolved_scr);
+                                    let (cx, cy) = select_fill_focus_tap_point(&el, &resolved_scr);
                                     let geom = self.ensure_geometry().await?;
                                     let (hx, hy) =
                                         to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
@@ -6027,7 +6321,7 @@ impl PhoneClient {
                                     if opts.require_human_approval {
                                         act.require_human_approval = true;
                                     }
-                                    Box::pin(self.act(&act)).await
+                                    Box::pin(self.act_inner(&act, true)).await
                                 }
                                 Err(err) => {
                                     // Always abort subsequent mutations when an action step fails
@@ -8661,11 +8955,36 @@ pub fn detect_bottom_chrome_obstruction(
     })
 }
 
+/// Non-occluding iOS `UIScrollView` scroll-bar indicator slider emitted inside system alerts
+/// and scroll views on iOS 26/27 in English and Korean (`#6586`).
+///
+/// Exempted from tap occlusion/cover checks so scroll indicators never block tapping content.
+pub fn is_scroll_bar_indicator(el: &AxElement) -> bool {
+    let role = el.role.trim().to_ascii_lowercase();
+    if role.contains("secure") || el.traits.iter().any(|t| t == "secure_text") {
+        return false;
+    }
+    let is_slider_like = matches!(role.as_str(), "slider" | "adjustable")
+        || el.traits.iter().any(|t| t == "adjustable");
+    if !is_slider_like {
+        return false;
+    }
+    let Some(label) = el.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = label.to_ascii_lowercase();
+    lower.starts_with("vertical scroll bar")
+        || lower.starts_with("horizontal scroll bar")
+        || label.starts_with("세로 스크롤 막대")
+        || label.starts_with("가로 스크롤 막대")
+}
+
 /// Choose a safe, unobstructed tap point inside `target.frame` (in logical points).
 ///
 /// 1. Clamps partially off-screen frames to the visible viewport `[0, screen.width] x [0, screen.height]`.
 /// 2. Tests candidate inset points `[center, left-25%, right-75%, top-25%, bottom-75%]` and
 ///    returns the first point not covered by a smaller interactive/floating sibling overlay.
+/// 3. Exempts non-occluding iOS 26/27 EN+KR scroll-bar indicator sliders (`#6586`).
 pub fn select_safe_tap_point(target: &AxElement, screen: &AxScreen) -> (f64, f64) {
     let Some(frame) = target.frame else {
         return (screen.width * 0.5, screen.height * 0.5);
@@ -8693,7 +9012,11 @@ pub fn select_safe_tap_point(target: &AxElement, screen: &AxScreen) -> (f64, f64
 
     let is_occluded = |px: f64, py: f64| -> bool {
         screen.elements.iter().any(|other| {
-            if other.id == target.id || !other.on_screen || !other.enabled {
+            if other.id == target.id
+                || !other.on_screen
+                || !other.enabled
+                || is_scroll_bar_indicator(other)
+            {
                 return false;
             }
             let Some(of) = other.frame else {
@@ -8707,7 +9030,15 @@ pub fn select_safe_tap_point(target: &AxElement, screen: &AxScreen) -> (f64, f64
             let role = other.role.to_ascii_lowercase();
             let interactive_or_overlay = matches!(
                 role.as_str(),
-                "button" | "tab" | "tab_bar" | "link" | "search_field" | "switch" | "alert"
+                "button"
+                    | "tab"
+                    | "tab_bar"
+                    | "link"
+                    | "search_field"
+                    | "switch"
+                    | "alert"
+                    | "slider"
+                    | "adjustable"
             );
             if !interactive_or_overlay {
                 return false;
@@ -8722,6 +9053,186 @@ pub fn select_safe_tap_point(target: &AxElement, screen: &AxScreen) -> (f64, f64
         }
     }
     candidates[0]
+}
+
+fn is_inline_fill_hazard(
+    target: &AxElement,
+    target_frame: &agent_iphone_protocol::AxRect,
+    other: &AxElement,
+) -> bool {
+    if other.id == target.id || !other.on_screen || is_scroll_bar_indicator(other) {
+        return false;
+    }
+    let Some(of) = other.frame else {
+        return false;
+    };
+    let o_area = of.area();
+    let target_area = target_frame.area().max(1.0);
+    if o_area <= 0.0 || o_area >= target_area * 0.85 {
+        return false;
+    }
+    let Some(inter) = target_frame.intersection(&of) else {
+        return false;
+    };
+    let overlap_ratio = inter.area() / o_area;
+    let is_direct_child = other.parent.as_deref() == Some(target.id.as_str());
+    if !is_direct_child && overlap_ratio < 0.35 {
+        return false;
+    }
+    let role = other.role.trim().to_ascii_lowercase();
+    if matches!(
+        role.as_str(),
+        "button"
+            | "image"
+            | "icon"
+            | "link"
+            | "switch"
+            | "checkbox"
+            | "tab"
+            | "alert"
+            | "slider"
+            | "adjustable"
+            | "cell"
+    ) || role.contains("chip")
+        || role.contains("token")
+        || role.contains("attachment")
+    {
+        return true;
+    }
+    // Embedded attachment pill / recipient token often reports as a compact `other`/`text`
+    // element occupying part of the composer box while leaving room to type next to it.
+    matches!(role.as_str(), "other" | "text" | "static_text")
+        && of.w < target_frame.w * 0.72
+        && of.h <= target_frame.h * 0.98
+}
+
+/// Choose a focus-tap point for `fill` (`FillText`) biased away from inline child controls
+/// (clear `×`, mic, camera, emoji, send buttons) and embedded attachment chips/tokens (`#6590`).
+///
+/// Finds the widest unobstructed horizontal text-entry span inside the visible portion of
+/// `target.frame` (preferring maximum clearance from inline hazards) and falls back to
+/// [`select_safe_tap_point`] when no inline hazards overlap the field.
+pub fn select_fill_focus_tap_point(target: &AxElement, screen: &AxScreen) -> (f64, f64) {
+    let Some(frame) = target.frame else {
+        return select_safe_tap_point(target, screen);
+    };
+    let sw = screen.width.max(1.0);
+    let sh = screen.height.max(1.0);
+    let x1 = frame.x.clamp(0.0, sw);
+    let y1 = frame.y.clamp(0.0, sh);
+    let x2 = (frame.x + frame.w).clamp(0.0, sw);
+    let y2 = (frame.y + frame.h).clamp(0.0, sh);
+    if x2 <= x1 || y2 <= y1 {
+        return select_safe_tap_point(target, screen);
+    }
+
+    let hazards: Vec<agent_iphone_protocol::AxRect> = screen
+        .elements
+        .iter()
+        .filter(|other| is_inline_fill_hazard(target, &frame, other))
+        .filter_map(|other| other.frame)
+        .collect();
+    if hazards.is_empty() {
+        return select_safe_tap_point(target, screen);
+    }
+
+    let w = x2 - x1;
+    let h = y2 - y1;
+    let inset_x = (w * 0.06).clamp(2.0, 10.0).min(w * 0.25);
+    let row_ratios = [0.50, 0.30, 0.70, 0.20, 0.80];
+    let pad = 3.0_f64;
+
+    let min_clearance = |px: f64, py: f64| -> f64 {
+        hazards
+            .iter()
+            .map(|r| {
+                let dx = if px < r.x {
+                    r.x - px
+                } else if px > r.x + r.w {
+                    px - (r.x + r.w)
+                } else {
+                    0.0
+                };
+                let dy = if py < r.y {
+                    r.y - py
+                } else if py > r.y + r.h {
+                    py - (r.y + r.h)
+                } else {
+                    0.0
+                };
+                (dx * dx + dy * dy).sqrt()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let mut best_point: Option<((f64, f64), f64, f64)> = None; // ((x, y), span_width, clearance)
+    for &ry in &row_ratios {
+        let py = y1 + h * ry;
+        let mut blocked: Vec<(f64, f64)> = hazards
+            .iter()
+            .filter(|r| py >= r.y - pad && py <= r.y + r.h + pad)
+            .map(|r| ((r.x - pad).max(x1), (r.x + r.w + pad).min(x2)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Merge overlapping blocked intervals along this scanline.
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in blocked {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+
+        // Extract clear horizontal intervals inside `[x1 + inset_x, x2 - inset_x]`.
+        let lo = x1 + inset_x;
+        let hi = x2 - inset_x;
+        let mut cursor = lo;
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (ba, bb) in merged {
+            if ba > cursor {
+                spans.push((cursor, ba.min(hi)));
+            }
+            cursor = cursor.max(bb);
+            if cursor >= hi {
+                break;
+            }
+        }
+        if cursor < hi {
+            spans.push((cursor, hi));
+        }
+
+        for (sa, sb) in spans {
+            let span_w = sb - sa;
+            if span_w < 4.0 {
+                continue;
+            }
+            let px = (sa + sb) * 0.5;
+            let clearance = min_clearance(px, py);
+            // Slight preference for vertical midline (`ry == 0.50`) via effective score.
+            let midline_bonus = 1.0 - (ry - 0.50).abs() * 0.4;
+            let score = span_w * midline_bonus;
+            let is_better = match best_point {
+                None => true,
+                Some((_, best_score, best_clear)) => {
+                    score > best_score + 2.0
+                        || ((score - best_score).abs() <= 2.0 && clearance > best_clear)
+                }
+            };
+            if is_better {
+                best_point = Some(((px, py), score, clearance));
+            }
+        }
+    }
+
+    if let Some((pt, _, _)) = best_point {
+        return pt;
+    }
+    select_safe_tap_point(target, screen)
 }
 
 fn scroll_anchor_snapshot(screen: &AxScreen) -> Vec<(String, i32, i32)> {
@@ -9608,28 +10119,52 @@ fn parse_flow_optional_bool(step: &Value, key: &str) -> CoreResult<Option<bool>>
     }
 }
 
-/// Strictly local, zero-network-I/O element extraction for `observe()` (`GPT P1 #3`).
+/// Strictly local, zero-network-I/O element extraction for `observe()` (`W1-4` / `W1-5`).
 ///
-/// Uses `AppleVisionEngine` first on macOS, then `recognize_with_onnx_local_only` (zero
-/// network download/repair!), then `TesseractEngine`. When ONNX weights are missing or
-/// corrupt, returns `needs_bg_prefetch = true` immediately so `observe()` can kick off
-/// a single-flight background download without blocking the hot path.
-fn extract_elements_nonblocking_local(
-    image_bytes: &[u8],
+/// Consumes an already-decoded [`image::RgbImage`] directly for ONNX Vision/OCR
+/// (`recognize_with_onnx_local_only_rgb` — zero redundant PNG encode/decode) and encodes
+/// PNG lazily only if macOS `AppleVisionEngine` or `TesseractEngine` fallback needs bytes
+/// and no `encoded_hint` is already available.
+fn extract_elements_nonblocking_local_rgb(
+    rgb: &image::RgbImage,
+    encoded_hint: Option<&[u8]>,
     mode: ElementsMode,
     options: &OcrOptions,
 ) -> CoreResult<(Vec<UiElement>, &'static str, bool)> {
+    let encode_once = || -> CoreResult<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb.clone())
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| CoreError::Vision(e.into()))?;
+        Ok(buf.into_inner())
+    };
     match mode {
         ElementsMode::None => Ok((Vec::new(), "none", false)),
         ElementsMode::Ax => Ok((Vec::new(), "ax", false)),
         ElementsMode::Ocr => {
-            let (els, eng) = extract_elements(image_bytes, ElementsMode::Ocr, options)?;
+            let owned;
+            let bytes = match encoded_hint {
+                Some(b) => b,
+                None => {
+                    owned = encode_once()?;
+                    &owned
+                }
+            };
+            let (els, eng) = extract_elements(bytes, ElementsMode::Ocr, options)?;
             Ok((els, eng, false))
         }
         ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
             let apple = AppleVisionEngine::new();
+            let mut encoded_fallback: Option<Vec<u8>> = None;
             if apple.is_available() {
-                match apple.extract(image_bytes, options) {
+                let bytes = match encoded_hint {
+                    Some(b) => b,
+                    None => {
+                        encoded_fallback = Some(encode_once()?);
+                        encoded_fallback.as_deref().unwrap_or(&[])
+                    }
+                };
+                match apple.extract(bytes, options) {
                     Ok(els) => return Ok((els, apple.name(), false)),
                     Err(err) => {
                         tracing::warn!(
@@ -9642,8 +10177,9 @@ fn extract_elements_nonblocking_local(
             let mut needs_bg_prefetch = false;
             #[cfg(feature = "onnx")]
             {
-                match agent_iphone_vision::recognize_with_onnx_local_only(
-                    image_bytes,
+                match agent_iphone_vision::recognize_with_onnx_local_only_rgb(
+                    rgb,
+                    encoded_hint,
                     options,
                     None,
                 ) {
@@ -9661,7 +10197,16 @@ fn extract_elements_nonblocking_local(
                     }
                 }
             }
-            let (els, eng) = extract_elements(image_bytes, ElementsMode::Ocr, options)?;
+            let bytes = match encoded_hint {
+                Some(b) => b,
+                None => {
+                    if encoded_fallback.is_none() {
+                        encoded_fallback = Some(encode_once()?);
+                    }
+                    encoded_fallback.as_deref().unwrap_or(&[])
+                }
+            };
+            let (els, eng) = extract_elements(bytes, ElementsMode::Ocr, options)?;
             Ok((els, eng, needs_bg_prefetch))
         }
     }
@@ -12003,6 +12548,7 @@ mod button_hold_tests {
             parent: None,
             depth: 0,
             pid: 1,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -12150,6 +12696,7 @@ mod paste_prompt_tests {
             parent: None,
             depth: 2,
             pid: 1,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -12414,6 +12961,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 1,
             pid: 1001,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -13442,6 +13990,7 @@ mod wait_ready_tests {
                     parent: None,
                     depth: 2,
                     pid: 100,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -13467,6 +14016,7 @@ mod wait_ready_tests {
                     parent: None,
                     depth: 1,
                     pid: 100,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -13550,6 +14100,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 2,
             pid: 100,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -13981,6 +14532,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1001,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14265,6 +14817,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 1,
             pid: 1001,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -14321,6 +14874,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1001,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14345,6 +14899,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1001,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14369,6 +14924,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1001,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14773,6 +15329,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 502,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14820,6 +15377,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 1,
             pid: 502,
+            app_pid: None,
             on_screen: true,
             raw: Some(raw_map),
             key: None,
@@ -14905,6 +15463,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 601,
+                app_pid: None,
                 on_screen: true,
                 raw: Some(benign_raw),
                 key: None,
@@ -14929,6 +15488,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 601,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -14953,6 +15513,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 601,
+                app_pid: None,
                 on_screen: true,
                 raw: Some(otp_raw),
                 key: None,
@@ -15498,6 +16059,7 @@ mod wait_ready_tests {
                 parent: Some("app00001".into()),
                 depth: 1,
                 pid: 1001,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -15964,6 +16526,7 @@ mod wait_ready_tests {
             parent: Some("app00001".into()),
             depth: 1,
             pid: 1001,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -16043,6 +16606,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 1,
             pid: 1001,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -16620,6 +17184,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 55,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -18794,6 +19359,7 @@ mod wait_ready_tests {
                     parent: None,
                     depth: 1,
                     pid: 1,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -18818,6 +19384,7 @@ mod wait_ready_tests {
                     parent: None,
                     depth: 1,
                     pid: 1,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -18842,6 +19409,7 @@ mod wait_ready_tests {
                     parent: None,
                     depth: 1,
                     pid: 1,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -18929,6 +19497,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -18953,6 +19522,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -19040,6 +19610,7 @@ mod wait_ready_tests {
             parent: None,
             depth: 1,
             pid: 1,
+            app_pid: None,
             on_screen: true,
             raw: None,
             key: None,
@@ -19247,6 +19818,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -19271,6 +19843,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -19295,6 +19868,7 @@ mod wait_ready_tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -19467,5 +20041,956 @@ mod wait_ready_tests {
         assert!(!client.taint_tracker().is_tainted());
         assert!(!client.quarantine().is_quarantined("00008140-dev1"));
         assert!(!dev_lock.is_estopped());
+    }
+
+    #[tokio::test]
+    async fn read_app_only_preserves_out_of_process_webview_elements_via_app_pid() {
+        use agent_iphone_protocol::AxRect;
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        {
+            let mut scr = backend.ax_screen.lock().await;
+            scr.apps = vec![agent_iphone_protocol::AxAppInfo {
+                name: Some("Safari".to_string()),
+                pid: 2001,
+                bundle_id: Some("com.apple.mobilesafari".to_string()),
+            }];
+            scr.elements = vec![
+                AxElement {
+                    id: "native_bar".to_string(),
+                    role: "text_field".to_string(),
+                    label: Some("Address".to_string()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 10.0,
+                        y: 50.0,
+                        w: 370.0,
+                        h: 40.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 2001,
+                    app_pid: Some(2001),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "webview_btn".to_string(),
+                    role: "button".to_string(),
+                    label: Some("Checkout".to_string()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 40.0,
+                        y: 300.0,
+                        w: 300.0,
+                        h: 48.0,
+                    }),
+                    traits: vec!["button".to_string()],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("native_bar".to_string()),
+                    depth: 3,
+                    // Out-of-process WKWebView WebContent child PID differs from front_pid,
+                    // while `app_pid` identifies the owning foreground application.
+                    pid: 9876,
+                    app_pid: Some(2001),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "springboard_badge".to_string(),
+                    role: "button".to_string(),
+                    label: Some("Status".to_string()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 60.0,
+                        h: 20.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 1,
+                    pid: 50,
+                    app_pid: Some(50),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ];
+            scr.element_count = scr.elements.len();
+        }
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(false, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        let res = client.read(true, false, false, false, None).await.unwrap();
+        let ids: Vec<&str> = res["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["native_bar", "webview_btn"]);
+        assert_eq!(res["element_count"], 2);
+    }
+
+    #[test]
+    fn scroll_bar_indicators_en_and_kr_are_exempt_from_tap_occlusion() {
+        use agent_iphone_protocol::AxRect;
+        let make_el = |id: &str, role: &str, label: &str, frame: AxRect| AxElement {
+            id: id.to_string(),
+            role: role.to_string(),
+            label: Some(label.to_string()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(frame),
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 100,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+        let target = make_el(
+            "allow_btn",
+            "button",
+            "Allow",
+            AxRect {
+                x: 100.0,
+                y: 400.0,
+                w: 200.0,
+                h: 48.0,
+            },
+        );
+        let en_bar = make_el(
+            "sb_en",
+            "slider",
+            "Vertical scroll bar, 2 pages",
+            AxRect {
+                x: 185.0,
+                y: 400.0,
+                w: 30.0,
+                h: 48.0,
+            },
+        );
+        let kr_bar = make_el(
+            "sb_kr",
+            "adjustable",
+            "세로 스크롤 막대, 3페이지",
+            AxRect {
+                x: 185.0,
+                y: 400.0,
+                w: 30.0,
+                h: 48.0,
+            },
+        );
+        let real_slider = make_el(
+            "vol_slider",
+            "slider",
+            "Volume",
+            AxRect {
+                x: 185.0,
+                y: 400.0,
+                w: 30.0,
+                h: 48.0,
+            },
+        );
+        assert!(is_scroll_bar_indicator(&en_bar));
+        assert!(is_scroll_bar_indicator(&kr_bar));
+        assert!(!is_scroll_bar_indicator(&real_slider));
+
+        // EN and KR scroll bars over the center must NOT shift the tap point off center.
+        let screen_sb = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![],
+            elements: vec![target.clone(), en_bar, kr_bar],
+            element_count: 3,
+        };
+        let (tx, ty) = select_safe_tap_point(&target, &screen_sb);
+        assert!((tx - 200.0).abs() < 0.01 && (ty - 424.0).abs() < 0.01);
+
+        // A real non-scrollbar slider over the center MUST still deflect the tap point.
+        let screen_real = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![],
+            elements: vec![target.clone(), real_slider],
+            element_count: 2,
+        };
+        let (rx, _ry) = select_safe_tap_point(&target, &screen_real);
+        assert!(
+            !(185.0..=215.0).contains(&rx),
+            "real slider overlay should deflect tap point away from [185, 215], got {rx}"
+        );
+    }
+
+    #[test]
+    fn select_fill_focus_tap_point_avoids_inline_controls_and_attachment_chips() {
+        use agent_iphone_protocol::AxRect;
+        let field = AxElement {
+            id: "composer".to_string(),
+            role: "text_field".to_string(),
+            label: Some("Message".to_string()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(AxRect {
+                x: 20.0,
+                y: 700.0,
+                w: 340.0,
+                h: 44.0,
+            }),
+            traits: vec!["text_entry".to_string()],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 100,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+        // Inline attachment chip covering the left/center-left and trailing clear/mic buttons.
+        let chip = AxElement {
+            id: "chip_photo".to_string(),
+            role: "image".to_string(),
+            label: Some("photo.jpg".to_string()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(AxRect {
+                x: 24.0,
+                y: 704.0,
+                w: 180.0,
+                h: 36.0,
+            }),
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: Some("composer".to_string()),
+            depth: 2,
+            pid: 100,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+        let clear_btn = AxElement {
+            id: "clear_btn".to_string(),
+            role: "button".to_string(),
+            label: Some("Clear text".to_string()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(AxRect {
+                x: 324.0,
+                y: 706.0,
+                w: 32.0,
+                h: 32.0,
+            }),
+            traits: vec!["button".to_string()],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: Some("composer".to_string()),
+            depth: 2,
+            pid: 100,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+        let screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![],
+            elements: vec![field.clone(), chip, clear_btn],
+            element_count: 3,
+        };
+
+        let (fx, fy) = select_fill_focus_tap_point(&field, &screen);
+        assert!(
+            fx > 204.0 && fx < 324.0,
+            "fill focus tap must land in unobstructed text span (204..324), got ({fx}, {fy})"
+        );
+        assert!(
+            (700.0..=744.0).contains(&fy),
+            "fill focus tap y must stay inside field, got {fy}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_app_settles_via_read_only_foreground_without_redispatch() {
+        struct UncertainLaunchBackend {
+            inner: MockPhoneBackend,
+            launch_calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl PhoneBackend for UncertainLaunchBackend {
+            fn platform(&self) -> &'static str {
+                "ios"
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                _b: &str,
+                _a: &[String],
+                _k: bool,
+                _e: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.launch_calls.fetch_add(1, Ordering::SeqCst);
+                Err(CoreError::coded(
+                    "TIMEOUT",
+                    "launch_app timed out waiting for app activation",
+                ))
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(&self, b: HardwareButton, d: u64) -> CoreResult<()> {
+                self.inner.press_button(b, d).await
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn read_ax(
+                &self,
+                m: Option<Duration>,
+                f: bool,
+                o: bool,
+                r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.inner.read_ax(m, f, o, r).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(UncertainLaunchBackend {
+            inner: MockPhoneBackend::default(),
+            launch_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        // Foreground is already com.apple.Preferences (Settings) and unlocked.
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        let res = client
+            .act(&PhoneAction {
+                action: Some("launch_app".into()),
+                bundle_id: Some("com.apple.Preferences".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("uncertain launch_app should settle via read-only foreground verify");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["verified_by"], "foreground");
+        assert_eq!(res["foreground_bundle"], "com.apple.Preferences");
+        assert_eq!(
+            backend.launch_calls.load(Ordering::SeqCst),
+            1,
+            "launch_app MUST NEVER be re-dispatched during foreground settle"
+        );
+        assert!(
+            !client.taint_tracker().is_tainted(),
+            "settled openApp must not falsely taint the session"
+        );
+
+        // Wrong app in front must fail to verify within bounded timeout.
+        let unverified = client
+            .verify_app_foreground_after_uncertain_launch(
+                "com.example.NeverOpened",
+                Duration::from_millis(80),
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(unverified.is_none());
+    }
+
+    #[tokio::test]
+    async fn single_home_escape_uses_lightweight_status_when_ax_hung_while_batch_home_refuses() {
+        struct HungAxBackend {
+            inner: MockPhoneBackend,
+            hung_ax: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl PhoneBackend for HungAxBackend {
+            fn platform(&self) -> &'static str {
+                "ios"
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(&self, b: HardwareButton, d: u64) -> CoreResult<()> {
+                self.inner.press_button(b, d).await
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn read_ax(
+                &self,
+                m: Option<Duration>,
+                f: bool,
+                o: bool,
+                r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                if self.hung_ax.load(Ordering::SeqCst) {
+                    return Err(CoreError::coded("AX_TIMEOUT", "foreground app AX hung"));
+                }
+                self.inner.read_ax(m, f, o, r).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(HungAxBackend {
+            inner: MockPhoneBackend::default(),
+            hung_ax: std::sync::atomic::AtomicBool::new(true),
+        });
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Standalone non-batch `home` escapes a hung app when `status()` confirms unlocked.
+        let escaped = client
+            .act(&PhoneAction {
+                action: Some("home".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("single non-batch home must escape hung AX when unlocked");
+        assert_eq!(escaped["ok"], true);
+        assert_eq!(escaped["home_escape"], true);
+
+        // 2. When `status()` reports locked, escape is refused with DEVICE_LOCKED.
+        *backend.inner.locked.lock().await = Some(true);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let locked_err = client
+            .act(&PhoneAction {
+                action: Some("home".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(locked_err.code(), "DEVICE_LOCKED");
+
+        // 3. When `status()` cannot confirm lock state (`None`), escape refuses with DEVICE_LOCK_UNKNOWN.
+        *backend.inner.locked.lock().await = None;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let unknown_err = client
+            .act(&PhoneAction {
+                action: Some("home".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_err.code(), "DEVICE_LOCK_UNKNOWN");
+
+        // 4. Batched `home` NEVER gets the single-Home escape while AX is hung.
+        *backend.inner.locked.lock().await = Some(false);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let batch_res = client
+            .batch(
+                &[serde_json::json!({ "action": "home" })],
+                None,
+                true,
+                false,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_res["ok"], false);
+        assert_eq!(
+            batch_res["results"][0]["error"]["error"],
+            "FOREGROUND_UNREADABLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_single_decode_normalizes_16bit_display_p3_png_and_renders_overlays() {
+        struct Png16Backend {
+            inner: MockPhoneBackend,
+            png16: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl PhoneBackend for Png16Backend {
+            fn platform(&self) -> &'static str {
+                "ios"
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, _jpeg: bool) -> CoreResult<Vec<u8>> {
+                Ok(self.png16.clone())
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(&self, b: HardwareButton, d: u64) -> CoreResult<()> {
+                self.inner.press_button(b, d).await
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn read_ax(
+                &self,
+                m: Option<Duration>,
+                f: bool,
+                o: bool,
+                r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.inner.read_ax(m, f, o, r).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        // Synthesize a 16-bit Display P3-like RGB PNG (non-blank gradient).
+        let img16 = image::ImageBuffer::from_fn(200, 300, |x, y| {
+            image::Rgb([(x * 300) as u16, (y * 200) as u16, ((x + y) * 100) as u16])
+        });
+        let mut png16 = Vec::new();
+        image::DynamicImage::ImageRgb16(img16)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png16),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Png16Backend {
+            inner: MockPhoneBackend::default(),
+            png16,
+        });
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(false, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        let obs = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("ax".into()),
+                grid: true,
+                som: true,
+                include_image: true,
+                image_format: Some("png".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(obs.ok);
+        assert!(obs.inline_image.is_some());
+        let saved_bytes = std::fs::read(&obs.screenshot_path).unwrap();
+        let decoded = image::load_from_memory(&saved_bytes).unwrap();
+        assert!(
+            !is_high_bit_depth_image(&decoded),
+            "saved screenshot must be normalized to 8-bit"
+        );
+        assert_eq!((decoded.width(), decoded.height()), (200, 300));
     }
 }

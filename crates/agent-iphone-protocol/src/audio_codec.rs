@@ -1172,22 +1172,34 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
     }
 
     if let Some(parent) = wav_out.parent() {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
 
-    // 1. Pure-Rust zero-dependency static RTP codec path.
-    if let Some(decoded) = decode_rtp_audio_packets(packets, 16_000) {
-        let wav_bytes = encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
-        write_owner_only_file(wav_out, &wav_bytes)?;
-        return Ok(AudioDecodeReport {
-            decoder: "pure_rust".to_owned(),
-            codec: decoded.codec,
-            sample_rate: decoded.sample_rate,
-            channels: decoded.channels,
-            sample_count: decoded.samples.len(),
-            wav_bytes: wav_bytes.len(),
-            wav_path: wav_out.display().to_string(),
-        });
+    // 1. Pure-Rust zero-dependency static RTP codec path (offloaded off Tokio worker).
+    let packets_owned = packets.to_vec();
+    let wav_out_owned = wav_out.to_path_buf();
+    let static_report =
+        tokio::task::spawn_blocking(move || -> ProtocolResult<Option<AudioDecodeReport>> {
+            if let Some(decoded) = decode_rtp_audio_packets(&packets_owned, 16_000) {
+                let wav_bytes =
+                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
+                write_owner_only_file(&wav_out_owned, &wav_bytes)?;
+                return Ok(Some(AudioDecodeReport {
+                    decoder: "pure_rust".to_owned(),
+                    codec: decoded.codec,
+                    sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
+                    sample_count: decoded.samples.len(),
+                    wav_bytes: wav_bytes.len(),
+                    wav_path: wav_out_owned.display().to_string(),
+                }));
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| ProtocolError::InvalidArgument(format!("audio decode task failed: {e}")))??;
+    if let Some(report) = static_report {
+        return Ok(report);
     }
 
     // 2. Inspect dynamic RTP payload framing honestly before selecting decoder/transcoder.
@@ -1215,28 +1227,51 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             let codec_label = format!("aac_adts_{sample_rate}hz_{channels}ch");
 
             // Fast path: in-process pure-Rust Symphonia ADTS/AAC-LC decoder (0 temp files, 0 subprocesses).
-            if let Some(decoded) = decode_adts_aac_in_memory(&adts_bytes, 16_000) {
-                let wav_bytes =
-                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
-                write_owner_only_file(wav_out, &wav_bytes)?;
-                return Ok(AudioDecodeReport {
-                    decoder: "pure_rust_symphonia_aac".to_owned(),
-                    codec: codec_label,
-                    sample_rate: decoded.sample_rate,
-                    channels: decoded.channels,
-                    sample_count: decoded.samples.len(),
-                    wav_bytes: wav_bytes.len(),
-                    wav_path: wav_out.display().to_string(),
-                });
+            let adts_for_decode = adts_bytes.clone();
+            let wav_out_owned = wav_out.to_path_buf();
+            let codec_label_bg = codec_label.clone();
+            let in_mem = tokio::task::spawn_blocking(
+                move || -> ProtocolResult<Option<AudioDecodeReport>> {
+                    if let Some(decoded) = decode_adts_aac_in_memory(&adts_for_decode, 16_000) {
+                        let wav_bytes = encode_pcm16_wav(
+                            decoded.sample_rate,
+                            decoded.channels,
+                            &decoded.samples,
+                        );
+                        write_owner_only_file(&wav_out_owned, &wav_bytes)?;
+                        return Ok(Some(AudioDecodeReport {
+                            decoder: "pure_rust_symphonia_aac".to_owned(),
+                            codec: codec_label_bg,
+                            sample_rate: decoded.sample_rate,
+                            channels: decoded.channels,
+                            sample_count: decoded.samples.len(),
+                            wav_bytes: wav_bytes.len(),
+                            wav_path: wav_out_owned.display().to_string(),
+                        }));
+                    }
+                    Ok(None)
+                },
+            )
+            .await
+            .map_err(|e| {
+                ProtocolError::InvalidArgument(format!("AAC decode task failed: {e}"))
+            })??;
+            if let Some(report) = in_mem {
+                return Ok(report);
             }
 
             // Subprocess fallback only if in-process decoder cannot handle the bitstream.
-            std::fs::create_dir_all(work_dir)?;
+            tokio::fs::create_dir_all(work_dir).await?;
             let unique_id = uuid::Uuid::new_v4();
             let adts_path = work_dir.join(format!("rtp_audio_{unique_id}.adts.aac"));
-            write_owner_only_file(&adts_path, &adts_bytes)?;
+            let adts_path_w = adts_path.clone();
+            tokio::task::spawn_blocking(move || write_owner_only_file(&adts_path_w, &adts_bytes))
+                .await
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("ADTS write task failed: {e}"))
+                })??;
             let result = transcode_adts_file_to_wav(&adts_path, wav_out, &codec_label).await;
-            let _ = std::fs::remove_file(&adts_path);
+            let _ = tokio::fs::remove_file(&adts_path).await;
             if let Some(report) = result {
                 return Ok(report);
             }
@@ -1248,28 +1283,50 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             let adts_bytes = pack_rtp_aac_to_adts(packets, 48_000, 2);
 
             // Fast path: in-process pure-Rust Symphonia ADTS/AAC-LC decoder (0 temp files, 0 subprocesses).
-            if let Some(decoded) = decode_adts_aac_in_memory(&adts_bytes, 16_000) {
-                let wav_bytes =
-                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
-                write_owner_only_file(wav_out, &wav_bytes)?;
-                return Ok(AudioDecodeReport {
-                    decoder: "pure_rust_symphonia_aac".to_owned(),
-                    codec: "aac_adts".to_owned(),
-                    sample_rate: decoded.sample_rate,
-                    channels: decoded.channels,
-                    sample_count: decoded.samples.len(),
-                    wav_bytes: wav_bytes.len(),
-                    wav_path: wav_out.display().to_string(),
-                });
+            let adts_for_decode = adts_bytes.clone();
+            let wav_out_owned = wav_out.to_path_buf();
+            let in_mem = tokio::task::spawn_blocking(
+                move || -> ProtocolResult<Option<AudioDecodeReport>> {
+                    if let Some(decoded) = decode_adts_aac_in_memory(&adts_for_decode, 16_000) {
+                        let wav_bytes = encode_pcm16_wav(
+                            decoded.sample_rate,
+                            decoded.channels,
+                            &decoded.samples,
+                        );
+                        write_owner_only_file(&wav_out_owned, &wav_bytes)?;
+                        return Ok(Some(AudioDecodeReport {
+                            decoder: "pure_rust_symphonia_aac".to_owned(),
+                            codec: "aac_adts".to_owned(),
+                            sample_rate: decoded.sample_rate,
+                            channels: decoded.channels,
+                            sample_count: decoded.samples.len(),
+                            wav_bytes: wav_bytes.len(),
+                            wav_path: wav_out_owned.display().to_string(),
+                        }));
+                    }
+                    Ok(None)
+                },
+            )
+            .await
+            .map_err(|e| {
+                ProtocolError::InvalidArgument(format!("AAC decode task failed: {e}"))
+            })??;
+            if let Some(report) = in_mem {
+                return Ok(report);
             }
 
             // Subprocess fallback only if in-process decoder fails.
-            std::fs::create_dir_all(work_dir)?;
+            tokio::fs::create_dir_all(work_dir).await?;
             let unique_id = uuid::Uuid::new_v4();
             let adts_path = work_dir.join(format!("rtp_audio_{unique_id}.adts.aac"));
-            write_owner_only_file(&adts_path, &adts_bytes)?;
+            let adts_path_w = adts_path.clone();
+            tokio::task::spawn_blocking(move || write_owner_only_file(&adts_path_w, &adts_bytes))
+                .await
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("ADTS write task failed: {e}"))
+                })??;
             let result = transcode_adts_file_to_wav(&adts_path, wav_out, "aac_adts").await;
-            let _ = std::fs::remove_file(&adts_path);
+            let _ = tokio::fs::remove_file(&adts_path).await;
             if let Some(report) = result {
                 return Ok(report);
             }
@@ -1279,23 +1336,42 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
         }
         DynamicRtpAudioKind::Opus { channels } => {
             // Fast path: in-process pure-Rust Opus decoder (0 temp files, 0 subprocesses).
-            if let Some(decoded) = decode_opus_rtp_in_memory(packets, Some(channels), 16_000) {
-                let wav_bytes =
-                    encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
-                write_owner_only_file(wav_out, &wav_bytes)?;
-                return Ok(AudioDecodeReport {
-                    decoder: "pure_rust_opus".to_owned(),
-                    codec: decoded.codec,
-                    sample_rate: decoded.sample_rate,
-                    channels: decoded.channels,
-                    sample_count: decoded.samples.len(),
-                    wav_bytes: wav_bytes.len(),
-                    wav_path: wav_out.display().to_string(),
-                });
+            let packets_bg = packets.to_vec();
+            let wav_out_owned = wav_out.to_path_buf();
+            let in_mem = tokio::task::spawn_blocking(
+                move || -> ProtocolResult<Option<AudioDecodeReport>> {
+                    if let Some(decoded) =
+                        decode_opus_rtp_in_memory(&packets_bg, Some(channels), 16_000)
+                    {
+                        let wav_bytes = encode_pcm16_wav(
+                            decoded.sample_rate,
+                            decoded.channels,
+                            &decoded.samples,
+                        );
+                        write_owner_only_file(&wav_out_owned, &wav_bytes)?;
+                        return Ok(Some(AudioDecodeReport {
+                            decoder: "pure_rust_opus".to_owned(),
+                            codec: decoded.codec,
+                            sample_rate: decoded.sample_rate,
+                            channels: decoded.channels,
+                            sample_count: decoded.samples.len(),
+                            wav_bytes: wav_bytes.len(),
+                            wav_path: wav_out_owned.display().to_string(),
+                        }));
+                    }
+                    Ok(None)
+                },
+            )
+            .await
+            .map_err(|e| {
+                ProtocolError::InvalidArgument(format!("Opus decode task failed: {e}"))
+            })??;
+            if let Some(report) = in_mem {
+                return Ok(report);
             }
 
             // Subprocess fallback via OggOpus container + ffmpeg.
-            std::fs::create_dir_all(work_dir)?;
+            tokio::fs::create_dir_all(work_dir).await?;
             let unique_id = uuid::Uuid::new_v4();
             let serial = u32::from_le_bytes([
                 unique_id.as_bytes()[0],
@@ -1305,7 +1381,12 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             ]);
             let ogg_bytes = pack_rtp_opus_to_ogg(packets, Some(channels), serial);
             let ogg_path = work_dir.join(format!("rtp_audio_{unique_id}.ogg"));
-            write_owner_only_file(&ogg_path, &ogg_bytes)?;
+            let ogg_path_w = ogg_path.clone();
+            tokio::task::spawn_blocking(move || write_owner_only_file(&ogg_path_w, &ogg_bytes))
+                .await
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("Ogg write task failed: {e}"))
+                })??;
             let status = Command::new("ffmpeg")
                 .args([
                     "-y",
@@ -1338,22 +1419,40 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
             // corroborating evidence (PT 111 or multi-packet 960/1920/2880 48 kHz Opus RTP
             // timestamp cadence) before attempting Opus decoding.
             if has_corroborated_opus_evidence(packets) {
-                if let Some(decoded) = decode_opus_rtp_in_memory(packets, None, 16_000) {
-                    let wav_bytes =
-                        encode_pcm16_wav(decoded.sample_rate, decoded.channels, &decoded.samples);
-                    write_owner_only_file(wav_out, &wav_bytes)?;
-                    return Ok(AudioDecodeReport {
-                        decoder: "pure_rust_opus".to_owned(),
-                        codec: decoded.codec,
-                        sample_rate: decoded.sample_rate,
-                        channels: decoded.channels,
-                        sample_count: decoded.samples.len(),
-                        wav_bytes: wav_bytes.len(),
-                        wav_path: wav_out.display().to_string(),
-                    });
+                let packets_bg = packets.to_vec();
+                let wav_out_owned = wav_out.to_path_buf();
+                let in_mem = tokio::task::spawn_blocking(
+                    move || -> ProtocolResult<Option<AudioDecodeReport>> {
+                        if let Some(decoded) = decode_opus_rtp_in_memory(&packets_bg, None, 16_000)
+                        {
+                            let wav_bytes = encode_pcm16_wav(
+                                decoded.sample_rate,
+                                decoded.channels,
+                                &decoded.samples,
+                            );
+                            write_owner_only_file(&wav_out_owned, &wav_bytes)?;
+                            return Ok(Some(AudioDecodeReport {
+                                decoder: "pure_rust_opus".to_owned(),
+                                codec: decoded.codec,
+                                sample_rate: decoded.sample_rate,
+                                channels: decoded.channels,
+                                sample_count: decoded.samples.len(),
+                                wav_bytes: wav_bytes.len(),
+                                wav_path: wav_out_owned.display().to_string(),
+                            }));
+                        }
+                        Ok(None)
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    ProtocolError::InvalidArgument(format!("Opus decode task failed: {e}"))
+                })??;
+                if let Some(report) = in_mem {
+                    return Ok(report);
                 }
 
-                std::fs::create_dir_all(work_dir)?;
+                tokio::fs::create_dir_all(work_dir).await?;
                 let unique_id = uuid::Uuid::new_v4();
                 let serial = u32::from_le_bytes([
                     unique_id.as_bytes()[0],
@@ -1363,7 +1462,12 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                 ]);
                 let ogg_bytes = pack_rtp_opus_to_ogg(packets, None, serial);
                 let ogg_path = work_dir.join(format!("rtp_audio_{unique_id}.ogg"));
-                write_owner_only_file(&ogg_path, &ogg_bytes)?;
+                let ogg_path_w = ogg_path.clone();
+                tokio::task::spawn_blocking(move || write_owner_only_file(&ogg_path_w, &ogg_bytes))
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::InvalidArgument(format!("Ogg write task failed: {e}"))
+                    })??;
                 let status = Command::new("ffmpeg")
                     .args([
                         "-y",

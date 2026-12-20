@@ -940,7 +940,8 @@ pub fn diagnose_ocr_backends(
     vision: &crate::onnx_vision::VisionRuntimeInfo,
     apple_available: bool,
 ) -> OcrFallbackDiagnostics {
-    let onnx_available = vision.onnx_feature_enabled && vision.models_cached;
+    let onnx_available =
+        vision.onnx_feature_enabled && vision.ort_runtime_available && vision.models_cached;
     let tess_available = tess.available;
 
     let selected = if apple_available {
@@ -963,11 +964,14 @@ pub fn diagnose_ocr_backends(
 
     let onnx_detail = if onnx_available {
         format!(
-            "ONNX runtime enabled and models cached at {}",
+            "ONNX runtime enabled ({}) and models cached at {}",
+            crate::onnx_vision::active_execution_provider(),
             vision.cache_dir
         )
     } else if !vision.onnx_feature_enabled {
         "built without `onnx` feature".to_string()
+    } else if !vision.ort_runtime_available {
+        "ONNX Runtime shared library (libonnxruntime) not available at runtime".to_string()
     } else {
         format!("ONNX models not found in {}", vision.cache_dir)
     };
@@ -1613,6 +1617,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             ocr_available: true,
             icon_detector_available: false,
             onnx_feature_enabled: true,
+            ort_runtime_available: true,
             models_cached: true,
             omniparser_cached: false,
             korean_rec_cached: true,
@@ -1625,6 +1630,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             ocr_available: false,
             icon_detector_available: false,
             onnx_feature_enabled: false,
+            ort_runtime_available: false,
             models_cached: false,
             omniparser_cached: false,
             korean_rec_cached: false,
@@ -1675,6 +1681,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             ocr_available: false,
             icon_detector_available: true,
             onnx_feature_enabled: true,
+            ort_runtime_available: true,
             models_cached: false,
             omniparser_cached: true,
             korean_rec_cached: false,
@@ -1691,6 +1698,25 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(d_icon_only_none.selected, OcrBackendKind::None);
         assert!(!d_icon_only_none.probes[1].available);
         assert!(d_icon_only_none.hint.is_some());
+
+        // 6. Models cached with onnx feature enabled, but libonnxruntime missing -> NOT available
+        let vision_no_dylib = VisionRuntimeInfo {
+            available: false,
+            ocr_available: false,
+            icon_detector_available: false,
+            onnx_feature_enabled: true,
+            ort_runtime_available: false,
+            models_cached: true,
+            omniparser_cached: true,
+            korean_rec_cached: true,
+            cache_dir: "/home/user/.cache/agent-iphone/models".into(),
+            ocr_engine: None,
+            icon_detector: None,
+        };
+        let d_no_dylib = diagnose_ocr_backends(&tess_ok, &vision_no_dylib, false);
+        assert_eq!(d_no_dylib.selected, OcrBackendKind::Tesseract);
+        assert!(!d_no_dylib.probes[1].available);
+        assert!(d_no_dylib.probes[1].detail.contains("libonnxruntime"));
     }
 
     #[test]

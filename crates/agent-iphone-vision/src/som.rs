@@ -340,10 +340,12 @@ fn role_badge_suffix(role: &str) -> &'static str {
 }
 
 /// Overlay `#3A5CFF` Electric Cobalt Set-of-Mark bounding boxes and `0001..00NN` badges
-/// aligned 1:1 with `@e1..@eN` elements.
-pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResult<Vec<u8>> {
-    let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
+/// in-place on an already-decoded [`RgbaImage`] (zero PNG decode/re-encode roundtrip).
+pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
     let (width, height) = (canvas.width() as i32, canvas.height() as i32);
+    if width <= 0 || height <= 0 {
+        return;
+    }
 
     let scale_f = (width.max(height) as f32 / 1360.0).clamp(0.75, 2.5);
     let font_size = (12.0 * scale_f).round().max(10.0);
@@ -387,7 +389,7 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
         if x1 <= x0 + 4 || y1 <= y0 + 4 {
             continue;
         }
-        stroke_rect(&mut canvas, x0, y0, x1, y1, line_w, SOM_COBALT_LINE);
+        stroke_rect(canvas, x0, y0, x1, y1, line_w, SOM_COBALT_LINE);
         box_coords.push((el, x0, y0, x1, y1));
     }
 
@@ -618,7 +620,7 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
 
         placed_tabs.push(chosen_box);
         fill_rect(
-            &mut canvas,
+            canvas,
             chosen_box.0,
             chosen_box.1,
             chosen_box.2,
@@ -626,7 +628,7 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
             badge_bg,
         );
         draw_text(
-            &mut canvas,
+            canvas,
             chosen_box.0 + pad_x,
             chosen_box.1 + pad_y,
             chosen_txt,
@@ -636,7 +638,13 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
             ko.as_ref(),
         );
     }
+}
 
+/// Overlay `#3A5CFF` Electric Cobalt Set-of-Mark bounding boxes and `0001..00NN` badges
+/// aligned 1:1 with `@e1..@eN` elements.
+pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResult<Vec<u8>> {
+    let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
+    draw_som_markup_rgba(&mut canvas, elements);
     let mut out = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(canvas)
         .to_rgb8()
@@ -644,15 +652,15 @@ pub fn draw_som_markup(image_bytes: &[u8], elements: &[UiElement]) -> VisionResu
     Ok(out.into_inner())
 }
 
-/// Overlay a translucent pixel coordinate grid (`step` px spacing) onto PNG bytes.
-pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u8>> {
+/// Overlay a translucent pixel coordinate grid (`step` px spacing) in-place on an
+/// already-decoded [`RgbaImage`] (zero PNG decode/re-encode roundtrip).
+pub fn draw_coordinate_grid_rgba(canvas: &mut RgbaImage, step: u32) -> VisionResult<()> {
     if step == 0 || step > i32::MAX as u32 {
         return Err(VisionError::InvalidParams(format!(
             "grid_step must be in 1..={}, got {step}",
             i32::MAX
         )));
     }
-    let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
     let (w, h) = (canvas.width() as i32, canvas.height() as i32);
     let step_i = step as i32;
     let line_color = Rgba([0, 195, 255, 115]);
@@ -667,14 +675,14 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
     let mut x = step_i;
     while x < w {
         if x + 1 < w {
-            fill_rect(&mut canvas, x + 1, 0, x + 1, h - 1, shadow_color);
+            fill_rect(canvas, x + 1, 0, x + 1, h - 1, shadow_color);
         }
-        fill_rect(&mut canvas, x, 0, x, h - 1, line_color);
+        fill_rect(canvas, x, 0, x, h - 1, line_color);
         let lbl = x.to_string();
         let (tw, th) = measure_text(&lbl, font_size, mono.as_ref(), None);
         if x + 2 > last_x_label_right + 4 && x + tw + 8 < w {
             fill_rect(
-                &mut canvas,
+                canvas,
                 x + 2,
                 2,
                 (x + tw + 8).min(w - 1),
@@ -682,7 +690,7 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
                 badge_bg,
             );
             draw_text(
-                &mut canvas,
+                canvas,
                 x + 5,
                 4,
                 &lbl,
@@ -703,14 +711,14 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
     let mut y = step_i;
     while y < h {
         if y + 1 < h {
-            fill_rect(&mut canvas, 0, y + 1, w - 1, y + 1, shadow_color);
+            fill_rect(canvas, 0, y + 1, w - 1, y + 1, shadow_color);
         }
-        fill_rect(&mut canvas, 0, y, w - 1, y, line_color);
+        fill_rect(canvas, 0, y, w - 1, y, line_color);
         let lbl = y.to_string();
         let (tw, th) = measure_text(&lbl, font_size, mono.as_ref(), None);
         if y + 2 > last_y_label_bottom + 4 && y + th + 6 < h {
             fill_rect(
-                &mut canvas,
+                canvas,
                 2,
                 y + 2,
                 (tw + 8).min(w - 1),
@@ -718,7 +726,7 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
                 badge_bg,
             );
             draw_text(
-                &mut canvas,
+                canvas,
                 5,
                 y + 4,
                 &lbl,
@@ -735,6 +743,13 @@ pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u
         }
     }
 
+    Ok(())
+}
+
+/// Overlay a translucent pixel coordinate grid (`step` px spacing) onto PNG bytes.
+pub fn draw_coordinate_grid(image_bytes: &[u8], step: u32) -> VisionResult<Vec<u8>> {
+    let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
+    draw_coordinate_grid_rgba(&mut canvas, step)?;
     let mut out = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(canvas)
         .to_rgb8()

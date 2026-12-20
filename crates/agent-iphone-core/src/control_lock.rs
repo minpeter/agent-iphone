@@ -38,11 +38,39 @@ struct StoredLease {
     expires_at: f64,
     #[serde(default)]
     control_epoch: u64,
+    /// Configured lease TTL in seconds (used alongside monotonic `Instant` anchor so NTP
+    /// wall-clock jumps cannot prematurely expire or extend an active in-process lease).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredEpoch {
     epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonotonicLeaseDeadline {
+    control_epoch: u64,
+    expires_at_wall: f64,
+    deadline: Instant,
+}
+
+#[derive(Debug, Default)]
+struct MonotonicLockCache {
+    leases: HashMap<PathBuf, MonotonicLeaseDeadline>,
+    /// Per-directory monotonic epoch floor preserved across replug/restart or temp disk
+    /// resets so a stale command epoch can never be accepted after an in-process bump.
+    epoch_floors: HashMap<PathBuf, u64>,
+}
+
+fn monotonic_cache() -> &'static Mutex<MonotonicLockCache> {
+    static CACHE: OnceLock<Mutex<MonotonicLockCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MonotonicLockCache::default()))
+}
+
+fn canonical_lock_key(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,8 +405,10 @@ impl ControlLock {
     /// Current monotonic `control_epoch` for fencing stale commands.
     ///
     /// Fails closed with `CONTROL_EPOCH_CORRUPT` if `epoch.json` exists on disk but is corrupted.
+    /// Enforces a replug-safe in-process monotonic epoch floor so a lost/reset `epoch.json`
+    /// never regresses below an already-issued epoch.
     pub fn control_epoch(&self) -> CoreResult<u64> {
-        match std::fs::read_to_string(&self.epoch_path) {
+        let on_disk = match std::fs::read_to_string(&self.epoch_path) {
             Ok(txt) => serde_json::from_str::<StoredEpoch>(&txt)
                 .map(|s| s.epoch)
                 .map_err(|e| {
@@ -386,10 +416,39 @@ impl ControlLock {
                         "CONTROL_EPOCH_CORRUPT",
                         format!("Corrupted control epoch store on disk (failing closed): {e}"),
                     )
-                }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(CoreError::Io(e)),
+                })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+        let key = canonical_lock_key(&self.directory);
+        let mut cache = monotonic_cache().lock().unwrap();
+        let floor = cache.epoch_floors.entry(key).or_insert(0);
+        if on_disk > *floor {
+            *floor = on_disk;
         }
+        Ok(*floor)
+    }
+
+    /// Record a replug-safe minimum epoch floor for this lock directory (e.g. after USB replug
+    /// or daemon reconnect) so future acquires/releases strictly advance past prior epochs.
+    pub fn raise_epoch_floor(&self, min_epoch: u64) -> CoreResult<u64> {
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+        let res = (|| {
+            let current = self.control_epoch()?;
+            let effective = current.max(min_epoch);
+            if effective > current || !self.epoch_path.exists() {
+                let payload = serde_json::to_vec(&StoredEpoch { epoch: effective })?;
+                self.write_atomic_0600(&self.epoch_path, &payload)?;
+            }
+            let key = canonical_lock_key(&self.directory);
+            let mut cache = monotonic_cache().lock().unwrap();
+            let floor = cache.epoch_floors.entry(key).or_insert(0);
+            *floor = (*floor).max(effective);
+            Ok(*floor)
+        })();
+        let _ = FileExt::unlock(&gate);
+        res
     }
 
     fn bump_epoch_unlocked(&self) -> CoreResult<u64> {
@@ -397,7 +456,79 @@ impl ControlLock {
         let next = self.control_epoch()?.saturating_add(1);
         let payload = serde_json::to_vec(&StoredEpoch { epoch: next })?;
         self.write_atomic_0600(&self.epoch_path, &payload)?;
+        let key = canonical_lock_key(&self.directory);
+        let mut cache = monotonic_cache().lock().unwrap();
+        let floor = cache.epoch_floors.entry(key).or_insert(0);
+        *floor = (*floor).max(next);
         Ok(next)
+    }
+
+    fn record_monotonic_deadline(&self, lease: &StoredLease, ttl_secs: u64) {
+        let key = canonical_lock_key(&self.directory);
+        let deadline = Instant::now() + Duration::from_secs(ttl_secs);
+        let mut cache = monotonic_cache().lock().unwrap();
+        cache.leases.insert(
+            key,
+            MonotonicLeaseDeadline {
+                control_epoch: lease.control_epoch,
+                expires_at_wall: lease.expires_at,
+                deadline,
+            },
+        );
+    }
+
+    fn clear_monotonic_deadline(&self) {
+        let key = canonical_lock_key(&self.directory);
+        let mut cache = monotonic_cache().lock().unwrap();
+        cache.leases.remove(&key);
+    }
+
+    /// Remaining duration until `lease` expires, anchored to a monotonic [`Instant`] whenever
+    /// available so wall-clock NTP jumps cannot prematurely expire or extend an active lease.
+    ///
+    /// For cross-process leases loaded from disk without a prior in-process anchor, derives the
+    /// initial remaining TTL once (clamped to `[0, ttl_secs]` when `ttl_secs` is present) and
+    /// caches its monotonic [`Instant`] deadline for all subsequent checks of the same lease.
+    fn lease_remaining_monotonic(&self, lease: &StoredLease) -> Duration {
+        let now_mono = Instant::now();
+        let key = canonical_lock_key(&self.directory);
+        let mut cache = monotonic_cache().lock().unwrap();
+        if let Some(entry) = cache.leases.get(&key)
+            && entry.control_epoch == lease.control_epoch
+            && (entry.expires_at_wall - lease.expires_at).abs() < 1e-3
+        {
+            return entry.deadline.saturating_duration_since(now_mono);
+        }
+        let mut rem_secs = (lease.expires_at - now_epoch_f64()).max(0.0);
+        if let Some(ttl) = lease.ttl_secs {
+            rem_secs = rem_secs.min(ttl as f64);
+        }
+        let rem = Duration::from_secs_f64(rem_secs);
+        cache.leases.insert(
+            key,
+            MonotonicLeaseDeadline {
+                control_epoch: lease.control_epoch,
+                expires_at_wall: lease.expires_at,
+                deadline: now_mono + rem,
+            },
+        );
+        rem
+    }
+
+    fn is_lease_expired(&self, lease: &StoredLease) -> bool {
+        self.lease_remaining_monotonic(lease).is_zero()
+    }
+
+    fn public_lease_remaining_monotonic(&self, lease: &PublicLease) -> Duration {
+        let now_mono = Instant::now();
+        let key = canonical_lock_key(&self.directory);
+        let cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.leases.get(&key)
+            && (entry.expires_at_wall - lease.expires_at).abs() < 1e-6
+        {
+            return entry.deadline.saturating_duration_since(now_mono);
+        }
+        Duration::from_secs_f64((lease.expires_at - now_epoch_f64()).max(0.0))
     }
 
     /// Reject stale commands whose `command_epoch` is behind the current `control_epoch`.
@@ -546,24 +677,23 @@ impl ControlLock {
         let caller_hash = Self::normalize_caller_hash(session_key);
         let mut lease = self.read_lease()?;
         let mut cleared = false;
-        if lease
-            .as_ref()
-            .is_some_and(|l| l.expires_at <= now_epoch_f64())
-        {
+        if lease.as_ref().is_some_and(|l| self.is_lease_expired(l)) {
             if let Ok(gate) = self.open_gate() {
                 if gate.try_lock_exclusive().is_ok() {
                     // Re-read lease under exclusive lock to prevent TOCTOU deletion of a freshly acquired lease.
                     let rechecked = self.read_lease();
                     match rechecked {
-                        Ok(Some(fresh)) if fresh.expires_at > now_epoch_f64() => {
+                        Ok(Some(fresh)) if !self.is_lease_expired(&fresh) => {
                             lease = Some(fresh);
                         }
                         Ok(Some(_)) => {
                             let _ = std::fs::remove_file(&self.state_path);
+                            self.clear_monotonic_deadline();
                             lease = None;
                             cleared = true;
                         }
                         Ok(None) => {
+                            self.clear_monotonic_deadline();
                             lease = None;
                         }
                         Err(e) => {
@@ -694,11 +824,9 @@ impl ControlLock {
         let mut released_or_expired = false;
         let result = (|| {
             let mut lease = self.read_lease()?;
-            if lease
-                .as_ref()
-                .is_some_and(|l| l.expires_at <= now_epoch_f64())
-            {
+            if lease.as_ref().is_some_and(|l| self.is_lease_expired(l)) {
                 let _ = std::fs::remove_file(&self.state_path);
+                self.clear_monotonic_deadline();
                 lease = None;
                 released_or_expired = true;
             }
@@ -709,6 +837,7 @@ impl ControlLock {
             }
             if op == "release" {
                 let _ = std::fs::remove_file(&self.state_path);
+                self.clear_monotonic_deadline();
                 let _ = self.bump_epoch_unlocked();
                 released_or_expired = true;
                 return Ok(ControlLockResponse {
@@ -726,9 +855,11 @@ impl ControlLock {
                 reason: reason_str,
                 expires_at: now_epoch_f64() + ttl_val as f64,
                 control_epoch: epoch,
+                ttl_secs: Some(ttl_val),
             };
             let payload = serde_json::to_vec(&new_lease)?;
             self.write_atomic_0600(&self.state_path, &payload)?;
+            self.record_monotonic_deadline(&new_lease, ttl_val);
             Ok(ControlLockResponse {
                 ok: true,
                 control_lock: Self::to_public(Some(&new_lease), Some(&caller_hash)),
@@ -755,6 +886,7 @@ impl ControlLock {
         })?;
         let had_lease = self.state_path.exists();
         let _ = std::fs::remove_file(&self.state_path);
+        self.clear_monotonic_deadline();
         let bump_res = self.bump_epoch_unlocked();
         let _ = FileExt::unlock(&gate);
         let _ = bump_res?;
@@ -806,6 +938,7 @@ impl ControlLock {
         let mut saw_other_lock = false;
         let mut was_expired = false;
         let mut previous_lock: Option<PublicLease> = None;
+        let mut previous_deadline: Option<Instant> = None;
 
         loop {
             let mut lease = self.status(opts.session_key.as_deref())?;
@@ -883,9 +1016,7 @@ impl ControlLock {
                 }
 
                 let expired_now = was_expired
-                    || previous_lock
-                        .as_ref()
-                        .is_some_and(|p| p.expires_at <= now_epoch_f64());
+                    || previous_deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 let release_reason = if !saw_other_lock {
                     "already_free"
                 } else if expired_now {
@@ -923,6 +1054,9 @@ impl ControlLock {
                             lease = self.status(opts.session_key.as_deref())?;
                             if let Some(ref cur) = lease {
                                 previous_lock = Some(cur.clone());
+                                previous_deadline = Some(
+                                    Instant::now() + self.public_lease_remaining_monotonic(cur),
+                                );
                             }
                         }
                         Err(err) => return Err(err),
@@ -945,7 +1079,9 @@ impl ControlLock {
             } else if let Some(ref cur) = lease {
                 saw_other_lock = true;
                 previous_lock = Some(cur.clone());
-                if cur.expires_at <= now_epoch_f64() {
+                let rem = self.public_lease_remaining_monotonic(cur);
+                previous_deadline = Some(Instant::now() + rem);
+                if rem.is_zero() {
                     was_expired = true;
                 }
             }
@@ -975,7 +1111,7 @@ impl ControlLock {
             }
 
             let wait_s = if let Some(ref cur) = lease {
-                let lease_remaining = cur.expires_at - now_epoch_f64();
+                let lease_remaining = self.public_lease_remaining_monotonic(cur).as_secs_f64();
                 if lease_remaining <= 0.0 {
                     0.05_f64.min(interval_s).min(remaining)
                 } else {
@@ -1013,7 +1149,7 @@ impl ControlLock {
         let caller_hash = Self::normalize_caller_hash(session_key);
         let lease = self.read_lease()?;
         if let Some(ref existing) = lease {
-            if existing.expires_at > now_epoch_f64()
+            if !self.is_lease_expired(existing)
                 && caller_hash.as_deref() != Some(existing.owner_key.as_str())
             {
                 return Err(Self::deny(existing, caller_hash.as_deref()));
@@ -1265,5 +1401,52 @@ mod tests {
             lock.control_epoch().unwrap_err().code(),
             "CONTROL_EPOCH_CORRUPT"
         );
+    }
+
+    #[test]
+    fn monotonic_lease_ttl_resists_wall_clock_skew_and_epoch_floor_survives_replug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-mono"));
+
+        // 1. Acquire with 30s TTL -> monotonic deadline stays active even if wall-clock field
+        //    is far in the future on a fresh disk load (clamped by `ttl_secs`).
+        lock.change(
+            "acquire",
+            Some("sess-A"),
+            Some("worker-A"),
+            Some("ntp-test"),
+            Some(30),
+        )
+        .unwrap();
+        let lease = lock.read_lease().unwrap().unwrap();
+        assert_eq!(lease.ttl_secs, Some(30));
+        let rem = lock.lease_remaining_monotonic(&lease);
+        assert!(rem > Duration::from_secs(20) && rem <= Duration::from_secs(30));
+
+        // Simulate loading a cross-process lease whose wall clock jumped +1 hour ahead while
+        // `ttl_secs = 2`: monotonic clamp caps remaining time to <= 2s.
+        lock.clear_monotonic_deadline();
+        let skewed = StoredLease {
+            expires_at: now_epoch_f64() + 3600.0,
+            ttl_secs: Some(2),
+            ..lease.clone()
+        };
+        let clamped_rem = lock.lease_remaining_monotonic(&skewed);
+        assert!(
+            clamped_rem <= Duration::from_secs(2),
+            "wall-clock forward jump must be clamped by ttl_secs (got {clamped_rem:?})"
+        );
+
+        // 2. Replug-safe epoch floor: even if epoch.json is deleted/reset to 0, control_epoch
+        //    never regresses below the raised/observed floor.
+        let floor = lock.raise_epoch_floor(10).unwrap();
+        assert!(floor >= 10);
+        let _ = std::fs::remove_file(&lock.epoch_path);
+        assert!(lock.control_epoch().unwrap() >= 10);
+        assert_eq!(
+            lock.check_epoch(9).unwrap_err().code(),
+            "STALE_CONTROL_EPOCH"
+        );
+        assert!(lock.check_epoch(10).is_ok());
     }
 }

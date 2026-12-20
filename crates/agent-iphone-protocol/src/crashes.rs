@@ -1,12 +1,14 @@
 //! CoreDevice diagnostics & iOS crash report listing/fetching (`CrashReports` via AFC,
 //! CoreDevice `SystemCrashLogs`, and `com.apple.mobile.diagnostics_relay`).
 
+use idevice::IdeviceService;
 use idevice::services::afc::{AfcClient, opcode::AfcFopenMode};
 use idevice::services::diagnostics_relay::DiagnosticsRelayClient;
+use idevice::usbmuxd::Connection as UsbmuxConnection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::ProtocolResult;
+use crate::error::{ProtocolError, ProtocolResult};
 use crate::types::plist_to_json;
 
 /// Default AFC directory containing iOS crash reports (`.ips`, `.crash`, `.synced`).
@@ -235,6 +237,10 @@ pub fn filter_crash_entries(
 }
 
 /// List crash reports from an active AFC connection (`CrashReports` root).
+///
+/// Filters, sorts newest-first, and truncates to `filter.limit` *before* calling
+/// `afc.get_file_info` so directories with hundreds of crash logs do not incur
+/// N+1 AFC stat roundtrips.
 pub async fn list_crash_reports_afc(
     afc: &mut AfcClient,
     base_dir: Option<&str>,
@@ -251,28 +257,79 @@ pub async fn list_crash_reports_afc(
         let Ok(names) = afc.list_dir(&scan_dir).await else {
             continue;
         };
-        for name in names {
-            if name == "." || name == ".." || !is_crash_report_filename(&name) {
-                continue;
-            }
-            let full_path = format!("{}/{}", scan_dir.trim_end_matches('/'), name);
-            let size_bytes = afc
-                .get_file_info(&full_path)
-                .await
-                .ok()
-                .map(|info| info.size as u64);
-            entries.push(CrashReportEntry {
-                is_ips: name.to_ascii_lowercase().contains(".ips"),
-                process_name: infer_process_name(&name),
-                name,
-                path: full_path,
-                size_bytes,
-                modified_at: None,
-            });
-        }
+        entries.extend(build_crash_candidates(&scan_dir, names));
     }
 
-    Ok(filter_crash_entries(entries, filter))
+    let mut entries = filter_crash_entries(entries, filter);
+    for entry in &mut entries {
+        entry.size_bytes = afc
+            .get_file_info(&entry.path)
+            .await
+            .ok()
+            .map(|info| info.size as u64);
+    }
+
+    Ok(entries)
+}
+
+/// Build un-statted [`CrashReportEntry`] candidates from a single AFC directory listing.
+fn build_crash_candidates(
+    scan_dir: &str,
+    names: impl IntoIterator<Item = String>,
+) -> Vec<CrashReportEntry> {
+    let base = scan_dir.trim_end_matches('/');
+    let mut out = Vec::new();
+    for name in names {
+        if name == "." || name == ".." || !is_crash_report_filename(&name) {
+            continue;
+        }
+        let full_path = format!("{base}/{name}");
+        out.push(CrashReportEntry {
+            is_ips: name.to_ascii_lowercase().contains(".ips"),
+            process_name: infer_process_name(&name),
+            name,
+            path: full_path,
+            size_bytes: None,
+            modified_at: None,
+        });
+    }
+    out
+}
+
+/// Connect to a USB-attached iOS device via AFC (`com.apple.afc`), list matching crash
+/// reports (filtering/limiting before statting), and fetch up to `max_summary_reads`
+/// full report summaries. Returns `(device_udid, reports)`.
+pub async fn fetch_usb_crash_reports_afc(
+    udid_filter: Option<&str>,
+    filter: &CrashFilter,
+    max_summary_reads: usize,
+) -> ProtocolResult<(String, Vec<CrashReportContent>)> {
+    let mut mux = crate::muxd::connection().await?;
+    let devs = mux.get_devices().await?;
+    let dev = devs
+        .into_iter()
+        .find(|d| {
+            d.connection_type == UsbmuxConnection::Usb
+                && udid_filter.is_none_or(|want| d.udid.eq_ignore_ascii_case(want))
+        })
+        .ok_or_else(|| {
+            ProtocolError::DeviceNotFound(
+                udid_filter
+                    .map(|u| format!("no USB device matching UDID {u}"))
+                    .unwrap_or_else(|| "no USB iOS device connected".to_owned()),
+            )
+        })?;
+    let udid = dev.udid.clone();
+    let provider = dev.to_provider(crate::muxd::addr().await, "agent-iphone-crashes");
+    let mut afc = AfcClient::connect(&provider).await?;
+    let entries = list_crash_reports_afc(&mut afc, None, filter).await?;
+    let mut reports = Vec::new();
+    for entry in entries.into_iter().take(max_summary_reads) {
+        if let Ok(content) = read_crash_report_afc(&mut afc, &entry.path).await {
+            reports.push(content);
+        }
+    }
+    Ok((udid, reports))
 }
 
 /// Read and summarize a single crash report file from an active AFC connection.
@@ -406,5 +463,29 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "MyApp-2026-04-02-100000.ips");
+    }
+
+    #[test]
+    fn builds_unstatted_candidates_and_filters_before_statting() {
+        let mut raw_names = vec![".".to_owned(), "..".to_owned(), "README.txt".to_owned()];
+        for idx in 0..50 {
+            raw_names.push(format!("MyApp-2026-04-{idx:02}-100000.ips"));
+            raw_names.push(format!("Other-2026-04-{idx:02}-100000.ips"));
+        }
+        let candidates = build_crash_candidates("/CrashReports/", raw_names);
+        assert_eq!(candidates.len(), 100);
+        assert!(candidates.iter().all(|c| c.size_bytes.is_none()));
+
+        let filtered = filter_crash_entries(
+            candidates,
+            &CrashFilter {
+                process: Some("MyApp".into()),
+                limit: Some(5),
+                include_retired: false,
+            },
+        );
+        assert_eq!(filtered.len(), 5);
+        assert_eq!(filtered[0].name, "MyApp-2026-04-49-100000.ips");
+        assert_eq!(filtered[4].name, "MyApp-2026-04-45-100000.ips");
     }
 }

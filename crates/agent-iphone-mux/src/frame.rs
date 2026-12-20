@@ -23,6 +23,8 @@
 
 use std::fmt;
 
+use bytes::{Buf, Bytes, BytesMut};
+
 /// Protocol selector: version handshake payload.
 pub const MUX_PROTO_VERSION: u32 = 0;
 /// Protocol selector: control / log messages from the device.
@@ -562,7 +564,7 @@ impl MuxPacket {
 /// back to back, so the reader cannot assume one read equals one packet.
 #[derive(Debug)]
 pub struct FrameDecoder {
-    buf: Vec<u8>,
+    buf: BytesMut,
     version: MuxVersion,
 }
 
@@ -577,7 +579,7 @@ impl FrameDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(USB_MRU * 2),
+            buf: BytesMut::with_capacity(USB_MRU * 2),
             version: MuxVersion::V1,
         }
     }
@@ -597,6 +599,9 @@ impl FrameDecoder {
 
     /// Buffers bytes read from the device.
     pub fn extend_from_slice(&mut self, chunk: &[u8]) {
+        if self.buf.capacity().saturating_sub(self.buf.len()) < chunk.len() {
+            self.buf.reserve(chunk.len().max(USB_MRU));
+        }
         self.buf.extend_from_slice(chunk);
     }
 
@@ -606,15 +611,16 @@ impl FrameDecoder {
         self.buf.len()
     }
 
-    /// Pulls the next complete packet out of the buffer, if one is available.
+    /// Zero-copy frame extraction returning the parsed [`MuxHeader`] and a
+    /// [`Bytes`] payload sliced from the internal [`BytesMut`] buffer via
+    /// `split_to()`.
     ///
     /// # Errors
     ///
-    /// Propagates [`FrameError`] for malformed headers. On error the offending
-    /// prefix bytes are dropped so the caller can resynchronise onto the next
-    /// valid version-2 header (if present in the same USB bulk transfer)
-    /// without discarding trailing packets.
-    pub fn next_packet(&mut self) -> Result<Option<MuxPacket>, FrameError> {
+    /// Propagates [`FrameError`] for malformed headers after dropping the
+    /// offending prefix so the caller can resynchronise onto the next valid V2
+    /// header.
+    pub(crate) fn next_frame_bytes(&mut self) -> Result<Option<(MuxHeader, Bytes)>, FrameError> {
         let (header, header_len) = match MuxHeader::decode(&self.buf, self.version) {
             Ok(v) => v,
             Err(FrameError::ShortHeader { .. }) => return Ok(None),
@@ -629,15 +635,30 @@ impl FrameDecoder {
             return Ok(None);
         }
 
-        let packet = self.buf[..total].to_vec();
-        self.buf.drain(..total);
+        let mut frame = self.buf.split_to(total);
+        frame.advance(header_len);
+        Ok(Some((header, frame.freeze())))
+    }
+
+    /// Pulls the next complete packet out of the buffer, if one is available.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`FrameError`] for malformed headers. On error the offending
+    /// prefix bytes are dropped so the caller can resynchronise onto the next
+    /// valid version-2 header (if present in the same USB bulk transfer)
+    /// without discarding trailing packets.
+    pub fn next_packet(&mut self) -> Result<Option<MuxPacket>, FrameError> {
+        let Some((header, payload)) = self.next_frame_bytes()? else {
+            return Ok(None);
+        };
         Ok(Some(MuxPacket {
             protocol: header.protocol,
             version: header.version,
             magic: header.magic,
             tx_seq: header.tx_seq,
             rx_seq: header.rx_seq,
-            payload: packet[header_len..].to_vec(),
+            payload: payload.to_vec(),
         }))
     }
 
@@ -651,7 +672,7 @@ impl FrameDecoder {
                 let max_start = self.buf.len() - MUX_HEADER_V2_LEN;
                 for start in 1..=max_start {
                     if MuxHeader::decode(&self.buf[start..], MuxVersion::V2).is_ok() {
-                        self.buf.drain(..start);
+                        self.buf.advance(start);
                         return;
                     }
                 }
@@ -662,7 +683,7 @@ impl FrameDecoder {
             let tail_scan_start = self.buf.len().saturating_sub(MUX_HEADER_V2_LEN - 1).max(1);
             for start in tail_scan_start..self.buf.len() {
                 if could_be_v2_header_prefix(&self.buf[start..]) {
-                    self.buf.drain(..start);
+                    self.buf.advance(start);
                     return;
                 }
             }
@@ -1006,5 +1027,73 @@ mod tests {
         assert!(header.has(tcp_flags::ACK));
         assert!(!header.has(tcp_flags::RST));
         assert!(header.has(tcp_flags::SYN | tcp_flags::ACK));
+    }
+
+    #[test]
+    fn bytes_mut_zero_copy_resyncs_across_multiple_corrupt_prefixes_and_alt_magic() {
+        let pkt1 = MuxPacket::tcp_with_magic(
+            &TcpHeader {
+                source_port: 100,
+                dest_port: 62078,
+                flags: tcp_flags::ACK | tcp_flags::PSH,
+                window: 0x200,
+                ..TcpHeader::default()
+            },
+            b"frame-one",
+            11,
+            1,
+            MUX_MAGIC,
+        );
+        let pkt2 = MuxPacket::tcp_with_magic(
+            &TcpHeader {
+                source_port: 100,
+                dest_port: 62078,
+                flags: tcp_flags::ACK | tcp_flags::PSH,
+                window: 0x200,
+                ..TcpHeader::default()
+            },
+            b"frame-two",
+            12,
+            2,
+            MUX_MAGIC_ALT,
+        );
+
+        let mut decoder = FrameDecoder::new();
+        decoder.set_version(MuxVersion::V2);
+
+        // Corrupt prefix -> pkt1 -> corrupt bytes -> split prefix of pkt2 (first 11 bytes).
+        let mut wire = vec![0x99, 0x88, 0x77, 0x66, 0x55];
+        wire.extend_from_slice(&pkt1);
+        wire.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe]);
+        wire.extend_from_slice(&pkt2[..11]);
+        decoder.extend_from_slice(&wire);
+
+        // 1. Corrupt prefix error -> resyncs onto pkt1.
+        assert!(decoder.next_frame_bytes().unwrap_err().is_recoverable());
+        let (hdr1, payload1) = decoder
+            .next_frame_bytes()
+            .expect("pkt1 should decode cleanly")
+            .expect("pkt1 must be present");
+        assert_eq!(hdr1.tx_seq, 11);
+        assert_eq!(hdr1.magic, MUX_MAGIC);
+        let (_, data1) = MuxPacket::split_tcp(&payload1).unwrap();
+        assert_eq!(data1, b"frame-one");
+
+        // 2. Second corrupt prefix error -> preserves the 11-byte split header of pkt2.
+        assert!(decoder.next_frame_bytes().unwrap_err().is_recoverable());
+        assert_eq!(decoder.buffered(), 11);
+        assert!(decoder.next_frame_bytes().unwrap().is_none());
+
+        // 3. Deliver remainder of pkt2 -> decodes cleanly with zero bytes left over.
+        decoder.extend_from_slice(&pkt2[11..]);
+        let (hdr2, payload2) = decoder
+            .next_frame_bytes()
+            .expect("pkt2 should decode cleanly")
+            .expect("pkt2 must be present");
+        assert_eq!(hdr2.tx_seq, 12);
+        assert_eq!(hdr2.magic, MUX_MAGIC_ALT);
+        let (_, data2) = MuxPacket::split_tcp(&payload2).unwrap();
+        assert_eq!(data2, b"frame-two");
+        assert_eq!(decoder.buffered(), 0);
     }
 }

@@ -815,6 +815,7 @@ mod tests {
             parent: parent.map(str::to_owned),
             depth: if parent.is_some() { 2 } else { 1 },
             pid,
+            app_pid: Some(pid),
             on_screen: true,
             raw: None,
             key: None,

@@ -83,7 +83,7 @@ struct McpCli {
     #[arg(long)]
     tools: Option<String>,
 
-    /// Tool surface profile: full (default, 27 tools) or compact (5 multiplexed tools).
+    /// Tool surface profile: full (default, 30 tools) or compact (5 multiplexed tools).
     #[arg(long, default_value = "full", env = "AGENT_IPHONE_TOOL_PROFILE")]
     profile: String,
 

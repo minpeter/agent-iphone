@@ -441,6 +441,75 @@ pub fn merge_discovered_wifi_service(
     }
 }
 
+/// Parse local non-loopback IPv4 interface addresses from Linux `/proc/net/fib_trie` text.
+fn parse_linux_fib_trie_local_ipv4s(fib_trie: &str) -> Vec<Ipv4Addr> {
+    let mut addrs = Vec::new();
+    let mut prev_ip: Option<Ipv4Addr> = None;
+    for line in fib_trie.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("|-- ")
+            && let Ok(ip) = rest.trim().parse::<Ipv4Addr>()
+        {
+            prev_ip = Some(ip);
+            continue;
+        }
+        if trimmed.contains("/32 host LOCAL")
+            && let Some(ip) = prev_ip.take()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !addrs.contains(&ip)
+        {
+            addrs.push(ip);
+        }
+    }
+    addrs.sort();
+    addrs
+}
+
+/// Discover active local non-loopback IPv4 interface addresses in pure safe Rust
+/// so IPv4 mDNS multicast (`224.0.0.251`) can be joined per interface on multi-NIC hosts.
+pub fn discover_local_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    let mut addrs: Vec<Ipv4Addr> = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    if let Ok(fib_trie) = std::fs::read_to_string("/proc/net/fib_trie") {
+        for ip in parse_linux_fib_trie_local_ipv4s(&fib_trie) {
+            if !addrs.contains(&ip) {
+                addrs.push(ip);
+            }
+        }
+    }
+
+    // Cross-platform UDP route probe fallback (discovers primary LAN/VPN outbound NICs
+    // without sending any packets on the wire).
+    const ROUTE_PROBES: [&str; 5] = [
+        "192.168.1.1:5353",
+        "10.0.0.1:5353",
+        "172.16.0.1:5353",
+        "224.0.0.251:5353",
+        "1.1.1.1:80",
+    ];
+    for probe in ROUTE_PROBES {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+        {
+            let ip = *v4.ip();
+            if !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !addrs.contains(&ip)
+            {
+                addrs.push(ip);
+            }
+        }
+    }
+
+    addrs.sort();
+    addrs
+}
+
 /// Actively probe for Apple Wi-Fi iOS devices (`_apple-mobdev2._tcp.local.` and
 /// `_remotepairing._tcp.local.`) via pure-Rust UDP mDNS to `target_addr` (normally
 /// `224.0.0.251:5353`), collecting and correlating responses until `timeout` elapses.
@@ -458,6 +527,11 @@ pub async fn probe_ios_wifi_mdns_at(
         return Vec::new();
     };
     if target_addr.ip() == std::net::IpAddr::V4(MDNS_MULTICAST_V4) {
+        for iface in discover_local_ipv4_interfaces() {
+            let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, iface);
+        }
+        // Also attempt default-route membership so single-homed hosts or fallback
+        // environments where interface enumeration is empty still receive replies.
         let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, Ipv4Addr::UNSPECIFIED);
     }
 
@@ -1400,6 +1474,32 @@ mod tests {
         assert!(
             merged.is_empty(),
             "TTL=0 goodbye must evict the departed service"
+        );
+    }
+
+    #[test]
+    fn parses_multi_nic_local_ipv4s_from_linux_fib_trie_excluding_loopback() {
+        let sample = "\
+Local:
+  +-- 127.0.0.0/8 2 0 2
+     |-- 127.0.0.1
+        /32 host LOCAL
+  +-- 192.168.1.0/24 2 0 2
+     |-- 192.168.1.42
+        /32 host LOCAL
+     |-- 192.168.1.255
+        /32 link BROADCAST
+  +-- 100.64.0.0/10 2 0 2
+     |-- 100.101.2.9
+        /32 host LOCAL
+";
+        let ips = parse_linux_fib_trie_local_ipv4s(sample);
+        assert_eq!(
+            ips,
+            vec![
+                Ipv4Addr::new(100, 101, 2, 9),
+                Ipv4Addr::new(192, 168, 1, 42)
+            ]
         );
     }
 }

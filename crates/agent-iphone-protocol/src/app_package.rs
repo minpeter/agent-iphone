@@ -519,6 +519,16 @@ pub fn prepare_ipa_package(
     Ok((ipa_bytes, metadata, staging_name))
 }
 
+/// Async wrapper around [`prepare_ipa_package`] offloading blocking filesystem/ZIP I/O
+/// onto `tokio::task::spawn_blocking`.
+pub async fn prepare_ipa_package_async(
+    local_path: PathBuf,
+) -> ProtocolResult<(Vec<u8>, AppPackageMetadata, String)> {
+    tokio::task::spawn_blocking(move || prepare_ipa_package(&local_path))
+        .await
+        .map_err(|e| ProtocolError::InvalidArgument(format!("IPA preparation task failed: {e}")))?
+}
+
 fn sanitize_staging_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()

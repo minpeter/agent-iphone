@@ -239,6 +239,21 @@ pub fn encode_webinspector_frame(msg: &WebInspectorMessage) -> ProtocolResult<Ve
     Ok(framed)
 }
 
+/// Encode a blank plist dictionary follow-up frame (`<dict/>`) appended after USB/RSD
+/// `com.apple.webinspector` writes to flush `webinspectord`'s `PlistService` reader loop.
+pub fn encode_webinspector_blank_followup_frame() -> ProtocolResult<Vec<u8>> {
+    let empty = plist::Dictionary::new();
+    let mut payload = Vec::new();
+    plist::to_writer_xml(&mut payload, &plist::Value::Dictionary(empty))?;
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        ProtocolError::InvalidArgument("WebInspector blank frame exceeds u32 length".to_owned())
+    })?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&payload);
+    Ok(framed)
+}
+
 /// Decode a 4-byte big-endian length-prefixed binary plist frame into a [`WebInspectorMessage`].
 pub fn decode_webinspector_frame(bytes: &[u8]) -> ProtocolResult<WebInspectorMessage> {
     if bytes.len() < 4 {
@@ -794,7 +809,8 @@ pub fn parse_cdp_evaluate_response(response: &CdpResponse) -> ProtocolResult<Cdp
     })
 }
 
-/// Write one length-prefixed binary plist [`WebInspectorMessage`] to an async stream.
+/// Write one length-prefixed binary plist [`WebInspectorMessage`] to an async stream,
+/// followed by a blank dictionary flush frame required by USB `com.apple.webinspector`.
 pub async fn write_webinspector_message<S>(
     stream: &mut S,
     msg: &WebInspectorMessage,
@@ -802,8 +818,25 @@ pub async fn write_webinspector_message<S>(
 where
     S: AsyncWrite + Unpin + ?Sized,
 {
+    write_webinspector_message_with_followup(stream, msg, true).await
+}
+
+/// Write one length-prefixed [`WebInspectorMessage`], optionally appending a blank
+/// `<dict/>` follow-up frame to flush USB `webinspectord` readers on large payloads.
+pub async fn write_webinspector_message_with_followup<S>(
+    stream: &mut S,
+    msg: &WebInspectorMessage,
+    send_blank_followup: bool,
+) -> ProtocolResult<()>
+where
+    S: AsyncWrite + Unpin + ?Sized,
+{
     let frame = encode_webinspector_frame(msg)?;
     stream.write_all(&frame).await?;
+    if send_blank_followup {
+        let blank = encode_webinspector_blank_followup_frame()?;
+        stream.write_all(&blank).await?;
+    }
     stream.flush().await?;
     Ok(())
 }
@@ -831,6 +864,9 @@ where
         stream.read_exact(&mut payload).await?;
         let value: plist::Value = plist::from_bytes(&payload)?;
         if let Some(dict) = value.as_dictionary() {
+            if dict.is_empty() {
+                continue;
+            }
             if let Some(chunk) = dict
                 .get("WIRPartialMessageKey")
                 .and_then(plist::Value::as_data)
@@ -1863,6 +1899,44 @@ mod tests {
         assert_eq!(
             report["entries"][0]["urlRedacted"],
             "https://example.com/api?token=[REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_webinspector_message_emits_blank_followup_and_reader_skips_it() {
+        let (mut tx, mut rx) = tokio::io::duplex(8192);
+        let msg1 = WebInspectorMessage::report_identifier("conn-1");
+        let msg2 = WebInspectorMessage::report_identifier("conn-2");
+        write_webinspector_message(&mut tx, &msg1).await.unwrap();
+        write_webinspector_message(&mut tx, &msg2).await.unwrap();
+        drop(tx);
+
+        let r1 = read_webinspector_message(&mut rx).await.unwrap();
+        let r2 = read_webinspector_message(&mut rx).await.unwrap();
+        assert_eq!(r1.selector, msg1.selector);
+        assert_eq!(r2.selector, msg2.selector);
+
+        // Verify raw wire encoding includes a blank `<dict/>` follow-up frame.
+        let mut raw_buf = Vec::new();
+        write_webinspector_message(&mut raw_buf, &msg1)
+            .await
+            .unwrap();
+        let first_len =
+            u32::from_be_bytes([raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3]]) as usize;
+        let second_start = 4 + first_len;
+        assert!(raw_buf.len() > second_start + 4);
+        let blank_len = u32::from_be_bytes([
+            raw_buf[second_start],
+            raw_buf[second_start + 1],
+            raw_buf[second_start + 2],
+            raw_buf[second_start + 3],
+        ]) as usize;
+        let blank_val: plist::Value =
+            plist::from_bytes(&raw_buf[second_start + 4..second_start + 4 + blank_len]).unwrap();
+        assert!(
+            blank_val
+                .as_dictionary()
+                .is_some_and(plist::Dictionary::is_empty)
         );
     }
 }

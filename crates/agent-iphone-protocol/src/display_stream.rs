@@ -1,17 +1,22 @@
 //! Live CoreDevice `DisplayService` screen-sharing negotiation, HID auth gate,
 //! and zero-ffmpeg HEVC RTP → ISO-BMFF MP4 recorder.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use idevice::RemoteXpcClient;
 use idevice::rsd::RsdHandshake;
 use idevice::services::core_device::{
-    CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket, build_screen_audio_offer,
-    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
+    CallInfoBlob, DisplayServiceClient, HevcDepacketizer, ReportBlock, RtpPacket, SenderReport,
+    build_frame_ack, build_keyframe_request, build_liveness, build_screen_audio_offer,
+    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters, is_rtcp,
+    parse_answer_media_blob,
 };
 use idevice::tcp::handle::{AdapterHandle, UdpSocketHandle};
+use idevice::xpc::{Dictionary as XpcDictionary, XPCObject};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -19,8 +24,8 @@ use tracing::{debug, warn};
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::motion_meter::{MotionMeter, MotionReading};
 use crate::mp4::{
-    DEFAULT_TIMESCALE, Mp4Writer, ParameterSets, is_keyframe_nal, nal_type, sample_from_nals,
-    split_annex_b_nals,
+    DEFAULT_TIMESCALE, Mp4Writer, ParameterSets, guarded_rtp_timestamp_delta, is_keyframe_nal,
+    nal_type, sample_from_nals, split_annex_b_nals, ticks_from_duration,
 };
 use crate::verified_input::{HidWarmupPolicy, HidWarmupReceipt, wait_for_hid_warmup};
 
@@ -32,6 +37,789 @@ fn now_unix_ms() -> u64 {
 }
 
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
+
+/// CoreDevice `DisplayService` RSD service name.
+pub const DISPLAY_SERVICE_NAME: &str = "com.apple.coredevice.displayservice";
+
+/// Default receiver bandwidth estimate (kbps) advertised in AVConference `RCTL` feedback.
+pub const DEFAULT_RCTL_BWE_KBPS: u16 = 6_000;
+
+/// Cadence for AVConference `RCTL` congestion-control feedback on active video streams.
+pub const VIDEO_RCTL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Cadence for RTCP RR + SDES liveness feedback on active video streams.
+pub const VIDEO_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Minimum cooldown between sequence-discontinuity `PLI+FIR` recovery requests.
+pub const DISCONTINUITY_FIR_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Stall duration without a decoded video access unit before emitting a `PLI+FIR` keyframe request.
+pub const VIDEO_STALL_RECOVERY_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Default age after which an uncleaned display stream marker is considered orphaned even if its
+/// PID was recycled (6 hours).
+pub const DEFAULT_ORPHAN_MARKER_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
+
+/// RTP sequence-number packet loss summary for an active or completed HEVC recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtpPacketLossStats {
+    pub total_packets: u64,
+    pub lost_packets: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_loss_s: Option<f64>,
+}
+
+/// 16-bit wrap-safe RTP packet loss tracker used by [`ActiveRecording`].
+#[derive(Debug, Clone)]
+pub struct RtpPacketLossTracker {
+    started_at: Instant,
+    last_seq: Option<u16>,
+    total_packets: u64,
+    lost_packets: u64,
+    first_loss_s: Option<f64>,
+}
+
+impl Default for RtpPacketLossTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RtpPacketLossTracker {
+    pub fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    pub fn new_at(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            last_seq: None,
+            total_packets: 0,
+            lost_packets: 0,
+            first_loss_s: None,
+        }
+    }
+
+    /// Record an incoming RTP packet sequence number and return the newly detected loss count.
+    pub fn record_seq(&mut self, seq: u16, now: Instant) -> u64 {
+        self.total_packets = self.total_packets.saturating_add(1);
+        let Some(prev) = self.last_seq else {
+            self.last_seq = Some(seq);
+            return 0;
+        };
+        let diff = seq.wrapping_sub(prev);
+        if diff == 0 || diff >= 0x8000 {
+            // Duplicate or reordered older packet; do not advance watermark or falsely count loss.
+            return 0;
+        }
+        self.last_seq = Some(seq);
+        if diff > 1 {
+            let gap = u64::from(diff - 1);
+            self.lost_packets = self.lost_packets.saturating_add(gap);
+            if self.first_loss_s.is_none() {
+                self.first_loss_s =
+                    Some(now.saturating_duration_since(self.started_at).as_secs_f64());
+            }
+            return gap;
+        }
+        0
+    }
+
+    pub const fn stats(&self) -> RtpPacketLossStats {
+        RtpPacketLossStats {
+            total_packets: self.total_packets,
+            lost_packets: self.lost_packets,
+            first_loss_s: self.first_loss_s,
+        }
+    }
+}
+
+/// Convert stream elapsed wall time into the 1024 Hz 16-bit wrapping clock expected by
+/// Apple AVConference `RCTL` packets.
+pub fn rctl_clock_1024hz(elapsed: Duration) -> u16 {
+    ((elapsed.as_nanos().saturating_mul(1024) / 1_000_000_000) & 0xFFFF) as u16
+}
+
+/// Build a 32-byte Apple AVConference `RCTL` (RTCP APP, PT 204) feedback packet.
+///
+/// Masks `packets_received` to 12 bits (`packets_received & 0x0FFF`) in `body[16..18]` so the top
+/// 4 bits (`burstyLoss[15:12]`) stay zero instead of spilling over at 4,096 packets and triggering
+/// `dtscreencaptured`'s encoder freeze.
+pub fn build_avconference_rctl(
+    local_ssrc: u32,
+    packets_received: u32,
+    ms_since_last_pkt: u16,
+    clock_1024hz: u16,
+    bwe_kbps: u16,
+) -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    // V=2, P=0, subtype=0, PT=204 (APP), length=7 32-bit words (32 bytes total).
+    pkt[0..4].copy_from_slice(&[0x80, 0xCC, 0x00, 0x07]);
+    pkt[4..8].copy_from_slice(&local_ssrc.to_be_bytes());
+    pkt[8..12].copy_from_slice(b"RCTL");
+
+    // 20-byte AVConference RCTL payload (`pkt[12..32]`):
+    //   [0..4]:   version/flags header (0x85 0x00 0x00 0x04)
+    //   [4..6]:   wrapping 16-bit packets received counter
+    //   [6..10]:  reserved / zero
+    //   [10..12]: ms since last received RTP packet
+    //   [12..14]: 1024 Hz wrapping clock
+    //   [14..16]: OWRD (0.0)
+    //   [16..18]: burstyLoss[15:12] = 0 | (packets_received & 0x0FFF)
+    //   [18..20]: BWE estimate in kbps
+    let body = &mut pkt[12..32];
+    body[0..4].copy_from_slice(&[0x85, 0x00, 0x00, 0x04]);
+    body[4..6].copy_from_slice(&((packets_received & 0xFFFF) as u16).to_be_bytes());
+    body[6..10].copy_from_slice(&[0, 0, 0, 0]);
+    body[10..12].copy_from_slice(&ms_since_last_pkt.to_be_bytes());
+    body[12..14].copy_from_slice(&clock_1024hz.to_be_bytes());
+    body[14..16].copy_from_slice(&0u16.to_be_bytes());
+    body[16..18].copy_from_slice(&((packets_received & 0x0FFF) as u16).to_be_bytes());
+    body[18..20].copy_from_slice(&bwe_kbps.to_be_bytes());
+    pkt
+}
+
+/// Live RTCP/RCTL receiver state driving 50 ms `RCTL`, 1 s RR+SDES liveness, 1 s discontinuity
+/// `PLI+FIR` recovery, and 3 s stall `PLI+FIR` recovery on iOS HEVC display streams.
+#[derive(Debug, Clone)]
+pub struct RtcpReceiverStats {
+    local_ssrc: u32,
+    remote_ssrc: u32,
+    cname: String,
+    started_at: Instant,
+    packets_received: u32,
+    last_rtp_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    base_seq: Option<u16>,
+    last_seq: Option<u16>,
+    seq_cycles: u32,
+    expected_prior: u32,
+    received_prior: u32,
+    last_sr_lsr: u32,
+    last_sr_at: Option<Instant>,
+    last_fir_at: Option<Instant>,
+    fir_seq: u8,
+    bwe_kbps: u16,
+}
+
+impl RtcpReceiverStats {
+    pub fn new(local_ssrc: u32, initial_remote_ssrc: u32, cname: impl Into<String>) -> Self {
+        Self::new_at(local_ssrc, initial_remote_ssrc, cname, Instant::now())
+    }
+
+    pub fn new_at(
+        local_ssrc: u32,
+        initial_remote_ssrc: u32,
+        cname: impl Into<String>,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            local_ssrc,
+            remote_ssrc: initial_remote_ssrc,
+            cname: cname.into(),
+            started_at,
+            packets_received: 0,
+            last_rtp_at: None,
+            last_frame_at: None,
+            base_seq: None,
+            last_seq: None,
+            seq_cycles: 0,
+            expected_prior: 0,
+            received_prior: 0,
+            last_sr_lsr: 0,
+            last_sr_at: None,
+            last_fir_at: None,
+            fir_seq: 0,
+            bwe_kbps: DEFAULT_RCTL_BWE_KBPS,
+        }
+    }
+
+    pub const fn remote_ssrc(&self) -> u32 {
+        self.remote_ssrc
+    }
+
+    pub const fn packets_received(&self) -> u32 {
+        self.packets_received
+    }
+
+    /// Observe an incoming RTP packet. Returns `true` when a forward sequence-number gap
+    /// occurred and the 1 s discontinuity `PLI+FIR` cooldown has elapsed.
+    pub fn on_rtp_packet(&mut self, ssrc: u32, seq: u16, now: Instant) -> bool {
+        if ssrc != 0 {
+            self.remote_ssrc = ssrc;
+        }
+        self.packets_received = self.packets_received.wrapping_add(1);
+        self.last_rtp_at = Some(now);
+
+        let Some(prev) = self.last_seq else {
+            self.base_seq = Some(seq);
+            self.last_seq = Some(seq);
+            return false;
+        };
+
+        let diff = seq.wrapping_sub(prev);
+        if diff == 0 || diff >= 0x8000 {
+            return false;
+        }
+        if seq < prev {
+            self.seq_cycles = self.seq_cycles.wrapping_add(1 << 16);
+        }
+        self.last_seq = Some(seq);
+
+        if diff > 1 && self.remote_ssrc != 0 {
+            let cooldown_ok = self.last_fir_at.is_none_or(|last| {
+                now.saturating_duration_since(last) >= DISCONTINUITY_FIR_COOLDOWN
+            });
+            return cooldown_ok;
+        }
+        false
+    }
+
+    /// Observe an incoming RTCP packet (extracting Sender Report SSRC & LSR timestamp).
+    pub fn on_rtcp_packet(&mut self, data: &[u8], now: Instant) -> Option<u32> {
+        let sr = SenderReport::parse_first(data)?;
+        if sr.ssrc != 0 {
+            self.remote_ssrc = sr.ssrc;
+        }
+        self.last_sr_lsr = sr.ntp_middle;
+        self.last_sr_at = Some(now);
+        Some(sr.ssrc)
+    }
+
+    /// Record that a complete HEVC access unit was assembled from RTP.
+    pub fn on_frame_emitted(&mut self, now: Instant) {
+        self.last_frame_at = Some(now);
+    }
+
+    /// Returns `true` when no frame has arrived for [`VIDEO_STALL_RECOVERY_INTERVAL`] (3 s) and
+    /// enough time has passed since the last `PLI+FIR` to trigger stall recovery.
+    pub fn should_send_stall_recovery(&self, now: Instant) -> bool {
+        if self.remote_ssrc == 0 {
+            return false;
+        }
+        let ref_frame_at = self.last_frame_at.unwrap_or(self.started_at);
+        if now.saturating_duration_since(ref_frame_at) < VIDEO_STALL_RECOVERY_INTERVAL {
+            return false;
+        }
+        self.last_fir_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= VIDEO_STALL_RECOVERY_INTERVAL)
+    }
+
+    /// Build a 32-byte `RCTL` packet with 1024 Hz clock and 12-bit masked packet counter.
+    pub fn build_rctl(&self, now: Instant) -> [u8; 32] {
+        let ms_since_last = self
+            .last_rtp_at
+            .map(|t| {
+                now.saturating_duration_since(t)
+                    .as_millis()
+                    .min(u16::MAX as u128) as u16
+            })
+            .unwrap_or(0);
+        let clock = rctl_clock_1024hz(now.saturating_duration_since(self.started_at));
+        build_avconference_rctl(
+            self.local_ssrc,
+            self.packets_received,
+            ms_since_last,
+            clock,
+            self.bwe_kbps,
+        )
+    }
+
+    fn build_report_block(&mut self, now: Instant) -> Option<ReportBlock> {
+        if self.remote_ssrc == 0 {
+            return None;
+        }
+        let highest_seq = self
+            .last_seq
+            .map(|s| self.seq_cycles | u32::from(s))
+            .unwrap_or(0);
+        let expected = self
+            .base_seq
+            .map(|base| highest_seq.wrapping_sub(u32::from(base)).wrapping_add(1))
+            .unwrap_or(0);
+        let cumulative_lost = expected
+            .saturating_sub(self.packets_received)
+            .min(0x00FF_FFFF);
+
+        let expected_interval = expected.saturating_sub(self.expected_prior);
+        let received_interval = self.packets_received.saturating_sub(self.received_prior);
+        self.expected_prior = expected;
+        self.received_prior = self.packets_received;
+        let lost_interval = expected_interval.saturating_sub(received_interval);
+        let fraction_lost = if expected_interval == 0 || lost_interval == 0 {
+            0
+        } else {
+            ((u64::from(lost_interval) * 256) / u64::from(expected_interval)).min(255) as u8
+        };
+
+        let dlsr = self
+            .last_sr_at
+            .map(|sr_at| {
+                let elapsed = now.saturating_duration_since(sr_at);
+                ((elapsed.as_nanos().saturating_mul(65_536)) / 1_000_000_000).min(u32::MAX as u128)
+                    as u32
+            })
+            .unwrap_or(0);
+
+        Some(ReportBlock {
+            source_ssrc: self.remote_ssrc,
+            fraction_lost,
+            cumulative_lost,
+            highest_seq,
+            jitter: 0,
+            lsr: self.last_sr_lsr,
+            dlsr,
+        })
+    }
+
+    /// Build a compound RTCP RR + SDES liveness packet.
+    pub fn build_liveness_packet(&mut self, now: Instant) -> Vec<u8> {
+        let blocks: Vec<ReportBlock> = self.build_report_block(now).into_iter().collect();
+        build_liveness(self.local_ssrc, &self.cname, &blocks)
+    }
+
+    /// Build a compound RTCP RR + SDES + PLI + FIR keyframe recovery packet and update cooldown.
+    pub fn build_pli_fir_packet(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.remote_ssrc == 0 {
+            return None;
+        }
+        let blocks: Vec<ReportBlock> = self.build_report_block(now).into_iter().collect();
+        self.fir_seq = self.fir_seq.wrapping_add(1);
+        self.last_fir_at = Some(now);
+        Some(build_keyframe_request(
+            self.local_ssrc,
+            &self.cname,
+            self.remote_ssrc,
+            &blocks,
+            self.fir_seq,
+        ))
+    }
+}
+
+/// Extract a non-zero RTP SSRC from an Apple `avcMediaStreamNegotiatorMediaBlob` offer or answer.
+pub fn extract_remote_ssrc_from_answer_blob(answer_bytes: &[u8]) -> Option<u32> {
+    let blob = parse_answer_media_blob(answer_bytes).ok()?;
+    for group in &blob.stream_groups {
+        for s in &group.streams {
+            if s.rtp_ssrc != 0 {
+                return Some(s.rtp_ssrc);
+            }
+        }
+        if let Some(u1) = &group.settings_u1 {
+            if u1.rtp_ssrc != 0 {
+                return Some(u1.rtp_ssrc);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a stream identifier / remote SSRC from a CoreDevice `startMediaStream` reply plist.
+///
+/// Inspects direct numeric keys (`identifier`, `streamIdentifier`, `ssrc`) as well as embedded
+/// `avcMediaStreamNegotiatorMediaBlob` / `negotiation` binary payloads recursively.
+pub fn extract_remote_ssrc_from_start_response(val: &plist::Value) -> Option<u32> {
+    fn visit(v: &plist::Value, depth: usize) -> Option<u32> {
+        if depth > 6 {
+            return None;
+        }
+        match v {
+            plist::Value::Dictionary(dict) => {
+                for key in ["identifier", "streamIdentifier", "remoteSSRC", "ssrc"] {
+                    if let Some(id_val) = dict.get(key) {
+                        if let Some(u) = id_val.as_unsigned_integer() {
+                            if let Ok(u32_id) = u32::try_from(u) {
+                                if u32_id != 0 {
+                                    return Some(u32_id);
+                                }
+                            }
+                        } else if let Some(i) = id_val.as_signed_integer() {
+                            if let Ok(u32_id) = u32::try_from(i) {
+                                if u32_id != 0 {
+                                    return Some(u32_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                for key in [
+                    "avcMediaStreamNegotiatorMediaBlob",
+                    "negotiation",
+                    "mediaBlob",
+                    "answer",
+                ] {
+                    if let Some(bytes) = dict.get(key).and_then(plist::Value::as_data) {
+                        if let Some(ssrc) = extract_remote_ssrc_from_answer_blob(bytes) {
+                            return Some(ssrc);
+                        }
+                    }
+                }
+                for child in dict.values() {
+                    if let Some(found) = visit(child, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            plist::Value::Array(items) => {
+                for item in items {
+                    if let Some(found) = visit(item, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            plist::Value::Data(bytes) => extract_remote_ssrc_from_answer_blob(bytes),
+            _ => None,
+        }
+    }
+    visit(val, 0)
+}
+
+/// Build a direct CoreDevice RemoteXPC `stopMediaStream` payload targeting only the given stream
+/// identifiers (`stopAll: false`, `identifiers: [XPCObject::UInt64]`).
+///
+/// Bypasses `idevice 0.1.68`'s `DisplayServiceClient::stop_media_stream` (which hardcodes
+/// `stopAll: true`) and ensures `identifiers` are encoded as XPC `UInt64` rather than `Int64`.
+pub fn build_selective_stop_media_stream_xpc(identifiers: &[u32]) -> XPCObject {
+    let mut unique = BTreeSet::new();
+    for &id in identifiers {
+        if id != 0 {
+            unique.insert(id);
+        }
+    }
+    let id_array: Vec<XPCObject> = unique
+        .into_iter()
+        .map(|id| XPCObject::UInt64(u64::from(id)))
+        .collect();
+
+    let mut input = XpcDictionary::new();
+    input.insert("stopAll".into(), XPCObject::Bool(false));
+    input.insert("identifiers".into(), XPCObject::Array(id_array));
+
+    let mut core_device_version = XpcDictionary::new();
+    core_device_version.insert("originalComponentsCount".into(), XPCObject::Int64(2));
+    core_device_version.insert(
+        "components".into(),
+        XPCObject::Array(vec![
+            XPCObject::UInt64(629),
+            XPCObject::UInt64(3),
+            XPCObject::UInt64(0),
+            XPCObject::UInt64(0),
+            XPCObject::UInt64(0),
+        ]),
+    );
+    core_device_version.insert("stringValue".into(), XPCObject::String("629.3".into()));
+
+    let mut req = XpcDictionary::new();
+    req.insert(
+        "CoreDevice.CoreDeviceDDIProtocolVersion".into(),
+        XPCObject::Int64(2),
+    );
+    req.insert(
+        "CoreDevice.featureIdentifier".into(),
+        XPCObject::String("com.apple.coredevice.feature.stopmediastream".into()),
+    );
+    req.insert(
+        "CoreDevice.actionIdentifier".into(),
+        XPCObject::String("com.apple.coredevice.action.mediastreamstop".into()),
+    );
+    req.insert(
+        "CoreDevice.action".into(),
+        XPCObject::Dictionary(XpcDictionary::new()),
+    );
+    req.insert(
+        "CoreDevice.coreDeviceVersion".into(),
+        XPCObject::Dictionary(core_device_version),
+    );
+    req.insert(
+        "CoreDevice.deviceIdentifier".into(),
+        XPCObject::String(uuid::Uuid::new_v4().to_string()),
+    );
+    req.insert(
+        "CoreDevice.invocationIdentifier".into(),
+        XPCObject::String(uuid::Uuid::new_v4().to_string()),
+    );
+    req.insert("CoreDevice.input".into(), XPCObject::Dictionary(input));
+
+    XPCObject::Dictionary(req)
+}
+
+/// Send a selective `stopMediaStream` (`stopAll: false`, `identifiers: [ssrc, ...]`) over a fresh
+/// RemoteXPC connection to `com.apple.coredevice.displayservice`.
+pub async fn stop_media_streams_by_ssrc(
+    adapter: &mut AdapterHandle,
+    display_service_port: u16,
+    ssrcs: &[u32],
+    timeout: Duration,
+) -> ProtocolResult<()> {
+    let unique: Vec<u32> = ssrcs
+        .iter()
+        .copied()
+        .filter(|&s| s != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(());
+    }
+
+    tokio::time::timeout(timeout, async {
+        let stream = adapter.connect(display_service_port).await?;
+        let mut xpc =
+            RemoteXpcClient::new(Box::new(stream) as Box<dyn idevice::ReadWrite + 'static>)
+                .await
+                .map_err(ProtocolError::Idevice)?;
+        xpc.do_handshake().await.map_err(ProtocolError::Idevice)?;
+        let req = build_selective_stop_media_stream_xpc(&unique);
+        xpc.send_object(req, true)
+            .await
+            .map_err(ProtocolError::Idevice)?;
+        let reply = xpc.recv().await.map_err(ProtocolError::Idevice)?;
+        if let Some(dict) = reply.as_dictionary() {
+            if let Some(err_val) = dict.get("CoreDevice.error") {
+                return Err(ProtocolError::Service {
+                    service: DISPLAY_SERVICE_NAME.to_string(),
+                    message: format!("selective stopMediaStream failed: {err_val:?}"),
+                });
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        ProtocolError::Timeout(format!(
+            "selective stopMediaStream timed out after {:.1}s",
+            timeout.as_secs_f64()
+        ))
+    })?
+}
+
+/// Persisted marker describing a DisplayService media stream owned by an `agent-iphone` process
+/// so crashed/orphaned streams can be reaped selectively without disturbing live sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayStreamMarker {
+    pub pid: u32,
+    pub session_id: String,
+    pub ssrcs: Vec<u32>,
+    pub created_unix_ms: u64,
+}
+
+/// Default on-disk registry path for active `agent-iphone` DisplayService stream markers.
+pub fn default_display_stream_markers_path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-iphone")
+        .join("display-streams.json")
+}
+
+fn is_local_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Partition persisted stream markers into `(orphan_ssrcs_to_stop, still_live_markers)`.
+///
+/// A marker is considered orphaned when its owning process is no longer alive OR when its
+/// timestamp exceeds `stale_ttl_ms`.
+pub fn collect_orphan_stream_ssrcs(
+    markers: &[DisplayStreamMarker],
+    is_pid_alive: impl Fn(u32) -> bool,
+    now_unix_ms: u64,
+    stale_ttl_ms: u64,
+) -> (Vec<u32>, Vec<DisplayStreamMarker>) {
+    let mut orphan_ssrcs = BTreeSet::new();
+    let mut live = Vec::new();
+
+    for m in markers {
+        let stale = now_unix_ms.saturating_sub(m.created_unix_ms) >= stale_ttl_ms;
+        if stale || !is_pid_alive(m.pid) {
+            for &s in &m.ssrcs {
+                if s != 0 {
+                    orphan_ssrcs.insert(s);
+                }
+            }
+        } else {
+            live.push(m.clone());
+        }
+    }
+
+    (orphan_ssrcs.into_iter().collect(), live)
+}
+
+fn load_display_stream_markers(path: &Path) -> Vec<DisplayStreamMarker> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_display_stream_markers(path: &Path, markers: &[DisplayStreamMarker]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(markers) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn upsert_display_stream_marker(path: &Path, session_id: &str, ssrcs: &[u32]) {
+    let unique: Vec<u32> = ssrcs
+        .iter()
+        .copied()
+        .filter(|&s| s != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return;
+    }
+    let mut markers = load_display_stream_markers(path);
+    let now = now_unix_ms();
+    let pid = std::process::id();
+    if let Some(existing) = markers
+        .iter_mut()
+        .find(|m| m.pid == pid && m.session_id == session_id)
+    {
+        let mut merged: BTreeSet<u32> = existing.ssrcs.iter().copied().collect();
+        merged.extend(unique);
+        existing.ssrcs = merged.into_iter().collect();
+    } else {
+        markers.push(DisplayStreamMarker {
+            pid,
+            session_id: session_id.to_string(),
+            ssrcs: unique,
+            created_unix_ms: now,
+        });
+    }
+    save_display_stream_markers(path, &markers);
+}
+
+fn remove_display_stream_marker(path: &Path, session_id: &str) {
+    let mut markers = load_display_stream_markers(path);
+    let pid = std::process::id();
+    let before = markers.len();
+    markers.retain(|m| !(m.pid == pid && m.session_id == session_id));
+    if markers.len() != before {
+        save_display_stream_markers(path, &markers);
+    }
+}
+
+/// Reap any DisplayService media streams left behind by crashed `agent-iphone` processes by
+/// sending selective `stopMediaStream` (`stopAll: false`) for ONLY those orphaned SSRCs.
+///
+/// Returns the number of orphaned SSRCs stopped.
+pub async fn reap_orphaned_display_streams(
+    adapter: &mut AdapterHandle,
+    handshake: &RsdHandshake,
+    timeout: Duration,
+) -> ProtocolResult<usize> {
+    let Some(svc) = handshake.services.get(DISPLAY_SERVICE_NAME) else {
+        return Ok(0);
+    };
+    let path = default_display_stream_markers_path();
+    let markers = load_display_stream_markers(&path);
+    if markers.is_empty() {
+        return Ok(0);
+    }
+    let (orphan_ssrcs, live_markers) = collect_orphan_stream_ssrcs(
+        &markers,
+        is_local_process_alive,
+        now_unix_ms(),
+        DEFAULT_ORPHAN_MARKER_TTL_MS,
+    );
+    if orphan_ssrcs.is_empty() {
+        return Ok(0);
+    }
+    let count = orphan_ssrcs.len();
+    debug!("reaping {count} orphaned DisplayService stream SSRC(s) selectively: {orphan_ssrcs:?}");
+    stop_media_streams_by_ssrc(adapter, svc.port, &orphan_ssrcs, timeout).await?;
+    save_display_stream_markers(&path, &live_markers);
+    Ok(count)
+}
+
+#[derive(Clone)]
+struct StreamStopContext {
+    adapter: AdapterHandle,
+    display_service_port: u16,
+    client_session_id: String,
+    video_local_ssrc: Option<u32>,
+    audio_remote_ssrc: Arc<AtomicU32>,
+    video_remote_ssrc: Arc<AtomicU32>,
+    video_peer_port: u16,
+}
+
+impl StreamStopContext {
+    fn collected_remote_ssrcs(&self) -> Vec<u32> {
+        let mut ssrcs = Vec::with_capacity(2);
+        let a = self.audio_remote_ssrc.load(Ordering::Acquire);
+        if a != 0 {
+            ssrcs.push(a);
+        }
+        let v = self.video_remote_ssrc.load(Ordering::Acquire);
+        if v != 0 && v != a {
+            ssrcs.push(v);
+        }
+        ssrcs
+    }
+}
+
+async fn stop_stream_selectively_or_fallback(
+    client: &mut DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+    stop_ctx: Option<&mut StreamStopContext>,
+    timeout: Duration,
+) {
+    if let Some(ctx) = stop_ctx {
+        let path = default_display_stream_markers_path();
+        remove_display_stream_marker(&path, &ctx.client_session_id);
+        let ssrcs = ctx.collected_remote_ssrcs();
+        if !ssrcs.is_empty() {
+            match stop_media_streams_by_ssrc(
+                &mut ctx.adapter,
+                ctx.display_service_port,
+                &ssrcs,
+                timeout,
+            )
+            .await
+            {
+                Ok(()) => {
+                    debug!("stopped DisplayService stream(s) selectively: {ssrcs:?}");
+                    return;
+                }
+                Err(err) => {
+                    debug!(
+                        "selective stopMediaStream failed ({err}); falling back to client.stop_media_stream()"
+                    );
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(timeout, client.stop_media_stream()).await;
+}
 
 /// Environment variable that forces the HID auth gate to open full audio+video
 /// (`CoreDeviceScreenSharing`) instead of the default audio-only gate.
@@ -320,6 +1108,19 @@ pub fn normalize_png_16bit_to_8bit(png_bytes: &[u8]) -> ProtocolResult<Vec<u8>> 
     Ok(out.into_inner())
 }
 
+/// Async wrapper around [`normalize_png_16bit_to_8bit`] that returns 8-bit PNGs zero-copy
+/// and offloads 16-bit Display-P3 PNG decode/re-encode onto `tokio::task::spawn_blocking`.
+pub async fn normalize_png_16bit_to_8bit_async(png_bytes: Vec<u8>) -> ProtocolResult<Vec<u8>> {
+    if !is_16bit_png(&png_bytes) {
+        return Ok(png_bytes);
+    }
+    tokio::task::spawn_blocking(move || normalize_png_16bit_to_8bit(&png_bytes))
+        .await
+        .map_err(|e| {
+            ProtocolError::InvalidArgument(format!("PNG normalization task failed: {e}"))
+        })?
+}
+
 /// One depacketized live HEVC access unit emitted by CoreDevice `DisplayService`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveHevcFrame {
@@ -347,10 +1148,48 @@ fn spawn_audio_tap(
     audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
     alive: Option<Arc<AtomicBool>>,
     health: Option<Arc<std::sync::Mutex<StreamHealth>>>,
+    audio_remote_ssrc: Option<Arc<AtomicU32>>,
+    marker_session_id: Option<String>,
+    mut first_audio_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut marker_recorded = false;
         while let Ok(dg) = audio_udp.recv().await {
+            if !is_rtcp(&dg.data)
+                && !dg.data.is_empty()
+                && let Some(ch) = first_audio_tx.take()
+            {
+                let _ = ch.send(());
+            }
+            if let Some(ref ssrc_slot) = audio_remote_ssrc {
+                let learned_ssrc = if is_rtcp(&dg.data) {
+                    SenderReport::parse_first(&dg.data).map(|sr| sr.ssrc)
+                } else {
+                    RtpPacket::parse(&dg.data).map(|pkt| pkt.ssrc)
+                };
+                if let Some(ssrc) = learned_ssrc
+                    && ssrc != 0
+                {
+                    let prev = ssrc_slot.swap(ssrc, Ordering::AcqRel);
+                    if prev != ssrc && !marker_recorded {
+                        marker_recorded = true;
+                        if let Some(ref sid) = marker_session_id {
+                            let sid = sid.clone();
+                            drop(tokio::task::spawn_blocking(move || {
+                                upsert_display_stream_marker(
+                                    &default_display_stream_markers_path(),
+                                    &sid,
+                                    &[ssrc],
+                                );
+                            }));
+                        }
+                    }
+                }
+            }
             if audio_tx.receiver_count() == 0 {
+                continue;
+            }
+            if is_rtcp(&dg.data) {
                 continue;
             }
             if let Some(pkt) = RtpPacket::parse(&dg.data) {
@@ -408,6 +1247,25 @@ fn ensure_annex_b_parameter_sets(
     out
 }
 
+/// Tune [`HidWarmupPolicy`] for `AudioOnly` HID gates so the first received audio RTP packet
+/// wakes the gate quickly (~120 ms settle instead of the 500 ms video-less fallback), while
+/// ensuring silent streams still cap total wait at `policy.fallback_settle`.
+pub(crate) fn audio_only_warmup_policy(
+    has_video: bool,
+    policy: HidWarmupPolicy,
+) -> HidWarmupPolicy {
+    if has_video {
+        return policy;
+    }
+    let audio_wait_cap = policy.first_rtp_timeout.min(Duration::from_millis(250));
+    HidWarmupPolicy {
+        first_rtp_timeout: audio_wait_cap,
+        post_rtp_settle: policy.post_rtp_settle.min(Duration::from_millis(120)),
+        fallback_settle: policy.fallback_settle.saturating_sub(audio_wait_cap),
+        ..policy
+    }
+}
+
 /// Live DisplayService media tap & HID auth gate.
 ///
 /// Continuously drains `audio_udp` (and optionally depacketizes `video_udp` when video is active)
@@ -420,6 +1278,7 @@ fn ensure_annex_b_parameter_sets(
 ///    session-mutex contention.
 pub struct HidAuthGate {
     client: DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+    stop_ctx: Option<StreamStopContext>,
     drain_tasks: Vec<tokio::task::JoinHandle<()>>,
     warmup_receipt: HidWarmupReceipt,
     has_video: bool,
@@ -445,6 +1304,7 @@ impl HidAuthGate {
             client,
             audio_udp,
             video_udp,
+            stop_ctx,
         } = stream;
         let (video_tx, _) = tokio::sync::broadcast::channel(32);
         let (audio_tx, _) = tokio::sync::broadcast::channel(256);
@@ -455,11 +1315,24 @@ impl HidAuthGate {
         }));
         let latest_keyframe = Arc::new(std::sync::Mutex::new(None));
 
+        let audio_remote_ssrc = stop_ctx.as_ref().map(|c| Arc::clone(&c.audio_remote_ssrc));
+        let marker_session_id = stop_ctx.as_ref().map(|c| c.client_session_id.clone());
+
+        let (audio_wakeup_tx, audio_wakeup_rx) = if video_udp.is_none() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let t_audio = spawn_audio_tap(
             audio_udp,
             audio_tx.clone(),
             Some(Arc::clone(&alive)),
             Some(Arc::clone(&health)),
+            audio_remote_ssrc,
+            marker_session_id.clone(),
+            audio_wakeup_tx,
         );
         let mut drain_tasks = vec![t_audio];
 
@@ -472,6 +1345,24 @@ impl HidAuthGate {
                 h.stream_alive = true;
             }
             let latest_kf_bg = Arc::clone(&latest_keyframe);
+            let local_ssrc = stop_ctx
+                .as_ref()
+                .and_then(|c| c.video_local_ssrc)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32);
+            let video_remote_ssrc_slot =
+                stop_ctx.as_ref().map(|c| Arc::clone(&c.video_remote_ssrc));
+            let initial_remote_ssrc = video_remote_ssrc_slot
+                .as_ref()
+                .map(|a| a.load(Ordering::Acquire))
+                .unwrap_or(0);
+            let mut peer_port = stop_ctx
+                .as_ref()
+                .map(|c| c.video_peer_port)
+                .unwrap_or(50001);
+            let cname = marker_session_id
+                .clone()
+                .unwrap_or_else(|| "agent-iphone".to_string());
+
             let t_video = tokio::spawn(async move {
                 let mut tx = Some(first_rtp_tx);
                 let mut depacketizer = HevcDepacketizer::new();
@@ -479,13 +1370,64 @@ impl HidAuthGate {
                 let mut rctl_watchdog = RctlFreezeWatchdog::default();
                 let mut keyframe_watchdog =
                     KeyframeStallWatchdog::new(DEFAULT_KEYFRAME_STALL_TIMEOUT);
+                let mut rtcp_stats = RtcpReceiverStats::new(local_ssrc, initial_remote_ssrc, cname);
                 let mut params: Option<ParameterSets> = None;
                 let mut packets: u64 = 0;
                 let mut frame_seq: u64 = 0;
+                let mut last_rctl_sent = Instant::now();
+                let mut last_liveness_sent = Instant::now();
+                let mut marker_recorded = initial_remote_ssrc != 0;
 
                 loop {
-                    match tokio::time::timeout(Duration::from_millis(250), video_udp.recv()).await {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_rctl_sent) >= VIDEO_RCTL_INTERVAL {
+                        last_rctl_sent = now;
+                        let rctl = rtcp_stats.build_rctl(now);
+                        let _ = video_udp.send_to(peer_port, rctl.to_vec()).await;
+                    }
+                    if now.saturating_duration_since(last_liveness_sent) >= VIDEO_LIVENESS_INTERVAL
+                    {
+                        last_liveness_sent = now;
+                        let liveness = rtcp_stats.build_liveness_packet(now);
+                        let _ = video_udp.send_to(peer_port, liveness).await;
+                        if rtcp_stats.should_send_stall_recovery(now)
+                            && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
+                        {
+                            debug!(
+                                "video stream stalled >=3s without frame; sending PLI+FIR recovery"
+                            );
+                            let _ = video_udp.send_to(peer_port, kf_req).await;
+                        }
+                    }
+
+                    match tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()).await {
                         Ok(Ok(dg)) => {
+                            let recv_now = Instant::now();
+                            if dg.source_port != 0 {
+                                peer_port = dg.source_port;
+                            }
+                            if is_rtcp(&dg.data) {
+                                if let Some(sr_ssrc) = rtcp_stats.on_rtcp_packet(&dg.data, recv_now)
+                                    && sr_ssrc != 0
+                                    && let Some(ref slot) = video_remote_ssrc_slot
+                                {
+                                    slot.store(sr_ssrc, Ordering::Release);
+                                    if !marker_recorded {
+                                        marker_recorded = true;
+                                        if let Some(ref sid) = marker_session_id {
+                                            let sid = sid.clone();
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                upsert_display_stream_marker(
+                                                    &default_display_stream_markers_path(),
+                                                    &sid,
+                                                    &[sr_ssrc],
+                                                );
+                                            }));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             if let Some(ch) = tx.take() {
                                 let _ = ch.send(());
                             }
@@ -493,9 +1435,41 @@ impl HidAuthGate {
                                 continue;
                             };
                             packets += 1;
+                            if pkt.ssrc != 0
+                                && let Some(ref slot) = video_remote_ssrc_slot
+                            {
+                                let prev = slot.swap(pkt.ssrc, Ordering::AcqRel);
+                                if prev != pkt.ssrc && !marker_recorded {
+                                    marker_recorded = true;
+                                    let ssrc = pkt.ssrc;
+                                    if let Some(ref sid) = marker_session_id {
+                                        let sid = sid.clone();
+                                        drop(tokio::task::spawn_blocking(move || {
+                                            upsert_display_stream_marker(
+                                                &default_display_stream_markers_path(),
+                                                &sid,
+                                                &[ssrc],
+                                            );
+                                        }));
+                                    }
+                                }
+                            }
+                            if rtcp_stats.on_rtp_packet(pkt.ssrc, pkt.sequence_number, recv_now)
+                                && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now)
+                            {
+                                debug!("RTP sequence discontinuity detected; sending PLI+FIR");
+                                let _ = video_udp.send_to(peer_port, kf_req).await;
+                            }
+                            if pkt.marker {
+                                let ack = build_frame_ack(local_ssrc, pkt.timestamp);
+                                let _ = video_udp.send_to(peer_port, ack).await;
+                            }
                             if rctl_watchdog.record_packet(pkt.timestamp) {
                                 depacketizer = HevcDepacketizer::new();
                                 rctl_watchdog.mark_recovered();
+                                if let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now) {
+                                    let _ = video_udp.send_to(peer_port, kf_req).await;
+                                }
                                 if let Ok(mut h) = health_bg.lock() {
                                     h.rctl_recoveries = rctl_watchdog.recoveries();
                                     h.watchdog_warning = Some(format!(
@@ -519,7 +1493,8 @@ impl HidAuthGate {
                             }
                             frame_seq += 1;
                             rctl_watchdog.record_frame();
-                            keyframe_watchdog.record_frame(is_key, Instant::now());
+                            rtcp_stats.on_frame_emitted(recv_now);
+                            keyframe_watchdog.record_frame(is_key, recv_now);
                             let motion = motion_meter.observe(sample_len, is_key);
                             if let Ok(mut h) = health_bg.lock() {
                                 h.stream_alive = true;
@@ -575,14 +1550,16 @@ impl HidAuthGate {
             drain_tasks.push(t_video);
             (true, Some(first_rtp_rx))
         } else {
-            // Audio-only gate: no video RTP stream; `wait_for_hid_warmup(None, policy)` settles
-            // via `fallback_settle` directly without burning `first_rtp_timeout`.
-            (false, None)
+            // Audio-only gate (default): wake on the first received audio RTP packet instead of
+            // always sleeping the full 500ms fallback, while keeping UIScreen.main.isCaptured == false.
+            (false, audio_wakeup_rx)
         };
 
-        let warmup_receipt = wait_for_hid_warmup(first_rtp_rx, policy).await;
+        let effective_policy = audio_only_warmup_policy(has_video, policy);
+        let warmup_receipt = wait_for_hid_warmup(first_rtp_rx, effective_policy).await;
         Self {
             client,
+            stop_ctx,
             drain_tasks,
             warmup_receipt,
             has_video,
@@ -678,6 +1655,11 @@ impl HidAuthGate {
         self.health.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Latest zero-decode RTP [`MotionReading`] when the HID gate has an active video stream.
+    pub fn motion_reading(&self) -> Option<MotionReading> {
+        self.health.lock().ok().and_then(|g| g.last_motion)
+    }
+
     pub fn subscribe_video(
         &self,
     ) -> (
@@ -696,7 +1678,12 @@ impl HidAuthGate {
         for t in self.drain_tasks.drain(..) {
             t.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.client.stop_media_stream()).await;
+        stop_stream_selectively_or_fallback(
+            &mut self.client,
+            self.stop_ctx.as_mut(),
+            Duration::from_secs(5),
+        )
+        .await;
     }
 }
 
@@ -713,6 +1700,7 @@ pub struct ScreenMediaStream {
     pub client: DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
     pub audio_udp: UdpSocketHandle,
     pub video_udp: Option<UdpSocketHandle>,
+    stop_ctx: Option<StreamStopContext>,
 }
 
 impl ScreenMediaStream {
@@ -725,7 +1713,12 @@ impl ScreenMediaStream {
     }
 
     pub async fn stop(mut self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.client.stop_media_stream()).await;
+        stop_stream_selectively_or_fallback(
+            &mut self.client,
+            self.stop_ctx.as_mut(),
+            Duration::from_secs(5),
+        )
+        .await;
     }
 }
 
@@ -835,11 +1828,15 @@ struct LiveDisplayNegotiator<'a> {
     adapter: &'a mut AdapterHandle,
     client: &'a mut DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
     display_id: i64,
+    display_service_port: u16,
     receiver_ip: String,
     sender_ip: String,
     audio_port: u16,
     call_info: CallInfoBlob,
     client_session_id: uuid::Uuid,
+    audio_remote_ssrc: u32,
+    video_local_ssrc: Option<u32>,
+    video_remote_ssrc: u32,
 }
 
 impl MediaStreamNegotiator for LiveDisplayNegotiator<'_> {
@@ -863,7 +1860,10 @@ impl MediaStreamNegotiator for LiveDisplayNegotiator<'_> {
             CLIENT_SUPPORTED_FEATURES,
             self.client_session_id,
         );
-        self.client.start_media_stream(audio_params).await?;
+        let reply = self.client.start_media_stream(audio_params).await?;
+        if let Some(remote_ssrc) = extract_remote_ssrc_from_start_response(&reply) {
+            self.audio_remote_ssrc = remote_ssrc;
+        }
         Ok(())
     }
 
@@ -876,6 +1876,7 @@ impl MediaStreamNegotiator for LiveDisplayNegotiator<'_> {
         let video_port = video_udp.local_port();
         let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+        self.video_local_ssrc = Some(our_ssrc);
         let video_offer = build_screen_video_offer(&video_call_id, &self.call_info, our_ssrc)
             .map_err(|e| ProtocolError::Service {
                 service: self.svc_name.into(),
@@ -891,11 +1892,28 @@ impl MediaStreamNegotiator for LiveDisplayNegotiator<'_> {
             self.display_id,
             self.client_session_id,
         );
-        self.client.start_media_stream(video_params).await?;
+        let reply = self.client.start_media_stream(video_params).await?;
+        if let Some(remote_ssrc) = extract_remote_ssrc_from_start_response(&reply) {
+            self.video_remote_ssrc = remote_ssrc;
+        }
         Ok(video_udp)
     }
 
     async fn stop_on_error(&mut self) {
+        if self.audio_remote_ssrc != 0 {
+            let mut adapter_clone = self.adapter.clone();
+            if stop_media_streams_by_ssrc(
+                &mut adapter_clone,
+                self.display_service_port,
+                &[self.audio_remote_ssrc],
+                Duration::from_secs(3),
+            )
+            .await
+            .is_ok()
+            {
+                return;
+            }
+        }
         let _ = tokio::time::timeout(Duration::from_secs(3), self.client.stop_media_stream()).await;
     }
 }
@@ -906,7 +1924,7 @@ async fn start_screen_media_stream_inner(
     display_id: i64,
     mode: DisplayStreamMode,
 ) -> ProtocolResult<ScreenMediaStream> {
-    let svc_name = "com.apple.coredevice.displayservice";
+    let svc_name = DISPLAY_SERVICE_NAME;
     let port = handshake
         .services
         .get(svc_name)
@@ -942,24 +1960,53 @@ async fn start_screen_media_stream_inner(
         audio_device_uid: None,
     };
     let client_session_id = uuid::Uuid::new_v4();
+    let adapter_for_stop = adapter.clone();
 
     let mut negotiator = LiveDisplayNegotiator {
         svc_name,
         adapter,
         client: &mut client,
         display_id,
+        display_service_port: port,
         receiver_ip,
         sender_ip,
         audio_port,
         call_info,
         client_session_id,
+        audio_remote_ssrc: 0,
+        video_local_ssrc: None,
+        video_remote_ssrc: 0,
     };
     let video_udp = negotiate_media_stream(mode, &mut negotiator).await?;
+
+    let session_id_str = client_session_id.to_string();
+    let initial_ssrcs: Vec<u32> = [negotiator.audio_remote_ssrc, negotiator.video_remote_ssrc]
+        .into_iter()
+        .filter(|&s| s != 0)
+        .collect();
+    if !initial_ssrcs.is_empty() {
+        upsert_display_stream_marker(
+            &default_display_stream_markers_path(),
+            &session_id_str,
+            &initial_ssrcs,
+        );
+    }
+
+    let stop_ctx = StreamStopContext {
+        adapter: adapter_for_stop,
+        display_service_port: port,
+        client_session_id: session_id_str,
+        video_local_ssrc: negotiator.video_local_ssrc,
+        audio_remote_ssrc: Arc::new(AtomicU32::new(negotiator.audio_remote_ssrc)),
+        video_remote_ssrc: Arc::new(AtomicU32::new(negotiator.video_remote_ssrc)),
+        video_peer_port: 50001,
+    };
 
     Ok(ScreenMediaStream {
         client,
         audio_udp,
         video_udp,
+        stop_ctx: Some(stop_ctx),
     })
 }
 
@@ -1027,6 +2074,7 @@ pub struct ActiveRecording {
     stop_flag: Arc<AtomicBool>,
     status: Arc<Mutex<RecordingStatus>>,
     health: Arc<Mutex<StreamHealth>>,
+    loss_stats: Arc<std::sync::Mutex<RtpPacketLossStats>>,
     video_tx: tokio::sync::broadcast::Sender<LiveHevcFrame>,
     audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
     latest_keyframe: Arc<std::sync::Mutex<Option<LiveHevcFrame>>>,
@@ -1046,6 +2094,7 @@ impl ActiveRecording {
             mut client,
             audio_udp,
             video_udp,
+            mut stop_ctx,
         } = media;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(RecordingStatus {
@@ -1060,14 +2109,26 @@ impl ActiveRecording {
             error: None,
         }));
         let health = Arc::new(Mutex::new(StreamHealth::default()));
+        let loss_stats = Arc::new(std::sync::Mutex::new(RtpPacketLossStats::default()));
         let (video_tx, _) = tokio::sync::broadcast::channel(32);
         let (audio_tx, _) = tokio::sync::broadcast::channel(256);
         let latest_keyframe = Arc::new(std::sync::Mutex::new(None));
-        let audio_task = spawn_audio_tap(audio_udp, audio_tx.clone(), None, None);
+        let audio_remote_ssrc = stop_ctx.as_ref().map(|c| Arc::clone(&c.audio_remote_ssrc));
+        let marker_session_id = stop_ctx.as_ref().map(|c| c.client_session_id.clone());
+        let audio_task = spawn_audio_tap(
+            audio_udp,
+            audio_tx.clone(),
+            None,
+            None,
+            audio_remote_ssrc,
+            marker_session_id.clone(),
+            None,
+        );
 
         let stop_bg = Arc::clone(&stop_flag);
         let status_bg = Arc::clone(&status);
         let health_bg = Arc::clone(&health);
+        let loss_stats_bg = Arc::clone(&loss_stats);
         let video_tx_bg = video_tx.clone();
         let latest_kf_bg = Arc::clone(&latest_keyframe);
 
@@ -1077,8 +2138,12 @@ impl ActiveRecording {
                 st.recording = false;
                 st.error =
                     Some("cannot record screen from an audio-only DisplayService stream".into());
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream()).await;
+                stop_stream_selectively_or_fallback(
+                    &mut client,
+                    stop_ctx.as_mut(),
+                    Duration::from_secs(5),
+                )
+                .await;
                 return;
             };
             let started = Instant::now();
@@ -1087,40 +2152,158 @@ impl ActiveRecording {
             let mut motion_meter = MotionMeter::default();
             let mut rctl_watchdog = RctlFreezeWatchdog::default();
             let mut keyframe_watchdog = KeyframeStallWatchdog::new(DEFAULT_KEYFRAME_STALL_TIMEOUT);
+            let mut loss_tracker = RtpPacketLossTracker::new_at(started);
+            let local_ssrc = stop_ctx
+                .as_ref()
+                .and_then(|c| c.video_local_ssrc)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32);
+            let video_remote_ssrc_slot =
+                stop_ctx.as_ref().map(|c| Arc::clone(&c.video_remote_ssrc));
+            let initial_remote_ssrc = video_remote_ssrc_slot
+                .as_ref()
+                .map(|a| a.load(Ordering::Acquire))
+                .unwrap_or(0);
+            let mut peer_port = stop_ctx
+                .as_ref()
+                .map(|c| c.video_peer_port)
+                .unwrap_or(50001);
+            let cname = marker_session_id
+                .clone()
+                .unwrap_or_else(|| "agent-iphone".to_string());
+            let mut rtcp_stats =
+                RtcpReceiverStats::new_at(local_ssrc, initial_remote_ssrc, cname, started);
             let mut params: Option<ParameterSets> = None;
-            let mut writer = match Mp4Writer::create(&output_path) {
-                Ok(w) => w,
-                Err(err) => {
-                    let mut st = status_bg.lock().await;
-                    st.recording = false;
-                    st.error = Some(err.to_string());
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
-                            .await;
-                    return;
-                }
-            };
+            let create_path = output_path.clone();
+            let mut writer =
+                match tokio::task::spawn_blocking(move || Mp4Writer::create(&create_path)).await {
+                    Ok(Ok(w)) => w,
+                    Ok(Err(err)) => {
+                        let mut st = status_bg.lock().await;
+                        st.recording = false;
+                        st.error = Some(err.to_string());
+                        stop_stream_selectively_or_fallback(
+                            &mut client,
+                            stop_ctx.as_mut(),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(join_err) => {
+                        let mut st = status_bg.lock().await;
+                        st.recording = false;
+                        st.error = Some(format!("MP4 writer open task failed: {join_err}"));
+                        stop_stream_selectively_or_fallback(
+                            &mut client,
+                            stop_ctx.as_mut(),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                        return;
+                    }
+                };
             let mut last_ts: Option<u32> = None;
+            let mut last_frame_at: Option<Instant> = None;
             let mut packets: u64 = 0;
+            let mut last_rctl_sent = started;
+            let mut last_liveness_sent = started;
+            let mut marker_recorded = initial_remote_ssrc != 0;
 
             while !stop_bg.load(Ordering::SeqCst) {
+                let now = Instant::now();
                 if let Some(limit) = max_dur {
-                    if started.elapsed() >= limit {
+                    if now.saturating_duration_since(started) >= limit {
                         break;
                     }
                 }
-                match tokio::time::timeout(Duration::from_millis(250), video_udp.recv()).await {
+                if now.saturating_duration_since(last_rctl_sent) >= VIDEO_RCTL_INTERVAL {
+                    last_rctl_sent = now;
+                    let rctl = rtcp_stats.build_rctl(now);
+                    let _ = video_udp.send_to(peer_port, rctl.to_vec()).await;
+                }
+                if now.saturating_duration_since(last_liveness_sent) >= VIDEO_LIVENESS_INTERVAL {
+                    last_liveness_sent = now;
+                    let liveness = rtcp_stats.build_liveness_packet(now);
+                    let _ = video_udp.send_to(peer_port, liveness).await;
+                    if rtcp_stats.should_send_stall_recovery(now)
+                        && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
+                    {
+                        debug!("recording stalled >=3s without frame; sending PLI+FIR recovery");
+                        let _ = video_udp.send_to(peer_port, kf_req).await;
+                    }
+                }
+
+                match tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()).await {
                     Ok(Ok(dg)) => {
+                        let recv_now = Instant::now();
+                        if dg.source_port != 0 {
+                            peer_port = dg.source_port;
+                        }
+                        if is_rtcp(&dg.data) {
+                            if let Some(sr_ssrc) = rtcp_stats.on_rtcp_packet(&dg.data, recv_now)
+                                && sr_ssrc != 0
+                                && let Some(ref slot) = video_remote_ssrc_slot
+                            {
+                                slot.store(sr_ssrc, Ordering::Release);
+                                if !marker_recorded {
+                                    marker_recorded = true;
+                                    if let Some(ref sid) = marker_session_id {
+                                        upsert_display_stream_marker(
+                                            &default_display_stream_markers_path(),
+                                            sid,
+                                            &[sr_ssrc],
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let Some(pkt) = RtpPacket::parse(&dg.data) else {
                             continue;
                         };
                         packets += 1;
+                        if pkt.ssrc != 0
+                            && let Some(ref slot) = video_remote_ssrc_slot
+                        {
+                            let prev = slot.swap(pkt.ssrc, Ordering::AcqRel);
+                            if prev != pkt.ssrc && !marker_recorded {
+                                marker_recorded = true;
+                                if let Some(ref sid) = marker_session_id {
+                                    upsert_display_stream_marker(
+                                        &default_display_stream_markers_path(),
+                                        sid,
+                                        &[pkt.ssrc],
+                                    );
+                                }
+                            }
+                        }
+                        let newly_lost = loss_tracker.record_seq(pkt.sequence_number, recv_now);
+                        if newly_lost > 0 || packets.is_multiple_of(64) {
+                            if let Ok(mut slot) = loss_stats_bg.lock() {
+                                *slot = loss_tracker.stats();
+                            }
+                        }
+                        if rtcp_stats.on_rtp_packet(pkt.ssrc, pkt.sequence_number, recv_now)
+                            && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now)
+                        {
+                            debug!(
+                                "recording RTP discontinuity ({newly_lost} lost); sending PLI+FIR"
+                            );
+                            let _ = video_udp.send_to(peer_port, kf_req).await;
+                        }
+                        if pkt.marker {
+                            let ack = build_frame_ack(local_ssrc, pkt.timestamp);
+                            let _ = video_udp.send_to(peer_port, ack).await;
+                        }
                         if rctl_watchdog.record_packet(pkt.timestamp) {
                             warn!(
                                 "HEVC RCTL freeze detected at {packets} packets; resetting depacketizer"
                             );
                             depacketizer = HevcDepacketizer::new();
                             rctl_watchdog.mark_recovered();
+                            if let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now) {
+                                let _ = video_udp.send_to(peer_port, kf_req).await;
+                            }
                             let mut h = health_bg.lock().await;
                             h.rctl_recoveries = rctl_watchdog.recoveries();
                             h.watchdog_warning = Some(format!(
@@ -1151,10 +2334,11 @@ impl ActiveRecording {
                             continue;
                         }
                         rctl_watchdog.record_frame();
-                        keyframe_watchdog.record_frame(is_key, Instant::now());
+                        rtcp_stats.on_frame_emitted(recv_now);
+                        keyframe_watchdog.record_frame(is_key, recv_now);
                         let motion: MotionReading = motion_meter.observe(sample.len(), is_key);
                         if let Some(prev_ts) = last_ts {
-                            let delta = pkt.timestamp.wrapping_sub(prev_ts).max(1);
+                            let delta = guarded_rtp_timestamp_delta(prev_ts, pkt.timestamp);
                             writer.set_last_duration(delta);
                         }
                         if let Err(err) = writer.append(&sample, is_key) {
@@ -1162,6 +2346,7 @@ impl ActiveRecording {
                             break;
                         }
                         last_ts = Some(pkt.timestamp);
+                        last_frame_at = Some(recv_now);
                         let cur_frames = writer.frames();
                         let mut st = status_bg.lock().await;
                         st.frames = cur_frames;
@@ -1217,24 +2402,48 @@ impl ActiveRecording {
                 }
             }
 
+            let final_loss = loss_tracker.stats();
+            if let Ok(mut slot) = loss_stats_bg.lock() {
+                *slot = final_loss;
+            }
+            if final_loss.lost_packets > 0 {
+                warn!(
+                    "HEVC recording observed {} lost RTP packet(s) out of {} (first loss at {:?}s)",
+                    final_loss.lost_packets, final_loss.total_packets, final_loss.first_loss_s
+                );
+            }
+
             let frames = writer.frames();
             let keyframes = writer.keyframes();
-            let finalize_res = if let Some(ref ps) = params {
-                if frames > 0 {
-                    writer.set_last_duration(DEFAULT_TIMESCALE / 30);
-                    writer.finish(ps, rotation, None)
+            let final_dur = last_frame_at
+                .map(|t| ticks_from_duration(t.elapsed(), DEFAULT_TIMESCALE))
+                .unwrap_or(DEFAULT_TIMESCALE / 30);
+            let params_for_finish = params.clone();
+            let finalize_res = tokio::task::spawn_blocking(move || {
+                if let Some(ref ps) = params_for_finish {
+                    if frames > 0 {
+                        writer.set_last_duration(final_dur);
+                        writer.finish(ps, rotation, None)
+                    } else {
+                        writer.discard();
+                        Err(ProtocolError::Mp4("no video frames captured".into()))
+                    }
                 } else {
                     writer.discard();
-                    Err(ProtocolError::Mp4("no video frames captured".into()))
+                    Err(ProtocolError::Mp4(
+                        "no HEVC VPS/SPS/PPS parameter sets received".into(),
+                    ))
                 }
-            } else {
-                writer.discard();
-                Err(ProtocolError::Mp4(
-                    "no HEVC VPS/SPS/PPS parameter sets received".into(),
-                ))
-            };
+            })
+            .await
+            .unwrap_or_else(|e| Err(ProtocolError::Mp4(format!("MP4 finalize task failed: {e}"))));
 
-            let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream()).await;
+            stop_stream_selectively_or_fallback(
+                &mut client,
+                stop_ctx.as_mut(),
+                Duration::from_secs(5),
+            )
+            .await;
 
             let mut st = status_bg.lock().await;
             st.recording = false;
@@ -1251,6 +2460,7 @@ impl ActiveRecording {
             stop_flag,
             status,
             health,
+            loss_stats,
             video_tx,
             audio_tx,
             latest_keyframe,
@@ -1261,6 +2471,11 @@ impl ActiveRecording {
 
     pub async fn status(&self) -> RecordingStatus {
         self.status.lock().await.clone()
+    }
+
+    /// Return the current RTP sequence-number packet loss statistics for this recording.
+    pub fn packet_loss(&self) -> RtpPacketLossStats {
+        self.loss_stats.lock().map(|g| *g).unwrap_or_default()
     }
 
     pub async fn stream_health(&self) -> StreamHealth {
@@ -1745,6 +2960,7 @@ mod tests {
                 error: None,
             })),
             health: Arc::new(Mutex::new(StreamHealth::default())),
+            loss_stats: Arc::new(std::sync::Mutex::new(RtpPacketLossStats::default())),
             video_tx,
             audio_tx,
             latest_keyframe: Arc::new(std::sync::Mutex::new(None)),
@@ -1757,5 +2973,221 @@ mod tests {
         assert!(stop_flag.load(Ordering::SeqCst));
         assert!(audio_abort.is_finished());
         assert!(video_abort.is_finished());
+    }
+
+    #[test]
+    fn avconference_rctl_masks_12bit_counter_past_4096_and_uses_1024hz_clock() {
+        // Test right across the 4,096-packet freeze boundary and 65,535-packet wrap.
+        for packets in [0u32, 4095, 4096, 4097, 8192, 65_535, 65_536, 70_000] {
+            let clock = rctl_clock_1024hz(Duration::from_millis(1_000));
+            assert_eq!(clock, 1024);
+            let pkt = build_avconference_rctl(0x1122_3344, packets, 16, clock, 6_000);
+            assert_eq!(&pkt[0..4], &[0x80, 0xCC, 0x00, 0x07]);
+            assert_eq!(&pkt[4..8], &0x1122_3344u32.to_be_bytes());
+            assert_eq!(&pkt[8..12], b"RCTL");
+
+            let body = &pkt[12..32];
+            assert_eq!(&body[0..4], &[0x85, 0x00, 0x00, 0x04]);
+            let pkt16 = u16::from_be_bytes([body[4], body[5]]);
+            assert_eq!(pkt16, (packets & 0xFFFF) as u16);
+            assert_eq!(u16::from_be_bytes([body[10], body[11]]), 16);
+            assert_eq!(u16::from_be_bytes([body[12], body[13]]), 1024);
+            assert_eq!(u16::from_be_bytes([body[14], body[15]]), 0);
+
+            // Critical W1-2 invariant: top 4 bits (burstyLoss[15:12]) MUST ALWAYS BE ZERO!
+            let masked_field = u16::from_be_bytes([body[16], body[17]]);
+            assert_eq!(
+                masked_field & 0xF000,
+                0,
+                "burstyLoss[15:12] must remain 0 at packets={packets}"
+            );
+            assert_eq!(masked_field, (packets & 0x0FFF) as u16);
+            assert_eq!(u16::from_be_bytes([body[18], body[19]]), 6_000);
+        }
+    }
+
+    #[test]
+    fn rtcp_receiver_stats_enforces_1s_discontinuity_and_3s_stall_pli_fir_recovery() {
+        let t0 = Instant::now();
+        let mut stats = RtcpReceiverStats::new_at(0xAAAA_0001, 0, "test-cname", t0);
+
+        // First packet learns remote_ssrc, no discontinuity.
+        assert!(!stats.on_rtp_packet(0xBBBB_0002, 100, t0 + Duration::from_millis(10)));
+        assert_eq!(stats.remote_ssrc(), 0xBBBB_0002);
+
+        // In-order packet: no discontinuity.
+        assert!(!stats.on_rtp_packet(0xBBBB_0002, 101, t0 + Duration::from_millis(20)));
+
+        // Gap (101 -> 105): triggers immediate PLI+FIR request.
+        assert!(stats.on_rtp_packet(0xBBBB_0002, 105, t0 + Duration::from_millis(30)));
+        let kf1 = stats
+            .build_pli_fir_packet(t0 + Duration::from_millis(30))
+            .expect("should build compound RR+SDES+PLI+FIR");
+        assert!(is_rtcp(&kf1));
+
+        // Another gap 200ms later is suppressed by DISCONTINUITY_FIR_COOLDOWN (1s).
+        assert!(!stats.on_rtp_packet(0xBBBB_0002, 110, t0 + Duration::from_millis(230)));
+
+        // After 1s cooldown, another gap triggers PLI+FIR again.
+        assert!(stats.on_rtp_packet(0xBBBB_0002, 115, t0 + Duration::from_millis(1_100)));
+        let _ = stats.build_pli_fir_packet(t0 + Duration::from_millis(1_100));
+
+        // Frame emitted at 1.2s resets stall timer.
+        stats.on_frame_emitted(t0 + Duration::from_millis(1_200));
+        assert!(!stats.should_send_stall_recovery(t0 + Duration::from_millis(3_900)));
+        // 3s after last frame (4.2s): stall recovery fires.
+        assert!(stats.should_send_stall_recovery(t0 + Duration::from_millis(4_200)));
+        let _ = stats.build_pli_fir_packet(t0 + Duration::from_millis(4_200));
+        // Cooldown prevents re-firing before another 3s.
+        assert!(!stats.should_send_stall_recovery(t0 + Duration::from_millis(5_500)));
+        assert!(stats.should_send_stall_recovery(t0 + Duration::from_millis(7_200)));
+    }
+
+    #[test]
+    fn rtp_packet_loss_tracker_counts_gaps_across_u16_wrap_and_ignores_reorders() {
+        let t0 = Instant::now();
+        let mut tracker = RtpPacketLossTracker::new_at(t0);
+
+        assert_eq!(tracker.record_seq(65534, t0 + Duration::from_millis(10)), 0);
+        assert_eq!(tracker.record_seq(65535, t0 + Duration::from_millis(20)), 0);
+        // Wraparound to 0 with zero loss.
+        assert_eq!(tracker.record_seq(0, t0 + Duration::from_millis(30)), 0);
+        assert_eq!(tracker.stats().lost_packets, 0);
+        assert_eq!(tracker.stats().first_loss_s, None);
+
+        // Late/reordered packet (65535) must not falsely count as loss.
+        assert_eq!(tracker.record_seq(65535, t0 + Duration::from_millis(35)), 0);
+        assert_eq!(tracker.stats().lost_packets, 0);
+
+        // Drop packets 1, 2, 3 (arrive 4): 3 lost packets, first_loss_s recorded.
+        assert_eq!(tracker.record_seq(4, t0 + Duration::from_millis(500)), 3);
+        let st = tracker.stats();
+        assert_eq!(st.total_packets, 5);
+        assert_eq!(st.lost_packets, 3);
+        assert!(st.first_loss_s.is_some_and(|s| (s - 0.5).abs() < 0.01));
+    }
+
+    #[test]
+    fn selective_stop_media_stream_xpc_uses_stop_all_false_and_uint64_identifiers() {
+        let xpc =
+            build_selective_stop_media_stream_xpc(&[0x1234_5678, 0, 0xABCD_EF01, 0x1234_5678]);
+        let XPCObject::Dictionary(root) = xpc else {
+            panic!("expected XPC dictionary");
+        };
+        assert_eq!(
+            root.get("CoreDevice.CoreDeviceDDIProtocolVersion"),
+            Some(&XPCObject::Int64(2))
+        );
+        assert_eq!(
+            root.get("CoreDevice.featureIdentifier"),
+            Some(&XPCObject::String(
+                "com.apple.coredevice.feature.stopmediastream".into()
+            ))
+        );
+        assert_eq!(
+            root.get("CoreDevice.actionIdentifier"),
+            Some(&XPCObject::String(
+                "com.apple.coredevice.action.mediastreamstop".into()
+            ))
+        );
+        let Some(XPCObject::Dictionary(input)) = root.get("CoreDevice.input") else {
+            panic!("expected CoreDevice.input dictionary");
+        };
+        assert_eq!(input.get("stopAll"), Some(&XPCObject::Bool(false)));
+        let Some(XPCObject::Array(ids)) = input.get("identifiers") else {
+            panic!("expected identifiers array");
+        };
+        assert_eq!(
+            ids,
+            &vec![
+                XPCObject::UInt64(0x1234_5678),
+                XPCObject::UInt64(0xABCD_EF01),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_remote_ssrc_from_start_response_handles_direct_and_nested_keys() {
+        let mut inner = plist::Dictionary::new();
+        inner.insert(
+            "streamIdentifier".into(),
+            plist::Value::Integer(0xDEAD_BEEFu64.into()),
+        );
+        let mut root = plist::Dictionary::new();
+        root.insert("output".into(), plist::Value::Dictionary(inner));
+        assert_eq!(
+            extract_remote_ssrc_from_start_response(&plist::Value::Dictionary(root)),
+            Some(0xDEAD_BEEF)
+        );
+    }
+
+    #[test]
+    fn collect_orphan_stream_ssrcs_reaps_dead_and_stale_but_keeps_live_siblings() {
+        let now = 100_000_000u64;
+        let ttl = 60_000u64;
+        let markers = vec![
+            DisplayStreamMarker {
+                pid: 1001,
+                session_id: "live".into(),
+                ssrcs: vec![111, 222],
+                created_unix_ms: now - 5_000,
+            },
+            DisplayStreamMarker {
+                pid: 2002,
+                session_id: "crashed".into(),
+                ssrcs: vec![333, 444],
+                created_unix_ms: now - 5_000,
+            },
+            DisplayStreamMarker {
+                pid: 3003,
+                session_id: "stale".into(),
+                ssrcs: vec![555],
+                created_unix_ms: now - 120_000,
+            },
+        ];
+        let (orphans, live) =
+            collect_orphan_stream_ssrcs(&markers, |pid| pid == 1001 || pid == 3003, now, ttl);
+        assert_eq!(orphans, vec![333, 444, 555]);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].session_id, "live");
+    }
+
+    #[tokio::test]
+    async fn audio_only_warmup_wakes_fast_on_first_audio_packet_and_caps_silent_fallback() {
+        let base = HidWarmupPolicy::default();
+        let tuned = audio_only_warmup_policy(false, base);
+        assert_eq!(tuned.first_rtp_timeout, Duration::from_millis(250));
+        assert_eq!(tuned.post_rtp_settle, Duration::from_millis(120));
+        assert_eq!(
+            tuned.first_rtp_timeout + tuned.fallback_settle,
+            base.fallback_settle
+        );
+        // Video-enabled policy passes through unchanged.
+        assert_eq!(audio_only_warmup_policy(true, base), base);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx.send(());
+        });
+        let receipt = wait_for_hid_warmup(
+            Some(rx),
+            audio_only_warmup_policy(
+                false,
+                HidWarmupPolicy {
+                    first_rtp_timeout: Duration::from_millis(200),
+                    post_rtp_settle: Duration::from_millis(15),
+                    fallback_settle: Duration::from_millis(400),
+                    ..HidWarmupPolicy::instant_for_tests()
+                },
+            ),
+        )
+        .await;
+        assert!(receipt.first_rtp_received);
+        assert_eq!(receipt.settle_applied_ms, 15);
+        assert_eq!(
+            receipt.source,
+            crate::verified_input::HidWarmupSource::FirstRtpPacket
+        );
     }
 }

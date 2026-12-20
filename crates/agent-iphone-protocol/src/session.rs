@@ -32,6 +32,7 @@ use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::crashreportcopymobile::CrashReportCopyMobileClient;
 use idevice::services::dvt::location_simulation::LocationSimulationClient;
 use idevice::services::dvt::remote_server::RemoteServerClient;
+use idevice::services::heartbeat::HeartbeatClient;
 use idevice::services::house_arrest::HouseArrestClient;
 use idevice::services::lockdown::LockdownClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
@@ -50,11 +51,15 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::app_package::{
-    AppInstallSummary, InstallationProxyRsdOrUsb, prepare_ipa_package, resolve_url_target_app,
-    stage_and_install_ipa, validate_url,
+    AppInstallSummary, InstallationProxyRsdOrUsb, prepare_ipa_package_async,
+    resolve_url_target_app, stage_and_install_ipa, validate_url,
 };
-use crate::ax_tree::AxScreen;
-use crate::connection_supervisor::ScopedEndpoint;
+use crate::ax_archive::KaValue;
+use crate::ax_tree::{AxAction, AxScreen, ObjKey};
+use crate::connection_supervisor::{
+    ConnectionSupervisor, EndpointCache, HeartbeatState, LiveHeartbeatMonitor, RouteCandidate,
+    RouteSource, ScopedEndpoint, SessionInvalidationConnector, SupervisorConfig,
+};
 use crate::crashes::{
     CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary, filter_crash_entries,
     infer_process_name, is_crash_report_filename, list_crash_reports_afc, parse_crash_summary,
@@ -64,7 +69,8 @@ use crate::ddi::{mount_cryptex1_bundle_rsd, query_installed_cryptexes_rsd};
 use crate::display_stream::{
     ActiveRecording, DisplayStreamMode, HidAuthGate, LiveAudioPacket, LiveHevcFrame,
     MediaTapAction, RecordingStatus, StreamHealth, default_hid_gate_stream_mode,
-    is_coredevice_error_9022, plan_media_tap_transition, start_screen_media_stream_with_mode,
+    is_coredevice_error_9022, normalize_png_16bit_to_8bit_async, plan_media_tap_transition,
+    reap_orphaned_display_streams, start_screen_media_stream_with_mode,
     start_screen_media_stream_with_timeout,
 };
 use crate::error::{ProtocolError, ProtocolResult};
@@ -80,8 +86,8 @@ use crate::lockstate::{
 };
 use crate::pairing::{
     DEFAULT_WIFI_PAIRING_PORT, SavedWifiEndpoint, discover_cached_remote_pairings,
-    format_missing_remote_pairing_error, list_saved_wifi_endpoints, load_rp_pairing_file,
-    save_rp_pairing_file, system_hostname_for_pairing,
+    format_missing_remote_pairing_error, list_saved_wifi_endpoints, load_rp_pairing_file_async,
+    remote_pairing_file_path, save_rp_pairing_file_async, system_hostname_for_pairing,
 };
 use crate::pasteboard_pool::{
     PasteboardBackup, PasteboardPool, PasteboardPoolConfig, PasteboardPoolSnapshot,
@@ -90,11 +96,15 @@ use crate::pasteboard_pool::{
 };
 use crate::preflight::{PreflightReport, PreflightSnapshot, RsdServiceEntry, evaluate_preflight};
 use crate::push_engine::{
+    COREDEVICE_FEATURE_FETCH_DDI_METADATA, CoreDevicePushCapabilities,
+    DTMOTIOND_FEATURE_ORIENTATION_CONTROL, DTMOTIOND_FEATURE_SIMULATE_SHAKE, DTMOTIOND_SERVICE,
     DarwinNotificationName, DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DisplayAodState,
 };
-use crate::remote_ax::{REMOTE_AX_SERVICE, RemoteAxConnection};
+use crate::remote_ax::{AxReadOptions, REMOTE_AX_SERVICE, RemoteAxConnection};
 use crate::syslog::{SyslogEntry, SyslogFilter, SyslogHandle, SyslogStatus};
-use crate::tailnet::{RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget};
+use crate::tailnet::{
+    RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget, probe_remote_pairing_port_concurrent,
+};
 use crate::traffic::{TrafficCaptureReport, capture_pcapd_traffic};
 use crate::types::{
     AppInfoEntry, DeviceClass, DiscoveredDevice, FileDomain, FileTransport, IconEntry, Orientation,
@@ -118,6 +128,185 @@ const CLIENT_LABEL: &str = "agent-iphone-rs";
 
 /// Default per-RPC I/O timeout for `ProtocolSession` CoreDevice/RSD/usbmuxd calls.
 pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 20;
+
+/// Capped TCP MSS for USB `CoreDeviceProxy` software tunnels (`8192 - 60 = 8132`).
+///
+/// Caps segment size below the 64 KiB `jktcp` default so USB bulk writes and TLS records stay
+/// well-framed without fragmentation stalls.
+pub const USB_TUNNEL_MSS: usize = 8192 - 60;
+
+/// Path-MTU-aware TCP MSS ceiling for Tailscale / WireGuard tunnels (`1280 - 60 = 1220`).
+pub const TAILSCALE_TUNNEL_MSS: usize = 1280 - 60;
+
+/// Path-MTU-aware TCP MSS ceiling for LAN Wi-Fi tunnels (`1500 - 60 = 1440`).
+pub const WIFI_LAN_TUNNEL_MSS: usize = 1500 - 60;
+
+/// Minimum safe TCP MSS floor (RFC 879).
+pub const MIN_TUNNEL_MSS: usize = 536;
+
+/// Sentinel coordinate sent in a `TOUCHSCREEN_STATE_RELEASE` primer report when opening a fresh
+/// `UniversalHidServiceClient` so `dtuhidd` initializes cleanly with zero active contacts.
+pub const TOUCH_PRIMER_COORD: u16 = 65_535;
+
+/// Initial hold after landing two-finger pinch contacts so iOS gesture recognizers latch cleanly.
+pub const PINCH_INITIAL_HOLD: Duration = Duration::from_millis(40);
+
+/// Number of stationary hold frames sent at the final pinch coordinates before lifting fingers.
+pub const PINCH_LIFT_SETTLE_FRAMES: usize = 4;
+
+/// Interval between each pinch lift-settle frame (`4 × 30 ms = 120 ms`).
+pub const PINCH_LIFT_SETTLE_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Brief hold at the destination of a drag/scroll before releasing contact to damp fling inertia.
+pub const DRAG_RELEASE_SETTLE: Duration = Duration::from_millis(20);
+
+/// Bounded TTL for Darwin-generation-keyed lock classification cache entries.
+const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Compute a path-MTU-aware TCP MSS for a Wi-Fi or Tailscale RemotePairing tunnel.
+///
+/// Caps Tailscale (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) to `1220` bytes and standard LAN
+/// Wi-Fi to `1440` bytes while respecting any smaller advertised tunnel MTU down to `536` bytes.
+pub fn compute_wifi_tunnel_mss(remote_ip: &str, advertised_mtu: u64) -> usize {
+    let ip_clean = remote_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("");
+    let path_ceiling = if ip_clean
+        .parse::<IpAddr>()
+        .is_ok_and(crate::tailnet::is_tailnet_ip)
+    {
+        TAILSCALE_TUNNEL_MSS
+    } else {
+        WIFI_LAN_TUNNEL_MSS
+    };
+    if advertised_mtu == 0 {
+        return path_ceiling;
+    }
+    let advertised_mss = (advertised_mtu as usize).min(8192).saturating_sub(60);
+    advertised_mss.min(path_ceiling).max(MIN_TUNNEL_MSS)
+}
+
+/// Returns `true` only for Darwin notifications that actually imply a foreground UI or lock
+/// state transition requiring AX cache invalidation.
+///
+/// Non-UI notifications such as `RingerState` or background `ApplicationInstalled` are excluded
+/// so healthy AX snapshots are not spuriously evicted.
+pub const fn darwin_notification_invalidates_ax(notification: &DarwinNotificationName) -> bool {
+    matches!(
+        notification,
+        DarwinNotificationName::FrontmostAppChanged
+            | DarwinNotificationName::SpringBoardLockState
+            | DarwinNotificationName::SpringBoardHasBlankedScreen
+            | DarwinNotificationName::KeybagLockStatus
+    )
+}
+
+/// Cubic ease-out curve `1 - (1 - t)^3` used to decelerate scroll/drag gestures smoothly.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Smoothstep curve `3t^2 - 2t^3` used for symmetric two-finger pinch/zoom acceleration.
+pub fn smoothstep(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Plan an ease-out decelerating drag/scroll coordinate trajectory from `(x1, y1)` to `(x2, y2)`.
+pub fn plan_drag_trajectory(x1: u16, y1: u16, x2: u16, y2: u16, steps: usize) -> Vec<(u16, u16)> {
+    let steps = steps.max(2);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let eased = ease_out_cubic(i as f64 / steps as f64);
+        let cx = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * eased)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let cy = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * eased)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        pts.push((cx, cy));
+    }
+    pts
+}
+
+/// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
+/// smoothstep easing, and [`PINCH_LIFT_SETTLE_FRAMES`] (4) stationary hold frames at the end.
+pub fn plan_pinch_contacts(
+    cx: u16,
+    cy: u16,
+    scale: f64,
+    rotate_deg: f64,
+    steps: usize,
+) -> Vec<[TouchscreenContact; 2]> {
+    let steps = steps.max(4);
+    let base_r = 9000.0f64;
+    let start_r = if scale >= 1.0 { base_r * 0.45 } else { base_r };
+    let end_r = (start_r * scale).clamp(1500.0, 26000.0);
+    let rot_rad = rotate_deg.to_radians();
+
+    let mut frames = Vec::with_capacity(steps + 1 + PINCH_LIFT_SETTLE_FRAMES);
+    for i in 0..=steps {
+        let eased = smoothstep(i as f64 / steps as f64);
+        let r = start_r + (end_r - start_r) * eased;
+        let ang = rot_rad * eased;
+        let dx = r * ang.cos();
+        let dy = r * ang.sin();
+        let c0 = TouchscreenContact {
+            identity: 0,
+            touching: true,
+            x: (f64::from(cx) - dx).round().clamp(0.0, 65535.0) as u16,
+            y: (f64::from(cy) - dy).round().clamp(0.0, 65535.0) as u16,
+        };
+        let c1 = TouchscreenContact {
+            identity: 1,
+            touching: true,
+            x: (f64::from(cx) + dx).round().clamp(0.0, 65535.0) as u16,
+            y: (f64::from(cy) + dy).round().clamp(0.0, 65535.0) as u16,
+        };
+        frames.push([c0, c1]);
+    }
+    if let Some(&final_frame) = frames.last() {
+        for _ in 0..PINCH_LIFT_SETTLE_FRAMES {
+            frames.push(final_frame);
+        }
+    }
+    frames
+}
+
+#[derive(Debug, Clone)]
+enum ActiveTouchContacts {
+    Single(u16, u16),
+    Multi(Vec<TouchscreenContact>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedLockClassification {
+    classification: EffectiveLockClassification,
+    lock_generation: u64,
+    backlight_generation: u64,
+    cached_at: std::time::Instant,
+}
+
+fn cached_lock_is_valid(
+    entry: &CachedLockClassification,
+    push_alive: bool,
+    snap: &DarwinPushSnapshot,
+    lock_generation: u64,
+    backlight_generation: u64,
+    now: std::time::Instant,
+    ttl: Duration,
+) -> bool {
+    push_alive
+        && !snap.lock_state_dirty
+        && entry.lock_generation == lock_generation
+        && entry.backlight_generation == backlight_generation
+        && now.saturating_duration_since(entry.cached_at) <= ttl
+}
 /// Maximum per-item idle timeout when consuming CoreDevice streams (e.g., `stream_apps`).
 pub const DEFAULT_STREAM_ITEM_TIMEOUT_SECS: u64 = 8;
 
@@ -773,6 +962,130 @@ pub struct HidTypeTextOutcome {
     pub clipboard_restore_warning: Option<String>,
 }
 
+/// TTL for cached PID -> bundle_id hits (60 s).
+const PROCESS_BUNDLE_HIT_TTL: Duration = Duration::from_secs(60);
+/// TTL for cached PID -> bundle_id misses (10 s).
+const PROCESS_BUNDLE_MISS_TTL: Duration = Duration::from_secs(10);
+/// Bounded lookup cap for `list_processes` during AX `bundle_id` enrichment (2 s).
+const PROCESS_BUNDLE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Per-session cache mapping running PIDs to iOS bundle identifiers via installed app
+/// path-prefix matching (60 s hit TTL, 10 s miss TTL).
+#[derive(Debug, Default)]
+struct ProcessBundleCache {
+    by_pid: HashMap<u32, (Option<String>, std::time::Instant)>,
+    app_paths: Option<(Vec<(String, String)>, std::time::Instant)>,
+}
+
+impl ProcessBundleCache {
+    fn get_pid(&self, pid: u32, now: std::time::Instant) -> Option<Option<&str>> {
+        let (val, at) = self.by_pid.get(&pid)?;
+        let ttl = if val.is_some() {
+            PROCESS_BUNDLE_HIT_TTL
+        } else {
+            PROCESS_BUNDLE_MISS_TTL
+        };
+        if now.saturating_duration_since(*at) <= ttl {
+            Some(val.as_deref())
+        } else {
+            None
+        }
+    }
+
+    fn insert_pid(&mut self, pid: u32, bundle_id: Option<String>, now: std::time::Instant) {
+        self.by_pid.insert(pid, (bundle_id, now));
+    }
+
+    fn get_app_paths(&self, now: std::time::Instant) -> Option<&[(String, String)]> {
+        let (paths, at) = self.app_paths.as_ref()?;
+        if now.saturating_duration_since(*at) <= PROCESS_BUNDLE_HIT_TTL {
+            Some(paths.as_slice())
+        } else {
+            None
+        }
+    }
+
+    fn set_app_paths(&mut self, paths: Vec<(String, String)>, now: std::time::Instant) {
+        self.app_paths = Some((paths, now));
+    }
+}
+
+/// Resolve an executable path against `(app_bundle_path, bundle_id)` entries using the
+/// deepest (longest) matching path prefix.
+fn resolve_bundle_id_from_exe_path(
+    exe_path: &str,
+    app_paths: &[(String, String)],
+) -> Option<String> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("/SpringBoard.app/") || trimmed.ends_with("/SpringBoard") {
+        return Some("com.apple.springboard".to_owned());
+    }
+    app_paths
+        .iter()
+        .filter(|(prefix, _)| !prefix.is_empty() && trimmed.starts_with(prefix.as_str()))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, bundle_id)| bundle_id.clone())
+}
+
+/// Extract active/primary display `(displayId, uniqueId)` from a CoreDevice `getdisplayinfo`
+/// JSON response (supports foldable/multi-display iOS devices such as `iPhone Duo`).
+pub(crate) fn parse_active_display_ids(
+    display_info: &serde_json::Value,
+) -> (Option<i64>, Option<String>) {
+    let Some(displays) = display_info.get("displays").and_then(|v| v.as_array()) else {
+        return (None, None);
+    };
+    if displays.is_empty() {
+        return (None, None);
+    }
+    let chosen = displays
+        .iter()
+        .find(|d| d.get("active").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.get("primary").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .unwrap_or(&displays[0]);
+    let display_id = chosen
+        .get("displayId")
+        .or_else(|| chosen.get("displayID"))
+        .or_else(|| chosen.get("id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })
+        .filter(|&id| id > 0);
+    let unique_id = chosen
+        .get("uniqueId")
+        .or_else(|| chosen.get("uniqueID"))
+        .or_else(|| chosen.get("displayUniqueID"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    (display_id, unique_id)
+}
+
+/// Returns `true` only when a RemotePairing error explicitly indicates that the device rejected
+/// our saved pairing credentials (`PairVerifyFailed` / invalid credentials), as opposed to a
+/// transient network, USB, or VPN timeout that must NOT overwrite the cached `RpPairingFile`.
+pub fn is_pair_verify_failed_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("pairverifyfailed")
+        || lower.contains("pair verify failed")
+        || lower.contains("pair-verify failed")
+        || lower.contains("pair_verify_failed")
+        || lower.contains("invalid pairing")
+        || lower.contains("pairing rejected")
+        || lower.contains("kerrpairverify")
+        || lower.contains("unpaired")
+        || (lower.contains("authentication") && lower.contains("failed"))
+}
+
 /// Active protocol session bound to one physical iOS device.
 pub struct ProtocolSession {
     pub udid: String,
@@ -785,6 +1098,13 @@ pub struct ProtocolSession {
     hid_gate: Option<HidAuthGate>,
     recording: Option<ActiveRecording>,
     hid_client: Option<UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    indigo_hid_client: Option<IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    app_service_client: Option<AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    device_info_client: Option<CoreDeviceServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    touch_primed: bool,
+    active_touch_contacts: Option<ActiveTouchContacts>,
+    active_display_id: Option<i64>,
+    active_display_unique_id: Option<String>,
     screen_capture_client:
         Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     screencapture_jpeg_unsupported: bool,
@@ -793,7 +1113,14 @@ pub struct ProtocolSession {
     darwin_push: DarwinPushEngine,
     push_task: Option<tokio::task::JoinHandle<()>>,
     push_epoch: Arc<AtomicU64>,
-    last_seen_push_epoch: u64,
+    ax_invalidation_epoch: Arc<AtomicU64>,
+    last_seen_ax_invalidation_epoch: u64,
+    cached_lock: Option<CachedLockClassification>,
+    process_bundle_cache: ProcessBundleCache,
+    supervisor: Arc<ConnectionSupervisor>,
+    supervisor_generation: u64,
+    invalidated_generation: Arc<AtomicU64>,
+    heartbeat_monitor: Option<LiveHeartbeatMonitor>,
     location_sim: Option<ActiveLocationSimulation>,
     geometry_fence: GestureGeometryFence,
     warmup_policy: HidWarmupPolicy,
@@ -803,6 +1130,7 @@ pub struct ProtocolSession {
 impl Drop for ProtocolSession {
     fn drop(&mut self) {
         self.stop_darwin_push_listener();
+        self.heartbeat_monitor = None;
         self.location_sim = None;
     }
 }
@@ -858,9 +1186,183 @@ pub fn is_pcapd_service_prohibited(err: &ProtocolError) -> bool {
 }
 
 impl ProtocolSession {
+    fn from_established(
+        udid: String,
+        transport_kind: crate::types::TransportKind,
+        handshake: RsdHandshake,
+        tunnel: TunnelTransport,
+        usb_provider: Option<UsbmuxdProvider>,
+        io_timeout: Duration,
+    ) -> Self {
+        let invalidated_generation = Arc::new(AtomicU64::new(0));
+        let connector = Arc::new(SessionInvalidationConnector::new(Arc::clone(
+            &invalidated_generation,
+        )));
+        let cache = Arc::new(EndpointCache::new());
+        let supervisor = Arc::new(ConnectionSupervisor::new(
+            connector,
+            cache,
+            SupervisorConfig::default(),
+        ));
+        Self {
+            udid,
+            transport_kind,
+            handshake,
+            tunnel,
+            usb_provider,
+            ax_conn: None,
+            syslog: SyslogHandle::default(),
+            hid_gate: None,
+            recording: None,
+            hid_client: None,
+            indigo_hid_client: None,
+            app_service_client: None,
+            device_info_client: None,
+            touch_primed: false,
+            active_touch_contacts: None,
+            active_display_id: None,
+            active_display_unique_id: None,
+            screen_capture_client: None,
+            screencapture_jpeg_unsupported: false,
+            pasteboard_pool: None,
+            last_clipboard_restore_warning: None,
+            darwin_push: DarwinPushEngine::new(),
+            push_task: None,
+            push_epoch: Arc::new(AtomicU64::new(0)),
+            ax_invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            last_seen_ax_invalidation_epoch: 0,
+            cached_lock: None,
+            process_bundle_cache: ProcessBundleCache::default(),
+            supervisor,
+            supervisor_generation: 0,
+            invalidated_generation,
+            heartbeat_monitor: None,
+            location_sim: None,
+            geometry_fence: GestureGeometryFence::new(),
+            warmup_policy: HidWarmupPolicy::default(),
+            io_timeout,
+        }
+    }
+
     /// Configured per-RPC I/O timeout for this session.
     pub const fn io_timeout(&self) -> Duration {
         self.io_timeout
+    }
+
+    /// Current live [`HeartbeatState`] tracked by the wired [`ConnectionSupervisor`].
+    pub fn heartbeat_state(&self) -> HeartbeatState {
+        self.heartbeat_monitor
+            .as_ref()
+            .map_or(HeartbeatState::Inactive, LiveHeartbeatMonitor::state)
+    }
+
+    /// Reference to this session's wired [`ConnectionSupervisor`].
+    pub fn connection_supervisor(&self) -> &Arc<ConnectionSupervisor> {
+        &self.supervisor
+    }
+
+    /// Cached active display numeric ID (`displayId` from `getdisplayinfo`, falling back to `1`).
+    pub fn active_display_id(&self) -> Option<i64> {
+        self.active_display_id
+    }
+
+    /// Cached active display `uniqueId` UUID string (e.g. for foldable `iPhone Duo` routing).
+    pub fn active_display_unique_id(&self) -> Option<&str> {
+        self.active_display_unique_id.as_deref()
+    }
+
+    /// CoreDevice 699.2 push/motion capabilities advertised in this session's RSD handshake.
+    pub fn coredevice_push_capabilities(&self) -> CoreDevicePushCapabilities {
+        CoreDevicePushCapabilities::from_advertised_names(
+            self.handshake.services.keys().map(String::as_str),
+        )
+    }
+
+    fn resolved_display_id(&self) -> i64 {
+        self.active_display_id.unwrap_or(1)
+    }
+
+    fn update_active_display_from_json(&mut self, disp_json: &serde_json::Value) {
+        let (display_id, unique_id) = parse_active_display_ids(disp_json);
+        if display_id.is_some() {
+            self.active_display_id = display_id;
+        }
+        if unique_id.is_some() {
+            self.active_display_unique_id = unique_id;
+        }
+    }
+
+    fn sync_supervisor_invalidation(&mut self) {
+        let invalidated = self.invalidated_generation.load(Ordering::Acquire);
+        if self.supervisor_generation > 0 && invalidated >= self.supervisor_generation {
+            self.reset_hid_client();
+            self.indigo_hid_client = None;
+            self.app_service_client = None;
+            self.device_info_client = None;
+            self.screen_capture_client = None;
+            self.pasteboard_pool = None;
+            self.ax_conn = None;
+            self.cached_lock = None;
+        }
+    }
+
+    async fn start_supervisor_and_heartbeat(&mut self, scoped_endpoint: Option<ScopedEndpoint>) {
+        let route = match self.transport_kind {
+            crate::types::TransportKind::Usb | crate::types::TransportKind::Mock => {
+                RouteCandidate::usb(&self.udid)
+            }
+            crate::types::TransportKind::Wifi | crate::types::TransportKind::Tunneld => {
+                if let Some(ep) = scoped_endpoint {
+                    RouteCandidate::direct_wifi(&self.udid, RouteSource::Cached, ep)
+                } else {
+                    RouteCandidate::usb(&self.udid)
+                }
+            }
+        };
+        let supervised = self
+            .supervisor
+            .register_external_session(&self.udid, route)
+            .await;
+        self.supervisor_generation = supervised.generation;
+
+        let hb_timeout = self.io_timeout.min(Duration::from_secs(3));
+        let hb_client = if let Some(ref provider) = self.usb_provider {
+            match tokio::time::timeout(hb_timeout, HeartbeatClient::connect(provider)).await {
+                Ok(Ok(client)) => Some(client),
+                Ok(Err(err)) => {
+                    debug!("USB HeartbeatClient connect skipped ({err})");
+                    None
+                }
+                Err(_) => None,
+            }
+        } else if self
+            .handshake
+            .services
+            .contains_key("com.apple.mobile.heartbeat.shim.remote")
+        {
+            match self
+                .tunnel
+                .connect_service_with_timeout::<HeartbeatClient>(&mut self.handshake, hb_timeout)
+                .await
+            {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    debug!("RSD HeartbeatClient connect skipped ({err})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(client) = hb_client {
+            self.heartbeat_monitor = Some(LiveHeartbeatMonitor::spawn(
+                client,
+                Arc::clone(&self.supervisor),
+                self.udid.clone(),
+                self.supervisor_generation,
+            ));
+        }
     }
 
     /// Connect automatically: honors explicit `config.transport` (`usb`, `wifi`, `tunneld`),
@@ -973,36 +1475,22 @@ impl ProtocolSession {
                 ))
             })?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
-            let adapter = proxy.create_software_tunnel()?;
+            let mut adapter = proxy.create_software_tunnel()?;
+            adapter.set_mss(USB_TUNNEL_MSS);
             let mut handle = adapter.to_async_handle();
             let rsd_stream = handle.connect_to_service_port(rsd_port).await?;
             let handshake = RsdHandshake::new(rsd_stream).await?;
 
-            let mut sess = Self {
+            let mut sess = Self::from_established(
                 udid,
-                transport_kind: crate::types::TransportKind::Usb,
+                crate::types::TransportKind::Usb,
                 handshake,
-                tunnel: TunnelTransport::Adapter(handle),
-                usb_provider: Some(provider),
-                ax_conn: None,
-                syslog: SyslogHandle::default(),
-                hid_gate: None,
-                recording: None,
-                hid_client: None,
-                screen_capture_client: None,
-                screencapture_jpeg_unsupported: false,
-                pasteboard_pool: None,
-                last_clipboard_restore_warning: None,
-                darwin_push: DarwinPushEngine::new(),
-                push_task: None,
-                push_epoch: Arc::new(AtomicU64::new(0)),
-                last_seen_push_epoch: 0,
-                location_sim: None,
-                geometry_fence: GestureGeometryFence::new(),
-                warmup_policy: HidWarmupPolicy::default(),
-                io_timeout: timeout,
-            };
+                TunnelTransport::Adapter(handle),
+                Some(provider),
+                timeout,
+            );
             Box::pin(sess.start_darwin_push_listener()).await;
+            Box::pin(sess.start_supervisor_and_heartbeat(None)).await;
             Ok(sess)
         })
         .await
@@ -1049,31 +1537,16 @@ impl ProtocolSession {
             let rsd_stream = ip.connect_to_service_port(td.tunnel_port).await?;
             let handshake = RsdHandshake::new(rsd_stream).await?;
 
-            let mut sess = Self {
+            let mut sess = Self::from_established(
                 udid,
-                transport_kind: crate::types::TransportKind::Tunneld,
+                crate::types::TransportKind::Tunneld,
                 handshake,
-                tunnel: TunnelTransport::TunneldIp(ip),
-                usb_provider: None,
-                ax_conn: None,
-                syslog: SyslogHandle::default(),
-                hid_gate: None,
-                recording: None,
-                hid_client: None,
-                screen_capture_client: None,
-                screencapture_jpeg_unsupported: false,
-                pasteboard_pool: None,
-                last_clipboard_restore_warning: None,
-                darwin_push: DarwinPushEngine::new(),
-                push_task: None,
-                push_epoch: Arc::new(AtomicU64::new(0)),
-                last_seen_push_epoch: 0,
-                location_sim: None,
-                geometry_fence: GestureGeometryFence::new(),
-                warmup_policy: HidWarmupPolicy::default(),
-                io_timeout: timeout,
-            };
+                TunnelTransport::TunneldIp(ip),
+                None,
+                timeout,
+            );
             Box::pin(sess.start_darwin_push_listener()).await;
+            Box::pin(sess.start_supervisor_and_heartbeat(None)).await;
             Ok(sess)
         })
         .await
@@ -1116,11 +1589,24 @@ impl ProtocolSession {
             )));
         }
 
-        let scoped_ep = ScopedEndpoint::parse(ip, port).ok();
+        let mut effective_port = port;
+        if port == DEFAULT_WIFI_PAIRING_PORT
+            && let Ok(parsed_ip) = ip.parse::<IpAddr>()
+        {
+            let (probed_port, _source) = probe_remote_pairing_port_concurrent(
+                parsed_ip,
+                udid_filter,
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            )
+            .await;
+            effective_port = probed_port;
+        }
+        let scoped_ep = ScopedEndpoint::parse(ip, effective_port).ok();
         let mut last_err = String::new();
         let mut timed_out = false;
         for (candidate_udid, path) in candidates {
-            let Ok(mut rp_file) = load_rp_pairing_file(&path) else {
+            let Ok(mut rp_file) = load_rp_pairing_file_async(path).await else {
                 continue;
             };
             let attempt = tokio::time::timeout(timeout, async {
@@ -1129,7 +1615,7 @@ impl ProtocolSession {
                         format!("TCP connect to {} failed: {e}", ep.to_canonical_string())
                     })?
                 } else {
-                    let target_addr = format!("{ip}:{port}");
+                    let target_addr = format!("{ip}:{effective_port}");
                     TcpStream::connect(&target_addr)
                         .await
                         .map_err(|e| format!("TCP connect to {target_addr} failed: {e}"))?
@@ -1174,7 +1660,7 @@ impl ProtocolSession {
                 let inner_rw: Box<dyn idevice::ReadWrite + 'static> = Box::new(tunnel.into_inner());
                 let mut adapter =
                     idevice::tcp::adapter::Adapter::new(Box::new(inner_rw), our_ip, their_ip);
-                adapter.set_mss((info.mtu as usize).min(8192).saturating_sub(60));
+                adapter.set_mss(compute_wifi_tunnel_mss(ip, u64::from(info.mtu)));
                 let mut handle = adapter.to_async_handle();
                 let rsd_stream = handle
                     .connect_to_service_port(info.server_rsd_port)
@@ -1184,31 +1670,16 @@ impl ProtocolSession {
                     .await
                     .map_err(|e| format!("RSD handshake failed: {e}"))?;
 
-                let mut sess = Self {
-                    udid: candidate_udid.clone(),
-                    transport_kind: crate::types::TransportKind::Wifi,
+                let mut sess = Self::from_established(
+                    candidate_udid.clone(),
+                    crate::types::TransportKind::Wifi,
                     handshake,
-                    tunnel: TunnelTransport::Adapter(handle),
-                    usb_provider: None,
-                    ax_conn: None,
-                    syslog: SyslogHandle::default(),
-                    hid_gate: None,
-                    recording: None,
-                    hid_client: None,
-                    screen_capture_client: None,
-                    screencapture_jpeg_unsupported: false,
-                    pasteboard_pool: None,
-                    last_clipboard_restore_warning: None,
-                    darwin_push: DarwinPushEngine::new(),
-                    push_task: None,
-                    push_epoch: Arc::new(AtomicU64::new(0)),
-                    last_seen_push_epoch: 0,
-                    location_sim: None,
-                    geometry_fence: GestureGeometryFence::new(),
-                    warmup_policy: HidWarmupPolicy::default(),
-                    io_timeout: timeout,
-                };
+                    TunnelTransport::Adapter(handle),
+                    None,
+                    timeout,
+                );
                 Box::pin(sess.start_darwin_push_listener()).await;
+                Box::pin(sess.start_supervisor_and_heartbeat(scoped_ep)).await;
                 Ok::<Self, String>(sess)
             })
             .await;
@@ -1426,6 +1897,7 @@ impl ProtocolSession {
         };
         let engine = self.darwin_push.clone();
         let epoch = Arc::clone(&self.push_epoch);
+        let ax_epoch = Arc::clone(&self.ax_invalidation_epoch);
         let device_info_port = self
             .handshake
             .services
@@ -1442,6 +1914,7 @@ impl ProtocolSession {
         let probe_guard = device_info_port.map(|port| {
             let worker_engine = engine.clone();
             let worker_epoch = Arc::clone(&epoch);
+            let worker_ax_epoch = Arc::clone(&ax_epoch);
             let worker_pending = Arc::clone(&pending_probe);
             let worker_notify = Arc::clone(&probe_notify);
             AbortOnDrop(tokio::spawn(async move {
@@ -1469,6 +1942,7 @@ impl ProtocolSession {
                         .await
                         {
                             worker_epoch.fetch_add(1, Ordering::AcqRel);
+                            worker_ax_epoch.fetch_add(1, Ordering::AcqRel);
                         }
                     }
                 }
@@ -1485,6 +1959,9 @@ impl ProtocolSession {
                             .await;
                         epoch.fetch_add(1, Ordering::AcqRel);
                         if let Some(event) = ev {
+                            if darwin_notification_invalidates_ax(&event.notification) {
+                                ax_epoch.fetch_add(1, Ordering::AcqRel);
+                            }
                             if event.state_value.is_none() && device_info_port.is_some() {
                                 let want_lock = matches!(
                                     event.notification,
@@ -1517,6 +1994,7 @@ impl ProtocolSession {
             // probe generations so no in-flight probe can commit stale telemetry after disconnect.
             engine.invalidate_on_stream_exit().await;
             epoch.fetch_add(1, Ordering::AcqRel);
+            ax_epoch.fetch_add(1, Ordering::AcqRel);
         });
         self.push_task = Some(handle);
     }
@@ -1525,10 +2003,12 @@ impl ProtocolSession {
     /// invalidate cached push state so callers never trust stale lock/blank telemetry after an
     /// explicit stop.
     pub fn stop_darwin_push_listener(&mut self) {
+        self.cached_lock = None;
         if let Some(task) = self.push_task.take() {
             task.abort();
             self.darwin_push.invalidate_on_stream_exit_sync();
             self.push_epoch.fetch_add(1, Ordering::AcqRel);
+            self.ax_invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1567,6 +2047,86 @@ impl ProtocolSession {
         .await
     }
 
+    async fn ensure_device_info_client(
+        &mut self,
+    ) -> ProtocolResult<&mut CoreDeviceServiceClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        self.sync_supervisor_invalidation();
+        if self.device_info_client.is_none() {
+            let svc = self.open_core_device_service(DEVICE_INFO_SERVICE).await?;
+            self.device_info_client = Some(svc);
+        }
+        Ok(self.device_info_client.as_mut().unwrap())
+    }
+
+    async fn invoke_device_info_cached(
+        &mut self,
+        feature: &str,
+        args: plist::Dictionary,
+        timeout: Duration,
+    ) -> ProtocolResult<plist::Value> {
+        let first = with_io_timeout(timeout, feature, async {
+            let svc = self.ensure_device_info_client().await?;
+            svc.invoke_with_plist(feature, args.clone())
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await;
+        match first {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                self.device_info_client = None;
+                if matches!(
+                    err,
+                    ProtocolError::Timeout(_) | ProtocolError::Service { .. }
+                ) {
+                    return Err(err);
+                }
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("not implemented") || lower.contains("unsupported") {
+                    return Err(err);
+                }
+                debug!("cached deviceinfo client failed for {feature} ({err}); reconnecting once");
+                with_io_timeout(timeout, feature, async {
+                    let svc = self.ensure_device_info_client().await?;
+                    svc.invoke_with_plist(feature, args)
+                        .await
+                        .map_err(ProtocolError::Idevice)
+                })
+                .await
+            }
+        }
+    }
+
+    async fn ensure_app_service_client(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<&mut AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        self.sync_supervisor_invalidation();
+        if self.app_service_client.is_none() {
+            let client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            self.app_service_client = Some(client);
+        }
+        Ok(self.app_service_client.as_mut().unwrap())
+    }
+
+    async fn ensure_indigo_hid_client(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<&mut IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        self.sync_supervisor_invalidation();
+        if self.indigo_hid_client.is_none() {
+            let client: IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            self.indigo_hid_client = Some(client);
+        }
+        Ok(self.indigo_hid_client.as_mut().unwrap())
+    }
+
     /// Reads the device lock state through the same iOS 27.3-safe path used by
     /// [`Self::device_info`].
     ///
@@ -1575,21 +2135,13 @@ impl ProtocolSession {
     /// block work that would have succeeded.
     pub async fn lock_state(&mut self) -> ProtocolResult<Option<bool>> {
         let timeout = self.io_timeout;
-        let mut svc = match self.open_core_device_service(DEVICE_INFO_SERVICE).await {
-            Ok(svc) => svc,
-            Err(ProtocolError::Service { .. }) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-
-        match with_io_timeout(timeout, "getlockstate", async {
-            svc.invoke_with_plist(
+        match self
+            .invoke_device_info_cached(
                 "com.apple.coredevice.feature.getlockstate",
                 plist::Dictionary::new(),
+                timeout,
             )
             .await
-            .map_err(ProtocolError::Idevice)
-        })
-        .await
         {
             Ok(p) => {
                 let locked = parse_lockstate_response(&plist_to_json(&p)).locked;
@@ -1598,6 +2150,7 @@ impl ProtocolSession {
                 }
                 Ok(locked)
             }
+            Err(ProtocolError::Service { .. }) => Ok(None),
             Err(err) => {
                 // iOS 27.3 beta safe path: never surface "PasswordProtected" in
                 // place of a lock state, and never guess "locked" here.
@@ -1612,7 +2165,29 @@ impl ProtocolSession {
     /// `getlockstate` is authoritative when the iOS build implements it, but
     /// iOS 27.2.1 answers `Action ... is not implemented`, so the accessibility
     /// tree is used as a second opinion: the CoverSheet exposes itself there.
+    ///
+    /// When the Darwin push listener is live and neither `lock_generation` nor
+    /// `backlight_generation` has changed (and `lock_state_dirty == false`), reuses the
+    /// generation-keyed cached classification for up to `LOCK_CACHE_TTL` (30 s).
     async fn effective_lock(&mut self) -> ProtocolResult<EffectiveLockClassification> {
+        let push_alive = self.push_task.as_ref().is_some_and(|t| !t.is_finished());
+        if push_alive && let Some(cached) = self.cached_lock {
+            let snap = self.darwin_push.snapshot().await;
+            let lock_gen = self.darwin_push.current_lock_generation().await;
+            let bl_gen = self.darwin_push.current_backlight_generation().await;
+            if cached_lock_is_valid(
+                &cached,
+                push_alive,
+                &snap,
+                lock_gen,
+                bl_gen,
+                std::time::Instant::now(),
+                LOCK_CACHE_TTL,
+            ) {
+                return Ok(cached.classification);
+            }
+        }
+
         let getlockstate = self.lock_state().await?;
 
         let mut aod_state = DisplayAodState::Unknown;
@@ -1630,14 +2205,31 @@ impl ProtocolSession {
             }
         };
 
+        let snap = self.darwin_push.snapshot().await;
         let inputs = EffectiveLockInputs {
             getlockstate,
             ax_probe,
             aod_state,
-            darwin_push: Some(self.darwin_push.snapshot().await),
+            darwin_push: Some(snap.clone()),
             ..EffectiveLockInputs::default()
         };
-        Ok(classify_effective_lock_state(&inputs))
+        let classification = classify_effective_lock_state(&inputs);
+        if push_alive
+            && !snap.lock_state_dirty
+            && classification != EffectiveLockClassification::Unknown
+        {
+            let lock_generation = self.darwin_push.current_lock_generation().await;
+            let backlight_generation = self.darwin_push.current_backlight_generation().await;
+            self.cached_lock = Some(CachedLockClassification {
+                classification,
+                lock_generation,
+                backlight_generation,
+                cached_at: std::time::Instant::now(),
+            });
+        } else {
+            self.cached_lock = None;
+        }
+        Ok(classification)
     }
 
     /// Best-effort answer to "was that timeout because the phone is locked?".
@@ -1670,23 +2262,22 @@ impl ProtocolSession {
     /// sleeping display from an awake one.
     async fn probe_backlight(&mut self) -> DisplayAodState {
         let timeout = self.io_timeout.min(Duration::from_secs(5));
-        let Ok(mut svc) = self.open_core_device_service(DEVICE_INFO_SERVICE).await else {
-            return DisplayAodState::Unknown;
-        };
-        let probe = with_io_timeout(timeout, "getdisplayinfo", async {
-            svc.invoke_with_plist(
+        let probe = self
+            .invoke_device_info_cached(
                 "com.apple.coredevice.feature.getdisplayinfo",
                 plist::Dictionary::new(),
+                timeout,
             )
-            .await
-            .map_err(ProtocolError::Idevice)
-        })
-        .await;
+            .await;
         let state = match probe {
-            Ok(p) => plist_to_json(&p)
-                .get("backlightState")
-                .and_then(|v| v.as_str())
-                .map_or(DisplayAodState::Unknown, DisplayAodState::from_wire),
+            Ok(p) => {
+                let disp_json = plist_to_json(&p);
+                self.update_active_display_from_json(&disp_json);
+                disp_json
+                    .get("backlightState")
+                    .and_then(|v| v.as_str())
+                    .map_or(DisplayAodState::Unknown, DisplayAodState::from_wire)
+            }
             Err(err) => {
                 debug!("backlight probe failed: {err}");
                 DisplayAodState::Unknown
@@ -1751,10 +2342,22 @@ impl ProtocolSession {
             budget_secs = budget.as_secs_f64(),
             "device is locked; waiting for it to be unlocked"
         );
+        let mut push_rx = self.darwin_push.subscribe();
         let deadline = tokio::time::Instant::now() + budget;
         while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if matches!(self.lock_state().await, Ok(Some(false))) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let step = Duration::from_millis(500).min(remaining);
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = push_rx.recv() => {}
+            }
+            // Force a fresh live multi-signal evaluation (works on iOS 27.2.1/27.3 where
+            // `getlockstate` is unimplemented and returns `Ok(None)`).
+            self.cached_lock = None;
+            if matches!(
+                self.effective_lock().await,
+                Ok(EffectiveLockClassification::Unlocked)
+            ) {
                 return Ok(());
             }
         }
@@ -1771,69 +2374,60 @@ impl ProtocolSession {
         let mut lock_res: LockStateResult;
         let timeout = self.io_timeout;
 
-        match self.open_core_device_service(DEVICE_INFO_SERVICE).await {
-            Ok(mut svc) => {
-                match with_io_timeout(timeout, "getdeviceinfo", async {
-                    svc.invoke_with_plist(
-                        "com.apple.coredevice.feature.getdeviceinfo",
-                        plist::Dictionary::new(),
-                    )
-                    .await
-                    .map_err(ProtocolError::Idevice)
-                })
+        if self.handshake.services.contains_key(DEVICE_INFO_SERVICE) {
+            match self
+                .invoke_device_info_cached(
+                    "com.apple.coredevice.feature.getdeviceinfo",
+                    plist::Dictionary::new(),
+                    timeout,
+                )
                 .await
-                {
-                    Ok(p) => {
-                        dev_json = plist_to_json(&p);
-                    }
-                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
-                    Err(err) => {
-                        debug!("getdeviceinfo failed (continuing with partial info): {err}");
-                    }
+            {
+                Ok(p) => {
+                    dev_json = plist_to_json(&p);
                 }
-                match with_io_timeout(timeout, "getdisplayinfo", async {
-                    svc.invoke_with_plist(
-                        "com.apple.coredevice.feature.getdisplayinfo",
-                        plist::Dictionary::new(),
-                    )
-                    .await
-                    .map_err(ProtocolError::Idevice)
-                })
-                .await
-                {
-                    Ok(p) => {
-                        disp_json = plist_to_json(&p);
-                        debug!("getdisplayinfo: {disp_json}");
-                    }
-                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
-                    Err(err) => {
-                        debug!("getdisplayinfo failed (continuing with partial info): {err}");
-                    }
-                }
-                match with_io_timeout(timeout, "getlockstate", async {
-                    svc.invoke_with_plist(
-                        "com.apple.coredevice.feature.getlockstate",
-                        plist::Dictionary::new(),
-                    )
-                    .await
-                    .map_err(ProtocolError::Idevice)
-                })
-                .await
-                {
-                    Ok(p) => {
-                        lock_res = parse_lockstate_response(&plist_to_json(&p));
-                    }
-                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
-                    Err(err) => {
-                        // iOS 27.3 beta safe path: NEVER fall back to PasswordProtected!
-                        lock_res = fallback_on_lockstate_error(&err.to_string(), None);
-                    }
+                Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                Err(err) => {
+                    debug!("getdeviceinfo failed (continuing with partial info): {err}");
                 }
             }
-            Err(ProtocolError::Service { .. }) => {
-                lock_res = fallback_on_lockstate_error("deviceinfo service unavailable", None);
+            match self
+                .invoke_device_info_cached(
+                    "com.apple.coredevice.feature.getdisplayinfo",
+                    plist::Dictionary::new(),
+                    timeout,
+                )
+                .await
+            {
+                Ok(p) => {
+                    disp_json = plist_to_json(&p);
+                    self.update_active_display_from_json(&disp_json);
+                    debug!("getdisplayinfo: {disp_json}");
+                }
+                Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                Err(err) => {
+                    debug!("getdisplayinfo failed (continuing with partial info): {err}");
+                }
             }
-            Err(err) => return Err(err),
+            match self
+                .invoke_device_info_cached(
+                    "com.apple.coredevice.feature.getlockstate",
+                    plist::Dictionary::new(),
+                    timeout,
+                )
+                .await
+            {
+                Ok(p) => {
+                    lock_res = parse_lockstate_response(&plist_to_json(&p));
+                }
+                Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                Err(err) => {
+                    // iOS 27.3 beta safe path: NEVER fall back to PasswordProtected!
+                    lock_res = fallback_on_lockstate_error(&err.to_string(), None);
+                }
+            }
+        } else {
+            lock_res = fallback_on_lockstate_error("deviceinfo service unavailable", None);
         }
 
         if let Some(w) = lock_res.warning.take() {
@@ -1994,16 +2588,18 @@ impl ProtocolSession {
     }
 
     async fn take_screenshot_on_cached_client(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
+        self.sync_supervisor_invalidation();
         let fmt = if jpeg {
             ImageFormat::Jpeg
         } else {
             ImageFormat::Png
         };
+        let display_uid = self.active_display_unique_id.clone();
         let timeout = self.io_timeout;
         let first = with_io_timeout(timeout, "screenshot", async {
             let client = self.ensure_screen_capture_client().await?;
             client
-                .take_screenshot(None, fmt)
+                .take_screenshot(display_uid.as_deref(), fmt)
                 .await
                 .map_err(ProtocolError::Idevice)
         })
@@ -2016,10 +2612,18 @@ impl ProtocolSession {
                     return Err(err);
                 }
                 debug!("persistent ScreenCaptureServiceClient failed ({err}); reconnecting once");
+                // If an explicit displayUniqueID was rejected (e.g. after fold transition), fall
+                // back to `None` on the single retry so screenshot capture self-heals cleanly.
+                let retry_uid = if display_uid.is_some() {
+                    self.active_display_unique_id = None;
+                    None
+                } else {
+                    None
+                };
                 with_io_timeout(timeout, "screenshot(retry)", async {
                     let client = self.ensure_screen_capture_client().await?;
                     client
-                        .take_screenshot(None, fmt)
+                        .take_screenshot(retry_uid, fmt)
                         .await
                         .map_err(ProtocolError::Idevice)
                 })
@@ -2033,7 +2637,7 @@ impl ProtocolSession {
     /// When `jpeg == true`, requests on-device hardware JPEG encoding (~150-250 KB vs ~5.1 MB PNG,
     /// ~25x less Wi-Fi `jktcp` payload) and falls back seamlessly to PNG if an older firmware
     /// rejects `requestedFormat = "jpeg"`. Automatically normalizes 16-bit Display-P3 PNGs to
-    /// 8-bit PNGs when `jpeg == false` (or on PNG fallback).
+    /// 8-bit PNGs off the Tokio worker thread when `jpeg == false` (or on PNG fallback).
     pub async fn screenshot(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
         if jpeg && !self.screencapture_jpeg_unsupported {
             match self.take_screenshot_on_cached_client(true).await {
@@ -2050,7 +2654,7 @@ impl ProtocolSession {
             }
         }
         let bytes = self.take_screenshot_on_cached_client(false).await?;
-        crate::display_stream::normalize_png_16bit_to_8bit(&bytes)
+        normalize_png_16bit_to_8bit_async(bytes).await
     }
 
     /// List installed applications via CoreDevice `AppServiceClient` (streaming with non-streaming fallback).
@@ -2183,49 +2787,61 @@ impl ProtocolSession {
             d
         });
 
-        struct LiveLaunchAttempt<'a> {
-            tunnel: &'a mut TunnelTransport,
-            handshake: &'a mut RsdHandshake,
-            timeout: Duration,
-            bundle_id: &'a str,
-            arg_refs: &'a [&'a str],
-            env_dict: Option<plist::Dictionary>,
-        }
-
-        impl LaunchAppAttempt for LiveLaunchAttempt<'_> {
-            async fn try_launch(&mut self, kill_existing: bool) -> ProtocolResult<u32> {
-                let op = if kill_existing {
-                    "launch_app(kill_existing=true)"
-                } else {
-                    "launch_app"
-                };
-                with_io_timeout(self.timeout, op, async {
-                    let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                        .tunnel
-                        .connect_service_with_timeout(self.handshake, self.timeout)
-                        .await?;
-                    let resp = client
-                        .launch_application(
-                            self.bundle_id,
-                            self.arg_refs,
-                            kill_existing,
-                            false,
-                            self.env_dict.clone(),
-                            None,
-                            None,
-                        )
-                        .await
-                        .map_err(|err| map_launch_idevice_error(self.bundle_id, err))?;
-                    Ok(resp.pid)
-                })
-                .await
-            }
-        }
-
+        let mut app_client = self.app_service_client.take();
         let pid = {
+            struct LiveLaunchAttempt<'a> {
+                tunnel: &'a mut TunnelTransport,
+                handshake: &'a mut RsdHandshake,
+                cached_client:
+                    &'a mut Option<AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+                timeout: Duration,
+                bundle_id: &'a str,
+                arg_refs: &'a [&'a str],
+                env_dict: Option<plist::Dictionary>,
+            }
+
+            impl LaunchAppAttempt for LiveLaunchAttempt<'_> {
+                async fn try_launch(&mut self, kill_existing: bool) -> ProtocolResult<u32> {
+                    let op = if kill_existing {
+                        "launch_app(kill_existing=true)"
+                    } else {
+                        "launch_app"
+                    };
+                    let res = with_io_timeout(self.timeout, op, async {
+                        if self.cached_client.is_none() {
+                            let client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> =
+                                self.tunnel
+                                    .connect_service_with_timeout(self.handshake, self.timeout)
+                                    .await?;
+                            *self.cached_client = Some(client);
+                        }
+                        let client = self.cached_client.as_mut().unwrap();
+                        let resp = client
+                            .launch_application(
+                                self.bundle_id,
+                                self.arg_refs,
+                                kill_existing,
+                                false,
+                                self.env_dict.clone(),
+                                None,
+                                None,
+                            )
+                            .await
+                            .map_err(|err| map_launch_idevice_error(self.bundle_id, err))?;
+                        Ok(resp.pid)
+                    })
+                    .await;
+                    if res.is_err() {
+                        *self.cached_client = None;
+                    }
+                    res
+                }
+            }
+
             let mut attempt = LiveLaunchAttempt {
                 tunnel: &mut self.tunnel,
                 handshake: &mut self.handshake,
+                cached_client: &mut app_client,
                 timeout,
                 bundle_id,
                 arg_refs: &arg_refs,
@@ -2238,6 +2854,7 @@ impl ProtocolSession {
             )
             .await
         };
+        self.app_service_client = app_client;
 
         let pid = match pid {
             Ok(pid) => pid,
@@ -2262,11 +2879,8 @@ impl ProtocolSession {
     pub async fn terminate_app(&mut self, bundle_id: &str) -> ProtocolResult<Vec<u32>> {
         self.ensure_unlocked("terminate_app").await?;
         let timeout = self.io_timeout;
-        let killed = with_io_timeout(timeout, "terminate_app", async {
-            let mut client: AppServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                .tunnel
-                .connect_service_with_timeout(&mut self.handshake, timeout)
-                .await?;
+        let res = with_io_timeout(timeout, "terminate_app", async {
+            let client = self.ensure_app_service_client(timeout).await?;
             // `list_apps` (application_listing) never answers on iOS 27.2.1 --
             // the XPC reply stream stays open with an empty body until the I/O
             // timeout, which is what made `terminate` look like a hang. Process
@@ -2310,7 +2924,11 @@ impl ProtocolSession {
             }
             Ok(killed)
         })
-        .await?;
+        .await;
+        if res.is_err() {
+            self.app_service_client = None;
+        }
+        let killed = res?;
         if !killed.is_empty() {
             self.invalidate_ax_cache().await;
         }
@@ -2541,15 +3159,16 @@ impl ProtocolSession {
             if let Some(dead_gate) = self.hid_gate.take() {
                 let _ = tokio::time::timeout(Duration::from_secs(3), dead_gate.stop()).await;
             }
-            self.hid_client = None;
+            self.reset_hid_client();
         }
         let gate_timeout = self.io_timeout.min(Duration::from_secs(15));
         let mode = default_hid_gate_stream_mode();
+        let display_id = self.resolved_display_id();
         if let TunnelTransport::Adapter(ref mut adapter) = self.tunnel {
             match start_screen_media_stream_with_mode(
                 adapter,
                 &mut self.handshake,
-                1,
+                display_id,
                 gate_timeout,
                 mode,
             )
@@ -2562,16 +3181,21 @@ impl ProtocolSession {
                 }
                 Err(err) if is_coredevice_error_9022(&err.to_string()) => {
                     warn!(
-                        "ensure_hid_gate hit CoreDevice 9022 ({err}); stopping stale DisplayService stream and retrying once"
+                        "ensure_hid_gate hit CoreDevice 9022 ({err}); reaping orphaned DisplayService streams selectively before retrying"
                     );
                     let stop_timeout = self.io_timeout.min(Duration::from_secs(4));
-                    if let Ok(mut disp) = self
-                        .tunnel
-                        .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
-                            &mut self.handshake,
-                            stop_timeout,
-                        )
-                        .await
+                    let reaped =
+                        reap_orphaned_display_streams(adapter, &self.handshake, stop_timeout)
+                            .await
+                            .unwrap_or(0);
+                    if reaped == 0
+                        && let Ok(mut disp) = self
+                            .tunnel
+                            .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                                &mut self.handshake,
+                                stop_timeout,
+                            )
+                            .await
                     {
                         let _ = tokio::time::timeout(stop_timeout, disp.stop_media_stream()).await;
                     }
@@ -2580,7 +3204,7 @@ impl ProtocolSession {
                         match start_screen_media_stream_with_mode(
                             adapter,
                             &mut self.handshake,
-                            1,
+                            display_id,
                             gate_timeout,
                             mode,
                         )
@@ -2612,16 +3236,67 @@ impl ProtocolSession {
         }
     }
 
+    fn reset_hid_client(&mut self) {
+        self.hid_client = None;
+        self.touch_primed = false;
+        self.active_touch_contacts = None;
+    }
+
+    /// Auto-lift any stale touch contacts left down by a previously interrupted or errored gesture
+    /// before starting a new touch sequence or tearing down HID.
+    async fn auto_lift_stale_contacts(&mut self) {
+        let Some(stale) = self.active_touch_contacts.take() else {
+            return;
+        };
+        let Some(ref mut hid) = self.hid_client else {
+            return;
+        };
+        let lift_timeout = self.io_timeout.min(Duration::from_secs(2));
+        match stale {
+            ActiveTouchContacts::Single(x, y) => {
+                debug!("auto-lifting stale single-touch contact at ({x}, {y})");
+                let _ = tokio::time::timeout(
+                    lift_timeout,
+                    hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
+                )
+                .await;
+            }
+            ActiveTouchContacts::Multi(mut contacts) => {
+                debug!(
+                    "auto-lifting {} stale multitouch contact(s)",
+                    contacts.len()
+                );
+                for c in &mut contacts {
+                    c.touching = false;
+                }
+                let _ =
+                    tokio::time::timeout(lift_timeout, hid.send_multitouch(&contacts, None)).await;
+            }
+        }
+    }
+
     async fn ensure_hid_client(
         &mut self,
     ) -> ProtocolResult<&mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>> {
+        self.sync_supervisor_invalidation();
         if self.hid_client.is_none() {
             let timeout = self.io_timeout;
-            let hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+            let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
                 .tunnel
                 .connect_service_with_timeout(&mut self.handshake, timeout)
                 .await?;
+            // Prime newly opened digitizer channel with a neutral (65535, 65535) release report
+            // so `dtuhidd` starts with a clean zero-contact state.
+            let _ = hid
+                .send_touchscreen(
+                    TOUCHSCREEN_STATE_RELEASE,
+                    TOUCH_PRIMER_COORD,
+                    TOUCH_PRIMER_COORD,
+                    None,
+                )
+                .await;
             self.hid_client = Some(hid);
+            self.touch_primed = true;
         }
         Ok(self.hid_client.as_mut().unwrap())
     }
@@ -2658,25 +3333,35 @@ impl ProtocolSession {
         hold_secs: f64,
     ) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
         let dwell = Duration::from_secs_f64(sanitize_tap_hold_secs(Some(hold_secs)));
         let timeout = self.io_timeout + dwell;
+        self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
         let first_attempt = with_io_timeout(timeout, "hid_tap", async {
             let hid = self.ensure_hid_client().await?;
             Self::send_tap_pulse(hid, hx, hy, dwell).await
         })
         .await;
         if let Err(err) = first_attempt {
-            self.hid_client = None;
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
             if matches!(err, ProtocolError::Timeout(_)) {
                 return Err(err);
             }
             debug!("persistent UniversalHID tap failed ({err}); reconnecting once");
-            with_io_timeout(timeout, "hid_tap(retry)", async {
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
+            let retry = with_io_timeout(timeout, "hid_tap(retry)", async {
                 let hid = self.ensure_hid_client().await?;
                 Self::send_tap_pulse(hid, hx, hy, dwell).await
             })
-            .await?;
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
         }
+        self.active_touch_contacts = None;
         tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
         self.invalidate_ax_cache().await;
         Ok(())
@@ -2685,7 +3370,9 @@ impl ProtocolSession {
     /// Double-tap a touchscreen point in 16-bit HID coordinates.
     pub async fn hid_double_tap(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
         let timeout = self.io_timeout;
+        self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
         let first_attempt = with_io_timeout(timeout, "hid_double_tap", async {
             let hid = self.ensure_hid_client().await?;
             Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await?;
@@ -2694,19 +3381,27 @@ impl ProtocolSession {
         })
         .await;
         if let Err(err) = first_attempt {
-            self.hid_client = None;
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
             if matches!(err, ProtocolError::Timeout(_)) {
                 return Err(err);
             }
             debug!("persistent UniversalHID double_tap failed ({err}); reconnecting once");
-            with_io_timeout(timeout, "hid_double_tap(retry)", async {
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
+            let retry = with_io_timeout(timeout, "hid_double_tap(retry)", async {
                 let hid = self.ensure_hid_client().await?;
                 Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await?;
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 Self::send_tap_pulse(hid, hx, hy, DEFAULT_DOUBLE_TAP_HOLD).await
             })
-            .await?;
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
         }
+        self.active_touch_contacts = None;
         tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
         self.invalidate_ax_cache().await;
         Ok(())
@@ -2731,16 +3426,17 @@ impl ProtocolSession {
         duration_secs: f64,
         steps: usize,
     ) -> ProtocolResult<()> {
-        let steps = steps.max(2);
-        let delay_ms = ((duration_secs.max(0.05) * 1000.0) / steps as f64).round() as u64;
-        for i in 0..=steps {
-            let t = i as f64 / steps as f64;
-            let cx = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
-            let cy = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
+        let trajectory = plan_drag_trajectory(x1, y1, x2, y2, steps);
+        let step_count = trajectory.len().saturating_sub(1).max(1);
+        let delay_ms = ((duration_secs.max(0.05) * 1000.0) / step_count as f64).round() as u64;
+        for &(cx, cy) in &trajectory {
             hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, cx, cy, None)
                 .await?;
             tokio::time::sleep(Duration::from_millis(delay_ms.max(4))).await;
         }
+        // Hold briefly at destination after ease-out deceleration so UIScrollView settles without
+        // unwanted high-velocity fling overshoot.
+        tokio::time::sleep(DRAG_RELEASE_SETTLE).await;
         hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2, None)
             .await?;
         Ok(())
@@ -2757,6 +3453,7 @@ impl ProtocolSession {
         steps: usize,
     ) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
         let clamped_duration = if duration_secs.is_finite() {
             duration_secs.clamp(0.0, 30.0)
         } else {
@@ -2764,29 +3461,77 @@ impl ProtocolSession {
         };
         let extra = Duration::from_secs_f64(clamped_duration);
         let timeout = self.io_timeout + extra;
+        self.active_touch_contacts = Some(ActiveTouchContacts::Single(x2, y2));
         let first_attempt = with_io_timeout(timeout, "hid_drag", async {
             let hid = self.ensure_hid_client().await?;
             Self::send_drag_frames(hid, x1, y1, x2, y2, clamped_duration, steps).await
         })
         .await;
         if let Err(err) = first_attempt {
-            self.hid_client = None;
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
             if matches!(err, ProtocolError::Timeout(_)) {
                 return Err(err);
             }
             debug!("persistent UniversalHID drag failed ({err}); reconnecting once");
-            with_io_timeout(timeout, "hid_drag(retry)", async {
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(x2, y2));
+            let retry = with_io_timeout(timeout, "hid_drag(retry)", async {
                 let hid = self.ensure_hid_client().await?;
                 Self::send_drag_frames(hid, x1, y1, x2, y2, clamped_duration, steps).await
             })
-            .await?;
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
         }
+        self.active_touch_contacts = None;
         tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
         self.invalidate_ax_cache().await;
         Ok(())
     }
 
+    async fn send_pinch_frames(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        frames: &[[TouchscreenContact; 2]],
+        duration_secs: f64,
+    ) -> ProtocolResult<()> {
+        let Some((first_frame, rest)) = frames.split_first() else {
+            return Ok(());
+        };
+        let motion_frames = rest.len().saturating_sub(PINCH_LIFT_SETTLE_FRAMES).max(1);
+        let delay_ms = ((duration_secs.max(0.1) * 1000.0) / motion_frames as f64).round() as u64;
+
+        // Land initial two-finger contact (IDs 0 and 1) and hold briefly so iOS UIPinchGestureRecognizer latches.
+        hid.send_multitouch(first_frame, None).await?;
+        tokio::time::sleep(PINCH_INITIAL_HOLD).await;
+
+        let settle_start = rest.len().saturating_sub(PINCH_LIFT_SETTLE_FRAMES);
+        for (idx, frame) in rest.iter().enumerate() {
+            hid.send_multitouch(frame, None).await?;
+            let wait = if idx >= settle_start {
+                PINCH_LIFT_SETTLE_INTERVAL
+            } else {
+                Duration::from_millis(delay_ms.max(8))
+            };
+            tokio::time::sleep(wait).await;
+        }
+
+        if let Some(last) = frames.last() {
+            let mut release = *last;
+            for c in &mut release {
+                c.touching = false;
+            }
+            hid.send_multitouch(&release, None).await?;
+        }
+        Ok(())
+    }
+
     /// Two-finger pinch/zoom centered at `(cx, cy)` in 16-bit HID coordinates.
+    ///
+    /// Uses iOS-canonical contact IDs `[0, 1]`, smoothstep easing, a 40 ms initial hold, and
+    /// 4×30 ms lift-settle frames before releasing contact.
     pub async fn hid_pinch(
         &mut self,
         cx: u16,
@@ -2797,55 +3542,45 @@ impl ProtocolSession {
         steps: usize,
     ) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
         let clamped_duration = if duration_secs.is_finite() {
             duration_secs.clamp(0.0, 30.0)
         } else {
             0.35
         };
-        let extra = Duration::from_secs_f64(clamped_duration);
+        let frames = plan_pinch_contacts(cx, cy, scale, rotate_deg, steps);
+        let last_contacts = frames.last().map(|f| f.to_vec()).unwrap_or_default();
+        let extra = Duration::from_secs_f64(clamped_duration)
+            + PINCH_INITIAL_HOLD
+            + PINCH_LIFT_SETTLE_INTERVAL * (PINCH_LIFT_SETTLE_FRAMES as u32);
         let timeout = self.io_timeout + extra;
-        with_io_timeout(timeout, "hid_pinch", async {
-            let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                .tunnel
-                .connect_service_with_timeout(&mut self.handshake, timeout)
-                .await?;
-            let steps = steps.max(4);
-            let delay_ms = ((clamped_duration.max(0.1) * 1000.0) / steps as f64).round() as u64;
-            let base_r = 9000.0f64;
-            let start_r = if scale >= 1.0 { base_r * 0.45 } else { base_r };
-            let end_r = (start_r * scale).clamp(1500.0, 26000.0);
-            let rot_rad = rotate_deg.to_radians();
-
-            let mut last_contacts = Vec::new();
-            for i in 0..=steps {
-                let t = i as f64 / steps as f64;
-                let r = start_r + (end_r - start_r) * t;
-                let ang = rot_rad * t;
-                let dx = r * ang.cos();
-                let dy = r * ang.sin();
-                let c1 = TouchscreenContact {
-                    identity: 1,
-                    touching: true,
-                    x: (f64::from(cx) - dx).round().clamp(0.0, 65535.0) as u16,
-                    y: (f64::from(cy) - dy).round().clamp(0.0, 65535.0) as u16,
-                };
-                let c2 = TouchscreenContact {
-                    identity: 2,
-                    touching: true,
-                    x: (f64::from(cx) + dx).round().clamp(0.0, 65535.0) as u16,
-                    y: (f64::from(cy) + dy).round().clamp(0.0, 65535.0) as u16,
-                };
-                last_contacts = vec![c1, c2];
-                hid.send_multitouch(&last_contacts, None).await?;
-                tokio::time::sleep(Duration::from_millis(delay_ms.max(8))).await;
-            }
-            for c in &mut last_contacts {
-                c.touching = false;
-            }
-            hid.send_multitouch(&last_contacts, None).await?;
-            Ok(())
+        self.active_touch_contacts = Some(ActiveTouchContacts::Multi(last_contacts.clone()));
+        let first_attempt = with_io_timeout(timeout, "hid_pinch", async {
+            let hid = self.ensure_hid_client().await?;
+            Self::send_pinch_frames(hid, &frames, clamped_duration).await
         })
-        .await?;
+        .await;
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent UniversalHID pinch failed ({err}); reconnecting once");
+            self.active_touch_contacts = Some(ActiveTouchContacts::Multi(last_contacts));
+            let retry = with_io_timeout(timeout, "hid_pinch(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                Self::send_pinch_frames(hid, &frames, clamped_duration).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
         self.invalidate_ax_cache().await;
         Ok(())
     }
@@ -2886,24 +3621,23 @@ impl ProtocolSession {
     }
 
     /// Press a named key or modifier combo (e.g. `enter`, `cmd+a`, `cmd+v`) via UniversalHID
-    /// ephemeral `mainKeyboard` (always removed after use so iOS software keyboard is never suppressed).
+    /// ephemeral `mainKeyboard` on the persistent `hid_client` (always removed after use so iOS
+    /// software keyboard is never suppressed).
     pub async fn hid_press_key(&mut self, key_spec: &str, count: usize) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
         let chord = parse_key_combo(key_spec)?;
         let timeout = self.io_timeout + Duration::from_millis((count.max(1) as u64).min(200) * 100);
-        let res = with_io_timeout(timeout, "hid_press_key", async {
-            let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                .tunnel
-                .connect_service_with_timeout(&mut self.handshake, self.io_timeout)
-                .await?;
+        let attach_settle = self.warmup_policy.keyboard_attach_settle;
+        let first = with_io_timeout(timeout, "hid_press_key", async {
+            let hid = self.ensure_hid_client().await?;
             let mut kb = hid.create_main_keyboard().await.map_err(|e| {
                 ProtocolError::Connection(format!("create_main_keyboard failed: {e}"))
             })?;
-            tokio::time::sleep(self.warmup_policy.keyboard_attach_settle).await;
+            tokio::time::sleep(attach_settle).await;
             let mut res = Ok(());
             for _ in 0..count.max(1) {
                 if let Err(err) =
-                    Self::send_main_keyboard_chord(&mut hid, &mut kb, &chord.modifiers, chord.usage)
+                    Self::send_main_keyboard_chord(hid, &mut kb, &chord.modifiers, chord.usage)
                         .await
                 {
                     res = Err(err);
@@ -2919,6 +3653,52 @@ impl ProtocolSession {
             res
         })
         .await;
+        let res = match first {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.reset_hid_client();
+                if matches!(err, ProtocolError::Timeout(_)) {
+                    Err(err)
+                } else {
+                    debug!("persistent UniversalHID key press failed ({err}); reconnecting once");
+                    let retry = with_io_timeout(timeout, "hid_press_key(retry)", async {
+                        let hid = self.ensure_hid_client().await?;
+                        let mut kb = hid.create_main_keyboard().await.map_err(|e| {
+                            ProtocolError::Connection(format!("create_main_keyboard failed: {e}"))
+                        })?;
+                        tokio::time::sleep(attach_settle).await;
+                        let mut res = Ok(());
+                        for _ in 0..count.max(1) {
+                            if let Err(err) = Self::send_main_keyboard_chord(
+                                hid,
+                                &mut kb,
+                                &chord.modifiers,
+                                chord.usage,
+                            )
+                            .await
+                            {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                        if let Ok(Err(err)) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            hid.remove_main_keyboard(&mut kb),
+                        )
+                        .await
+                        {
+                            debug!("remove_main_keyboard cleanup warning: {err}");
+                        }
+                        res
+                    })
+                    .await;
+                    if retry.is_err() {
+                        self.reset_hid_client();
+                    }
+                    retry
+                }
+            }
+        };
         self.invalidate_ax_cache().await;
         res
     }
@@ -3152,53 +3932,40 @@ impl ProtocolSession {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .max(Duration::from_millis(500));
             let kb_timeout = remaining.min(timeout + op_extra);
-            with_io_timeout(kb_timeout, "hid_type_text", async {
-                let mut hid: UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>> =
-                    self.tunnel
-                        .connect_service_with_timeout(&mut self.handshake, timeout)
-                        .await?;
+            let attach_settle = self.warmup_policy.keyboard_attach_settle;
+            let kb_res = with_io_timeout(kb_timeout, "hid_type_text", async {
+                let hid = self.ensure_hid_client().await?;
                 let mut kb = hid.create_main_keyboard().await.map_err(|e| {
                     ProtocolError::Connection(format!("create_main_keyboard failed: {e}"))
                 })?;
-                tokio::time::sleep(self.warmup_policy.keyboard_attach_settle).await;
+                tokio::time::sleep(attach_settle).await;
 
                 let inner: ProtocolResult<&'static str> = async {
                     if clear {
                         let cmd_a = parse_key_combo("cmd+a")?;
-                        Self::send_main_keyboard_chord(
-                            &mut hid,
-                            &mut kb,
-                            &cmd_a.modifiers,
-                            cmd_a.usage,
-                        )
-                        .await?;
+                        Self::send_main_keyboard_chord(hid, &mut kb, &cmd_a.modifiers, cmd_a.usage)
+                            .await?;
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         let bs = parse_key_combo("backspace")?;
-                        Self::send_main_keyboard_chord(&mut hid, &mut kb, &bs.modifiers, bs.usage)
+                        Self::send_main_keyboard_chord(hid, &mut kb, &bs.modifiers, bs.usage)
                             .await?;
                         tokio::time::sleep(Duration::from_millis(30)).await;
                     }
 
                     let used_method = if paste_ready {
-                        Self::send_main_keyboard_chord(&mut hid, &mut kb, &[MOD_LEFT_GUI], 0x19)
-                            .await?;
+                        Self::send_main_keyboard_chord(hid, &mut kb, &[MOD_LEFT_GUI], 0x19).await?;
                         tokio::time::sleep(RECOMMENDED_PASTE_SETTLE_DELAY).await;
                         "pasteboard"
                     } else {
-                        Self::type_ascii_main_keyboard(&mut hid, &mut kb, text).await?;
+                        Self::type_ascii_main_keyboard(hid, &mut kb, text).await?;
                         "hid"
                     };
 
                     if submit {
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         let enter = parse_key_combo("enter")?;
-                        Self::send_main_keyboard_chord(
-                            &mut hid,
-                            &mut kb,
-                            &enter.modifiers,
-                            enter.usage,
-                        )
-                        .await?;
+                        Self::send_main_keyboard_chord(hid, &mut kb, &enter.modifiers, enter.usage)
+                            .await?;
                     }
                     Ok(used_method)
                 }
@@ -3212,7 +3979,11 @@ impl ProtocolSession {
                 }
                 inner
             })
-            .await
+            .await;
+            if kb_res.is_err() {
+                self.reset_hid_client();
+            }
+            kb_res
         };
 
         // Deep 3: Restore-on-all-exits whenever a pasteboard write was even ATTEMPTED (including
@@ -3349,11 +4120,8 @@ impl ProtocolSession {
         let sequence = button.hid_usage_sequence();
         let hold_ms = hold_ms.clamp(10, 5_000);
         let timeout = self.io_timeout;
-        with_io_timeout(timeout, "hid_press_button", async {
-            let mut indigo: IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                .tunnel
-                .connect_service_with_timeout(&mut self.handshake, timeout)
-                .await?;
+        let res = with_io_timeout(timeout, "hid_press_button", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
             for &(page, code) in &sequence {
                 indigo
                     .send_button(u64::from(page), u64::from(code), ButtonState::Down)
@@ -3367,7 +4135,11 @@ impl ProtocolSession {
             }
             Ok(())
         })
-        .await?;
+        .await;
+        if res.is_err() {
+            self.indigo_hid_client = None;
+        }
+        res?;
         self.invalidate_ax_cache().await;
         Ok(())
     }
@@ -3375,11 +4147,8 @@ impl ProtocolSession {
     /// Send a single non-intrusive IndigoHID screen keep-awake pulse (`page=0x0C, code=0x00`).
     pub async fn keep_awake_pulse(&mut self) -> ProtocolResult<()> {
         let timeout = self.io_timeout.min(Duration::from_secs(10));
-        with_io_timeout(timeout, "keep_awake_pulse", async {
-            let mut indigo: IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>> = self
-                .tunnel
-                .connect_service_with_timeout(&mut self.handshake, timeout)
-                .await?;
+        let res = with_io_timeout(timeout, "keep_awake_pulse", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
             indigo
                 .send_button(
                     INDIGO_KEEP_AWAKE_USAGE_PAGE,
@@ -3396,26 +4165,43 @@ impl ProtocolSession {
                 .await?;
             Ok(())
         })
-        .await
+        .await;
+        if res.is_err() {
+            self.indigo_hid_client = None;
+        }
+        res
     }
 
     /// Stop any active DisplayService media stream and ensure virtual keyboard surfaces are
     /// cleanly released so the iOS on-screen software keyboard and Camera restore immediately.
     pub async fn sleep_hid_and_display(&mut self) -> ProtocolResult<()> {
-        self.hid_client = None;
+        self.auto_lift_stale_contacts().await;
+        self.reset_hid_client();
+        self.indigo_hid_client = None;
+        self.app_service_client = None;
+        self.device_info_client = None;
         self.screen_capture_client = None;
         self.pasteboard_pool = None;
         let stop_timeout = self.io_timeout.min(Duration::from_secs(5));
-        if let Some(gate) = self.hid_gate.take() {
+        let had_gate = if let Some(gate) = self.hid_gate.take() {
             let _ = tokio::time::timeout(stop_timeout, gate.stop()).await;
+            true
+        } else {
+            false
+        };
+        if let TunnelTransport::Adapter(ref mut adapter) = self.tunnel {
+            let _ = reap_orphaned_display_streams(adapter, &self.handshake, stop_timeout).await;
         }
-        if let Ok(mut disp) = self
-            .tunnel
-            .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
-                &mut self.handshake,
-                stop_timeout,
-            )
-            .await
+        // Only fall back to broad `stop_media_stream()` when this session had no tracked gate to
+        // stop selectively (preserving any concurrent sibling session's streams).
+        if !had_gate
+            && let Ok(mut disp) = self
+                .tunnel
+                .connect_service_with_timeout::<DisplayServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                    &mut self.handshake,
+                    stop_timeout,
+                )
+                .await
         {
             let _ = tokio::time::timeout(stop_timeout, disp.stop_media_stream()).await;
         }
@@ -3536,12 +4322,13 @@ impl ProtocolSession {
             }
         };
         let gate_timeout = self.io_timeout.min(Duration::from_secs(15));
+        let display_id = self.resolved_display_id();
         match &mut self.tunnel {
             TunnelTransport::Adapter(adapter) => {
                 let stream = start_screen_media_stream_with_mode(
                     adapter,
                     &mut self.handshake,
-                    1,
+                    display_id,
                     gate_timeout,
                     mode,
                 )
@@ -3636,9 +4423,9 @@ impl ProtocolSession {
         include_offscreen: bool,
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
-        let current_push_epoch = self.push_epoch.load(Ordering::Acquire);
-        if current_push_epoch != self.last_seen_push_epoch {
-            self.last_seen_push_epoch = current_push_epoch;
+        let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
+        if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
+            self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
         let open_timeout = self.io_timeout.min(Duration::from_secs(12));
@@ -3659,7 +4446,7 @@ impl ProtocolSession {
             )
             .await
         };
-        match first {
+        let result = match first {
             Ok(ok) => Ok(ok),
             Err(
                 err @ (ProtocolError::AxTimeout(_)
@@ -3690,6 +4477,300 @@ impl ProtocolSession {
                 retry
             }
             Err(other) => Err(other),
+        };
+        let (seq, mut screen) = result?;
+        self.enrich_ax_app_bundle_ids(&mut screen).await;
+        Ok((seq, screen))
+    }
+
+    /// Fast `InitialDump`-only AX screen read skipping the second `Additional` pass when
+    /// identifiers are unneeded. Enriches `AxAppInfo.bundle_id` from the bounded process cache.
+    pub async fn read_ax_screen_fast(
+        &mut self,
+        max_age: Option<Duration>,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> ProtocolResult<(u64, AxScreen)> {
+        self.sync_supervisor_invalidation();
+        let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
+        if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
+            self.last_seen_ax_invalidation_epoch = current_ax_epoch;
+            self.invalidate_ax_cache().await;
+        }
+        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            self.open_ax_connection(open_timeout).await?;
+        }
+        let read_timeout = self.io_timeout.min(Duration::from_secs(10));
+        let conn = self.ax_conn.as_ref().unwrap();
+        let (seq, mut screen) = conn
+            .read_screen_with_options(AxReadOptions {
+                max_age,
+                full: false,
+                initial_dump_only: true,
+                include_offscreen,
+                raw,
+                timeout: read_timeout,
+            })
+            .await?;
+        self.enrich_ax_app_bundle_ids(&mut screen).await;
+        Ok((seq, screen))
+    }
+
+    /// Execute a native RemoteAX action (e.g. [`AxAction::Press`], [`AxAction::Activate`])
+    /// directly on an element identified by [`ObjKey`].
+    pub async fn ax_perform_action(
+        &mut self,
+        key: ObjKey,
+        action: AxAction,
+        parameters: Option<plist::Value>,
+    ) -> ProtocolResult<Option<KaValue>> {
+        self.sync_supervisor_invalidation();
+        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            self.open_ax_connection(open_timeout).await?;
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(8));
+        let conn = self.ax_conn.as_ref().unwrap();
+        let answer = conn
+            .perform_action(key, action, parameters, timeout)
+            .await?;
+        self.invalidate_ax_cache().await;
+        Ok(answer)
+    }
+
+    /// Mutate an accessibility attribute (such as `ATTR_VALUE`) directly via RemoteAX.
+    pub async fn ax_set_attribute(
+        &mut self,
+        key: ObjKey,
+        attribute: i64,
+        value: plist::Value,
+    ) -> ProtocolResult<Option<KaValue>> {
+        self.sync_supervisor_invalidation();
+        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            self.open_ax_connection(open_timeout).await?;
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(8));
+        let conn = self.ax_conn.as_ref().unwrap();
+        let answer = conn.set_attribute(key, attribute, value, timeout).await?;
+        self.invalidate_ax_cache().await;
+        Ok(answer)
+    }
+
+    /// Best-effort enrichment of `AxScreen.apps[*].bundle_id` using a bounded (2 s cap)
+    /// `list_processes` + installed app path-prefix cache (60 s hit / 10 s miss TTL).
+    async fn enrich_ax_app_bundle_ids(&mut self, screen: &mut AxScreen) {
+        let now = std::time::Instant::now();
+        let mut missing_pids: Vec<u32> = Vec::new();
+        for app in &mut screen.apps {
+            if app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(app.pid) else {
+                continue;
+            };
+            if let Some(cached) = self.process_bundle_cache.get_pid(pid, now) {
+                if let Some(bid) = cached {
+                    app.bundle_id = Some(bid.to_owned());
+                }
+            } else if !missing_pids.contains(&pid) {
+                missing_pids.push(pid);
+            }
+        }
+        if missing_pids.is_empty() {
+            return;
+        }
+
+        let lookup_timeout = self.io_timeout.min(PROCESS_BUNDLE_RESOLVE_TIMEOUT);
+        let procs = match tokio::time::timeout(lookup_timeout, async {
+            let client = self.ensure_app_service_client(lookup_timeout).await?;
+            client
+                .list_processes()
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await
+        {
+            Ok(Ok(procs)) => procs,
+            _ => {
+                self.app_service_client = None;
+                for pid in missing_pids {
+                    self.process_bundle_cache.insert_pid(pid, None, now);
+                }
+                return;
+            }
+        };
+
+        let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
+        for proc_tok in procs {
+            if missing_pids.contains(&proc_tok.pid)
+                && let Some(url) = proc_tok.executable_url
+                && !url.relative.is_empty()
+            {
+                exe_by_pid.insert(proc_tok.pid, url.relative);
+            }
+        }
+
+        let need_app_paths = exe_by_pid
+            .values()
+            .any(|exe| !exe.contains("/SpringBoard.app/") && !exe.ends_with("/SpringBoard"));
+        if need_app_paths && self.process_bundle_cache.get_app_paths(now).is_none() {
+            if let Ok(mut app_client) = self
+                .tunnel
+                .connect_service_with_timeout::<AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                    &mut self.handshake,
+                    lookup_timeout,
+                )
+                .await
+                && let Ok(StreamCollectOutcome::Complete(apps)) = collect_stream_with_timeouts(
+                    app_client.stream_apps(false, true, true, true, true),
+                    lookup_timeout,
+                    lookup_timeout,
+                    "enrich_ax_app_bundle_ids(stream_apps)",
+                )
+                .await
+            {
+                let paths: Vec<(String, String)> = apps
+                    .into_iter()
+                    .filter(|a| !a.path.is_empty() && !a.bundle_identifier.is_empty())
+                    .map(|a| (a.path, a.bundle_identifier))
+                    .collect();
+                self.process_bundle_cache.set_app_paths(paths, now);
+            }
+        }
+
+        let app_paths = self
+            .process_bundle_cache
+            .get_app_paths(now)
+            .unwrap_or(&[])
+            .to_vec();
+        for pid in missing_pids {
+            let resolved = exe_by_pid
+                .get(&pid)
+                .and_then(|exe| resolve_bundle_id_from_exe_path(exe, &app_paths));
+            self.process_bundle_cache
+                .insert_pid(pid, resolved.clone(), now);
+        }
+
+        for app in &mut screen.apps {
+            if app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
+            if let Ok(pid) = u32::try_from(app.pid)
+                && let Some(Some(bid)) = self.process_bundle_cache.get_pid(pid, now)
+            {
+                app.bundle_id = Some(bid.to_owned());
+            }
+        }
+    }
+
+    /// Optional CoreDevice 699.2 (iOS 27.3+) `fetchddimetadata` RPC with clean `Ok(None)`
+    /// fallback on iOS <27.3.
+    pub async fn fetch_ddi_metadata_coredevice(
+        &mut self,
+    ) -> ProtocolResult<Option<serde_json::Value>> {
+        if !self.coredevice_push_capabilities().fetch_ddi_metadata {
+            return Ok(None);
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(8));
+        match self
+            .invoke_device_info_cached(
+                COREDEVICE_FEATURE_FETCH_DDI_METADATA,
+                plist::Dictionary::new(),
+                timeout,
+            )
+            .await
+        {
+            Ok(val) => Ok(Some(plist_to_json(&val))),
+            Err(err) => {
+                debug!("CoreDevice fetchddimetadata unavailable ({err}); returning None");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Optional CoreDevice 699.2 (iOS 27.3+) `dtmotiond` shake simulation (`simulateshake`),
+    /// returning `Ok(false)` on iOS <27.3 so callers fall back cleanly.
+    pub async fn simulate_shake_coredevice(&mut self) -> ProtocolResult<bool> {
+        if !self.coredevice_push_capabilities().motion_service {
+            return Ok(false);
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(6));
+        let Ok(mut svc) = self.open_core_device_service(DTMOTIOND_SERVICE).await else {
+            return Ok(false);
+        };
+        match with_io_timeout(timeout, "dtmotiond_simulateshake", async {
+            svc.invoke_with_plist(DTMOTIOND_FEATURE_SIMULATE_SHAKE, plist::Dictionary::new())
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                debug!("dtmotiond simulateshake unavailable ({err})");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Optional CoreDevice 699.2 (iOS 27.3+) `dtmotiond` orientation control (`orientationcontrol`),
+    /// returning `Ok(false)` on iOS <27.3 so callers fall back to `OrientationServiceClient`.
+    pub async fn set_orientation_coredevice(
+        &mut self,
+        orientation: Orientation,
+    ) -> ProtocolResult<bool> {
+        if !self.coredevice_push_capabilities().motion_service {
+            return Ok(false);
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(6));
+        let Ok(mut svc) = self.open_core_device_service(DTMOTIOND_SERVICE).await else {
+            return Ok(false);
+        };
+        let orientation_wire = match orientation {
+            Orientation::Portrait => "portrait",
+            Orientation::LandscapeRight => "landscape_right",
+            Orientation::PortraitUpsideDown => "portrait_upside_down",
+            Orientation::LandscapeLeft => "landscape_left",
+        };
+        let mut args = plist::Dictionary::new();
+        args.insert(
+            "orientation".into(),
+            plist::Value::String(orientation_wire.to_owned()),
+        );
+        match with_io_timeout(timeout, "dtmotiond_orientationcontrol", async {
+            svc.invoke_with_plist(DTMOTIOND_FEATURE_ORIENTATION_CONTROL, args)
+                .await
+                .map_err(ProtocolError::Idevice)
+        })
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                debug!("dtmotiond orientationcontrol unavailable ({err})");
+                Ok(false)
+            }
         }
     }
 
@@ -3722,7 +4803,7 @@ impl ProtocolSession {
         transport: FileTransport,
     ) -> ProtocolResult<u64> {
         let clean_remote = sanitize_remote_path(remote_path)?;
-        let data = std::fs::read(local_path)?;
+        let data = tokio::fs::read(local_path).await?;
         let size = data.len() as u64;
         if size > 512 * 1024 * 1024 {
             return Err(ProtocolError::InvalidArgument(
@@ -4092,13 +5173,14 @@ impl ProtocolSession {
         };
 
         if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        std::fs::write(local_path, &bytes)?;
+        tokio::fs::write(local_path, &bytes).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(local_path, std::fs::Permissions::from_mode(0o600));
+            let _ = tokio::fs::set_permissions(local_path, std::fs::Permissions::from_mode(0o600))
+                .await;
         }
         Ok(bytes.len() as u64)
     }
@@ -4545,13 +5627,8 @@ impl ProtocolSession {
         local_path: &Path,
         upgrade: bool,
     ) -> ProtocolResult<AppInstallSummary> {
-        let local_owned = local_path.to_path_buf();
         let (ipa_bytes, metadata, staging_name) =
-            tokio::task::spawn_blocking(move || prepare_ipa_package(&local_owned))
-                .await
-                .map_err(|e| {
-                    ProtocolError::InvalidArgument(format!("IPA preparation task failed: {e}"))
-                })??;
+            prepare_ipa_package_async(local_path.to_path_buf()).await?;
         let ipa_size_bytes = ipa_bytes.len() as u64;
         let install_timeout = self.io_timeout.max(Duration::from_secs(180));
 
@@ -6420,6 +7497,43 @@ pub async fn pair_remote_over_usb(udid_filter: Option<&str>) -> ProtocolResult<(
         .into_client(&host_name)
         .map_err(|e| ProtocolError::Pairing(format!("RemotePairing client init failed: {e}")))?;
 
+    let existing_path = remote_pairing_file_path(&udid);
+    if existing_path.exists()
+        && let Ok(mut existing_rp) = load_rp_pairing_file_async(existing_path.clone()).await
+    {
+        // Guard against clobbering a valid saved RpPairingFile on transient USB/network glitches:
+        // verify the existing pairing first and only replace it on explicit PairVerifyFailed.
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            client.connect(&mut existing_rp, || async { "000000".to_string() }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                let saved_path = save_rp_pairing_file_async(udid.clone(), existing_rp).await?;
+                return Ok((udid, saved_path));
+            }
+            Ok(Err(err)) if is_pair_verify_failed_error(&err.to_string()) => {
+                warn!(
+                    udid = %udid,
+                    "existing RemotePairing record rejected by device ({err}); re-pairing fresh credentials"
+                );
+            }
+            Ok(Err(err)) => {
+                return Err(ProtocolError::Pairing(format!(
+                    "USB RemotePairing verification failed without explicit PairVerifyFailed (preserving existing {}): {err}",
+                    existing_path.display()
+                )));
+            }
+            Err(_) => {
+                return Err(ProtocolError::Pairing(format!(
+                    "Timed out verifying existing RemotePairing record (preserving existing {})",
+                    existing_path.display()
+                )));
+            }
+        }
+    }
+
     let mut rp_file = RpPairingFile::generate(&host_name);
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -6434,7 +7548,7 @@ pub async fn pair_remote_over_usb(udid_filter: Option<&str>) -> ProtocolResult<(
     })?
     .map_err(|e| ProtocolError::Pairing(format!("USB RemotePairing handshake failed: {e}")))?;
 
-    let saved_path = save_rp_pairing_file(&udid, &rp_file)?;
+    let saved_path = save_rp_pairing_file_async(udid.clone(), rp_file).await?;
     Ok((udid, saved_path))
 }
 
@@ -7065,5 +8179,265 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ProtocolError::Timeout(_)));
         assert_eq!(mock_timeout.seen_kill_existing, vec![true]);
+    }
+
+    #[test]
+    fn tunnel_mss_caps_usb_lan_wifi_and_tailscale_cleanly() {
+        assert_eq!(USB_TUNNEL_MSS, 8132);
+        // Tailscale IPv4 & IPv6 clamp to 1220 even when advertised MTU is 1500/8192.
+        assert_eq!(compute_wifi_tunnel_mss("100.64.12.34", 8192), 1220);
+        assert_eq!(compute_wifi_tunnel_mss("fd7a:115c:a1e0::1", 1500), 1220);
+        // Standard LAN Wi-Fi clamps to 1440 even when advertised MTU is 8192.
+        assert_eq!(compute_wifi_tunnel_mss("192.168.1.42", 8192), 1440);
+        assert_eq!(compute_wifi_tunnel_mss("fe80::1%en0", 8192), 1440);
+        // Smaller advertised MTU is respected down to MIN_TUNNEL_MSS (536).
+        assert_eq!(compute_wifi_tunnel_mss("192.168.1.42", 1000), 940);
+        assert_eq!(compute_wifi_tunnel_mss("192.168.1.42", 200), 536);
+        assert_eq!(compute_wifi_tunnel_mss("100.64.1.2", 0), 1220);
+    }
+
+    #[test]
+    fn darwin_notification_ax_invalidation_only_triggers_for_ui_relevant_events() {
+        assert!(darwin_notification_invalidates_ax(
+            &DarwinNotificationName::FrontmostAppChanged
+        ));
+        assert!(darwin_notification_invalidates_ax(
+            &DarwinNotificationName::SpringBoardLockState
+        ));
+        assert!(darwin_notification_invalidates_ax(
+            &DarwinNotificationName::SpringBoardHasBlankedScreen
+        ));
+        assert!(darwin_notification_invalidates_ax(
+            &DarwinNotificationName::KeybagLockStatus
+        ));
+
+        assert!(!darwin_notification_invalidates_ax(
+            &DarwinNotificationName::RingerState
+        ));
+        assert!(!darwin_notification_invalidates_ax(
+            &DarwinNotificationName::ApplicationInstalled
+        ));
+        assert!(!darwin_notification_invalidates_ax(
+            &DarwinNotificationName::Custom("com.example.noise".into())
+        ));
+    }
+
+    #[test]
+    fn darwin_generation_lock_cache_respects_generations_dirty_flag_and_ttl() {
+        let now = std::time::Instant::now();
+        let entry = CachedLockClassification {
+            classification: EffectiveLockClassification::Unlocked,
+            lock_generation: 3,
+            backlight_generation: 5,
+            cached_at: now,
+        };
+        let clean_snap = DarwinPushSnapshot {
+            lock_state_dirty: false,
+            ..DarwinPushSnapshot::default()
+        };
+        let dirty_snap = DarwinPushSnapshot {
+            lock_state_dirty: true,
+            ..DarwinPushSnapshot::default()
+        };
+
+        assert!(cached_lock_is_valid(
+            &entry,
+            true,
+            &clean_snap,
+            3,
+            5,
+            now + Duration::from_secs(5),
+            LOCK_CACHE_TTL
+        ));
+        // Dead push task invalidates cache.
+        assert!(!cached_lock_is_valid(
+            &entry,
+            false,
+            &clean_snap,
+            3,
+            5,
+            now,
+            LOCK_CACHE_TTL
+        ));
+        // Dirty snapshot invalidates cache.
+        assert!(!cached_lock_is_valid(
+            &entry,
+            true,
+            &dirty_snap,
+            3,
+            5,
+            now,
+            LOCK_CACHE_TTL
+        ));
+        // Generation bump invalidates cache.
+        assert!(!cached_lock_is_valid(
+            &entry,
+            true,
+            &clean_snap,
+            4,
+            5,
+            now,
+            LOCK_CACHE_TTL
+        ));
+        assert!(!cached_lock_is_valid(
+            &entry,
+            true,
+            &clean_snap,
+            3,
+            6,
+            now,
+            LOCK_CACHE_TTL
+        ));
+        // TTL expiry invalidates cache.
+        assert!(!cached_lock_is_valid(
+            &entry,
+            true,
+            &clean_snap,
+            3,
+            5,
+            now + Duration::from_secs(31),
+            LOCK_CACHE_TTL
+        ));
+    }
+
+    #[test]
+    fn drag_trajectory_uses_monotonic_ease_out_deceleration() {
+        let pts = plan_drag_trajectory(10_000, 50_000, 10_000, 10_000, 10);
+        assert_eq!(pts.len(), 11);
+        assert_eq!(pts[0], (10_000, 50_000));
+        assert_eq!(*pts.last().unwrap(), (10_000, 10_000));
+
+        // Ease-out moves faster at the start and decelerates toward the end.
+        let first_delta = pts[0].1 - pts[1].1;
+        let last_delta = pts[9].1 - pts[10].1;
+        assert!(
+            first_delta > last_delta * 3,
+            "expected ease-out deceleration (first_delta={first_delta}, last_delta={last_delta})"
+        );
+        // Monotonic non-increasing Y from 50_000 down to 10_000.
+        for pair in pts.windows(2) {
+            assert!(pair[0].1 >= pair[1].1);
+        }
+    }
+
+    #[test]
+    fn pinch_contacts_use_zero_based_ids_and_four_lift_settle_frames() {
+        let frames = plan_pinch_contacts(32_768, 32_768, 2.0, 0.0, 10);
+        // 11 motion frames (0..=10) + 4 lift settle frames = 15 total frames.
+        assert_eq!(frames.len(), 11 + PINCH_LIFT_SETTLE_FRAMES);
+
+        for frame in &frames {
+            assert_eq!(frame[0].identity, 0);
+            assert_eq!(frame[1].identity, 1);
+            assert!(frame[0].touching);
+            assert!(frame[1].touching);
+        }
+
+        // Scale 2.0 spreads the two fingers apart from start to end.
+        let start_span = frames[0][1].x.abs_diff(frames[0][0].x);
+        let end_span = frames[10][1].x.abs_diff(frames[10][0].x);
+        assert!(end_span > start_span);
+
+        // Final 4 frames are stationary hold frames matching frame[10].
+        let target = frames[10];
+        for settle_frame in &frames[11..] {
+            assert_eq!(settle_frame[0].x, target[0].x);
+            assert_eq!(settle_frame[0].y, target[0].y);
+            assert_eq!(settle_frame[1].x, target[1].x);
+            assert_eq!(settle_frame[1].y, target[1].y);
+        }
+    }
+
+    #[test]
+    fn parses_active_display_ids_for_foldable_and_single_display_devices() {
+        let foldable = serde_json::json!({
+            "displays": [
+                { "displayId": 1, "uniqueId": "COVER-UID-1", "primary": true, "active": false },
+                { "displayId": 2, "uniqueId": "INNER-UID-2", "primary": false, "active": true }
+            ]
+        });
+        assert_eq!(
+            parse_active_display_ids(&foldable),
+            (Some(2), Some("INNER-UID-2".to_owned()))
+        );
+
+        let single = serde_json::json!({
+            "displays": [
+                { "displayId": 1, "uniqueID": "MAIN-UID-1", "primary": true }
+            ]
+        });
+        assert_eq!(
+            parse_active_display_ids(&single),
+            (Some(1), Some("MAIN-UID-1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn resolves_deepest_app_bundle_prefix_and_caches_hits_and_misses() {
+        let app_paths = vec![
+            (
+                "/var/containers/Bundle/Application/AAA".to_owned(),
+                "com.example.parent".to_owned(),
+            ),
+            (
+                "/var/containers/Bundle/Application/AAA/App.app/PlugIns/Ext.appex".to_owned(),
+                "com.example.parent.ext".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            resolve_bundle_id_from_exe_path(
+                "/var/containers/Bundle/Application/AAA/App.app/PlugIns/Ext.appex/Ext",
+                &app_paths
+            ),
+            Some("com.example.parent.ext".to_owned())
+        );
+        assert_eq!(
+            resolve_bundle_id_from_exe_path(
+                "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+                &app_paths
+            ),
+            Some("com.apple.springboard".to_owned())
+        );
+
+        let now = std::time::Instant::now();
+        let mut cache = ProcessBundleCache::default();
+        cache.insert_pid(101, Some("com.example.app".to_owned()), now);
+        cache.insert_pid(202, None, now);
+        assert_eq!(cache.get_pid(101, now), Some(Some("com.example.app")));
+        assert_eq!(cache.get_pid(202, now), Some(None));
+        // Miss expires after 10s while hit remains valid up to 60s.
+        let after_15s = now + Duration::from_secs(15);
+        assert_eq!(cache.get_pid(101, after_15s), Some(Some("com.example.app")));
+        assert_eq!(cache.get_pid(202, after_15s), None);
+    }
+
+    #[test]
+    fn pair_verify_failed_classifier_distinguishes_rejection_from_transient_errors() {
+        assert!(is_pair_verify_failed_error(
+            "RemotePairingError::PairVerifyFailed"
+        ));
+        assert!(is_pair_verify_failed_error("pair verify failed for device"));
+        assert!(is_pair_verify_failed_error("invalid pairing record"));
+        assert!(!is_pair_verify_failed_error(
+            "connection timed out after 15s"
+        ));
+        assert!(!is_pair_verify_failed_error(
+            "connection refused (os error 111)"
+        ));
+        assert!(!is_pair_verify_failed_error("network is unreachable"));
+    }
+
+    #[test]
+    fn detects_coredevice_699_2_push_and_motion_capabilities() {
+        let caps = CoreDevicePushCapabilities::from_advertised_names([
+            crate::push_engine::COREDEVICE_FEATURE_DISPLAY_INFO_UPDATES,
+            crate::push_engine::COREDEVICE_FEATURE_FETCH_DDI_METADATA,
+            crate::push_engine::DTMOTIOND_SERVICE,
+        ]);
+        assert!(caps.display_info_updates);
+        assert!(caps.fetch_ddi_metadata);
+        assert!(caps.motion_service);
+        assert!(!caps.observe_darwin_notification);
+        assert!(!caps.stream_process_list);
     }
 }

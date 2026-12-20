@@ -140,10 +140,37 @@ pub fn downscale_to_box(img: &DynamicImage, max_dim: u32, fast: bool) -> (Dynami
     (img.resize_exact(nw, nh, filter), true)
 }
 
+/// Returns `true` if `img` uses >8-bit channels (such as 16-bit Display P3 OLED PNGs
+/// emitted by iOS 27 `ScreenCaptureService`).
+pub fn is_high_bit_depth_image(img: &DynamicImage) -> bool {
+    matches!(
+        img,
+        DynamicImage::ImageLuma16(_)
+            | DynamicImage::ImageLumaA16(_)
+            | DynamicImage::ImageRgb16(_)
+            | DynamicImage::ImageRgba16(_)
+            | DynamicImage::ImageRgb32F(_)
+            | DynamicImage::ImageRgba32F(_)
+    )
+}
+
+/// Normalize 16-bit/float screenshots (e.g. iOS 27 Display P3 16-bit RGBA PNGs) to 8-bit RGB
+/// so downstream PNG/JPEG encoding never bloats payloads or fails 8-bit encoders.
+pub fn normalize_to_8bit_rgb(img: DynamicImage) -> DynamicImage {
+    match img {
+        DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(rgb),
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    }
+}
+
 fn encode_png_bytes(img: &DynamicImage) -> VisionResult<Vec<u8>> {
     let mut buf = Vec::new();
     let mut cursor = Cursor::new(&mut buf);
-    img.write_to(&mut cursor, ImageFormat::Png)?;
+    if is_high_bit_depth_image(img) {
+        img.to_rgb8().write_to(&mut cursor, ImageFormat::Png)?;
+    } else {
+        img.write_to(&mut cursor, ImageFormat::Png)?;
+    }
     Ok(buf)
 }
 
@@ -182,6 +209,9 @@ pub fn enforce_image_budget(
         )));
     }
     let (mut working, mut downscaled) = downscale_to_box(img, config.max_dim, config.fast_filter);
+    if is_high_bit_depth_image(&working) {
+        working = normalize_to_8bit_rgb(working);
+    }
     let mut fell_back_to_jpeg = false;
 
     if config.preferred_format == ScreenshotFormat::Png {
@@ -496,5 +526,39 @@ mod tests {
         let err = enforce_screenshot_budget(&noisy, &impossible).unwrap_err();
         assert!(matches!(err, VisionError::BudgetExceeded(_)));
         assert!(!err.to_string().contains("ocr execution failed"));
+    }
+
+    #[test]
+    fn high_bit_depth_16bit_display_p3_png_downscales_to_8bit_under_budget() {
+        // Simulate an iOS 27 OLED 16-bit RGBA Display P3 PNG (1290x2796 -> 16-bit channels).
+        let mut rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(1290, 2796);
+        for (x, y, px) in rgba16.enumerate_pixels_mut() {
+            let r = ((x * 50) & 0xFFFF) as u16;
+            let g = ((y * 23) & 0xFFFF) as u16;
+            let b = (((x ^ y) * 37) & 0xFFFF) as u16;
+            *px = image::Rgba([r, g, b, 65535]);
+        }
+        let img16 = DynamicImage::ImageRgba16(rgba16);
+        assert!(is_high_bit_depth_image(&img16));
+
+        let mut raw_16bit_png = Vec::new();
+        img16
+            .write_to(&mut Cursor::new(&mut raw_16bit_png), ImageFormat::Png)
+            .unwrap();
+
+        // PNG preferred: must downscale to <=1280px, convert to 8-bit, and fit budget.
+        let png_cfg = ScreenshotBudgetConfig {
+            max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+            max_dim: DEFAULT_BUDGET_MAX_DIM,
+            preferred_format: ScreenshotFormat::Png,
+            ..Default::default()
+        };
+        let encoded = enforce_screenshot_budget(&raw_16bit_png, &png_cfg).unwrap();
+        assert!(encoded.downscaled);
+        assert_eq!(encoded.height, DEFAULT_BUDGET_MAX_DIM);
+        assert!(encoded.raw_bytes_len <= MAX_RAW_SCREENSHOT_BYTES);
+        assert!(encoded.base64_len < MAX_BASE64_SCREENSHOT_BYTES);
+        let decoded = image::load_from_memory(&encoded.bytes).unwrap();
+        assert!(!is_high_bit_depth_image(&decoded));
     }
 }

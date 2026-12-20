@@ -28,14 +28,17 @@ const SELECTOR_SUBSCRIBE: &str = "clientNeedsAccessibility:";
 const SELECTOR_PUSH: &str = "processDataFromRemoteDevice:";
 const SELECTOR_ASK: &str = "processDataFromHost:";
 
-/// Minimum delay before a dump counts as answering a fresh request (matches `remote_ax.py`).
-pub const ANSWER_AT_LEAST: Duration = Duration::from_millis(700);
+/// Post-dump quiescence window before accepting a fresh `InitialDump` so a burst of
+/// back-to-back animation frames can supersede it without imposing a 700ms fixed floor.
+pub const POST_DUMP_QUIESCENCE: Duration = Duration::from_millis(100);
+/// Minimum settle window after a fresh request (kept exported for backwards compatibility).
+pub const ANSWER_AT_LEAST: Duration = POST_DUMP_QUIESCENCE;
 /// Wait before re-requesting a dump if silent.
 pub const ASK_AGAIN: Duration = Duration::from_millis(6500);
 /// Overall reading timeout.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(14);
-/// Wait for the second pass (`additional` dump with identifiers/hints).
-pub const SECOND_PASS_WAIT: Duration = Duration::from_millis(2500);
+/// Capped wait for the second pass (`additional` dump with identifiers/hints) when needed.
+pub const SECOND_PASS_WAIT: Duration = Duration::from_millis(800);
 /// Default cached reading reuse age.
 pub const REUSE_MAX_AGE: Duration = Duration::from_millis(1500);
 
@@ -82,7 +85,7 @@ impl AxReadOptions {
 #[derive(Default)]
 struct AxState {
     seq: u64,
-    initial: Option<Dump>,
+    initial: Option<Arc<Dump>>,
     initial_at: Option<Instant>,
     mutated_at: Option<Instant>,
     asked_at: Option<Instant>,
@@ -90,7 +93,7 @@ struct AxState {
     unparsed: u64,
     empty: u64,
     full_seq: u64,
-    full: Option<Dump>,
+    full: Option<Arc<Dump>>,
     answers: VecDeque<(Instant, AxAnswer)>,
 }
 
@@ -150,21 +153,29 @@ impl RemoteAxConnection {
                         if selector == SELECTOR_PUSH {
                             let arrived = Instant::now();
                             if let Some(payload_bytes) = extract_push_buffer(&msg) {
-                                match ax_tree::parse_payload(&payload_bytes) {
-                                    Ok(AxPayload::Dump(dump)) => {
-                                        let mut st = state_bg.lock().await;
-                                        accept_dump(&mut st, dump, arrived);
+                                let parsed = tokio::task::spawn_blocking(move || {
+                                    ax_tree::parse_payload(&payload_bytes)
+                                })
+                                .await;
+                                match parsed {
+                                    Ok(Ok(AxPayload::Dump(dump))) => {
+                                        handle_parsed_dump(&state_bg, dump, arrived).await;
                                     }
-                                    Ok(AxPayload::Answer(ans)) => {
+                                    Ok(Ok(AxPayload::Answer(ans))) => {
                                         let mut st = state_bg.lock().await;
                                         if st.answers.len() >= 32 {
                                             st.answers.pop_front();
                                         }
                                         st.answers.push_back((arrived, ans));
                                     }
-                                    Ok(AxPayload::Notification(_)) => {}
-                                    Err(err) => {
+                                    Ok(Ok(AxPayload::Notification(_))) => {}
+                                    Ok(Err(err)) => {
                                         debug!("remoteAXService payload parse failed: {err}");
+                                        let mut st = state_bg.lock().await;
+                                        st.unparsed += 1;
+                                    }
+                                    Err(join_err) => {
+                                        debug!("remoteAXService parse worker failed: {join_err}");
                                         let mut st = state_bg.lock().await;
                                         st.unparsed += 1;
                                     }
@@ -294,13 +305,13 @@ impl RemoteAxConnection {
         let started = Instant::now();
         let deadline = started + timeout;
 
-        // Check cached reading first
-        let mut got: Option<(u64, Dump)> = None;
+        // Check cached reading first (clone only the Arc while holding the mutex).
+        let mut got: Option<(u64, Arc<Dump>)> = None;
         if let Some(limit) = max_age {
             let st = self.state.lock().await;
             if let (Some(dump), Some(at)) = (&st.initial, st.initial_at) {
                 if cache_is_fresh(at, st.mutated_at, Instant::now(), limit) {
-                    got = Some((st.seq, dump.clone()));
+                    got = Some((st.seq, Arc::clone(dump)));
                 }
             }
         }
@@ -318,25 +329,27 @@ impl RemoteAxConnection {
             };
 
             while Instant::now() < deadline {
-                let earliest = asked_at + ANSWER_AT_LEAST;
                 let step_deadline = (asked_at + ASK_AGAIN).min(deadline);
                 got = wait_on_state(&self.state, &self.notify, step_deadline, |st| {
                     let now = Instant::now();
-                    let mut have_early_post_ask = false;
+                    let mut wait_until = step_deadline;
                     if let (Some(dump), Some(at)) = (&st.initial, st.initial_at) {
                         match classify_fresh_dump(
                             st.seq,
                             seq_before_ask,
                             at,
                             asked_at,
-                            earliest,
+                            POST_DUMP_QUIESCENCE,
                             now,
                         ) {
                             FreshDumpDecision::Accept => {
-                                return std::ops::ControlFlow::Break(Some((st.seq, dump.clone())));
+                                return std::ops::ControlFlow::Break(Some((
+                                    st.seq,
+                                    Arc::clone(dump),
+                                )));
                             }
-                            FreshDumpDecision::WaitSettle => {
-                                have_early_post_ask = true;
+                            FreshDumpDecision::WaitSettle(settle_at) => {
+                                wait_until = step_deadline.min(settle_at);
                             }
                             FreshDumpDecision::WaitNext => {}
                         }
@@ -344,11 +357,6 @@ impl RemoteAxConnection {
                     if self.is_closed() {
                         return std::ops::ControlFlow::Break(None);
                     }
-                    let wait_until = if have_early_post_ask {
-                        step_deadline.min(earliest)
-                    } else {
-                        step_deadline
-                    };
                     std::ops::ControlFlow::Continue(wait_until)
                 })
                 .await
@@ -361,7 +369,7 @@ impl RemoteAxConnection {
             }
         }
 
-        let (seq, dump) = match got {
+        let (seq, dump_arc) = match got {
             Some(pair) => pair,
             None => {
                 let st = self.state.lock().await;
@@ -374,15 +382,33 @@ impl RemoteAxConnection {
             }
         };
 
-        if !full {
-            return Ok((seq, dump));
+        // Fast-path: if the merged `Additional` dump for this `seq` is already ready, return it
+        // immediately with zero waiting.
+        if full {
+            let ready_full = {
+                let st = self.state.lock().await;
+                if st.full_seq == seq {
+                    st.full.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            };
+            if let Some(merged_arc) = ready_full {
+                return Ok((seq, (*merged_arc).clone()));
+            }
+        }
+
+        // Skip the `SECOND_PASS_WAIT` stall when callers don't need the additional pass or
+        // when the initial dump already carries accessibility identifiers.
+        if !full || dump_arc.has_identifiers() {
+            return Ok((seq, (*dump_arc).clone()));
         }
 
         let full_deadline = (Instant::now() + SECOND_PASS_WAIT).min(deadline);
         let merged = wait_on_state(&self.state, &self.notify, full_deadline, |st| {
             if st.full_seq == seq {
                 if let Some(merged) = &st.full {
-                    return std::ops::ControlFlow::Break(Some(merged.clone()));
+                    return std::ops::ControlFlow::Break(Some(Arc::clone(merged)));
                 }
             }
             if st.seq > seq || self.is_closed() {
@@ -392,7 +418,8 @@ impl RemoteAxConnection {
         })
         .await
         .flatten();
-        Ok((seq, merged.unwrap_or(dump)))
+        let final_arc = merged.unwrap_or(dump_arc);
+        Ok((seq, (*final_arc).clone()))
     }
 
     /// Perform a native AX action (`requestType = 7`) on `key` via `processDataFromHost:`.
@@ -547,38 +574,63 @@ fn find_buffer_in_aux(val: &AuxValue) -> Option<Vec<u8>> {
     }
 }
 
-fn accept_dump(state: &mut AxState, dump: Dump, arrived: Instant) {
+async fn handle_parsed_dump(state: &Mutex<AxState>, dump: Dump, arrived: Instant) {
     if dump.elements.is_empty() || dump.applications.is_empty() {
-        state.empty += 1;
+        let mut st = state.lock().await;
+        st.empty += 1;
         return;
     }
     match dump.kind {
         DumpKind::Initial => {
-            state.seq += 1;
-            let answers = state.answer_due
-                && state
-                    .asked_at
-                    .map(|asked| arrived >= asked + ANSWER_AT_LEAST)
-                    .unwrap_or(false);
-            if answers {
-                state.answer_due = false;
-            }
-            state.initial = Some(dump);
-            state.initial_at = Some(arrived);
+            let mut st = state.lock().await;
+            accept_initial_dump(&mut st, dump, arrived);
         }
         DumpKind::Additional | DumpKind::Other => {
-            if let Some(initial) = &state.initial {
-                if initial.same_elements(&dump) {
-                    let mut merged = initial.clone();
-                    merged.absorb(&dump);
-                    state.full = Some(merged);
-                    state.full_seq = state.seq;
-                }
-            } else {
+            // Snapshot the Arc<Dump> briefly under the lock, then perform the CPU-bound
+            // `same_elements` check + `absorb` merge completely outside the mutex.
+            let snapshot = {
+                let st = state.lock().await;
+                st.initial.as_ref().map(|init| (st.seq, Arc::clone(init)))
+            };
+            let Some((base_seq, initial_arc)) = snapshot else {
                 warn!("received additional AX dump before initial dump");
+                return;
+            };
+            let merged_opt = tokio::task::spawn_blocking(move || {
+                if initial_arc.same_elements(&dump) {
+                    let mut merged = (*initial_arc).clone();
+                    merged.absorb(&dump);
+                    Some(Arc::new(merged))
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(merged_arc) = merged_opt {
+                let mut st = state.lock().await;
+                if st.seq == base_seq {
+                    st.full = Some(merged_arc);
+                    st.full_seq = base_seq;
+                }
             }
         }
     }
+}
+
+fn accept_initial_dump(state: &mut AxState, dump: Dump, arrived: Instant) {
+    state.seq += 1;
+    let answers = state.answer_due
+        && state
+            .asked_at
+            .map(|asked| arrived >= asked)
+            .unwrap_or(false);
+    if answers {
+        state.answer_due = false;
+    }
+    state.initial = Some(Arc::new(dump));
+    state.initial_at = Some(arrived);
 }
 
 fn cache_is_fresh(
@@ -593,11 +645,11 @@ fn cache_is_fresh(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FreshDumpDecision {
-    /// Dump is fresh and settled; return immediately.
+    /// Dump is fresh and post-dump quiescence has elapsed; return immediately.
     Accept,
-    /// A new dump arrived after `asked_at` but before `earliest`; wait until `earliest` so any
-    /// follow-up post-animation dump can supersede it, then accept instead of stalling for `ASK_AGAIN`.
-    WaitSettle,
+    /// A new dump arrived after `asked_at`; wait until `settle_at` (`arrived + quiescence`) so
+    /// any burst follow-up frame can supersede it without imposing a 700ms fixed floor.
+    WaitSettle(Instant),
     /// No fresh post-ask dump yet; keep waiting until `step_deadline`.
     WaitNext,
 }
@@ -645,17 +697,15 @@ fn classify_fresh_dump(
     seq_before_ask: u64,
     arrived: Instant,
     asked_at: Instant,
-    earliest: Instant,
+    quiescence: Duration,
     now: Instant,
 ) -> FreshDumpDecision {
-    if arrived >= earliest {
-        return FreshDumpDecision::Accept;
-    }
     if seq > seq_before_ask && arrived >= asked_at {
-        if now >= earliest {
+        let settle_at = arrived + quiescence;
+        if now >= settle_at {
             FreshDumpDecision::Accept
         } else {
-            FreshDumpDecision::WaitSettle
+            FreshDumpDecision::WaitSettle(settle_at)
         }
     } else {
         FreshDumpDecision::WaitNext
@@ -665,37 +715,130 @@ fn classify_fresh_dump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ax_archive::KaValue;
+    use crate::ax_tree::{ATTR_HINT, ATTR_IDENTIFIER, ATTR_LABEL};
 
     #[test]
-    fn fast_warm_ax_reply_settles_without_stalling() {
+    fn fast_warm_ax_reply_settles_after_short_quiescence_without_700ms_floor() {
         let asked_at = Instant::now();
-        let earliest = asked_at + ANSWER_AT_LEAST;
-        // Fast reply arrives 150ms after ask (before ANSWER_AT_LEAST = 700ms).
-        let fast_arrived = asked_at + Duration::from_millis(150);
+        // Fast reply arrives 20ms after ask.
+        let fast_arrived = asked_at + Duration::from_millis(20);
+        let expected_settle = fast_arrived + POST_DUMP_QUIESCENCE;
 
-        // Immediately at 150ms: wait out the settle window so any follow-up dump can arrive.
+        // Immediately on arrival: wait only for post-dump quiescence (~100ms), NOT 700ms.
         assert_eq!(
-            classify_fresh_dump(11, 10, fast_arrived, asked_at, earliest, fast_arrived),
-            FreshDumpDecision::WaitSettle
+            classify_fresh_dump(
+                11,
+                10,
+                fast_arrived,
+                asked_at,
+                POST_DUMP_QUIESCENCE,
+                fast_arrived
+            ),
+            FreshDumpDecision::WaitSettle(expected_settle)
+        );
+        assert!(
+            expected_settle.duration_since(asked_at) < Duration::from_millis(250),
+            "quiescence settle must be far faster than the legacy 700ms floor"
         );
 
-        // Once the settle window elapses (700ms) with no superseding dump: accept immediately!
+        // Once post-dump quiescence elapses (~120ms total) with no superseding dump: accept!
         assert_eq!(
-            classify_fresh_dump(11, 10, fast_arrived, asked_at, earliest, earliest),
+            classify_fresh_dump(
+                11,
+                10,
+                fast_arrived,
+                asked_at,
+                POST_DUMP_QUIESCENCE,
+                expected_settle
+            ),
             FreshDumpDecision::Accept
         );
 
         // Pre-ask stale dump (seq unchanged) must never be accepted early.
         assert_eq!(
-            classify_fresh_dump(10, 10, asked_at, asked_at, earliest, earliest),
+            classify_fresh_dump(
+                10,
+                10,
+                asked_at,
+                asked_at,
+                POST_DUMP_QUIESCENCE,
+                asked_at + Duration::from_secs(1)
+            ),
             FreshDumpDecision::WaitNext
         );
 
-        // Dump arriving at or after `earliest` is accepted immediately.
-        let late_arrived = earliest + Duration::from_millis(50);
+        // Superseding dump shifts the quiescence window forward to the latest frame.
+        let second_arrived = asked_at + Duration::from_millis(70);
         assert_eq!(
-            classify_fresh_dump(12, 10, late_arrived, asked_at, earliest, late_arrived),
-            FreshDumpDecision::Accept
+            classify_fresh_dump(
+                12,
+                10,
+                second_arrived,
+                asked_at,
+                POST_DUMP_QUIESCENCE,
+                second_arrived + Duration::from_millis(30)
+            ),
+            FreshDumpDecision::WaitSettle(second_arrived + POST_DUMP_QUIESCENCE)
+        );
+    }
+
+    #[tokio::test]
+    async fn additional_dump_merges_outside_mutex_and_rejects_stale_seq() {
+        let state = Mutex::new(AxState::default());
+        let key = ObjKey {
+            pid: 42,
+            object_id: 1,
+        };
+
+        let mut initial = Dump::new(DumpKind::Initial, "initial".into());
+        initial.applications.push(key);
+        {
+            let el = initial.touch(key);
+            el.is_application = true;
+            el.attrs
+                .insert(ATTR_LABEL, KaValue::String("Continue".into()));
+        }
+        let t0 = Instant::now();
+        handle_parsed_dump(&state, initial, t0).await;
+
+        let mut additional = Dump::new(DumpKind::Additional, "additional".into());
+        additional.applications.push(key);
+        {
+            let el = additional.touch(key);
+            el.is_application = true;
+            el.attrs
+                .insert(ATTR_IDENTIFIER, KaValue::String("btn_continue".into()));
+            el.attrs
+                .insert(ATTR_HINT, KaValue::String("Proceeds to checkout".into()));
+        }
+        handle_parsed_dump(&state, additional, t0 + Duration::from_millis(30)).await;
+
+        let st = state.lock().await;
+        assert_eq!(st.seq, 1);
+        assert_eq!(st.full_seq, 1);
+        let merged = st.full.as_ref().expect("merged full dump should exist");
+        assert!(merged.has_identifiers());
+        assert_eq!(
+            merged.elements[&key]
+                .attrs
+                .get(&ATTR_IDENTIFIER)
+                .and_then(KaValue::as_str),
+            Some("btn_continue")
+        );
+        assert_eq!(
+            merged.elements[&key]
+                .attrs
+                .get(&ATTR_HINT)
+                .and_then(KaValue::as_str),
+            Some("Proceeds to checkout")
+        );
+        assert_eq!(
+            merged.elements[&key]
+                .attrs
+                .get(&ATTR_LABEL)
+                .and_then(KaValue::as_str),
+            Some("Continue")
         );
     }
 

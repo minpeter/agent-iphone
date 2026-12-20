@@ -244,6 +244,7 @@ impl PhoneBackend for SyntheticAndroidBackend {
                     parent: None,
                     depth: 1,
                     pid: 9001,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,

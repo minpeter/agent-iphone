@@ -13,26 +13,22 @@ use std::time::Duration;
 
 use agent_iphone_protocol::{
     AppInfoEntry, AxAppInfo, AxElement, AxRect, AxScreen, CdpEvalResult, ConnectionConfig,
-    CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
-    DEFAULT_CRYPTEX_INSTALL_TIMEOUT, DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass,
-    DiscoveredDevice, DiscoveredWifiService, FileDomain, FileTransport, HardwareButton, IconEntry,
-    LiveActivityInfo, LiveAudioPacket, LiveHevcFrame, Orientation, PhysicalDeviceInfo,
-    PreflightReport, PreflightSnapshot, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
-    RSD_FEAT_START_MEDIA_STREAM, RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY,
-    RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry,
-    StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig,
-    WdaHttpMethod, WdaHttpRequest, WdaSourceFormat, WebInspectorApp, WebViewTarget,
-    WifiServiceKind, build_wda_create_session_request, build_wda_delete_session_request,
+    CrashFilter, CrashReportContent, CrashReportEntry, DEFAULT_CRYPTEX_INSTALL_TIMEOUT,
+    DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass, DiscoveredDevice, DiscoveredWifiService,
+    FileDomain, FileTransport, HardwareButton, IconEntry, LiveActivityInfo, LiveAudioPacket,
+    LiveHevcFrame, Orientation, PhysicalDeviceInfo, PreflightReport, PreflightSnapshot,
+    ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD, RSD_FEAT_START_MEDIA_STREAM,
+    RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY, RSD_SVC_PASTEBOARD,
+    RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry, StreamHealth,
+    SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig, WdaHttpMethod,
+    WdaHttpRequest, WdaSourceFormat, WebInspectorApp, WebViewTarget, WifiServiceKind,
+    build_wda_create_session_request, build_wda_delete_session_request,
     build_wda_screenshot_request, build_wda_source_request, build_wda_status_request,
     build_wda_tap_request, discover_devices, discover_devices_with_options, evaluate_preflight,
-    extract_live_activities, list_crash_reports_afc, read_crash_report_afc, resolve_url_target_app,
-    validate_url,
+    extract_live_activities, fetch_usb_crash_reports_afc, resolve_url_target_app, validate_url,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
-use idevice::IdeviceService;
-use idevice::services::afc::AfcClient;
-use idevice::usbmuxd::Connection as UsbmuxConnection;
 use image::{ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1300,83 +1296,23 @@ impl PhoneBackend for IosCoreDeviceBackend {
             }));
         }
 
-        // 2. Fallback: direct USB usbmuxd AFC `/CrashReports` with parsed `.ips` summaries
-        //    for up to `limit.min(10)` entries.
+        // 2. Fallback: direct USB usbmuxd AFC `/CrashReports` via `agent-iphone-protocol`
+        //    with parsed `.ips` summaries for up to `limit.min(10)` entries.
         let timeout = self.call_timeout();
+        let max_summary_reads = effective_limit.min(10);
         let fut = async {
-            let mut mux = agent_iphone_protocol::muxd::connection()
-                .await
-                .map_err(|e| {
-                    CoreError::with_details(
-                        "CRASH_REPORTS_UNAVAILABLE",
-                        format!("usbmuxd unavailable for AFC crash report retrieval: {e}"),
-                        Some("Ensure usbmuxd is running and the iOS device is connected over USB or Wi-Fi CoreDevice.".into()),
-                        serde_json::json!({ "stage": "usbmuxd_connect", "udid": target_udid }),
-                    )
-                })?;
-            let devs = mux.get_devices().await.map_err(|e| {
-                CoreError::with_details(
-                    "CRASH_REPORTS_UNAVAILABLE",
-                    format!("failed to enumerate USB devices via usbmuxd: {e}"),
-                    Some("Check USB cable connection and device trust status.".into()),
-                    serde_json::json!({ "stage": "usbmuxd_list", "udid": target_udid }),
-                )
-            })?;
-            let target = devs
-                .into_iter()
-                .filter(|d| matches!(d.connection_type, UsbmuxConnection::Usb))
-                .find(|d| target_udid.is_none_or(|u| d.udid.eq_ignore_ascii_case(u)))
-                .ok_or_else(|| {
-                    CoreError::with_details(
-                        "CRASH_REPORTS_UNAVAILABLE",
-                        match target_udid {
-                            Some(u) => format!("USB device {u} not found for AFC crash report retrieval"),
-                            None => "No USB iOS device connected for AFC crash report retrieval".to_string(),
-                        },
-                        Some("Connect the target iOS device over USB or Wi-Fi CoreDevice to access CrashReports.".into()),
-                        serde_json::json!({ "stage": "device_lookup", "udid": target_udid }),
-                    )
-                })?;
-            let resolved_udid = target.udid.clone();
-            let provider =
-                target.to_provider(agent_iphone_protocol::muxd::addr().await, "agent-iphone");
-            let mut afc = AfcClient::connect(&provider).await.map_err(|e| {
-                CoreError::with_details(
-                    "CRASH_REPORTS_UNAVAILABLE",
-                    format!("AFC connection failed for device {resolved_udid}: {e}"),
-                    Some("Unlock the device and ensure pairing/trust is valid.".into()),
-                    serde_json::json!({ "stage": "afc_connect", "udid": resolved_udid }),
-                )
-            })?;
-            let entries = list_crash_reports_afc(&mut afc, None, &filter)
-                .await
-                .map_err(|e| {
-                    CoreError::with_details(
-                        "CRASH_REPORTS_UNAVAILABLE",
-                        format!("Failed to list crash reports over AFC for {resolved_udid}: {e}"),
-                        None,
-                        serde_json::json!({ "stage": "afc_list_crashes", "udid": resolved_udid }),
-                    )
-                })?;
-            let max_summary_reads = effective_limit.min(10);
-            let mut reports = Vec::with_capacity(entries.len());
-            for (idx, entry) in entries.into_iter().enumerate() {
-                if idx < max_summary_reads
-                    && let Ok(content) = read_crash_report_afc(&mut afc, &entry.path).await
-                {
-                    reports.push(crash_content_to_json(&content));
-                    continue;
-                }
-                let fallback_content = CrashReportContent {
-                    summary: CrashReportSummary {
-                        app_name: entry.process_name.clone(),
-                        ..CrashReportSummary::default()
-                    },
-                    entry,
-                    raw_text: String::new(),
-                };
-                reports.push(crash_content_to_json(&fallback_content));
-            }
+            let (resolved_udid, contents) =
+                fetch_usb_crash_reports_afc(target_udid, &filter, max_summary_reads)
+                    .await
+                    .map_err(|e| {
+                        CoreError::with_details(
+                            "CRASH_REPORTS_UNAVAILABLE",
+                            format!("AFC crash report retrieval failed: {e}"),
+                            Some("Ensure usbmuxd is running, the iOS device is connected and unlocked, and pairing/trust is valid.".into()),
+                            serde_json::json!({ "stage": "afc_fetch", "udid": target_udid }),
+                        )
+                    })?;
+            let reports: Vec<Value> = contents.iter().map(crash_content_to_json).collect();
             Ok::<Value, CoreError>(serde_json::json!({
                 "ok": true,
                 "udid": resolved_udid,
@@ -1670,6 +1606,7 @@ impl Default for MockPhoneBackend {
                     parent: None,
                     depth: 0,
                     pid: 1001,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -1694,6 +1631,7 @@ impl Default for MockPhoneBackend {
                     parent: Some("app00001".to_string()),
                     depth: 1,
                     pid: 1001,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -1718,6 +1656,7 @@ impl Default for MockPhoneBackend {
                     parent: Some("app00001".to_string()),
                     depth: 1,
                     pid: 1001,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -3099,6 +3038,7 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
             parent: parent.map(ToString::to_string),
             depth,
             pid: 1,
+            app_pid: None,
             on_screen: visible,
             raw: None,
             key: None,

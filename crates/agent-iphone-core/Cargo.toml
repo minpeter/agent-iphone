@@ -19,7 +19,6 @@ test-util = []
 [dependencies]
 agent-iphone-protocol.workspace = true
 agent-iphone-vision.workspace = true
-idevice.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 serde.workspace = true

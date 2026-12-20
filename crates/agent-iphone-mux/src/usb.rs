@@ -11,12 +11,13 @@
 //!    that is normally configuration 1, but a device left in a screen-capture
 //!    ("Valeria") or NCM mode advertises other configurations first. The
 //!    highest-value configuration that contains the mux interface wins.
-//! 3. Every write whose length is a multiple of `wMaxPacketSize` needs a
-//!    trailing zero-length packet, otherwise the device waits forever for the
-//!    end of the transfer.
+//! 3. Every write whose length is an exact non-zero multiple of
+//!    `wMaxPacketSize` is split by 1 byte (`len - 1`, `1`) so both USB bulk
+//!    transfers terminate with a short packet instead of relying on a
+//!    standalone zero-length packet (which WSL2/`usbipd-win` VHCI frequently
+//!    drops, stalling iOS 27).
 
 use std::path::PathBuf;
-#[cfg(not(windows))]
 use std::time::Duration;
 
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
@@ -24,13 +25,23 @@ use nusb::{Device, Endpoint};
 
 use crate::frame::{
     INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_SUBCLASS, PID_APPLE_SILICON_RESTORE_HIGH,
-    PID_APPLE_SILICON_RESTORE_LOW, PID_APPLE_T2_COPROCESSOR, PID_RANGE_HIGH, PID_RANGE_LOW,
-    VID_APPLE,
+    PID_APPLE_SILICON_RESTORE_LOW, PID_APPLE_SILICON_RESTORE_MAX, PID_APPLE_T2_COPROCESSOR,
+    PID_RANGE_HIGH, PID_RANGE_LOW, VID_APPLE,
 };
 
 /// Preferred Apple USB device mode ("initial" mode: four configurations, one
 /// of which carries the multiplexing interface).
 pub const MODE_INITIAL: u8 = 1;
+
+/// Upper bound for completing a single bulk-OUT write (1–2 URBs).
+///
+/// Prevents an iOS 27 USB idle engine wedge from blocking the single-threaded
+/// mux engine indefinitely.
+const BULK_OUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Short safety bound when draining cancelled URBs after a timeout or error so
+/// a wedged host controller cannot block cleanup forever.
+const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Errors from the USB transport.
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +52,9 @@ pub enum UsbError {
     /// A bulk transfer failed or was cancelled.
     #[error("usb transfer: {0}")]
     Transfer(#[from] TransferError),
+    /// A bulk-OUT transfer did not complete within the bounded timeout.
+    #[error("usb bulk-out transfer timed out after {0:?}")]
+    WriteTimeout(Duration),
     /// No Apple device is attached over USB.
     #[error("no Apple device attached over USB")]
     NotFound,
@@ -104,7 +118,11 @@ pub struct AppleDeviceInfo {
 impl AppleDeviceInfo {
     fn from_nusb(info: &nusb::DeviceInfo) -> Option<Self> {
         let vendor_id = info.vendor_id();
-        if vendor_id != VID_APPLE || !is_mux_capable_product(info.product_id()) {
+        let product_id = info.product_id();
+        if vendor_id != VID_APPLE
+            || is_protected_apple_bridge(vendor_id, product_id)
+            || !is_mux_capable_product(product_id)
+        {
             return None;
         }
         let serial = info.serial_number().unwrap_or_default().trim().to_string();
@@ -115,7 +133,7 @@ impl AppleDeviceInfo {
             udid,
             serial,
             vendor_id,
-            product_id: info.product_id(),
+            product_id,
             bus,
             address,
             location_id: (u32::from(bus) << 16) | u32::from(address),
@@ -171,13 +189,30 @@ fn format_udid_or_fallback(serial: &str, bus: u8, address: u8) -> String {
     }
 }
 
-/// True when `product_id` is a device that speaks the multiplex protocol
-/// (iPhone/iPad range, the T2 coprocessor, or Apple silicon restore mode).
+/// True when `(vendor_id, product_id)` identifies a protected Apple host/bridge
+/// device — specifically the Intel Mac T1/T2 bridge (`05ac:8600`) or Apple
+/// Silicon Mac (`05ac:1905`) — that must never be probed, mode-switched,
+/// config-switched, or have kernel drivers detached by the embedded iOS muxer.
+#[must_use]
+pub const fn is_protected_apple_bridge(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == VID_APPLE
+        && matches!(
+            product_id,
+            PID_APPLE_T2_COPROCESSOR | PID_APPLE_SILICON_RESTORE_MAX
+        )
+}
+
+/// True when `product_id` is an Apple iOS device that speaks the multiplex
+/// protocol (iPhone/iPad range `0x1290..=0x12bf`, or Apple silicon restore
+/// modes `0x1901..=0x1904`), excluding protected host/bridge devices
+/// (`0x8600` T1/T2 bridge and `0x1905` Apple Silicon Mac).
 #[must_use]
 pub fn is_mux_capable_product(product_id: u16) -> bool {
-    product_id == PID_APPLE_T2_COPROCESSOR
+    if is_protected_apple_bridge(VID_APPLE, product_id) {
+        return false;
+    }
+    (PID_RANGE_LOW..=PID_RANGE_HIGH).contains(&product_id)
         || (PID_APPLE_SILICON_RESTORE_LOW..=PID_APPLE_SILICON_RESTORE_HIGH).contains(&product_id)
-        || (PID_RANGE_LOW..=PID_RANGE_HIGH).contains(&product_id)
 }
 
 /// Whether this process may open a device's USB node.
@@ -319,11 +354,15 @@ impl UsbMuxDevice {
             Err(e) => return Err(UsbError::Nusb(e)),
         };
 
-        Self::prepare_mode(&device, &info).await;
+        if !is_protected_apple_bridge(info.vendor_id, info.product_id) {
+            Self::prepare_mode(&device, &info).await;
+        }
 
         let (configuration_value, interface_number) = find_mux_interface(&device)?;
 
-        ensure_configuration(&device, configuration_value).await;
+        if !is_protected_apple_bridge(info.vendor_id, info.product_id) {
+            ensure_configuration(&device, configuration_value).await;
+        }
 
         // Re-resolve the interface after a possible configuration switch: the
         // descriptors may now describe a different set of interfaces.
@@ -382,31 +421,35 @@ impl UsbMuxDevice {
         ep_in.submit(Buffer::new(len));
         let completion = ep_in.next_complete().await;
         completion.status?;
-        let mut buffer = completion.buffer;
-        buffer.set_requested_len(completion.actual_len);
-        Ok(buffer.to_vec())
+        let mut out = completion.buffer.into_vec();
+        out.truncate(completion.actual_len);
+        Ok(out)
     }
 
-    /// Writes `data` to the device, appending a zero-length packet when the
-    /// length is an exact multiple of the endpoint's packet size.
+    /// Writes `data` to the device, splitting exact `wMaxPacketSize`-multiple
+    /// transfers by 1 byte (`len - 1`, `1`) so every transfer terminates with a
+    /// short packet without depending on standalone ZLPs (which WSL2 /
+    /// `usbipd-win` VHCI can drop), and bounding completion with
+    /// [`BULK_OUT_TIMEOUT`].
     ///
     /// # Errors
     ///
-    /// Propagates transfer failures.
+    /// Propagates transfer failures or [`UsbError::WriteTimeout`] when the
+    /// outbound bulk pipe wedges.
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), UsbError> {
-        if !data.is_empty() {
-            self.ep_out.submit(Buffer::from(data.to_vec()));
+        let (first, second) = split_zlp_avoiding_chunks(data, self.max_packet_size);
+        if !first.is_empty() {
+            self.ep_out.submit(Buffer::from(first));
         }
-        if self.max_packet_size > 0
-            && data.len().is_multiple_of(self.max_packet_size)
-            && self.ep_out.pending() > 0
-        {
-            // Zero-length packet: tells the device this transfer is complete.
-            self.ep_out.submit(Buffer::new(0));
+        if let Some(tail) = second {
+            self.ep_out.submit(Buffer::from(tail));
         }
-        drain_out_transfers(&mut self.ep_out)
+        drain_out_transfers_with_timeout(&mut self.ep_out, BULK_OUT_TIMEOUT)
             .await
-            .map_err(UsbError::Transfer)
+            .map_err(|err| match err {
+                DrainError::Transfer(t) => UsbError::Transfer(t),
+                DrainError::Timeout => UsbError::WriteTimeout(BULK_OUT_TIMEOUT),
+            })
     }
 
     /// Detaches the inbound endpoint so it can be moved into a reader task.
@@ -428,6 +471,16 @@ impl UsbMuxDevice {
     #[cfg(not(windows))]
     async fn prepare_mode(device: &Device, info: &AppleDeviceInfo) {
         use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient};
+
+        if is_protected_apple_bridge(info.vendor_id, info.product_id) {
+            tracing::debug!(
+                udid = %info.udid,
+                vid = format_args!("0x{:04x}", info.vendor_id),
+                pid = format_args!("0x{:04x}", info.product_id),
+                "skipping vendor mode probe on protected Apple bridge device"
+            );
+            return;
+        }
 
         let current = device
             .control_in(
@@ -529,6 +582,35 @@ fn find_mux_interface(device: &Device) -> Result<(u8, u8), UsbError> {
     Err(UsbError::NoMuxInterface)
 }
 
+/// Splits an outbound USB bulk write so no transfer is an exact non-zero
+/// multiple of `max_packet_size`.
+///
+/// Splitting an exact-multiple payload (e.g. `49_152 = 96 * 512`) into
+/// `(len - 1, 1)` guarantees every URB ends with a short packet without ever
+/// sending a standalone zero-length packet (ZLP), preventing WSL2/`usbipd-win`
+/// ZLP drops from stalling iOS 27.
+#[must_use]
+pub(crate) fn split_zlp_avoiding_chunks(
+    data: &[u8],
+    max_packet_size: usize,
+) -> (&[u8], Option<&[u8]>) {
+    if data.is_empty() {
+        return (&[], None);
+    }
+    if max_packet_size > 1 && data.len() > 1 && data.len().is_multiple_of(max_packet_size) {
+        let split_at = data.len() - 1;
+        (&data[..split_at], Some(&data[split_at..]))
+    } else {
+        (data, None)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainError<E> {
+    Transfer(E),
+    Timeout,
+}
+
 trait OutTransferQueue {
     type Error;
     fn pending_count(&self) -> usize;
@@ -552,19 +634,51 @@ impl OutTransferQueue for Endpoint<Bulk, Out> {
     }
 }
 
-/// Drains all pending outbound transfers, cancelling and draining any trailing
-/// queued ZLP if an earlier completion returns an error so the next write never
-/// observes a stale completion.
-async fn drain_out_transfers<Q: OutTransferQueue>(queue: &mut Q) -> Result<(), Q::Error> {
-    let mut first_err: Option<Q::Error> = None;
+/// Drains all pending outbound transfers within `timeout`, cancelling and
+/// draining any trailing queued transfers on error or timeout so the next write
+/// never observes a stale completion.
+async fn drain_out_transfers_with_timeout<Q: OutTransferQueue>(
+    queue: &mut Q,
+    timeout: Duration,
+) -> Result<(), DrainError<Q::Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut first_err: Option<DrainError<Q::Error>> = None;
+
     while queue.pending_count() > 0 {
-        if let Err(err) = queue.next_status().await {
+        let wait_for = if first_err.is_some() {
+            CANCEL_DRAIN_TIMEOUT
+        } else {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+
+        if wait_for.is_zero() {
             if first_err.is_none() {
-                first_err = Some(err);
+                first_err = Some(DrainError::Timeout);
                 queue.cancel_remaining();
+                continue;
+            }
+            break;
+        }
+
+        match tokio::time::timeout(wait_for, queue.next_status()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(DrainError::Transfer(err));
+                    queue.cancel_remaining();
+                }
+            }
+            Err(_) => {
+                if first_err.is_none() {
+                    first_err = Some(DrainError::Timeout);
+                    queue.cancel_remaining();
+                } else {
+                    break;
+                }
             }
         }
     }
+
     match first_err {
         Some(err) => Err(err),
         None => Ok(()),
@@ -576,6 +690,16 @@ async fn drain_out_transfers<Q: OutTransferQueue>(queue: &mut Q) -> Result<(), Q
 /// before `USBDEVFS_SETCONFIGURATION` when `ipheth`/`cdc_ncm` is bound) and
 /// the target configuration.
 async fn ensure_configuration(device: &Device, configuration_value: u8) {
+    let desc = device.device_descriptor();
+    if is_protected_apple_bridge(desc.vendor_id(), desc.product_id()) {
+        tracing::debug!(
+            vid = format_args!("0x{:04x}", desc.vendor_id()),
+            pid = format_args!("0x{:04x}", desc.product_id()),
+            "skipping kernel driver detach and configuration switch on protected Apple bridge"
+        );
+        return;
+    }
+
     let active_cfg = device.active_configuration().ok();
     if active_cfg
         .as_ref()
@@ -707,26 +831,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_error_cancels_and_drains_queued_zlp() {
+    async fn write_error_cancels_and_drains_queued_tail() {
         let mut queue = MockOutQueue {
             items: VecDeque::from([
                 Err("data-transfer-stalled"),
-                Ok(()), // queued ZLP
+                Ok(()), // queued tail chunk
             ]),
             cancelled: false,
         };
 
-        let result = drain_out_transfers(&mut queue).await;
+        let result = drain_out_transfers_with_timeout(&mut queue, Duration::from_secs(1)).await;
 
-        assert_eq!(result, Err("data-transfer-stalled"));
+        assert_eq!(result, Err(DrainError::Transfer("data-transfer-stalled")));
         assert!(
             queue.cancelled,
-            "ZLP must be cancelled on first transfer error"
+            "trailing transfer must be cancelled on first transfer error"
         );
         assert_eq!(
             queue.items.len(),
             0,
             "all pending completions must be drained before returning"
         );
+    }
+
+    #[tokio::test]
+    async fn bulk_out_timeout_cancels_and_drains_wedged_transfer() {
+        struct WedgedOutQueue {
+            pending: usize,
+            cancelled: bool,
+        }
+
+        impl OutTransferQueue for WedgedOutQueue {
+            type Error = &'static str;
+
+            fn pending_count(&self) -> usize {
+                self.pending
+            }
+
+            fn cancel_remaining(&mut self) {
+                self.cancelled = true;
+            }
+
+            async fn next_status(&mut self) -> Result<(), Self::Error> {
+                if self.cancelled {
+                    self.pending = self.pending.saturating_sub(1);
+                    return Err("cancelled");
+                }
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let mut queue = WedgedOutQueue {
+            pending: 2,
+            cancelled: false,
+        };
+
+        let result = drain_out_transfers_with_timeout(&mut queue, Duration::from_millis(25)).await;
+        assert_eq!(result, Err(DrainError::Timeout));
+        assert!(queue.cancelled, "timeout must cancel pending URBs");
+        assert_eq!(
+            queue.pending, 0,
+            "cancelled URBs must be drained before returning"
+        );
+    }
+
+    #[test]
+    fn zlp_avoiding_split_breaks_exact_max_packet_multiples_by_one_byte() {
+        // 49,152 B = 96 * 512 (USB 2.0 HS) and 48 * 1024 (USB 3.0 SS).
+        let exact_mtu: Vec<u8> = (0..49_152).map(|i| (i & 0xff) as u8).collect();
+        for w_max_packet in [64usize, 512, 1024] {
+            let (first, second) = split_zlp_avoiding_chunks(&exact_mtu, w_max_packet);
+            let tail = second.expect("exact multiple must be split to avoid ZLP");
+            assert_eq!(first.len(), 49_151);
+            assert_eq!(tail.len(), 1);
+            assert!(!first.len().is_multiple_of(w_max_packet));
+            assert!(!tail.len().is_multiple_of(w_max_packet));
+            // Recombined bytes match original payload identically.
+            let mut recombined = Vec::with_capacity(exact_mtu.len());
+            recombined.extend_from_slice(first);
+            recombined.extend_from_slice(tail);
+            assert_eq!(recombined, exact_mtu);
+        }
+
+        // Exact single-packet multiple (512 B) splits into (511, 1).
+        let exact_512 = vec![0x42u8; 512];
+        let (f, s) = split_zlp_avoiding_chunks(&exact_512, 512);
+        assert_eq!(f.len(), 511);
+        assert_eq!(s.unwrap().len(), 1);
+
+        // Non-multiple (513 B) stays a single transfer.
+        let non_multiple = vec![0x42u8; 513];
+        let (f, s) = split_zlp_avoiding_chunks(&non_multiple, 512);
+        assert_eq!(f.len(), 513);
+        assert!(s.is_none());
+
+        // Empty slice produces no chunks.
+        let (f, s) = split_zlp_avoiding_chunks(&[], 512);
+        assert!(f.is_empty());
+        assert!(s.is_none());
+    }
+
+    #[test]
+    fn t1_t2_and_apple_silicon_mac_bridges_are_guarded_from_probing() {
+        // Apple T1/T2 bridge (05ac:8600) and Apple Silicon Mac (05ac:1905)
+        // must be flagged as protected and excluded from mux enumeration.
+        assert!(is_protected_apple_bridge(VID_APPLE, 0x8600));
+        assert!(is_protected_apple_bridge(VID_APPLE, 0x1905));
+        assert!(!is_mux_capable_product(0x8600));
+        assert!(!is_mux_capable_product(0x1905));
+
+        // Non-Apple vendor with same PID is not an Apple bridge.
+        assert!(!is_protected_apple_bridge(0x1234, 0x8600));
+        assert!(!is_protected_apple_bridge(0x1234, 0x1905));
+
+        // Real iPhone/iPad PIDs remain mux-capable and unguarded.
+        assert!(!is_protected_apple_bridge(VID_APPLE, 0x12a8));
+        assert!(is_mux_capable_product(0x12a8));
+        assert!(is_mux_capable_product(0x1290));
+        assert!(is_mux_capable_product(0x12bf));
+        // Apple Silicon restore range 0x1901..=0x1904 remains allowed.
+        assert!(is_mux_capable_product(0x1901));
+        assert!(is_mux_capable_product(0x1904));
     }
 }

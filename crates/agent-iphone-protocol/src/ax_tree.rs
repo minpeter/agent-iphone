@@ -217,6 +217,13 @@ pub struct RawElement {
     pub singles: BTreeMap<i64, KaValue>,
 }
 
+impl RawElement {
+    /// Returns the raw `ATTR_IS_ELEMENT` (`26`) flag if present in this element's attributes.
+    pub fn is_accessibility_element(&self) -> Option<bool> {
+        self.attrs.get(&ATTR_IS_ELEMENT).and_then(KaValue::as_bool)
+    }
+}
+
 /// One parsed accessibility tree dump preserving first-appearance element order.
 #[derive(Debug, Clone)]
 pub struct Dump {
@@ -265,6 +272,14 @@ impl Dump {
     pub fn same_elements(&self, other: &Dump) -> bool {
         self.elements.len() == other.elements.len()
             && self.elements.keys().all(|k| other.elements.contains_key(k))
+    }
+
+    /// True when at least one element already carries a non-empty `ATTR_IDENTIFIER` (`25`),
+    /// allowing `read_dump` to skip waiting for a redundant `Additional` second pass.
+    pub fn has_identifiers(&self) -> bool {
+        self.elements
+            .values()
+            .any(|raw| trimmed_text(raw.attrs.get(&ATTR_IDENTIFIER)).is_some())
     }
 
     pub fn from_response(result: &KaValue) -> ProtocolResult<Self> {
@@ -503,11 +518,35 @@ pub struct AxElement {
     pub parent: Option<String>,
     pub depth: usize,
     pub pid: i64,
+    /// Owning application PID propagated from the enclosing `application` ancestor across
+    /// frameless/offscreen containers so out-of-process `WKWebView` (`WebContent`) elements
+    /// stay associated with the foreground app under `app_only` filtering.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub app_pid: Option<i64>,
     pub on_screen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Map<String, JsonValue>>,
     #[serde(skip)]
     pub key: Option<ObjKey>,
+}
+
+impl AxElement {
+    /// Owning application PID (`app_pid` propagated from enclosing application root, falling back
+    /// to `pid` for orphan elements).
+    pub const fn owner_pid(&self) -> i64 {
+        match self.app_pid {
+            Some(pid) => pid,
+            None => self.pid,
+        }
+    }
+
+    /// Reads `ATTR_IS_ELEMENT` (`26`) from `self.raw` when raw attributes were captured.
+    pub fn is_accessibility_element(&self) -> Option<bool> {
+        let val = self.raw.as_ref()?.get("26")?;
+        val.as_bool()
+            .or_else(|| val.as_i64().map(|n| n != 0))
+            .or_else(|| val.as_u64().map(|n| n != 0))
+    }
 }
 
 /// Application root element in an accessibility reading.
@@ -549,6 +588,9 @@ impl AxScreen {
                 continue;
             }
             let Some(f) = el.frame else { continue };
+            if !(f.w > 0.0 && f.h > 0.0) {
+                continue;
+            }
             if !f.contains(x, y) {
                 continue;
             }
@@ -683,12 +725,12 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
 
     let mut seen: HashSet<ObjKey> = HashSet::new();
     let mut used_ids: HashSet<String> = HashSet::new();
-    let mut stack: Vec<(ObjKey, Option<String>, usize)> = dump
+    let mut stack: Vec<(ObjKey, Option<String>, usize, Option<i64>)> = dump
         .applications
         .iter()
         .rev()
         .copied()
-        .map(|k| (k, None, 0))
+        .map(|k| (k, None, 0, Some(k.pid)))
         .collect();
     let mut orphans_checked = false;
 
@@ -711,17 +753,22 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
                 break;
             }
             for k in orphans.into_iter().rev() {
-                stack.push((k, None, 1));
+                stack.push((k, None, 1, None));
             }
             continue;
         }
 
-        let (key, parent, depth) = stack.pop().unwrap();
+        let (key, parent, depth, inherited_app_pid) = stack.pop().unwrap();
         if !seen.insert(key) {
             continue;
         }
         let Some(element) = dump.elements.get(&key) else {
             continue;
+        };
+        let cur_app_pid = if element.is_application {
+            Some(key.pid)
+        } else {
+            inherited_app_pid
         };
 
         let bits = element
@@ -739,7 +786,7 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
         used_ids.insert(handle.clone());
 
         for child in children_of(element, include_offscreen).into_iter().rev() {
-            stack.push((child, Some(handle.clone()), depth + 1));
+            stack.push((child, Some(handle.clone()), depth + 1, cur_app_pid));
         }
 
         let label = nfc(trimmed_text(element.attrs.get(&ATTR_LABEL))
@@ -788,6 +835,7 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
             parent,
             depth,
             pid: key.pid,
+            app_pid: cur_app_pid,
             on_screen,
             raw: if include_raw {
                 Some(raw_json(element))
@@ -1463,10 +1511,119 @@ mod tests {
             parent: parent.map(ToString::to_string),
             depth,
             pid: 100,
+            app_pid: Some(100),
             on_screen: true,
             raw: None,
             key: None,
         }
+    }
+
+    #[test]
+    fn propagates_app_pid_across_frameless_ancestors_for_out_of_process_webview() {
+        let mut dump = Dump::new(DumpKind::Initial, "AXPTreeDumpTypeInitialDump".into());
+        let app_key = ObjKey {
+            pid: 500,
+            object_id: 1,
+        };
+        let frameless_container = ObjKey {
+            pid: 500,
+            object_id: 2,
+        };
+        let webview_button = ObjKey {
+            pid: 999, // Out-of-process WKWebView WebContent PID
+            object_id: 3,
+        };
+
+        fn ka_obj_key(k: ObjKey) -> KaValue {
+            let mut fields = BTreeMap::new();
+            fields.insert("pid".into(), KaValue::Int(k.pid));
+            fields.insert("objectID".into(), KaValue::UInt(k.object_id));
+            KaValue::Object(crate::ax_archive::KaObject {
+                class_name: "AXPTranslationObject".into(),
+                fields,
+            })
+        }
+
+        fn ka_rect(s: &str) -> KaValue {
+            let mut fields = BTreeMap::new();
+            fields.insert("NS.rectval".into(), KaValue::String(s.into()));
+            KaValue::Object(crate::ax_archive::KaObject {
+                class_name: "NSValue".into(),
+                fields,
+            })
+        }
+
+        dump.applications.push(app_key);
+        {
+            let app = dump.touch(app_key);
+            app.is_application = true;
+            app.attrs
+                .insert(ATTR_LABEL, KaValue::String("Hometax".into()));
+            app.attrs
+                .insert(ATTR_FRAME, ka_rect("{{0, 0}, {393, 852}}"));
+            app.attrs.insert(
+                ATTR_VISIBLE_CHILDREN,
+                KaValue::Array(vec![ka_obj_key(frameless_container)]),
+            );
+        }
+        {
+            // Frameless container belonging to app pid 500 (omitted from screen when include_offscreen=false)
+            let cont = dump.touch(frameless_container);
+            cont.attrs.insert(
+                ATTR_VISIBLE_CHILDREN,
+                KaValue::Array(vec![ka_obj_key(webview_button)]),
+            );
+        }
+        {
+            let btn = dump.touch(webview_button);
+            btn.attrs
+                .insert(ATTR_LABEL, KaValue::String("Login".into()));
+            btn.attrs
+                .insert(ATTR_FRAME, ka_rect("{{20, 100}, {120, 44}}"));
+            btn.attrs.insert(ATTR_TRAITS, KaValue::UInt(BUTTON_TRAIT));
+            btn.attrs.insert(ATTR_IS_ELEMENT, KaValue::Bool(true));
+        }
+
+        let screen = build_screen(&dump, false, true);
+        let login = screen
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Login"))
+            .expect("WKWebView button must be present");
+        assert_eq!(login.pid, 999);
+        assert_eq!(login.app_pid, Some(500));
+        assert_eq!(login.owner_pid(), 500);
+        assert_eq!(login.is_accessibility_element(), Some(true));
+        assert_eq!(
+            dump.elements
+                .get(&webview_button)
+                .unwrap()
+                .is_accessibility_element(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn element_at_ignores_zero_size_frames() {
+        let mut zero_el = mk_el("zero", "other", Some("Ghost"), None, None, 1, 100.0);
+        zero_el.frame = Some(AxRect {
+            x: 50.0,
+            y: 120.0,
+            w: 0.0,
+            h: 0.0,
+        });
+        let real_el = mk_el("btn", "button", Some("Submit"), None, None, 1, 100.0);
+        let screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![zero_el, real_el],
+            element_count: 2,
+        };
+        let hit = screen
+            .element_at(50.0, 120.0)
+            .expect("should hit real button, not 0x0 ghost");
+        assert_eq!(hit.id, "btn");
     }
 
     #[test]

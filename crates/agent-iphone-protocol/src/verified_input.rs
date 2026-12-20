@@ -470,6 +470,64 @@ impl InputObservation {
     }
 }
 
+/// Maximum UTF-16 code units sent in a single HID text chunk before splitting.
+pub const MAX_HID_UTF16_CHUNK_UNITS: usize = 32;
+
+/// Split `text` into UTF-8 slices whose UTF-16 length does not exceed `max_units`,
+/// never splitting a surrogate-pair scalar (`char::len_utf16() == 2`) across a boundary.
+pub fn split_utf16_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_units = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_units = ch.len_utf16();
+        if chunk_units > 0 && chunk_units + ch_units > max_units {
+            chunks.push(&text[chunk_start..byte_idx]);
+            chunk_start = byte_idx;
+            chunk_units = ch_units;
+        } else {
+            chunk_units += ch_units;
+        }
+    }
+    if chunk_start < text.len() {
+        chunks.push(&text[chunk_start..]);
+    }
+    chunks
+}
+
+fn is_password_mask_glyph(ch: char) -> bool {
+    matches!(ch, '•' | '●' | '*' | '·' | '∙' | '◦')
+}
+
+/// Returns `true` when `after` is a uniform password mask (`•●*·∙◦`) — allowing iOS
+/// `UITextField` transient last-character reveal — whose character count matches `expected_len`.
+fn is_uniform_secure_mask(after: &str, expected_len: usize, expected_last: Option<char>) -> bool {
+    if expected_len == 0 {
+        return after.is_empty();
+    }
+    let chars: Vec<char> = after.chars().collect();
+    if chars.len() != expected_len {
+        return false;
+    }
+    if chars.len() == 1 {
+        return is_password_mask_glyph(chars[0])
+            || expected_last.is_some_and(|last| chars[0] == last);
+    }
+    let mask = chars[0];
+    if !is_password_mask_glyph(mask) {
+        return false;
+    }
+    let prefix_uniform = chars[..chars.len() - 1].iter().all(|&c| c == mask);
+    if !prefix_uniform {
+        return false;
+    }
+    let last = chars[chars.len() - 1];
+    last == mask || expected_last.is_some_and(|expected| last == expected)
+}
+
 pub fn normalize_formatted_value(raw: &str) -> String {
     raw.chars()
         .filter(|ch| {
@@ -485,9 +543,71 @@ pub fn evaluate_value_change(
     is_secure: bool,
 ) -> (Option<bool>, Option<InputWarning>) {
     if is_secure {
-        return match (before, after) {
-            (Some(b), Some(a)) if b.chars().count() != a.chars().count() => (Some(true), None),
-            _ => (None, None),
+        let Some(after_val) = after else {
+            return (None, None);
+        };
+        let target_len = target.chars().count();
+        let target_last = target.chars().last();
+        let after_len = after_val.chars().count();
+        let exact_mask_match =
+            is_uniform_secure_mask(after_val, target_len, target_last) || after_val == target;
+
+        return match before {
+            Some(before_val) => {
+                let before_len = before_val.chars().count();
+                let appended_mask_match = before_len > 0
+                    && target_len > 0
+                    && is_uniform_secure_mask(after_val, before_len + target_len, target_last);
+                if before_len != after_len {
+                    if exact_mask_match || appended_mask_match || target.is_empty() {
+                        (Some(true), None)
+                    } else {
+                        (
+                            Some(true),
+                            Some(InputWarning::new(
+                                InputWarningCode::PasteNotVerified,
+                                "secure field length changed, but does not match expected masked character count",
+                                Some("verify the password field before submitting".to_owned()),
+                            )),
+                        )
+                    }
+                } else if before_val == after_val {
+                    if !target.is_empty() && after_len != target_len {
+                        (
+                            Some(false),
+                            Some(InputWarning::new(
+                                InputWarningCode::ValueUnchanged,
+                                "secure field value remained unchanged with mismatched length",
+                                Some("verify field focus or secure input behavior".to_owned()),
+                            )),
+                        )
+                    } else {
+                        // Same-length masked value (e.g. overwriting 4 dots with 4 dots):
+                        // cannot distinguish unchanged from replaced without plaintext.
+                        (None, None)
+                    }
+                } else if exact_mask_match {
+                    (Some(true), None)
+                } else {
+                    (None, None)
+                }
+            }
+            None => {
+                if !target.is_empty() && exact_mask_match {
+                    (Some(true), None)
+                } else if !target.is_empty() && after_val.is_empty() {
+                    (
+                        Some(false),
+                        Some(InputWarning::new(
+                            InputWarningCode::PasteNotVerified,
+                            "secure field remained empty after input",
+                            Some("verify field focus before submitting".to_owned()),
+                        )),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
         };
     }
 
@@ -676,6 +796,7 @@ mod tests {
                     parent: None,
                     depth: 1,
                     pid: 1,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -700,6 +821,7 @@ mod tests {
                     parent: None,
                     depth: 1,
                     pid: 1,
+                    app_pid: None,
                     on_screen: true,
                     raw: None,
                     key: None,
@@ -735,6 +857,7 @@ mod tests {
                 parent: None,
                 depth: 1,
                 pid: 1,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -770,5 +893,77 @@ mod tests {
             evaluate_value_change(Some("old"), Some(""), "", false),
             (Some(true), None)
         );
+    }
+
+    #[test]
+    fn secure_field_value_change_checks_mask_glyphs_reveal_and_length() {
+        // Exact uniform mask length match (including transient last-char reveal).
+        assert_eq!(
+            evaluate_value_change(Some(""), Some("••••••"), "secret", true),
+            (Some(true), None)
+        );
+        assert_eq!(
+            evaluate_value_change(Some(""), Some("•••••t"), "secret", true),
+            (Some(true), None)
+        );
+        assert_eq!(
+            evaluate_value_change(None, Some("******"), "secret", true),
+            (Some(true), None)
+        );
+        // Append to existing masked password without clear_first.
+        assert_eq!(
+            evaluate_value_change(Some("••"), Some("•••••t"), "cret", true),
+            (Some(true), None)
+        );
+        // Mismatched mask length after clear warns instead of silently succeeding.
+        let (changed, warn) = evaluate_value_change(Some("••••"), Some("••"), "secret", true);
+        assert_eq!(changed, Some(true));
+        assert_eq!(warn.unwrap().code, InputWarningCode::PasteNotVerified);
+        // Unchanged empty secure field flags ValueUnchanged.
+        let (unchanged, warn_unchanged) = evaluate_value_change(Some(""), Some(""), "secret", true);
+        assert_eq!(unchanged, Some(false));
+        assert_eq!(
+            warn_unchanged.unwrap().code,
+            InputWarningCode::ValueUnchanged
+        );
+        // Same-length overwrite remains conservatively unknown.
+        assert_eq!(
+            evaluate_value_change(Some("••••"), Some("••••"), "1234", true),
+            (None, None)
+        );
+        // Missing readback stays conservatively unknown.
+        assert_eq!(
+            evaluate_value_change(Some(""), None, "secret", true),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn split_utf16_chunks_preserves_surrogate_pairs_and_bounds() {
+        assert!(split_utf16_chunks("", MAX_HID_UTF16_CHUNK_UNITS).is_empty());
+
+        let emoji_run = "a😀b😀c😀";
+        let chunks = split_utf16_chunks(emoji_run, 3);
+        assert_eq!(chunks, vec!["a😀", "b😀", "c😀"]);
+        assert_eq!(chunks.concat(), emoji_run);
+        for chunk in &chunks {
+            assert!(chunk.encode_utf16().count() <= 3);
+        }
+
+        // Surrogate pair never splits even when remaining budget is 1 UTF-16 unit.
+        let mixed = "abc😀def";
+        let chunks2 = split_utf16_chunks(mixed, 4);
+        assert_eq!(chunks2, vec!["abc", "😀de", "f"]);
+        assert_eq!(chunks2.concat(), mixed);
+        for chunk in &chunks2 {
+            assert!(chunk.encode_utf16().count() <= 4);
+        }
+
+        // Long string split at default 32 UTF-16 units.
+        let long = "😀".repeat(20); // 40 UTF-16 code units
+        let default_chunks = split_utf16_chunks(&long, MAX_HID_UTF16_CHUNK_UNITS);
+        assert_eq!(default_chunks.len(), 2);
+        assert_eq!(default_chunks[0].encode_utf16().count(), 32);
+        assert_eq!(default_chunks[1].encode_utf16().count(), 8);
     }
 }

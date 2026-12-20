@@ -126,6 +126,45 @@ pub(crate) fn vision_rect_to_bounds(
     })
 }
 
+/// Choose the best candidate from Apple Vision's `topCandidates(3)` list.
+///
+/// Prefers the highest-confidence non-empty candidate above `min_confidence` (0..=100),
+/// breaking ties in favor of alphanumeric/CJK text when the top candidate is pure
+/// punctuation/symbol noise and a close runner-up (within 8 percentage points) carries
+/// real alphanumeric/CJK glyphs.
+pub fn select_best_vision_candidate<'a>(
+    candidates: &[(&'a str, f64)],
+    min_confidence: f64,
+) -> Option<(&'a str, f64)> {
+    let mut valid: Vec<(&'a str, f64)> = Vec::new();
+    for &(raw, conf) in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pct = if conf <= 1.0 {
+            (conf * 1000.0).round() / 10.0
+        } else {
+            (conf * 10.0).round() / 10.0
+        };
+        if pct + 1e-9 >= min_confidence {
+            valid.push((trimmed, pct));
+        }
+    }
+    let first = *valid.first()?;
+    let first_has_alnum = first.0.chars().any(char::is_alphanumeric);
+    if !first_has_alnum {
+        if let Some(&better) = valid
+            .iter()
+            .skip(1)
+            .find(|&&(s, pct)| s.chars().any(char::is_alphanumeric) && pct + 8.0 >= first.1)
+        {
+            return Some(better);
+        }
+    }
+    Some(first)
+}
+
 /// Sort detected items in top-down Y-sweep reading order so 1–2px vertical jitter between
 /// frames does not shuffle `@e1..@eN` indices across fixed modulo bucket boundaries.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -334,21 +373,17 @@ impl AppleVisionEngine {
             .unwrap_or(DEFAULT_APPLE_VISION_MIN_CONFIDENCE);
         let mut detected: Vec<(Bounds, String, f64)> = Vec::new();
         for obs in results.iter() {
-            let candidates = obs.topCandidates(1);
-            let Some(top) = candidates.firstObject() else {
+            let candidates = obs.topCandidates(3);
+            let collected: Vec<(String, f64)> = autoreleasepool(|_| {
+                candidates
+                    .iter()
+                    .map(|cand| (cand.string().to_string(), f64::from(cand.confidence())))
+                    .collect()
+            });
+            let refs: Vec<(&str, f64)> = collected.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+            let Some((cleaned, conf_pct)) = select_best_vision_candidate(&refs, min_conf) else {
                 continue;
             };
-            // Copy UTF-8 text inside an inner autoreleasepool so non-ASCII (Korean) NSString
-            // bridging buffers are released immediately on every iteration.
-            let text = autoreleasepool(|_| top.string().to_string());
-            let cleaned = text.trim();
-            if cleaned.is_empty() {
-                continue;
-            }
-            let conf_pct = (f64::from(top.confidence()) * 1000.0).round() / 10.0;
-            if conf_pct + 1e-9 < min_conf {
-                continue;
-            }
             // SAFETY: `obs` is a live `VNRecognizedTextObservation` owned by `results`;
             // `boundingBox` is a read-only CGRect property getter.
             let bb = unsafe { obs.boundingBox() };
@@ -561,6 +596,31 @@ mod tests {
         sort_reading_order(&mut items);
         let labels: Vec<&str> = items.iter().map(|(_, s, _)| s.as_str()).collect();
         assert_eq!(labels, vec!["Left", "Right"]);
+    }
+
+    #[test]
+    fn select_best_vision_candidate_breaks_ties_for_ambiguous_cjk_and_digits() {
+        // Skips blank top candidate to pick valid runner-up
+        assert_eq!(
+            select_best_vision_candidate(&[("  ", 0.99), ("설정", 0.88)], 35.0),
+            Some(("설정", 88.0))
+        );
+        // Pure punctuation noise beaten by close CJK/alnum candidate within 8 percentage points
+        assert_eq!(
+            select_best_vision_candidate(&[("---", 0.90), ("Wi-Fi", 0.85)], 35.0),
+            Some(("Wi-Fi", 85.0))
+        );
+        assert_eq!(
+            select_best_vision_candidate(&[("...", 0.82), ("인증번호", 0.78)], 35.0),
+            Some(("인증번호", 78.0))
+        );
+        // Preserves valid alphanumeric/digit top candidate
+        assert_eq!(
+            select_best_vision_candidate(&[("123456", 0.92), ("123458", 0.89)], 35.0),
+            Some(("123456", 92.0))
+        );
+        // Rejects below threshold
+        assert_eq!(select_best_vision_candidate(&[("Noise", 0.20)], 35.0), None);
     }
 
     #[test]

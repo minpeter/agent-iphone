@@ -1845,6 +1845,7 @@ mod tests {
                 parent: None,
                 depth: 1,
                 pid: 100,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,

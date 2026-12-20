@@ -750,6 +750,21 @@ fn run_script_blocking(
             CoreError::coded("SCRIPT_ERROR", detail)
         })?;
 
+        // Reject accidental `async` / Promise / thenable scripts (`W2-6`) instead of silently
+        // serializing `{}` with `ok: true` while pending microtasks never ran.
+        let is_thenable = val.is_promise()
+            || val
+                .as_object()
+                .and_then(|obj| obj.get::<_, rquickjs::Value<'_>>("then").ok())
+                .is_some_and(|t| t.is_function());
+        if is_thenable {
+            return Err(CoreError::with_hint(
+                "SCRIPT_ASYNC_UNSUPPORTED",
+                "QuickJS Code Mode scripts are synchronous; returning a Promise/thenable or leaving pending async microtasks is not supported.",
+                "Remove `async`/`await` and Promise callbacks — all `phone.*` APIs execute synchronously and return plain values directly.",
+            ));
+        }
+
         let _ = Object::new(ctx.clone());
         let json_str = ctx
             .json_stringify(val)
@@ -761,6 +776,13 @@ fn run_script_blocking(
     });
 
     let value = eval_result?;
+    if rt.is_job_pending() {
+        return Err(CoreError::with_hint(
+            "SCRIPT_ASYNC_UNSUPPORTED",
+            "QuickJS Code Mode scripts are synchronous; pending async microtasks were left unexecuted.",
+            "Remove `async`/`await` and Promise callbacks — all `phone.*` APIs execute synchronously.",
+        ));
+    }
     let collected_logs = logs.lock().unwrap().clone();
     Ok(ScriptRunResult {
         ok: true,
@@ -1020,5 +1042,42 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(timeout_err.code(), "SCRIPT_TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn script_rejects_async_promises_thenables_and_pending_microtasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+
+        // 1. Async IIFE returning a Promise
+        let async_err = run_script(
+            Arc::clone(&client),
+            "(async () => phone.status())()".to_string(),
+            ScriptRunOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(async_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
+
+        // 2. Custom thenable object
+        let thenable_err = run_script(
+            Arc::clone(&client),
+            "({ then(resolve) { resolve(42); } })".to_string(),
+            ScriptRunOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(thenable_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
+
+        // 3. Pending Promise microtask left behind even when script returns a plain value
+        let job_err = run_script(
+            Arc::clone(&client),
+            "Promise.resolve(1).then(() => phone.log('never')); ({ ok: true })".to_string(),
+            ScriptRunOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(job_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
     }
 }

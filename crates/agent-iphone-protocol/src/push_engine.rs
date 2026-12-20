@@ -25,6 +25,57 @@ pub const DARWIN_NOTIFY_APP_INSTALLED: &str = "com.apple.mobile.application_inst
 /// Canonical Darwin notification for hardware ringer / silent switch transitions.
 pub const DARWIN_NOTIFY_RINGER_STATE: &str = "com.apple.springboard.ringerstate";
 
+/// CoreDevice 699.2 (iOS 27.3+) feature: push stream for display geometry/orientation/backlight updates.
+pub const COREDEVICE_FEATURE_DISPLAY_INFO_UPDATES: &str =
+    "com.apple.coredevice.feature.displayinfoupdates";
+/// CoreDevice 699.2 (iOS 27.3+) feature: push stream for Darwin notification observation.
+pub const COREDEVICE_FEATURE_OBSERVE_DARWIN_NOTIFICATION: &str =
+    "com.apple.coredevice.feature.observedarwinnotification";
+/// CoreDevice 699.2 (iOS 27.3+) feature: push stream for live process list updates.
+pub const COREDEVICE_FEATURE_STREAM_PROCESS_LIST: &str =
+    "com.apple.coredevice.feature.streamprocesslist";
+/// CoreDevice 699.2 (iOS 27.3+) feature: DeveloperDiskImage metadata query.
+pub const COREDEVICE_FEATURE_FETCH_DDI_METADATA: &str =
+    "com.apple.coredevice.feature.fetchddimetadata";
+/// CoreDevice 699.2 (iOS 27.3+) motion/orientation daemon RSD service (`dtmotiond`).
+pub const DTMOTIOND_SERVICE: &str = "com.apple.dtmotiond";
+/// CoreDevice 699.2 `dtmotiond` feature: programmatic device orientation control.
+pub const DTMOTIOND_FEATURE_ORIENTATION_CONTROL: &str =
+    "com.apple.coredevice.feature.orientationcontrol";
+/// CoreDevice 699.2 `dtmotiond` feature: synthetic shake-gesture simulation.
+pub const DTMOTIOND_FEATURE_SIMULATE_SHAKE: &str = "com.apple.coredevice.feature.simulateshake";
+
+/// Advertised CoreDevice 699.2 push/motion capabilities detected from an RSD service catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreDevicePushCapabilities {
+    pub display_info_updates: bool,
+    pub observe_darwin_notification: bool,
+    pub stream_process_list: bool,
+    pub fetch_ddi_metadata: bool,
+    pub motion_service: bool,
+}
+
+impl CoreDevicePushCapabilities {
+    /// Inspect an iterator of advertised RSD service/feature identifiers.
+    pub fn from_advertised_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut caps = Self::default();
+        for name in names {
+            match name.trim() {
+                COREDEVICE_FEATURE_DISPLAY_INFO_UPDATES => caps.display_info_updates = true,
+                COREDEVICE_FEATURE_OBSERVE_DARWIN_NOTIFICATION => {
+                    caps.observe_darwin_notification = true;
+                }
+                COREDEVICE_FEATURE_STREAM_PROCESS_LIST => caps.stream_process_list = true,
+                COREDEVICE_FEATURE_FETCH_DDI_METADATA => caps.fetch_ddi_metadata = true,
+                DTMOTIOND_SERVICE => caps.motion_service = true,
+                _ => {}
+            }
+        }
+        caps
+    }
+}
+
 /// Always-On Display (AOD) / screen luminance state reported by CoreDevice 699.2 / DisplayService.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

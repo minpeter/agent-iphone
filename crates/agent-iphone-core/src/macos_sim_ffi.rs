@@ -342,6 +342,7 @@ impl SimAxRawDump {
                 parent: None,
                 depth: item.depth,
                 pid: 0,
+                app_pid: None,
                 on_screen,
                 raw: None,
                 key: None,

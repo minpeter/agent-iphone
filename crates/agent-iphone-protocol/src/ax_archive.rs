@@ -7,7 +7,7 @@
 //! Protects against hostile or cyclic archives via `active_index` cycle-cutting,
 //! `MAX_DEPTH` recursion capping, and `DEFAULT_BUDGET` container expansion budget.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value as JsonValue};
 
@@ -124,7 +124,9 @@ pub fn decode_with_budget(data: &[u8], budget: usize) -> ProtocolResult<(KaValue
         objects,
         left: budget,
         depth: 0,
-        active_index: HashSet::new(),
+        active: vec![false; objects.len()],
+        memo: vec![None; objects.len()],
+        saw_cycle: false,
     };
     let value = resolver.value(root)?;
     Ok((value, budget - resolver.left))
@@ -134,7 +136,12 @@ struct Resolver<'a> {
     objects: &'a [plist::Value],
     left: usize,
     depth: usize,
-    active_index: HashSet<usize>,
+    active: Vec<bool>,
+    /// Memoized `(decoded_value, budget_cost)` for acyclic UID targets.
+    memo: Vec<Option<(KaValue, usize)>>,
+    /// Set to `true` whenever a cycle or depth cut occurs inside the current expansion
+    /// so cycle-truncated subtrees are never cached for other traversal paths.
+    saw_cycle: bool,
 }
 
 const ARRAY_CLASSES: &[&str] = &[
@@ -176,6 +183,7 @@ impl<'a> Resolver<'a> {
             plist::Value::Date(d) => Ok(KaValue::String(d.to_xml_format())),
             plist::Value::Array(arr) => {
                 if self.depth >= MAX_DEPTH {
+                    self.saw_cycle = true;
                     return Ok(KaValue::Null);
                 }
                 self.spend()?;
@@ -189,6 +197,7 @@ impl<'a> Resolver<'a> {
             }
             plist::Value::Dictionary(dict) => {
                 if self.depth >= MAX_DEPTH {
+                    self.saw_cycle = true;
                     return Ok(KaValue::Null);
                 }
                 self.spend()?;
@@ -216,10 +225,24 @@ impl<'a> Resolver<'a> {
         if !matches!(obj, plist::Value::Array(_) | plist::Value::Dictionary(_)) {
             return self.value(obj);
         }
-        if self.active_index.contains(&index) || self.depth >= MAX_DEPTH {
+        if self.active[index] || self.depth >= MAX_DEPTH {
+            self.saw_cycle = true;
             return Ok(KaValue::Null);
         }
-        self.active_index.insert(index);
+        if let Some((cached, cost)) = &self.memo[index] {
+            if self.left < *cost {
+                return Err(ProtocolError::AxParse(
+                    "archive unfolds into too many objects".to_string(),
+                ));
+            }
+            self.left -= *cost;
+            return Ok(cached.clone());
+        }
+
+        let left_before = self.left;
+        let prev_saw_cycle = self.saw_cycle;
+        self.saw_cycle = false;
+        self.active[index] = true;
         let result = if let Some(entry) = obj.as_dictionary() {
             if entry.contains_key("$class") {
                 self.spend()?;
@@ -233,11 +256,20 @@ impl<'a> Resolver<'a> {
         } else {
             self.value(obj)
         };
-        self.active_index.remove(&index);
+        self.active[index] = false;
+        let subtree_had_cycle = self.saw_cycle;
+        self.saw_cycle = prev_saw_cycle || subtree_had_cycle;
+
+        if let Ok(ref val) = result {
+            if !subtree_had_cycle {
+                let cost = left_before.saturating_sub(self.left).max(1);
+                self.memo[index] = Some((val.clone(), cost));
+            }
+        }
         result
     }
 
-    fn class_name(&self, entry: &plist::Dictionary) -> String {
+    fn class_name(&self, entry: &plist::Dictionary) -> &'a str {
         if let Some(plist::Value::Uid(uid)) = entry.get("$class") {
             if let Some(cls) = self
                 .objects
@@ -245,11 +277,11 @@ impl<'a> Resolver<'a> {
                 .and_then(plist::Value::as_dictionary)
             {
                 if let Some(name) = cls.get("$classname").and_then(plist::Value::as_string) {
-                    return name.to_string();
+                    return name;
                 }
             }
         }
-        String::new()
+        ""
     }
 
     fn items(&mut self, entry: &plist::Dictionary, key: &str) -> ProtocolResult<Vec<KaValue>> {
@@ -265,7 +297,7 @@ impl<'a> Resolver<'a> {
 
     fn instance(&mut self, entry: &plist::Dictionary) -> ProtocolResult<KaValue> {
         let cls = self.class_name(entry);
-        if ARRAY_CLASSES.contains(&cls.as_str()) {
+        if ARRAY_CLASSES.contains(&cls) {
             return Ok(KaValue::Array(self.items(entry, "NS.objects")?));
         }
         if cls == "NSDictionary" || cls == "NSMutableDictionary" {
@@ -322,7 +354,7 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(KaValue::Object(KaObject {
-            class_name: cls,
+            class_name: cls.to_string(),
             fields,
         }))
     }
@@ -463,5 +495,75 @@ pub fn to_json(value: &KaValue) -> JsonValue {
             }
             JsonValue::Object(map)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_archive_bytes(objects: Vec<plist::Value>) -> Vec<u8> {
+        let mut top = plist::Dictionary::new();
+        top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+        let mut archive = plist::Dictionary::new();
+        archive.insert("$version".into(), plist::Value::Integer(100_000.into()));
+        archive.insert(
+            "$archiver".into(),
+            plist::Value::String("NSKeyedArchiver".into()),
+        );
+        archive.insert("$top".into(), plist::Value::Dictionary(top));
+        archive.insert("$objects".into(), plist::Value::Array(objects));
+        let mut buf = Vec::new();
+        plist::to_writer_binary(&mut buf, &plist::Value::Dictionary(archive)).unwrap();
+        buf
+    }
+
+    #[test]
+    fn cuts_cycles_and_memoizes_shared_acyclic_uids_with_budget_guard() {
+        // 1. Cycle cutting: root array (UID 1) references itself.
+        let cyclic_bytes = make_archive_bytes(vec![
+            plist::Value::String("$null".into()),
+            plist::Value::Array(vec![
+                plist::Value::String("ok".into()),
+                plist::Value::Uid(plist::Uid::new(1)),
+            ]),
+        ]);
+        let decoded = decode(&cyclic_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            KaValue::Array(vec![KaValue::String("ok".into()), KaValue::Null])
+        );
+
+        // 2. Shared acyclic UID memoization preserves exact values AND enforces budget on DAG bombs.
+        let mut cls = plist::Dictionary::new();
+        cls.insert("$classname".into(), plist::Value::String("NSArray".into()));
+        let mut shared_arr = plist::Dictionary::new();
+        shared_arr.insert("$class".into(), plist::Value::Uid(plist::Uid::new(3)));
+        shared_arr.insert(
+            "NS.objects".into(),
+            plist::Value::Array(vec![plist::Value::String("shared".into())]),
+        );
+        let shared_bytes = make_archive_bytes(vec![
+            plist::Value::String("$null".into()),
+            plist::Value::Array(vec![
+                plist::Value::Uid(plist::Uid::new(2)),
+                plist::Value::Uid(plist::Uid::new(2)),
+                plist::Value::Uid(plist::Uid::new(2)),
+            ]),
+            plist::Value::Dictionary(shared_arr),
+            plist::Value::Dictionary(cls),
+        ]);
+        let (val, used) = decode_with_budget(&shared_bytes, 10).unwrap();
+        assert_eq!(used, 4); // 1 root + 3 shared array expansions
+        assert_eq!(
+            val,
+            KaValue::Array(vec![
+                KaValue::Array(vec![KaValue::String("shared".into())]),
+                KaValue::Array(vec![KaValue::String("shared".into())]),
+                KaValue::Array(vec![KaValue::String("shared".into())]),
+            ])
+        );
+        // Tight budget rejects DAG amplification even with UID memoization enabled.
+        assert!(decode_with_budget(&shared_bytes, 3).is_err());
     }
 }

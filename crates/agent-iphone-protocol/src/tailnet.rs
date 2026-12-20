@@ -342,6 +342,79 @@ impl TailnetTarget {
     }
 }
 
+/// Probe TCP reachability of a candidate RemotePairing port (normally `49152`) as a fast
+/// handshake preflight bounded by `probe_timeout`.
+pub async fn probe_remote_pairing_tcp_preflight(
+    ip: IpAddr,
+    port: u16,
+    probe_timeout: Duration,
+) -> bool {
+    let addr = SocketAddr::new(ip, port);
+    matches!(
+        tokio::time::timeout(probe_timeout, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_stream))
+    )
+}
+
+/// Probe the default RemotePairing port (`49152`) concurrently with mDNS `_remotepairing._tcp`
+/// discovery so LAN/Tailscale connects do not block sequentially on mDNS before testing `49152`.
+pub async fn probe_remote_pairing_port_concurrent(
+    ip: IpAddr,
+    udid: Option<&str>,
+    mdns_timeout: Duration,
+    probe_timeout: Duration,
+) -> (u16, RemotePairingPortSource) {
+    probe_remote_pairing_port_concurrent_with_default(
+        ip,
+        udid,
+        DEFAULT_WIFI_PAIRING_PORT,
+        mdns_timeout,
+        probe_timeout,
+    )
+    .await
+}
+
+async fn probe_remote_pairing_port_concurrent_with_default(
+    ip: IpAddr,
+    udid: Option<&str>,
+    default_port: u16,
+    mdns_timeout: Duration,
+    probe_timeout: Duration,
+) -> (u16, RemotePairingPortSource) {
+    let mdns_fut = crate::wifi_discovery::probe_ios_wifi_mdns(mdns_timeout);
+    let tcp_fut = probe_remote_pairing_tcp_preflight(ip, default_port, probe_timeout);
+    let (discovered, default_port_open) = tokio::join!(mdns_fut, tcp_fut);
+
+    let mdns_port = discovered
+        .iter()
+        .find(|svc| {
+            svc.service_kind == WifiServiceKind::RemotePairing
+                && svc.port.is_some_and(|p| p > 0)
+                && (svc.ipv4_addrs.iter().any(|a| IpAddr::V4(*a) == ip)
+                    || svc.ipv6_addrs.iter().any(|a| IpAddr::V6(*a) == ip))
+        })
+        .or_else(|| {
+            let want_udid = udid?;
+            discovered.iter().find(|svc| {
+                svc.service_kind == WifiServiceKind::RemotePairing
+                    && svc.port.is_some_and(|p| p > 0)
+                    && svc
+                        .device_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(want_udid))
+            })
+        })
+        .and_then(|svc| svc.port);
+
+    if let Some(port) = mdns_port {
+        return (port, RemotePairingPortSource::Discovered);
+    }
+    if default_port_open {
+        return (default_port, RemotePairingPortSource::Discovered);
+    }
+    (default_port, RemotePairingPortSource::DefaultFallback)
+}
+
 /// Zero-privilege descriptor for an on-device iOS companion loopback VPN bridge.
 ///
 /// Requires no `sudo`, no `socat`, and no `/etc/hosts` edits: traffic routes directly
@@ -1046,5 +1119,26 @@ mod tests {
             got_v6_csum,
             ipv6_transport_checksum(v6_dst, v6_src, IP_PROTO_UDP, &verify_v6_udp)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_remote_pairing_port_probe_detects_listening_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let (resolved_port, source) = probe_remote_pairing_port_concurrent_with_default(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            None,
+            port,
+            Duration::from_millis(60),
+            Duration::from_millis(200),
+        )
+        .await;
+        let _ = accept_task.await;
+        assert_eq!(resolved_port, port);
+        assert_eq!(source, RemotePairingPortSource::Discovered);
     }
 }

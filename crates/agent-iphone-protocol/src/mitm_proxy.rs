@@ -333,6 +333,26 @@ impl MitmCertificateAuthority {
             .join(":")
     }
 
+    /// Async wrapper around [`Self::server_config_for_host`]: returns immediately on LRU cache
+    /// hit and offloads ECDSA P-256 leaf keygen + X.509 signing onto `tokio::task::spawn_blocking`.
+    pub async fn server_config_for_host_async(
+        self: &Arc<Self>,
+        host: String,
+    ) -> ProtocolResult<Arc<rustls::ServerConfig>> {
+        let normalized = normalize_host(&host)?;
+        if let Ok(mut cache) = self.leaf_cache.lock()
+            && let Some(hit) = cache.get(&normalized)
+        {
+            return Ok(hit);
+        }
+        let ca = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ca.server_config_for_host(&normalized))
+            .await
+            .map_err(|e| {
+                ProtocolError::Connection(format!("leaf cert generation task failed: {e}"))
+            })?
+    }
+
     /// Issue (or fetch from LRU cache) a TLS [`rustls::ServerConfig`] presenting a leaf
     /// certificate signed by this CA for `host` (DNS hostname or IP literal).
     pub fn server_config_for_host(&self, host: &str) -> ProtocolResult<Arc<rustls::ServerConfig>> {
@@ -724,10 +744,13 @@ impl Drop for MitmProxyHandle {
 impl MitmTrafficProxy {
     /// Start an async HTTP/HTTPS MITM proxy listening on `config.bind_addr`.
     pub async fn start(config: MitmProxyConfig) -> ProtocolResult<MitmProxyHandle> {
-        let ca = match config.ca_dir.as_deref() {
-            Some(dir) => Arc::new(MitmCertificateAuthority::load_or_generate(dir)?),
-            None => Arc::new(MitmCertificateAuthority::generate_ephemeral()?),
-        };
+        let ca_dir = config.ca_dir.clone();
+        let ca = tokio::task::spawn_blocking(move || match ca_dir.as_deref() {
+            Some(dir) => MitmCertificateAuthority::load_or_generate(dir).map(Arc::new),
+            None => MitmCertificateAuthority::generate_ephemeral().map(Arc::new),
+        })
+        .await
+        .map_err(|e| ProtocolError::Connection(format!("MITM CA init task failed: {e}")))??;
         let upstream_tls_config = build_upstream_client_config(&config.extra_upstream_roots_der)?;
         let listener = TcpListener::bind(config.bind_addr).await?;
         let listen_addr = listener.local_addr()?;
@@ -1371,7 +1394,7 @@ async fn handle_connect_tunnel(
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
 
-    let server_cfg = state.ca.server_config_for_host(&host)?;
+    let server_cfg = state.ca.server_config_for_host_async(host.clone()).await?;
     let acceptor = TlsAcceptor::from(server_cfg);
     let client_tls =
         match tokio::time::timeout(state.config.io_timeout, acceptor.accept(client)).await {

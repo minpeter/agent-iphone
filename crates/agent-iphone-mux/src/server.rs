@@ -25,14 +25,28 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::StreamExt;
+use nusb::hotplug::HotplugEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::engine::MuxEngine;
 use crate::error::MuxError;
+use crate::frame::VID_APPLE;
 use crate::store::PairRecordStore;
-use crate::usb::{AppleDeviceInfo, list_apple_devices};
+use crate::usb::{AppleDeviceInfo, is_mux_capable_product, list_apple_devices};
+
+/// Low-frequency reconcile interval while event-driven `nusb::watch_devices()`
+/// hotplug is active, ensuring dead engine slots or previously busy interfaces
+/// still self-heal without 1 Hz polling overhead.
+const HOTPLUG_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+/// Short debounce window after an Apple USB attach event so mode-switch bursts
+/// and udev rule application settle into a single refresh.
+const HOTPLUG_ATTACH_DEBOUNCE: Duration = Duration::from_millis(25);
+/// Polling interval used only when `nusb::watch_devices()` is unavailable.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// usbmuxd message type for plist payloads.
 const MUXD_PLIST_MESSAGE: u32 = 8;
@@ -243,19 +257,19 @@ impl RunningServer {
     ///
     /// Returns I/O errors from the accept loop.
     pub async fn serve(self) -> std::io::Result<()> {
+        // Register the OS hotplug watch BEFORE the initial enumeration so any
+        // device plugged in during startup is never missed.
+        let hotplug_watch = nusb::watch_devices();
+
         // Claim devices once up front so the first client sees them.
         let _ = refresh(&self.ctx).await?;
 
-        // Keep the device list fresh in the background.
+        // Keep the device list fresh via event-driven USB hotplug, falling back
+        // to 1 Hz polling if the platform/sandbox cannot open a hotplug watch.
         {
             let ctx = Arc::clone(&self.ctx);
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    let _ = refresh(&ctx).await;
-                }
+                run_device_watcher(ctx, hotplug_watch).await;
             });
         }
 
@@ -293,6 +307,73 @@ impl RunningServer {
                 }
             }
         }
+    }
+}
+
+/// Drives background device hotplug discovery using `nusb::watch_devices()`
+/// with a low-frequency safety reconcile and automatic fallback to 1 Hz
+/// polling if the OS hotplug watch is unavailable or terminates.
+async fn run_device_watcher(
+    ctx: Arc<Context>,
+    watch_result: Result<nusb::hotplug::HotplugWatch, nusb::Error>,
+) {
+    match watch_result {
+        Ok(mut watch) => {
+            tracing::debug!("using event-driven nusb::watch_devices() for USB hotplug");
+            let mut reconcile = tokio::time::interval(HOTPLUG_RECONCILE_INTERVAL);
+            reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick (initial `refresh` already ran).
+            reconcile.tick().await;
+
+            loop {
+                tokio::select! {
+                    event = watch.next() => {
+                        match event {
+                            Some(HotplugEvent::Connected(info)) => {
+                                if info.vendor_id() == VID_APPLE
+                                    && is_mux_capable_product(info.product_id())
+                                {
+                                    // Brief debounce to coalesce mode-switch / udev bursts.
+                                    let deadline =
+                                        tokio::time::Instant::now() + HOTPLUG_ATTACH_DEBOUNCE;
+                                    while let Ok(Some(_)) =
+                                        tokio::time::timeout_at(deadline, watch.next()).await
+                                    {}
+                                    let _ = refresh(&ctx).await;
+                                }
+                            }
+                            Some(HotplugEvent::Disconnected(_id)) => {
+                                if !ctx.devices.lock().await.is_empty() {
+                                    let _ = refresh(&ctx).await;
+                                }
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "nusb hotplug watch stream ended; falling back to 1 Hz USB polling"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    _ = reconcile.tick() => {
+                        let _ = refresh(&ctx).await;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::debug!(
+                %e,
+                "nusb::watch_devices() unavailable; falling back to 1 Hz USB polling"
+            );
+        }
+    }
+
+    let mut ticker = tokio::time::interval(FALLBACK_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let _ = refresh(&ctx).await;
     }
 }
 
@@ -674,7 +755,7 @@ where
     };
 
     let to_client = async {
-        while let Some(chunk) = receiver.recv().await {
+        while let Some(chunk) = receiver.recv_bytes().await {
             tracing::trace!(len = chunk.len(), "device -> client");
             if writer.write_all(&chunk).await.is_err() {
                 break;
@@ -986,7 +1067,10 @@ mod tests {
                 crate::engine::Command::HalfClose { source_port } => {
                     assert_eq!(source_port, 55);
                     saw_half_close = true;
-                    inbound_tx.send(b"pong".to_vec()).await.unwrap();
+                    inbound_tx
+                        .send(bytes::Bytes::from_static(b"pong"))
+                        .await
+                        .unwrap();
                     drop(inbound_tx);
                     break;
                 }

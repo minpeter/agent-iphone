@@ -2708,7 +2708,9 @@ mod tests {
             .observe(&CanvasObserveOptions {
                 devices: devices.clone(),
                 tile_max_dim: Some(256),
-                per_device_timeout_ms: Some(5000),
+                // Bound below HOME_ESCAPE_LOCK_TIMEOUT (3s) so the per-device canvas timeout fires
+                // while the hanging backend is mid-flight rather than failing pre-dispatch.
+                per_device_timeout_ms: Some(1500),
                 include_image: false,
                 elements_mode: Some("ax".into()),
                 include_lucy_vd_events: true,
@@ -2759,7 +2761,9 @@ mod tests {
                         ..Default::default()
                     },
                 ],
-                per_device_timeout_ms: Some(5000),
+                // Bound below HOME_ESCAPE_LOCK_TIMEOUT (3s) so the per-device canvas timeout fires
+                // while the hanging backend is mid-flight rather than failing pre-dispatch.
+                per_device_timeout_ms: Some(1500),
                 include_lucy_vd_events: true,
                 ..Default::default()
             })

@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 authors = ["minpeter"]
 repository = "https://github.com/minpeter/agent-iphone"
@@ -19,11 +19,11 @@ keywords = ["ios", "iphone", "mcp", "automation", "coredevice"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-agent-iphone-mux = { path = "crates/agent-iphone-mux", version = "0.4.1" }
-agent-iphone-protocol = { path = "crates/agent-iphone-protocol", version = "0.4.1" }
-agent-iphone-vision = { path = "crates/agent-iphone-vision", version = "0.4.1" }
-agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.4.1" }
-agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.4.1" }
+agent-iphone-mux = { path = "crates/agent-iphone-mux", version = "0.4.2" }
+agent-iphone-protocol = { path = "crates/agent-iphone-protocol", version = "0.4.2" }
+agent-iphone-vision = { path = "crates/agent-iphone-vision", version = "0.4.2" }
+agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.4.2" }
+agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.4.2" }
 
 # iOS CoreDevice / RemotePairing / DTX / usbmuxd / AFC / Syslog protocol stack
 # Uses the latest crates.io release (0.1.68) so all workspace crates can publish to crates.io.
@@ -40,7 +40,6 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "tunneld",
     "dvt",
     "afc",
-    "amfi",
     "mobile_image_mounter",
     "springboardservices",
     "syslog_relay",
@@ -48,7 +47,6 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "heartbeat",
     "tcp",
     "pair",
-    "mdns",
     "cryptexd",
     "tss",
     "crashreportcopymobile",
@@ -56,9 +54,7 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "location_simulation",
     "notification_proxy",
     "pcapd",
-    "condition_inducer",
     "network_monitor",
-    "installcoordination_proxy",
 ] }
 
 # Async runtime & networking
@@ -122,7 +118,7 @@ fs2 = "0.4"
 tempfile = "3"
 
 # Embedded QuickJS
-rquickjs = { version = "0.9", features = ["bindgen", "array-buffer", "classes", "loader"] }
+rquickjs = { version = "0.15", features = ["bindgen", "array-buffer", "classes", "loader"] }
 
 # macOS native Apple Vision OCR
 objc2 = { version = "0.6", features = ["exception"] }
@@ -134,8 +130,7 @@ symphonia = { version = "0.5", default-features = false, features = ["aac"] }
 opus-pure = "0.2"
 
 # Dynamic ONNX vision runtime (loads libonnxruntime at runtime; zero build-time downloads/linking)
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
-ndarray = "0.16"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 
 [workspace.lints.clippy]
 # Keep compatibility across Rust 1.88+ and Rust 1.100+ let-chains clippy style

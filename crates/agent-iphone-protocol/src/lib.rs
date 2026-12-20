@@ -42,7 +42,7 @@ pub use app_package::{
     INSTALLATION_PROXY_SERVICE, InstallationProxyRsdOrUsb, PUBLIC_STAGING_DIR, ResolvedUrlTarget,
     build_url_scheme_map, extract_info_plist_from_ipa_bytes, extract_url_schemes_from_plist,
     inspect_ipa_bytes, pack_app_dir_to_ipa_bytes, parse_info_plist_metadata, prepare_ipa_package,
-    resolve_url_target_app, stage_and_install_ipa, validate_url,
+    prepare_ipa_package_async, resolve_url_target_app, stage_and_install_ipa, validate_url,
 };
 
 pub use audio_codec::{
@@ -64,16 +64,18 @@ pub use ax_tree::{
     role_name, same_screen, set_attribute_request, trait_names,
 };
 pub use connection_supervisor::{
-    ConnectionSupervisor, DEFAULT_LOCKDOWN_PORT, DEFAULT_RESCAN_THROTTLE, EndpointCache,
-    HeartbeatState, HeartbeatTerminationReason, PersistedEndpoint, RouteCandidate, RouteConnector,
-    RoutePolicy, RouteSource, RouteTransport, ScopedEndpoint, SupervisedMutationOutcome,
-    SupervisedSession, SupervisorConfig, TunnelEndEvent, order_candidates,
+    ConnectionSupervisor, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_LOCKDOWN_PORT,
+    DEFAULT_RESCAN_THROTTLE, EndpointCache, HeartbeatState, HeartbeatTerminationReason,
+    LiveHeartbeatMonitor, PersistedEndpoint, RouteCandidate, RouteConnector, RoutePolicy,
+    RouteSource, RouteTransport, ScopedEndpoint, SessionInvalidationConnector,
+    SupervisedMutationOutcome, SupervisedSession, SupervisorConfig, TunnelEndEvent,
+    order_candidates,
 };
 pub use crashes::{
     AFC_CRASH_REPORTS_DIR, CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
     DIAGNOSTICS_RELAY_SERVICE, fetch_diagnostics_ioregistry, fetch_diagnostics_mobilegestalt,
-    filter_crash_entries, infer_process_name, is_crash_report_filename, list_crash_reports_afc,
-    parse_crash_summary, read_crash_report_afc,
+    fetch_usb_crash_reports_afc, filter_crash_entries, infer_process_name,
+    is_crash_report_filename, list_crash_reports_afc, parse_crash_summary, read_crash_report_afc,
 };
 pub use ddi::{
     AutoDdiBundle, CRYPTEX_DDI_FILES, CryptexDdiArtifact, CryptexDdiManifest, CryptexDdiStore,
@@ -90,20 +92,27 @@ pub use ddi::{
 };
 pub use display_stream::{
     ActiveRecording, DEFAULT_DISPLAY_STREAM_TIMEOUT, DEFAULT_KEYFRAME_STALL_TIMEOUT,
-    DisplayStreamMode, HID_VIDEO_GATE_ENV, HidAuthGate, KeyframeStallWatchdog, LiveAudioPacket,
-    LiveHevcFrame, MediaTapAction, RCTL_FREEZE_PACKET_THRESHOLD, RctlFreezeWatchdog,
-    RecordingStatus, ScreenMediaStream, StreamHealth, StreamStallKind,
-    default_hid_gate_stream_mode, display_server_status_is_inactive, hid_gate_mode_from_env_value,
-    is_16bit_png, is_coredevice_error_9022, normalize_png_16bit_to_8bit, plan_media_tap_transition,
+    DEFAULT_ORPHAN_MARKER_TTL_MS, DEFAULT_RCTL_BWE_KBPS, DISCONTINUITY_FIR_COOLDOWN,
+    DISPLAY_SERVICE_NAME, DisplayStreamMarker, DisplayStreamMode, HID_VIDEO_GATE_ENV, HidAuthGate,
+    KeyframeStallWatchdog, LiveAudioPacket, LiveHevcFrame, MediaTapAction,
+    RCTL_FREEZE_PACKET_THRESHOLD, RctlFreezeWatchdog, RecordingStatus, RtcpReceiverStats,
+    RtpPacketLossStats, RtpPacketLossTracker, ScreenMediaStream, StreamHealth, StreamStallKind,
+    VIDEO_LIVENESS_INTERVAL, VIDEO_RCTL_INTERVAL, VIDEO_STALL_RECOVERY_INTERVAL,
+    build_avconference_rctl, build_selective_stop_media_stream_xpc, collect_orphan_stream_ssrcs,
+    default_display_stream_markers_path, default_hid_gate_stream_mode,
+    display_server_status_is_inactive, extract_remote_ssrc_from_answer_blob,
+    extract_remote_ssrc_from_start_response, hid_gate_mode_from_env_value, is_16bit_png,
+    is_coredevice_error_9022, normalize_png_16bit_to_8bit, normalize_png_16bit_to_8bit_async,
+    plan_media_tap_transition, rctl_clock_1024hz, reap_orphaned_display_streams,
     start_screen_media_stream, start_screen_media_stream_with_mode,
-    start_screen_media_stream_with_timeout,
+    start_screen_media_stream_with_timeout, stop_media_streams_by_ssrc,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use hid_keys::{
-    APPLE_VENDOR_KEYBOARD_PAGE, APPLE_VENDOR_TOP_CASE_PAGE, HardwareButton,
-    INDIGO_KEEP_AWAKE_USAGE_CODE, INDIGO_KEEP_AWAKE_USAGE_PAGE, KeyChord, MOD_LEFT_ALT,
-    MOD_LEFT_CTRL, MOD_LEFT_GUI, MOD_LEFT_SHIFT, ascii_char_to_hid, named_key_usage,
-    parse_key_combo, requires_pasteboard_typing,
+    APPLE_VENDOR_KEYBOARD_PAGE, APPLE_VENDOR_TOP_CASE_PAGE, APPLE_VENDOR_USAGE_PAGE,
+    HardwareButton, INDIGO_KEEP_AWAKE_USAGE_CODE, INDIGO_KEEP_AWAKE_USAGE_PAGE, KeyChord,
+    MOD_LEFT_ALT, MOD_LEFT_CTRL, MOD_LEFT_GUI, MOD_LEFT_SHIFT, TELEPHONY_USAGE_PAGE,
+    ascii_char_to_hid, named_key_usage, parse_key_combo, requires_pasteboard_typing,
 };
 pub use live_activity::{
     LiveActivityAction, LiveActivityInfo, LiveActivityPresentation,
@@ -128,17 +137,18 @@ pub use motion_meter::{
 };
 pub use mp4::{
     DEFAULT_CHUNK_SAMPLES, DEFAULT_TIMESCALE, Mp4Writer, NAL_AUD, NAL_PPS, NAL_SPS, NAL_VPS,
-    ParameterSets, SpsInfo, build_hvcc, build_moov, chunk_offset_box, is_keyframe_nal, nal_type,
-    parse_sps, rotation_matrix, sample_from_nals, split_annex_b_nals,
+    ParameterSets, SpsInfo, build_hvcc, build_moov, chunk_offset_box, guarded_rtp_timestamp_delta,
+    is_keyframe_nal, nal_type, parse_sps, rotation_matrix, sample_from_nals, split_annex_b_nals,
+    ticks_from_duration,
 };
 pub use pairing::{
     DEFAULT_WIFI_PAIRING_PORT, PairingSearchDirStatus, SavedWifiEndpoint,
     discover_cached_remote_pairings, format_missing_remote_pairing_error, inspect_pairing_dir_path,
     inspect_remote_pairing_dirs, list_saved_wifi_endpoints, load_rp_pairing_bytes,
-    load_rp_pairing_file, primary_pairing_dir, remote_pairing_file_path,
-    remote_pairing_search_dirs, remove_wifi_endpoint, save_rp_pairing_file,
-    save_rp_pairing_file_in_dir, save_wifi_endpoint, saved_wifi_devices_path,
-    system_hostname_for_pairing,
+    load_rp_pairing_file, load_rp_pairing_file_async, primary_pairing_dir,
+    remote_pairing_file_path, remote_pairing_search_dirs, remove_wifi_endpoint,
+    save_rp_pairing_file, save_rp_pairing_file_async, save_rp_pairing_file_in_dir,
+    save_wifi_endpoint, saved_wifi_devices_path, system_hostname_for_pairing,
 };
 pub use pasteboard_pool::{
     AGENT_PASTEBOARD_SOURCE_NAME, DEFAULT_MAX_PASTEBOARD_BYTES,
@@ -159,18 +169,25 @@ pub use preflight::{
     ServiceDiagnostic, StageResult, evaluate_preflight, run_ios_preflight,
 };
 pub use push_engine::{
-    DARWIN_NOTIFY_APP_INSTALLED, DARWIN_NOTIFY_FRONTMOST_APP_CHANGED,
+    COREDEVICE_FEATURE_DISPLAY_INFO_UPDATES, COREDEVICE_FEATURE_FETCH_DDI_METADATA,
+    COREDEVICE_FEATURE_OBSERVE_DARWIN_NOTIFICATION, COREDEVICE_FEATURE_STREAM_PROCESS_LIST,
+    CoreDevicePushCapabilities, DARWIN_NOTIFY_APP_INSTALLED, DARWIN_NOTIFY_FRONTMOST_APP_CHANGED,
     DARWIN_NOTIFY_HAS_BLANKED_SCREEN, DARWIN_NOTIFY_KEYBAG_LOCK_STATUS, DARWIN_NOTIFY_LOCKSTATE,
-    DARWIN_NOTIFY_RINGER_STATE, DarwinNotificationName, DarwinPushEngine, DarwinPushEvent,
-    DarwinPushSnapshot, DisplayAodState,
+    DARWIN_NOTIFY_RINGER_STATE, DTMOTIOND_FEATURE_ORIENTATION_CONTROL,
+    DTMOTIOND_FEATURE_SIMULATE_SHAKE, DTMOTIOND_SERVICE, DarwinNotificationName, DarwinPushEngine,
+    DarwinPushEvent, DarwinPushSnapshot, DisplayAodState,
 };
-pub use remote_ax::{AxReadOptions, REMOTE_AX_SERVICE, RemoteAxConnection};
+pub use remote_ax::{AxReadOptions, POST_DUMP_QUIESCENCE, REMOTE_AX_SERVICE, RemoteAxConnection};
 pub use session::{
-    ConnectionConfig, DEFAULT_IO_TIMEOUT_SECS, DEFAULT_STREAM_ITEM_TIMEOUT_SECS, ProtocolSession,
-    SharedProtocolSession, TAILNET_IP_ENV, TunnelTransport, discover_devices,
-    discover_devices_with_options, effective_transport_mode, extract_coredevice_error_code,
-    is_coredevice_error_10004_message, is_coredevice_launch_pid_error, pair_remote_over_usb,
-    verify_wifi_endpoint,
+    ConnectionConfig, DEFAULT_IO_TIMEOUT_SECS, DEFAULT_STREAM_ITEM_TIMEOUT_SECS,
+    DRAG_RELEASE_SETTLE, MIN_TUNNEL_MSS, PINCH_INITIAL_HOLD, PINCH_LIFT_SETTLE_FRAMES,
+    PINCH_LIFT_SETTLE_INTERVAL, ProtocolSession, SharedProtocolSession, TAILNET_IP_ENV,
+    TAILSCALE_TUNNEL_MSS, TOUCH_PRIMER_COORD, TunnelTransport, USB_TUNNEL_MSS, WIFI_LAN_TUNNEL_MSS,
+    compute_wifi_tunnel_mss, darwin_notification_invalidates_ax, discover_devices,
+    discover_devices_with_options, ease_out_cubic, effective_transport_mode,
+    extract_coredevice_error_code, is_coredevice_error_10004_message,
+    is_coredevice_launch_pid_error, is_pair_verify_failed_error, pair_remote_over_usb,
+    plan_drag_trajectory, plan_pinch_contacts, smoothstep, verify_wifi_endpoint,
 };
 pub use slider::{
     DEFAULT_SLIDER_DAMPING, DEFAULT_SLIDER_KP, DEFAULT_SLIDER_MAX_ITERATIONS,
@@ -185,7 +202,8 @@ pub use tailnet::{
     DEFAULT_LOOPBACK_VPN_MTU, DEFAULT_TAILNET_RTT_MS, LoopbackPacketReflector,
     LoopbackVpnDescriptor, MAX_LOOPBACK_VPN_MTU, MIN_LOOPBACK_VPN_MTU, TailnetTarget,
     TailnetTimeoutProfile, fold_rfc1071_sum, ipv4_header_checksum, ipv4_transport_checksum,
-    ipv6_transport_checksum, is_tailnet_ip, is_tailscale_ipv4, is_tailscale_ipv6, rfc1071_checksum,
+    ipv6_transport_checksum, is_tailnet_ip, is_tailscale_ipv4, is_tailscale_ipv6,
+    probe_remote_pairing_port_concurrent, probe_remote_pairing_tcp_preflight, rfc1071_checksum,
     validate_tailnet_ip,
 };
 pub use traffic::{
@@ -205,12 +223,13 @@ pub use verified_input::{
     DEFAULT_INPUT_READBACK_TIMEOUT, DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS,
     EDIT_MENU_PASTE_SF_SYMBOL, EditMenuPasteTarget, GestureGeometryFence, HidWarmupPolicy,
     HidWarmupReceipt, HidWarmupSource, InputObservation, InputOutcome, InputWarning,
-    InputWarningCode, KEYBOARD_ATTACH_SETTLE_DELAY, MAIN_KEYBOARD_SURFACE_NAME, MAX_TAP_HOLD_SECS,
-    MIN_TAP_HOLD_SECS, PastePopupDetection, RECOMMENDED_PASTE_SETTLE_DELAY,
-    SLOW_DEVICE_FALLBACK_SETTLE, TOUCH_GAP_DELAY, TOUCH_POST_RELEASE_SETTLE,
-    TOUCH_RELEASE_SETTLE_DELAY, VerifiedFillOptions, detect_allow_paste_popup,
-    evaluate_value_change, find_edit_menu_paste_target, normalize_formatted_value,
-    sanitize_tap_hold_secs, verify_main_keyboard_attached, wait_for_hid_warmup,
+    InputWarningCode, KEYBOARD_ATTACH_SETTLE_DELAY, MAIN_KEYBOARD_SURFACE_NAME,
+    MAX_HID_UTF16_CHUNK_UNITS, MAX_TAP_HOLD_SECS, MIN_TAP_HOLD_SECS, PastePopupDetection,
+    RECOMMENDED_PASTE_SETTLE_DELAY, SLOW_DEVICE_FALLBACK_SETTLE, TOUCH_GAP_DELAY,
+    TOUCH_POST_RELEASE_SETTLE, TOUCH_RELEASE_SETTLE_DELAY, VerifiedFillOptions,
+    detect_allow_paste_popup, evaluate_value_change, find_edit_menu_paste_target,
+    normalize_formatted_value, sanitize_tap_hold_secs, split_utf16_chunks,
+    verify_main_keyboard_attached, wait_for_hid_warmup,
 };
 pub use wan_relay::{
     DEFAULT_MAX_RELAY_ROOMS, DEFAULT_RELAY_IDLE_TIMEOUT, LocalPortForwardHandle,
@@ -252,19 +271,21 @@ pub use webview_cdp::{
     build_cdp_console_enable_request, build_cdp_dom_get_document_request,
     build_cdp_dom_get_outer_html_request, build_cdp_dom_query_selector_all_request,
     build_cdp_evaluate_request, build_cdp_network_enable_request, build_cdp_runtime_enable_request,
-    build_dom_fallback_js_expression, decode_webinspector_frame, encode_webinspector_frame,
-    extract_socket_data, new_connection_id, parse_application_listing, parse_cdp_console_event,
-    parse_cdp_dom_node_ids, parse_cdp_dom_outer_html, parse_cdp_dom_root_node_id,
-    parse_cdp_evaluate_response, parse_cdp_network_event, parse_connected_applications,
-    read_webinspector_message, run_webinspector_eval_over_stream,
-    run_webinspector_inspect_rich_over_stream, run_webinspector_list_over_stream,
-    write_webinspector_message,
+    build_dom_fallback_js_expression, decode_webinspector_frame,
+    encode_webinspector_blank_followup_frame, encode_webinspector_frame, extract_socket_data,
+    new_connection_id, parse_application_listing, parse_cdp_console_event, parse_cdp_dom_node_ids,
+    parse_cdp_dom_outer_html, parse_cdp_dom_root_node_id, parse_cdp_evaluate_response,
+    parse_cdp_network_event, parse_connected_applications, read_webinspector_message,
+    run_webinspector_eval_over_stream, run_webinspector_inspect_rich_over_stream,
+    run_webinspector_list_over_stream, write_webinspector_message,
+    write_webinspector_message_with_followup,
 };
 pub use wifi_discovery::{
     DEFAULT_LOCKDOWN_HEARTBEAT_INTERVAL, DEFAULT_MAX_MISSED_HEARTBEATS, DiscoveredWifiService,
     LockdownHeartbeatEntry, LockdownHeartbeatTracker, MDNS_MULTICAST_V4, MDNS_MULTICAST_V6,
     MDNS_PORT, MdnsPacket, MdnsRdata, MdnsRecord, SERVICE_APPLE_MOBDEV2, SERVICE_REMOTE_PAIRING,
     WifiServiceKind, build_ios_wifi_discovery_query, build_mdns_ptr_query,
-    extract_ios_wifi_services, merge_discovered_wifi_service, parse_auth_tag, parse_mdns_packet,
-    parse_txt_records, probe_ios_wifi_mdns, probe_ios_wifi_mdns_at,
+    discover_local_ipv4_interfaces, extract_ios_wifi_services, merge_discovered_wifi_service,
+    parse_auth_tag, parse_mdns_packet, parse_txt_records, probe_ios_wifi_mdns,
+    probe_ios_wifi_mdns_at,
 };

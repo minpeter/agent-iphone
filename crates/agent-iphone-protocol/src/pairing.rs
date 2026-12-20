@@ -94,6 +94,16 @@ pub fn save_rp_pairing_file(udid: &str, rp: &RpPairingFile) -> ProtocolResult<Pa
     save_rp_pairing_file_in_dir(udid, rp, None)
 }
 
+/// Async wrapper around [`save_rp_pairing_file`] offloading file I/O onto `tokio::task::spawn_blocking`.
+pub async fn save_rp_pairing_file_async(
+    udid: String,
+    rp: RpPairingFile,
+) -> ProtocolResult<PathBuf> {
+    tokio::task::spawn_blocking(move || save_rp_pairing_file(&udid, &rp))
+        .await
+        .map_err(|e| ProtocolError::Pairing(format!("pairing save task failed: {e}")))?
+}
+
 /// Diagnostic inspection result for one RemotePairing search directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingSearchDirStatus {
@@ -259,6 +269,14 @@ pub fn discover_cached_remote_pairings() -> Vec<(String, PathBuf)> {
 pub fn load_rp_pairing_file(path: &Path) -> ProtocolResult<RpPairingFile> {
     let raw = std::fs::read(path)?;
     load_rp_pairing_bytes(&raw)
+}
+
+/// Async wrapper around [`load_rp_pairing_file`] offloading file read + plist parsing onto
+/// `tokio::task::spawn_blocking`.
+pub async fn load_rp_pairing_file_async(path: PathBuf) -> ProtocolResult<RpPairingFile> {
+    tokio::task::spawn_blocking(move || load_rp_pairing_file(&path))
+        .await
+        .map_err(|e| ProtocolError::Pairing(format!("pairing load task failed: {e}")))?
 }
 
 /// Hostname used as the RemotePairing `sendingHost` / default host identifier seed.

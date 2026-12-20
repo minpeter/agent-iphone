@@ -979,7 +979,7 @@ impl McpServer {
                 steering_client.steering().attach_to_response(&mut payload);
                 let mut content = vec![serde_json::json!({
                     "type": "text",
-                    "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                    "text": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                 })];
                 if let Some(img) = inline_image {
                     content.push(serde_json::json!({
@@ -3363,7 +3363,7 @@ fn tool_error_result(err: &CoreError) -> Value {
     serde_json::json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string_pretty(&env).unwrap_or_else(|_| err.to_string()),
+            "text": serde_json::to_string(&env).unwrap_or_else(|_| err.to_string()),
         }],
         "isError": true,
     })
@@ -6667,6 +6667,7 @@ mod tests {
                 parent: None,
                 depth: 1,
                 pid: 55,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -6967,6 +6968,7 @@ mod tests {
                 parent: None,
                 depth: 1,
                 pid: 55,
+                app_pid: None,
                 on_screen: true,
                 raw: None,
                 key: None,
@@ -8372,5 +8374,49 @@ mod tests {
             parse_tool_json(&canvas_obs_blocked)["error"],
             "UNKNOWN_TOOL"
         );
+    }
+
+    #[tokio::test]
+    async fn tools_call_envelopes_emit_compact_json_and_full_mode_has_30_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+                agent_iphone_core::ControlPolicy::new(false, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let full = McpServer::new(Arc::clone(&client), None);
+        assert_eq!(full.tools().len(), 30);
+        let compact = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+        assert_eq!(compact.tools().len(), 5);
+
+        let ok_res = full.call_tool("phone_status", serde_json::json!({})).await;
+        assert_eq!(ok_res["isError"], false);
+        let ok_text = ok_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !ok_text.contains("\n  "),
+            "success tools/call text envelope must be compact JSON, got: {ok_text}"
+        );
+        let parsed_ok: Value = serde_json::from_str(ok_text).unwrap();
+        assert_eq!(parsed_ok["ok"], true);
+
+        let err_res = full
+            .call_tool("phone_nonexistent_tool", serde_json::json!({}))
+            .await;
+        assert_eq!(err_res["isError"], true);
+        let err_text = err_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !err_text.contains("\n  "),
+            "error tools/call text envelope must be compact JSON, got: {err_text}"
+        );
+        let parsed_err: Value = serde_json::from_str(err_text).unwrap();
+        assert_eq!(parsed_err["ok"], false);
     }
 }

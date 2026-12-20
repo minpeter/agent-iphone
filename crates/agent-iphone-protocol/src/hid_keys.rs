@@ -11,6 +11,10 @@ use crate::error::{ProtocolError, ProtocolResult};
 pub const INDIGO_KEEP_AWAKE_USAGE_PAGE: u64 = 0x0C;
 pub const INDIGO_KEEP_AWAKE_USAGE_CODE: u64 = 0x00;
 
+/// USB HID Telephony Device usage page (`0x0B`, used for iOS Ring/Mute & Action hardware buttons).
+pub const TELEPHONY_USAGE_PAGE: u16 = 0x0B;
+/// Apple Vendor-Defined HID usage page (`0xFF00`, used for iPhone 16+ Camera Control).
+pub const APPLE_VENDOR_USAGE_PAGE: u16 = 0xFF00;
 /// Apple Vendor-Defined Keyboard HID usage page (`0xFF01`, used for Fn / Globe / Action chords).
 pub const APPLE_VENDOR_KEYBOARD_PAGE: u16 = 0xFF01;
 /// Apple Vendor-Defined Top Case HID usage page (`0x00FF`).
@@ -31,9 +35,9 @@ pub enum HardwareButton {
     VolumeDown,
     Mute,
     Siri,
-    /// iPhone 15 Pro+ / 16+ Action Button (Consumer `AC Properties` + Apple Vendor Action chord).
+    /// iPhone 15 Pro+ / 16+ / 17+ Action Button (Telephony `0x0B:0x2D`).
     Action,
-    /// iPhone 16+ Camera Control shutter button (Consumer `Snapshot`).
+    /// iPhone 16+ / 17+ Camera Control button (Apple Vendor `0xFF00:0x66`).
     CameraControl,
     /// Arbitrary raw `(usage_page, usage)` HID button (e.g. `"0xFF01:0x0001"` or `"raw:0x0C:0x40"`).
     Custom {
@@ -109,33 +113,29 @@ impl HardwareButton {
     /// Primary `(usage_page, usage_code)` pair for IndigoHID `send_button`.
     pub fn usage_page_and_code(self) -> (u64, u64) {
         match self {
-            Self::Home => (0x0C, 0x40),          // Consumer Menu
-            Self::Lock => (0x0C, 0x30),          // Consumer Power
-            Self::VolumeUp => (0x0C, 0xE9),      // Consumer Volume Increment
-            Self::VolumeDown => (0x0C, 0xEA),    // Consumer Volume Decrement
-            Self::Mute => (0x0C, 0xE2),          // Consumer Mute
-            Self::Siri => (0x0C, 0xCF),          // Consumer Voice Command
-            Self::Action => (0x0C, 0x0209),      // Consumer AC Properties (Action Button primary)
-            Self::CameraControl => (0x0C, 0x65), // Consumer Snapshot (Camera Shutter)
+            Self::Home => (0x0C, 0x40),            // Consumer Menu
+            Self::Lock => (0x0C, 0x30),            // Consumer Power
+            Self::VolumeUp => (0x0C, 0xE9),        // Consumer Volume Increment
+            Self::VolumeDown => (0x0C, 0xEA),      // Consumer Volume Decrement
+            Self::Mute => (0x0B, 0x2E),            // Telephony Ring/Mute Switch
+            Self::Siri => (0x0C, 0xCF),            // Consumer Voice Command
+            Self::Action => (0x0B, 0x2D),          // Telephony Action Button
+            Self::CameraControl => (0xFF00, 0x66), // Apple Vendor Camera Control
             Self::Custom { usage_page, usage } => (u64::from(usage_page), u64::from(usage)),
         }
     }
 
     /// Full multi-descriptor `(usage_page, usage)` sequence dispatched for this button.
-    ///
-    /// `Action` dispatches both Consumer `AC Properties` `(0x0C, 0x0209)` and the Apple
-    /// Vendor-Defined Action usage `(0xFF01, 0x002F)` so iOS 17+/27+ devices recognize the
-    /// Action Button across descriptor variants.
     pub fn hid_usage_sequence(self) -> Vec<(u16, u16)> {
         match self {
             Self::Home => vec![(0x0C, 0x0040)],
             Self::Lock => vec![(0x0C, 0x0030)],
             Self::VolumeUp => vec![(0x0C, 0x00E9)],
             Self::VolumeDown => vec![(0x0C, 0x00EA)],
-            Self::Mute => vec![(0x0C, 0x00E2)],
+            Self::Mute => vec![(TELEPHONY_USAGE_PAGE, 0x002E)],
             Self::Siri => vec![(0x0C, 0x00CF)],
-            Self::Action => vec![(0x0C, 0x0209), (APPLE_VENDOR_KEYBOARD_PAGE, 0x002F)],
-            Self::CameraControl => vec![(0x0C, 0x0065)],
+            Self::Action => vec![(TELEPHONY_USAGE_PAGE, 0x002D)],
+            Self::CameraControl => vec![(APPLE_VENDOR_USAGE_PAGE, 0x0066)],
             Self::Custom { usage_page, usage } => vec![(usage_page, usage)],
         }
     }
@@ -373,6 +373,11 @@ mod tests {
             HardwareButton::parse("lock").unwrap().usage_page_and_code(),
             (0x0C, 0x30)
         );
+        assert_eq!(HardwareButton::Mute.usage_page_and_code(), (0x0B, 0x2E));
+        assert_eq!(
+            HardwareButton::Mute.hid_usage_sequence(),
+            vec![(TELEPHONY_USAGE_PAGE, 0x002E)]
+        );
         assert_eq!(
             HardwareButton::parse("action").unwrap(),
             HardwareButton::Action
@@ -386,10 +391,10 @@ mod tests {
             HardwareButton::Action
         );
         assert_eq!(HardwareButton::Action.default_press_ms(), 120);
-        assert_eq!(HardwareButton::Action.usage_page_and_code(), (0x0C, 0x0209));
+        assert_eq!(HardwareButton::Action.usage_page_and_code(), (0x0B, 0x2D));
         assert_eq!(
             HardwareButton::Action.hid_usage_sequence(),
-            vec![(0x0C, 0x0209), (APPLE_VENDOR_KEYBOARD_PAGE, 0x002F)]
+            vec![(TELEPHONY_USAGE_PAGE, 0x002D)]
         );
 
         assert_eq!(
@@ -407,11 +412,11 @@ mod tests {
         assert_eq!(HardwareButton::CameraControl.default_press_ms(), 100);
         assert_eq!(
             HardwareButton::CameraControl.usage_page_and_code(),
-            (0x0C, 0x65)
+            (0xFF00, 0x66)
         );
         assert_eq!(
             HardwareButton::CameraControl.hid_usage_sequence(),
-            vec![(0x0C, 0x0065)]
+            vec![(APPLE_VENDOR_USAGE_PAGE, 0x0066)]
         );
 
         // Custom page:usage parsing (hex, decimal, and raw: prefix)

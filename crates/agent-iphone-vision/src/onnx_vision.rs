@@ -186,14 +186,100 @@ pub const DFINE_ICON_DETECT_FILENAME: &str = "dfine_icon_detect.onnx";
 pub const DFINE_ICON_DETECT_UINT8_FILENAME: &str = "dfine_icon_detect_uint8.onnx";
 pub const OMNIPARSER_FILENAME: &str = "omniparser_icon_detect.onnx";
 pub const OMNIPARSER_UINT8_FILENAME: &str = "omniparser_icon_detect_uint8.onnx";
-pub const ICON_CLS_SUBDIR: &str = "icon_cls";
-pub const ICON_CLS_MODEL_FILENAME: &str = "visual.onnx";
-pub const ICON_CLS_PROTOTYPES_FILENAME: &str = "icon_prototypes.json";
-pub const DEFAULT_ICON_CLS_MIN_SIMILARITY: f32 = 0.25;
-pub const ICON_CLS_MIN_MARGIN: f32 = 0.025;
 pub const OCR_DET_FILENAME: &str = "ocr_det.onnx";
 pub const KOREAN_REC_FILENAME: &str = "korean_rec.onnx";
 pub const KOREAN_DICT_FILENAME: &str = "korean_dict.txt";
+
+/// Environment variable overriding the ONNX Runtime execution provider cascade:
+/// a comma/space separated list such as `coreml,cpu` or `cpu`. Unknown names are ignored.
+pub const ORT_EP_ENV: &str = "AGENT_IPHONE_ORT_EP";
+
+/// Canonical ONNX execution provider names in default soft-fallback priority order.
+/// `"cpu"` is always last. (`"dnnl"` / OneDNN is supported via explicit `AGENT_IPHONE_ORT_EP`
+/// opt-in to avoid Linux distro `libonnxruntime_providers_dnnl.so` static teardown crashes.)
+pub const DEFAULT_EP_CASCADE: [&str; 5] = ["coreml", "cuda", "directml", "webgpu", "cpu"];
+
+struct EpState {
+    active: &'static str,
+    #[cfg(any(feature = "onnx", test))]
+    disabled: std::collections::HashSet<(PathBuf, &'static str)>,
+}
+
+#[cfg(any(feature = "onnx", test))]
+impl EpState {
+    fn new() -> Self {
+        Self {
+            active: "cpu",
+            disabled: std::collections::HashSet::new(),
+        }
+    }
+
+    fn is_ep_disabled(&self, model_path: &Path, ep: &'static str) -> bool {
+        self.disabled.contains(&(model_path.to_path_buf(), ep))
+    }
+
+    fn disable_ep(&mut self, model_path: &Path, ep: &'static str) {
+        self.disabled.insert((model_path.to_path_buf(), ep));
+    }
+}
+
+fn ep_state() -> std::sync::MutexGuard<'static, EpState> {
+    static EP_STATE: OnceLock<Mutex<EpState>> = OnceLock::new();
+    EP_STATE
+        .get_or_init(|| {
+            #[cfg(any(feature = "onnx", test))]
+            {
+                Mutex::new(EpState::new())
+            }
+            #[cfg(not(any(feature = "onnx", test)))]
+            {
+                Mutex::new(EpState { active: "cpu" })
+            }
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Map a user-supplied EP name to its canonical spelling (`"coreml"`, `"cuda"`, `"directml"`,
+/// `"webgpu"`, `"dnnl"`, `"cpu"`); `None` for unknown names.
+pub fn normalize_ep_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "coreml" | "coremlexecutionprovider" => Some("coreml"),
+        "cuda" | "cudaexecutionprovider" => Some("cuda"),
+        "directml" | "dml" | "dmlexecutionprovider" => Some("directml"),
+        "webgpu" | "webgpuexecutionprovider" => Some("webgpu"),
+        "dnnl" | "onednn" | "dnnlexecutionprovider" => Some("dnnl"),
+        "cpu" | "cpuexecutionprovider" => Some("cpu"),
+        _ => None,
+    }
+}
+
+/// Resolve the ordered ONNX execution provider candidate list from an optional [`ORT_EP_ENV`]
+/// string. Results are de-duplicated and always end with `"cpu"`.
+pub fn execution_provider_cascade(override_spec: Option<&str>) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    if let Some(spec) = override_spec {
+        for part in spec.split([',', ';', ' ']) {
+            if let Some(name) = normalize_ep_name(part)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.extend(DEFAULT_EP_CASCADE);
+    }
+    out.retain(|n| *n != "cpu");
+    out.push("cpu");
+    out
+}
+
+/// Execution provider that served the most recently built ONNX session
+/// (`"coreml"`, `"cuda"`, `"directml"`, `"webgpu"`, `"dnnl"`, or `"cpu"`).
+pub fn active_execution_provider() -> &'static str {
+    ep_state().active
+}
 
 static BOGUS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[|!1Il0O·•.,:;~^_=/\\<>#*@©®↑↓←→√✓×]{1,5}|\|r\d+|8[134])$").unwrap()
@@ -210,6 +296,8 @@ pub struct VisionRuntimeInfo {
     #[serde(default)]
     pub icon_detector_available: bool,
     pub onnx_feature_enabled: bool,
+    #[serde(default)]
+    pub ort_runtime_available: bool,
     pub models_cached: bool,
     pub omniparser_cached: bool,
     pub korean_rec_cached: bool,
@@ -1438,6 +1526,37 @@ pub fn ensure_ocr_models(cache_dir: Option<&Path>) -> VisionResult<Vec<ModelFetc
     ensure_ocr_models_with_options(cache_dir, true)
 }
 
+/// Run ONNX OCR recognition directly on an already-decoded [`image::RgbImage`] against
+/// already-verified local weights (zero network I/O, zero redundant PNG decode).
+pub fn recognize_with_onnx_local_only_rgb(
+    rgb: &image::RgbImage,
+    fallback_image_bytes: Option<&[u8]>,
+    options: &crate::ocr::OcrOptions,
+    cache_dir: Option<&Path>,
+) -> VisionResult<Vec<UiElement>> {
+    // Allow local icon-only caches to keep running ONNX icon detection (with Tesseract
+    // text fallback inside `OnnxVisionEngine::extract_rgb`) without performing any network I/O.
+    let ocr_check = ensure_ocr_models_local_only(cache_dir);
+    let icon_ready = detect_vision_info(cache_dir).omniparser_cached;
+    if let Err(err) = ocr_check
+        && !icon_ready
+    {
+        return Err(err);
+    }
+    #[cfg(feature = "onnx")]
+    {
+        let engine = onnx_runtime::OnnxVisionEngine::new(cache_dir.map(Path::to_path_buf));
+        engine.extract_rgb(rgb, fallback_image_bytes, options)
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (rgb, fallback_image_bytes, options);
+        Err(VisionError::Unavailable(
+            "ONNX vision feature is not enabled in this build".to_string(),
+        ))
+    }
+}
+
 /// Run ONNX OCR recognition strictly against already-verified local weights (zero network I/O).
 ///
 /// Immediately returns `Err(VisionError::Unavailable(..))` when the `onnx` feature is disabled
@@ -1573,6 +1692,7 @@ pub fn ort_runtime_available() -> bool {
 fn detect_vision_info_for_runtime(
     dir: &Path,
     onnx_enabled: bool,
+    ort_available: bool,
     is_macos: bool,
 ) -> VisionRuntimeInfo {
     let active_detector = active_icon_detector_file(dir);
@@ -1581,17 +1701,18 @@ fn detect_vision_info_for_runtime(
     let ko_rec_ok = dir.join(KOREAN_REC_FILENAME).is_file();
     let ko_dict_ok = dir.join(KOREAN_DICT_FILENAME).is_file();
     let ocr_models_cached = det_ok && ko_rec_ok && ko_dict_ok;
-    let ocr_available = is_macos || (onnx_enabled && ocr_models_cached);
-    let icon_detector_available = onnx_enabled && omni_ok;
+    let onnx_ready = onnx_enabled && ort_available;
+    let ocr_available = is_macos || (onnx_ready && ocr_models_cached);
+    let icon_detector_available = onnx_ready && omni_ok;
     let available = ocr_available || icon_detector_available;
     let ocr_engine = if is_macos {
         Some("apple-vision".to_string())
-    } else if onnx_enabled && ocr_models_cached {
+    } else if onnx_ready && ocr_models_cached {
         Some("ort-rapidocr".to_string())
     } else {
         None
     };
-    let icon_detector = if onnx_enabled {
+    let icon_detector = if onnx_ready {
         active_detector.map(|(_, id)| id.to_string())
     } else {
         None
@@ -1602,6 +1723,7 @@ fn detect_vision_info_for_runtime(
         ocr_available,
         icon_detector_available,
         onnx_feature_enabled: onnx_enabled,
+        ort_runtime_available: onnx_ready,
         models_cached: ocr_models_cached,
         omniparser_cached: omni_ok,
         korean_rec_cached: ko_rec_ok && ko_dict_ok,
@@ -1615,7 +1737,12 @@ pub fn detect_vision_info(cache_dir: Option<&Path>) -> VisionRuntimeInfo {
     let dir = cache_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_vision_cache_dir);
-    detect_vision_info_for_runtime(&dir, cfg!(feature = "onnx"), cfg!(target_os = "macos"))
+    detect_vision_info_for_runtime(
+        &dir,
+        cfg!(feature = "onnx"),
+        ort_runtime_available(),
+        cfg!(target_os = "macos"),
+    )
 }
 
 /// Pure-Rust greedy Non-Maximum Suppression on `[x1, y1, x2, y2]` boxes.
@@ -3047,41 +3174,6 @@ fn maybe_gamma_lift_dark_mode(img: &image::RgbImage) -> Option<image::RgbImage> 
 }
 
 #[cfg(any(feature = "onnx", test))]
-fn border_median_rgb(img: &image::RgbImage) -> [u8; 3] {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return [0, 0, 0];
-    }
-    let cap = (2 * (w as usize + h as usize)).max(4);
-    let mut rs = Vec::with_capacity(cap);
-    let mut gs = Vec::with_capacity(cap);
-    let mut bs = Vec::with_capacity(cap);
-    let mut push_px = |x: u32, y: u32| {
-        let p = img.get_pixel(x, y);
-        rs.push(p[0]);
-        gs.push(p[1]);
-        bs.push(p[2]);
-    };
-    for x in 0..w {
-        push_px(x, 0);
-        if h > 1 {
-            push_px(x, h - 1);
-        }
-    }
-    for y in 1..h.saturating_sub(1) {
-        push_px(0, y);
-        if w > 1 {
-            push_px(w - 1, y);
-        }
-    }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let mid = rs.len() / 2;
-    [rs[mid], gs[mid], bs[mid]]
-}
-
-#[cfg(any(feature = "onnx", test))]
 #[allow(clippy::too_many_arguments)]
 fn split_wide_component_x(
     data: &[f32],
@@ -3502,125 +3594,10 @@ fn resolve_onnx_intra_threads() -> usize {
         .clamp(1, 8)
 }
 
-/// L2-normalize prototype embedding rows once at load time, dropping zero-norm rows.
-#[cfg(any(feature = "onnx", test))]
-fn normalize_prototype_table(
-    labels: Vec<String>,
-    embeddings: &[Vec<f32>],
-    dim: usize,
-) -> (Vec<String>, Vec<f32>, usize) {
-    if dim == 0 || labels.len() != embeddings.len() {
-        return (Vec::new(), Vec::new(), 0);
-    }
-    let mut out_labels = Vec::with_capacity(labels.len());
-    let mut flat = Vec::with_capacity(labels.len() * dim);
-    for (lbl, row) in labels.into_iter().zip(embeddings.iter()) {
-        if row.len() != dim {
-            continue;
-        }
-        let norm_sq: f32 = row.iter().map(|&v| v * v).sum();
-        if !norm_sq.is_finite() || norm_sq <= 1e-12 {
-            continue;
-        }
-        let inv = 1.0 / norm_sq.sqrt();
-        out_labels.push(lbl);
-        flat.extend(row.iter().map(|&v| v * inv));
-    }
-    if out_labels.is_empty() {
-        (Vec::new(), Vec::new(), 0)
-    } else {
-        (out_labels, flat, dim)
-    }
-}
-
-#[cfg(any(feature = "onnx", test))]
-fn is_icon_placeholder_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("ICON")
-        || !trimmed.chars().any(char::is_alphanumeric)
-}
-
-#[cfg(any(feature = "onnx", test))]
-fn prepare_icon_cls_crop(
-    rgb: &image::RgbImage,
-    bounds: &Bounds,
-    offset_x: i32,
-    offset_y: i32,
-    target_size: u32,
-) -> Option<image::RgbImage> {
-    let (full_w, full_h) = rgb.dimensions();
-    if full_w == 0 || full_h == 0 || bounds.width <= 0 || bounds.height <= 0 {
-        return None;
-    }
-    let pad_x = ((bounds.width as f32) * 0.15).round() as i32;
-    let pad_y = ((bounds.height as f32) * 0.15).round() as i32;
-    let lx1 = (bounds.x - offset_x - pad_x).clamp(0, full_w.saturating_sub(1) as i32) as u32;
-    let ly1 = (bounds.y - offset_y - pad_y).clamp(0, full_h.saturating_sub(1) as i32) as u32;
-    let lx2 = (bounds.x + bounds.width - offset_x + pad_x).clamp(0, full_w as i32) as u32;
-    let ly2 = (bounds.y + bounds.height - offset_y + pad_y).clamp(0, full_h as i32) as u32;
-    if lx2 <= lx1 + 4 || ly2 <= ly1 + 4 {
-        return None;
-    }
-
-    let crop = image::imageops::crop_imm(rgb, lx1, ly1, lx2 - lx1, ly2 - ly1).to_image();
-    let (cw, ch) = crop.dimensions();
-    let square = if cw == ch {
-        crop
-    } else {
-        let side = cw.max(ch);
-        let bg = image::Rgb(border_median_rgb(&crop));
-        let mut canvas = image::RgbImage::from_pixel(side, side, bg);
-        let ox = (side - cw) / 2;
-        let oy = (side - ch) / 2;
-        image::imageops::overlay(&mut canvas, &crop, i64::from(ox), i64::from(oy));
-        canvas
-    };
-    Some(image::imageops::resize(
-        &square,
-        target_size,
-        target_size,
-        image::imageops::FilterType::Triangle,
-    ))
-}
-
-#[cfg(any(feature = "onnx", test))]
-fn select_icon_cls_label<'a>(
-    sims: &[f32],
-    labels: &'a [String],
-    min_similarity: f32,
-    min_margin: f32,
-) -> Option<(&'a str, f32)> {
-    if sims.is_empty() || sims.len() != labels.len() {
-        return None;
-    }
-    let mut best_c = 0usize;
-    let mut best_sim = f32::NEG_INFINITY;
-    let mut second_sim = f32::NEG_INFINITY;
-    for (c, &sim) in sims.iter().enumerate() {
-        if sim > best_sim {
-            second_sim = best_sim;
-            best_sim = sim;
-            best_c = c;
-        } else if sim > second_sim {
-            second_sim = sim;
-        }
-    }
-    let margin_ok = second_sim == f32::NEG_INFINITY || (best_sim - second_sim) >= min_margin;
-    if best_sim >= min_similarity && margin_ok {
-        let label = labels[best_c].as_str();
-        if label.starts_with("__reject") {
-            return None;
-        }
-        return Some((label, best_sim));
-    }
-    None
-}
-
 #[cfg(any(feature = "onnx", test))]
 const SMALL_FINGERPRINT_HASH_MAX_BYTES: u64 = 1024 * 1024;
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(test)]
 const ONNX_SESSION_WATCHED_FILES: [&str; 9] = [
     AETHER_UI_DETECT_FILENAME,
     AETHER_UI_OMEGA_FILENAME,
@@ -3634,9 +3611,6 @@ const ONNX_SESSION_WATCHED_FILES: [&str; 9] = [
 ];
 
 #[cfg(any(feature = "onnx", test))]
-const ICON_CLS_WATCHED_FILES: [&str; 2] = [ICON_CLS_MODEL_FILENAME, ICON_CLS_PROTOTYPES_FILENAME];
-
-#[cfg(any(feature = "onnx", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArtifactFileFingerprint {
     len: u64,
@@ -3646,7 +3620,7 @@ struct ArtifactFileFingerprint {
     digest: Option<String>,
 }
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheDirFingerprint {
     cache_dir: PathBuf,
@@ -3685,7 +3659,7 @@ fn fingerprint_artifact_file(path: &Path) -> Option<ArtifactFileFingerprint> {
     })
 }
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(test)]
 fn compute_cache_dir_fingerprint(
     cache_dir: &Path,
     watched_files: &[&'static str],
@@ -3700,7 +3674,7 @@ fn compute_cache_dir_fingerprint(
     }
 }
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(test)]
 fn onnx_session_cache_needs_reload(
     cached: Option<&CacheDirFingerprint>,
     current: &CacheDirFingerprint,
@@ -3745,34 +3719,34 @@ fn preserve_ocr_on_icon_detector_error_with_roles(
 
 #[cfg(feature = "onnx")]
 pub mod onnx_runtime {
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::error::{VisionError, VisionResult};
     use crate::ocr::{Bounds, OcrEngine, OcrOptions, TesseractEngine, UiElement};
     use crate::onnx_vision::{
         AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, ArtifactFileFingerprint,
-        CacheDirFingerprint, DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME,
-        DFINE_ICON_DETECT_UINT8_FILENAME, ICON_CLS_MIN_MARGIN, ICON_CLS_WATCHED_FILES,
+        DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME, DFINE_ICON_DETECT_UINT8_FILENAME,
         KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME, OCR_DET_FILENAME, OMNIPARSER_FILENAME,
-        OMNIPARSER_UINT8_FILENAME, ONNX_SESSION_WATCHED_FILES, accept_rec_token_with_min_conf,
-        annotate_switch_states, compute_cache_dir_fingerprint, compute_dbnet_resize_dims,
-        ctc_valid_steps, decode_centernet_ui_outputs, decode_ctc_sequence,
-        decode_dfine_outputs_with_roles_xy, detect_vision_info, extract_dbnet_boxes,
-        fill_rec_batch_tensor, fuse_text_and_icons_with_roles, is_icon_placeholder_label,
-        maybe_gamma_lift_dark_mode, nms_boxes_xyxy, normalize_prototype_table,
-        onnx_session_cache_needs_reload, partition_rec_batches, prepare_icon_cls_crop,
+        OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, accept_rec_token_with_min_conf,
+        annotate_switch_states, compute_dbnet_resize_dims, ctc_valid_steps,
+        decode_centernet_ui_outputs, decode_ctc_sequence, decode_dfine_outputs_with_roles_xy,
+        detect_vision_info, ep_state, execution_provider_cascade, extract_dbnet_boxes,
+        fill_rec_batch_tensor, fingerprint_artifact_file, fuse_text_and_icons_with_roles,
+        maybe_gamma_lift_dark_mode, nms_boxes_xyxy, partition_rec_batches,
         preserve_ocr_on_icon_detector_error, preserve_ocr_on_icon_detector_error_with_roles,
         resolve_aether_ui_min_conf, resolve_onnx_input_hw, resolve_onnx_intra_threads,
-        resolve_vision_cache_dir, select_aether_detector_slot, select_icon_cls_label,
+        resolve_vision_cache_dir, select_aether_detector_slot,
     };
     use image::imageops::FilterType;
     use ort::environment::Environment;
+    use ort::ep::ExecutionProviderDispatch;
     use ort::session::Session;
     use ort::session::builder::GraphOptimizationLevel;
     use ort::value::Tensor;
 
-    static SHARED_ORT_ENV: OnceLock<Result<std::sync::Arc<Environment>, String>> = OnceLock::new();
+    static SHARED_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
     /// Process-wide dynamically loaded ONNX Runtime environment initializer.
     ///
@@ -3801,8 +3775,7 @@ pub mod onnx_runtime {
                         continue;
                     }
                 };
-                builder.with_name("agent-iphone-vision").commit();
-                match Environment::current() {
+                match builder.with_name("agent-iphone-vision").build() {
                     Ok(env) => return Ok(env),
                     Err(e) => {
                         last_err = format!(
@@ -3814,236 +3787,238 @@ pub mod onnx_runtime {
             Err(last_err)
         });
         match res {
-            Ok(env) => Ok(env.as_ref()),
+            Ok(env) => Ok(env),
             Err(msg) => Err(VisionError::Unavailable(msg.clone())),
         }
     }
 
-    struct CachedOnnxState {
-        cache_dir: PathBuf,
-        fingerprint: CacheDirFingerprint,
-        aether: Option<Session>,
-        aether_omega: Option<Session>,
-        aether_omega_attempted: bool,
-        dfine: Option<Session>,
-        omni: Option<Session>,
-        det: Option<Session>,
-        rec: Option<Session>,
-        dict: Vec<String>,
+    fn dispatch_for_ep(name: &str) -> Option<ExecutionProviderDispatch> {
+        let dispatch = match name {
+            "coreml" => ort::ep::CoreML::default().build(),
+            "cuda" => ort::ep::CUDA::default().build(),
+            "directml" => ort::ep::DirectML::default().build(),
+            "webgpu" => ort::ep::WebGPU::default().build(),
+            "dnnl" => ort::ep::OneDNN::default().build(),
+            _ => return None,
+        };
+        Some(dispatch)
     }
 
-    fn load_ort_session(_env: &Environment, cache_dir: &Path, filename: &str) -> Option<Session> {
-        let p = cache_dir.join(filename);
-        if !p.is_file() {
+    fn load_ort_session(env: &Environment, model_path: &Path) -> Option<Session> {
+        if !model_path.is_file() {
             return None;
         }
-        let builder = match Session::builder() {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to create ONNX SessionBuilder for '{}': {e}",
-                    p.display()
-                );
-                return None;
-            }
-        };
+        let ep_spec = std::env::var(ORT_EP_ENV).ok();
+        let cascade = execution_provider_cascade(ep_spec.as_deref());
         let intra = resolve_onnx_intra_threads();
-        let builder = match builder.with_optimization_level(GraphOptimizationLevel::Level3) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to set optimization level for '{}': {e}",
-                    p.display()
+
+        for ep in cascade {
+            if ep != "cpu" && ep_state().is_ep_disabled(model_path, ep) {
+                continue;
+            }
+            let builder = match Session::builder(env) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to create ONNX SessionBuilder for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            let builder = match builder.with_optimization_level(GraphOptimizationLevel::Level3) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to set optimization level for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            let builder = match builder.with_intra_threads(intra) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to set intra_threads({intra}) for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            let mut builder = match builder.with_inter_threads(1) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to set inter_threads(1) for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            if let Some(dispatch) = dispatch_for_ep(ep)
+                && let Err(e) = dispatch.register(&mut builder)
+            {
+                tracing::debug!(
+                    "ONNX EP '{ep}' registration unavailable for '{}': {e}",
+                    model_path.display()
                 );
-                return None;
+                ep_state().disable_ep(model_path, ep);
+                continue;
             }
-        };
-        let builder = match builder.with_intra_threads(intra) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to set intra_threads({intra}) for '{}': {e}",
-                    p.display()
-                );
-                return None;
-            }
-        };
-        let mut builder = match builder.with_inter_threads(1) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!("Failed to set inter_threads(1) for '{}': {e}", p.display());
-                return None;
-            }
-        };
-        match builder.commit_from_file(&p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::warn!("Failed to load ONNX model '{}': {e}", p.display());
-                None
-            }
-        }
-    }
-
-    fn fp_for<'a>(fp: &'a CacheDirFingerprint, name: &str) -> Option<&'a ArtifactFileFingerprint> {
-        fp.files
-            .iter()
-            .find(|(n, _)| *n == name)
-            .and_then(|(_, f)| f.as_ref())
-    }
-
-    fn load_dict_file(cache_dir: &Path) -> Vec<String> {
-        let dict_path = cache_dir.join(KOREAN_DICT_FILENAME);
-        if dict_path.is_file() {
-            std::fs::read_to_string(&dict_path)
-                .map(|s| {
-                    s.lines()
-                        .map(|l| l.trim_end_matches('\r').to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    }
-
-    impl CachedOnnxState {
-        fn ensure_aether_omega(&mut self) -> Option<&mut Session> {
-            if self.aether_omega.is_none() && !self.aether_omega_attempted {
-                self.aether_omega_attempted = true;
-                if let Ok(env) = shared_ort_env() {
-                    self.aether_omega =
-                        load_ort_session(env, &self.cache_dir, AETHER_UI_OMEGA_FILENAME);
+            match builder.commit_from_file(model_path) {
+                Ok(s) => {
+                    ep_state().active = ep;
+                    return Some(s);
+                }
+                Err(e) => {
+                    if ep == "cpu" {
+                        tracing::warn!(
+                            "Failed to load ONNX model '{}' on CPU fallback: {e}",
+                            model_path.display()
+                        );
+                    } else {
+                        tracing::debug!(
+                            "ONNX model '{}' failed to commit with EP '{ep}' ({e}); trying next EP",
+                            model_path.display()
+                        );
+                        ep_state().disable_ep(model_path, ep);
+                    }
                 }
             }
-            self.aether_omega.as_mut()
         }
+        None
     }
 
-    static ONNX_CACHE: OnceLock<Mutex<Option<CachedOnnxState>>> = OnceLock::new();
+    type SessionCacheMap = HashMap<PathBuf, (ArtifactFileFingerprint, Arc<Mutex<Session>>)>;
+    type DictCacheMap = HashMap<PathBuf, (ArtifactFileFingerprint, Arc<Vec<String>>)>;
 
-    fn with_onnx_state<F, R>(cache_dir: &Path, f: F) -> VisionResult<R>
-    where
-        F: FnOnce(&mut CachedOnnxState) -> VisionResult<R>,
-    {
-        let mutex = ONNX_CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = mutex
+    /// Per-model session cache keyed by canonical model path + file fingerprint.
+    ///
+    /// The map lock is held only for cache lookup / initial model load and released immediately
+    /// before inference, so DBNet + PP-OCRv5 Rec + AetherUI and concurrent `--canvas` devices
+    /// each lock only their own `Arc<Mutex<Session>>` instead of serializing globally.
+    fn session_cache() -> &'static Mutex<SessionCacheMap> {
+        static ORT_SESSION_CACHE: OnceLock<Mutex<SessionCacheMap>> = OnceLock::new();
+        ORT_SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn dict_cache() -> &'static Mutex<DictCacheMap> {
+        static DICT_CACHE: OnceLock<Mutex<DictCacheMap>> = OnceLock::new();
+        DICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Return a per-model `Arc<Mutex<Session>>` for `path`, building or hot-reloading it when
+    /// the file's `(len, mtime, digest)` fingerprint changes.
+    pub(crate) fn cached_ort_session(path: &Path) -> VisionResult<Option<Arc<Mutex<Session>>>> {
+        let Some(fp) = fingerprint_artifact_file(path) else {
+            return Ok(None);
+        };
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+        // Fast path: check cache under short lock.
+        {
+            let guard = session_cache()
+                .lock()
+                .map_err(|_| VisionError::Execution("ONNX session cache mutex poisoned".into()))?;
+            if let Some((cached_fp, sess)) = guard.get(&canonical)
+                && *cached_fp == fp
+            {
+                return Ok(Some(Arc::clone(sess)));
+            }
+        }
+
+        // Load outside the global cache map lock? Holding map lock prevents duplicate 200MB builds
+        // for the same model on first use, while already-cached models on other paths are only
+        // touched on cold loads.
+        let env = shared_ort_env()?;
+        let mut guard = session_cache()
             .lock()
-            .map_err(|_| VisionError::Execution("ONNX session mutex poisoned".into()))?;
-        let current_fp = compute_cache_dir_fingerprint(cache_dir, &ONNX_SESSION_WATCHED_FILES);
-        let needs_reload =
-            onnx_session_cache_needs_reload(guard.as_ref().map(|st| &st.fingerprint), &current_fp);
-        if needs_reload {
-            let env = shared_ort_env()?;
-            let prev_same_dir = guard.take().filter(|st| st.cache_dir == cache_dir);
-            let unchanged = |prev: Option<&CachedOnnxState>, name: &str| -> bool {
-                prev.is_some_and(|st| fp_for(&st.fingerprint, name) == fp_for(&current_fp, name))
-            };
-            let prev_ref = prev_same_dir.as_ref();
-            let aether_unchanged = unchanged(prev_ref, AETHER_UI_DETECT_FILENAME);
-            let omega_unchanged = unchanged(prev_ref, AETHER_UI_OMEGA_FILENAME);
-            let dfine_unchanged = unchanged(prev_ref, DFINE_ICON_DETECT_FILENAME)
-                && unchanged(prev_ref, DFINE_ICON_DETECT_UINT8_FILENAME);
-            let omni_unchanged = unchanged(prev_ref, OMNIPARSER_FILENAME)
-                && unchanged(prev_ref, OMNIPARSER_UINT8_FILENAME);
-            let det_unchanged = unchanged(prev_ref, OCR_DET_FILENAME);
-            let rec_unchanged = unchanged(prev_ref, KOREAN_REC_FILENAME);
-            let dict_unchanged = unchanged(prev_ref, KOREAN_DICT_FILENAME);
-
-            let (
-                prev_aether,
-                prev_omega,
-                prev_omega_att,
-                prev_dfine,
-                prev_omni,
-                prev_det,
-                prev_rec,
-                prev_dict,
-            ) = match prev_same_dir {
-                Some(st) => (
-                    st.aether,
-                    st.aether_omega,
-                    st.aether_omega_attempted,
-                    st.dfine,
-                    st.omni,
-                    st.det,
-                    st.rec,
-                    st.dict,
-                ),
-                None => (None, None, false, None, None, None, None, Vec::new()),
-            };
-
-            let aether = if aether_unchanged {
-                prev_aether
-            } else {
-                load_ort_session(env, cache_dir, AETHER_UI_DETECT_FILENAME)
-            };
-            let (aether_omega, aether_omega_attempted) = if omega_unchanged {
-                if aether.is_none() && prev_omega.is_none() && !prev_omega_att {
-                    (
-                        load_ort_session(env, cache_dir, AETHER_UI_OMEGA_FILENAME),
-                        true,
-                    )
-                } else {
-                    (prev_omega, prev_omega_att)
-                }
-            } else if aether.is_none() {
-                (
-                    load_ort_session(env, cache_dir, AETHER_UI_OMEGA_FILENAME),
-                    true,
-                )
-            } else {
-                (None, false)
-            };
-            let has_any_aether = aether.is_some()
-                || aether_omega.is_some()
-                || cache_dir.join(AETHER_UI_OMEGA_FILENAME).is_file();
-            let dfine = if has_any_aether {
-                None
-            } else if dfine_unchanged && prev_dfine.is_some() {
-                prev_dfine
-            } else {
-                load_ort_session(env, cache_dir, DFINE_ICON_DETECT_FILENAME)
-                    .or_else(|| load_ort_session(env, cache_dir, DFINE_ICON_DETECT_UINT8_FILENAME))
-            };
-            let omni = if has_any_aether || dfine.is_some() {
-                None
-            } else if omni_unchanged && prev_omni.is_some() {
-                prev_omni
-            } else {
-                load_ort_session(env, cache_dir, OMNIPARSER_FILENAME)
-                    .or_else(|| load_ort_session(env, cache_dir, OMNIPARSER_UINT8_FILENAME))
-            };
-            let det = if det_unchanged {
-                prev_det
-            } else {
-                load_ort_session(env, cache_dir, OCR_DET_FILENAME)
-            };
-            let rec = if rec_unchanged {
-                prev_rec
-            } else {
-                load_ort_session(env, cache_dir, KOREAN_REC_FILENAME)
-            };
-            let dict = if dict_unchanged {
-                prev_dict
-            } else {
-                load_dict_file(cache_dir)
-            };
-
-            *guard = Some(CachedOnnxState {
-                cache_dir: cache_dir.to_path_buf(),
-                fingerprint: current_fp,
-                aether,
-                aether_omega,
-                aether_omega_attempted,
-                dfine,
-                omni,
-                det,
-                rec,
-                dict,
-            });
+            .map_err(|_| VisionError::Execution("ONNX session cache mutex poisoned".into()))?;
+        if let Some((cached_fp, sess)) = guard.get(&canonical)
+            && *cached_fp == fp
+        {
+            return Ok(Some(Arc::clone(sess)));
         }
-        let state = guard.as_mut().expect("ONNX state initialized");
-        f(state)
+        let Some(session) = load_ort_session(env, &canonical) else {
+            guard.remove(&canonical);
+            return Ok(None);
+        };
+        let shared = Arc::new(Mutex::new(session));
+        guard.insert(canonical, (fp, Arc::clone(&shared)));
+        Ok(Some(shared))
+    }
+
+    fn cached_dict(cache_dir: &Path) -> Arc<Vec<String>> {
+        let dict_path = cache_dir.join(KOREAN_DICT_FILENAME);
+        let Some(fp) = fingerprint_artifact_file(&dict_path) else {
+            return Arc::new(Vec::new());
+        };
+        let canonical = std::fs::canonicalize(&dict_path).unwrap_or(dict_path);
+        let Ok(mut guard) = dict_cache().lock() else {
+            return Arc::new(Vec::new());
+        };
+        if let Some((cached_fp, dict)) = guard.get(&canonical)
+            && *cached_fp == fp
+        {
+            return Arc::clone(dict);
+        }
+        let lines: Vec<String> = std::fs::read_to_string(&canonical)
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.trim_end_matches('\r').to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let shared = Arc::new(lines);
+        guard.insert(canonical, (fp, Arc::clone(&shared)));
+        shared
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DetectorKind {
+        AetherOmega,
+        AetherPrimary,
+        Dfine,
+        OmniParser,
+    }
+
+    fn resolve_detector_session(
+        cache_dir: &Path,
+        prefer_semantic_roles: bool,
+    ) -> VisionResult<Option<(Arc<Mutex<Session>>, DetectorKind)>> {
+        let primary_path = cache_dir.join(AETHER_UI_DETECT_FILENAME);
+        let omega_path = cache_dir.join(AETHER_UI_OMEGA_FILENAME);
+        let has_primary = primary_path.is_file();
+        let has_omega = omega_path.is_file();
+
+        let slot = select_aether_detector_slot(prefer_semantic_roles, has_primary, has_omega);
+        if slot == Some("aether-ui-omega")
+            && let Some(sess) = cached_ort_session(&omega_path)?
+        {
+            return Ok(Some((sess, DetectorKind::AetherOmega)));
+        }
+        if has_primary && let Some(sess) = cached_ort_session(&primary_path)? {
+            return Ok(Some((sess, DetectorKind::AetherPrimary)));
+        }
+        if has_omega && let Some(sess) = cached_ort_session(&omega_path)? {
+            return Ok(Some((sess, DetectorKind::AetherOmega)));
+        }
+
+        for (fname, kind) in [
+            (DFINE_ICON_DETECT_FILENAME, DetectorKind::Dfine),
+            (DFINE_ICON_DETECT_UINT8_FILENAME, DetectorKind::Dfine),
+            (OMNIPARSER_FILENAME, DetectorKind::OmniParser),
+            (OMNIPARSER_UINT8_FILENAME, DetectorKind::OmniParser),
+        ] {
+            let p = cache_dir.join(fname);
+            if p.is_file()
+                && let Some(sess) = cached_ort_session(&p)?
+            {
+                return Ok(Some((sess, kind)));
+            }
+        }
+        Ok(None)
     }
 
     /// Run DBNet (`ocr_det.onnx`) to find text-line bounding boxes in image pixel space.
@@ -4463,6 +4438,40 @@ pub mod onnx_runtime {
             ))
         }
 
+        /// Standalone `AetherUI` detection helper operating directly on an already-decoded
+        /// [`image::RgbImage`] (zero PNG decode) with per-model session locking.
+        pub fn detect_ui_boxes_with_options_rgb(
+            &self,
+            rgb: &image::RgbImage,
+            min_conf_override: Option<f32>,
+            prefer_semantic_roles: bool,
+        ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
+            let Some((sess_arc, kind)) =
+                resolve_detector_session(&self.cache_dir, prefer_semantic_roles)?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut session = sess_arc
+                .lock()
+                .map_err(|_| VisionError::Execution("ONNX detector mutex poisoned".into()))?;
+            match kind {
+                DetectorKind::AetherOmega | DetectorKind::AetherPrimary => {
+                    Self::detect_icons_with_dfine_roles(&mut session, rgb, min_conf_override, true)
+                }
+                DetectorKind::Dfine => {
+                    Self::detect_icons_with_dfine_roles(&mut session, rgb, min_conf_override, false)
+                }
+                DetectorKind::OmniParser => Ok(Self::detect_icons_with_session(
+                    &mut session,
+                    rgb,
+                    min_conf_override.unwrap_or(0.07),
+                )?
+                .into_iter()
+                .map(|(b, c)| (b, c, "button"))
+                .collect()),
+            }
+        }
+
         /// Standalone `AetherUI` detection helper with explicit AX-semantic routing control
         /// (falls back seamlessly to `aether_ui_omega_detect.onnx` when only Omega is cached).
         pub fn detect_ui_boxes_with_options(
@@ -4472,39 +4481,7 @@ pub mod onnx_runtime {
             prefer_semantic_roles: bool,
         ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
             let rgb = image::load_from_memory(image_bytes)?.to_rgb8();
-            with_onnx_state(&self.cache_dir, |state| {
-                let has_primary = state.aether.is_some();
-                let has_omega_candidate = state.aether_omega.is_some()
-                    || (!state.aether_omega_attempted
-                        && state.cache_dir.join(AETHER_UI_OMEGA_FILENAME).is_file());
-                let aether_slot = select_aether_detector_slot(
-                    prefer_semantic_roles,
-                    has_primary,
-                    has_omega_candidate,
-                );
-                if aether_slot == Some("aether-ui-omega")
-                    && let Some(omega) = state.ensure_aether_omega()
-                {
-                    Self::detect_icons_with_dfine_roles(omega, &rgb, min_conf_override, true)
-                } else if let Some(aether) = state.aether.as_mut() {
-                    Self::detect_icons_with_dfine_roles(aether, &rgb, min_conf_override, true)
-                } else if let Some(omega) = state.ensure_aether_omega() {
-                    Self::detect_icons_with_dfine_roles(omega, &rgb, min_conf_override, true)
-                } else if let Some(dfine) = state.dfine.as_mut() {
-                    Self::detect_icons_with_dfine_roles(dfine, &rgb, min_conf_override, false)
-                } else if let Some(omni) = state.omni.as_mut() {
-                    Ok(Self::detect_icons_with_session(
-                        omni,
-                        &rgb,
-                        min_conf_override.unwrap_or(0.07),
-                    )?
-                    .into_iter()
-                    .map(|(b, c)| (b, c, "button"))
-                    .collect())
-                } else {
-                    Ok(Vec::new())
-                }
-            })
+            self.detect_ui_boxes_with_options_rgb(&rgb, min_conf_override, prefer_semantic_roles)
         }
 
         /// Standalone `AetherUI` detection helper (usable on both macOS and Linux) returning
@@ -4516,6 +4493,162 @@ pub mod onnx_runtime {
             min_conf_override: Option<f32>,
         ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
             self.detect_ui_boxes_with_options(image_bytes, min_conf_override, false)
+        }
+
+        /// Run PP-OCRv5 + AetherUI extraction directly on an already-decoded [`image::RgbImage`],
+        /// running OCR and UI box detection in parallel on independent per-model session locks.
+        pub fn extract_rgb(
+            &self,
+            rgb: &image::RgbImage,
+            fallback_image_bytes: Option<&[u8]>,
+            options: &OcrOptions,
+        ) -> VisionResult<Vec<UiElement>> {
+            let (w, h) = rgb.dimensions();
+
+            // Acquire per-model session handles without holding any global inference mutex.
+            let det_sess = cached_ort_session(&self.cache_dir.join(OCR_DET_FILENAME))?;
+            let rec_sess = cached_ort_session(&self.cache_dir.join(KOREAN_REC_FILENAME))?;
+            let dict = cached_dict(&self.cache_dir);
+            let detector_pair =
+                resolve_detector_session(&self.cache_dir, options.prefer_semantic_roles)?;
+
+            let run_ocr = || -> VisionResult<Vec<(Bounds, String, f64)>> {
+                if let (Some(det_arc), Some(rec_arc)) = (det_sess, rec_sess)
+                    && !dict.is_empty()
+                {
+                    let boxes = {
+                        let mut det = det_arc.lock().map_err(|_| {
+                            VisionError::Execution("ONNX det session mutex poisoned".into())
+                        })?;
+                        run_dbnet_det(&mut det, rgb, options.auto_invert_dark)?
+                    };
+                    let mut rec = rec_arc.lock().map_err(|_| {
+                        VisionError::Execution("ONNX rec session mutex poisoned".into())
+                    })?;
+                    run_ppocr_rec_batch(&mut rec, &dict, rgb, &boxes, options.min_confidence)
+                } else {
+                    tracing::warn!(
+                        "ONNX OCR models incomplete in '{}' (need {}, {}, {}); falling back to Tesseract for text",
+                        self.cache_dir.display(),
+                        OCR_DET_FILENAME,
+                        KOREAN_REC_FILENAME,
+                        KOREAN_DICT_FILENAME
+                    );
+                    let owned_png;
+                    let bytes_for_tess: &[u8] = if let Some(b) = fallback_image_bytes {
+                        b
+                    } else {
+                        let mut cur = std::io::Cursor::new(Vec::new());
+                        rgb.write_to(&mut cur, image::ImageFormat::Png)?;
+                        owned_png = cur.into_inner();
+                        &owned_png
+                    };
+                    let text_els = TesseractEngine::default().extract(
+                        bytes_for_tess,
+                        &OcrOptions {
+                            offset_x: 0,
+                            offset_y: 0,
+                            ..options.clone()
+                        },
+                    )?;
+                    Ok(text_els
+                        .into_iter()
+                        .map(|e| (e.bounds, e.label, e.confidence.unwrap_or(80.0)))
+                        .collect())
+                }
+            };
+
+            let run_detector = || -> (Vec<(Bounds, f64, &'static str)>, &'static str) {
+                let Some((sess_arc, kind)) = detector_pair else {
+                    return (Vec::new(), "omniparser");
+                };
+                let Ok(mut session) = sess_arc.lock() else {
+                    tracing::warn!("ONNX detector session mutex poisoned");
+                    return (Vec::new(), "omniparser");
+                };
+                match kind {
+                    DetectorKind::AetherOmega => (
+                        preserve_ocr_on_icon_detector_error_with_roles(
+                            "aether-ui-omega-onnx",
+                            Self::detect_icons_with_dfine_roles_opts(
+                                &mut session,
+                                rgb,
+                                None,
+                                true,
+                                options.auto_invert_dark,
+                            ),
+                        ),
+                        "aether-ui-omega",
+                    ),
+                    DetectorKind::AetherPrimary => (
+                        preserve_ocr_on_icon_detector_error_with_roles(
+                            "aether-ui-onnx",
+                            Self::detect_icons_with_dfine_roles_opts(
+                                &mut session,
+                                rgb,
+                                None,
+                                true,
+                                options.auto_invert_dark,
+                            ),
+                        ),
+                        "aether-ui",
+                    ),
+                    DetectorKind::Dfine => (
+                        preserve_ocr_on_icon_detector_error_with_roles(
+                            "dfine-n-onnx",
+                            Self::detect_icons_with_dfine_roles_opts(
+                                &mut session,
+                                rgb,
+                                Some(DEFAULT_DFINE_CONF),
+                                false,
+                                options.auto_invert_dark,
+                            ),
+                        ),
+                        "dfine",
+                    ),
+                    DetectorKind::OmniParser => (
+                        preserve_ocr_on_icon_detector_error(
+                            "omniparser-yolov8-onnx",
+                            Self::detect_icons_with_session(&mut session, rgb, 0.07),
+                        )
+                        .into_iter()
+                        .map(|(b, c)| (b, c, "button"))
+                        .collect(),
+                        "omniparser",
+                    ),
+                }
+            };
+
+            // Run OCR and UI box detection in parallel on separate per-model session locks.
+            let (text_items_res, (icon_items, icon_source)) = std::thread::scope(|s| {
+                let det_handle = s.spawn(run_detector);
+                let ocr_res = run_ocr();
+                let det_res = det_handle.join().unwrap_or_else(|_| {
+                    tracing::warn!("ONNX detector thread panicked; preserving OCR elements");
+                    (Vec::new(), "omniparser")
+                });
+                (ocr_res, det_res)
+            });
+            let text_items = text_items_res?;
+
+            let is_cropped = options.offset_x != 0 || options.offset_y != 0;
+            let mut fused = fuse_text_and_icons_with_roles(
+                &text_items,
+                &icon_items,
+                w as i32,
+                h as i32,
+                is_cropped,
+                icon_source,
+            );
+            annotate_switch_states(&mut fused, rgb);
+            if is_cropped {
+                Ok(fused
+                    .into_iter()
+                    .map(|el| el.with_offset(options.offset_x, options.offset_y))
+                    .collect())
+            } else {
+                Ok(fused)
+            }
         }
     }
 
@@ -4543,377 +4676,8 @@ pub mod onnx_runtime {
             options: &OcrOptions,
         ) -> VisionResult<Vec<UiElement>> {
             let rgb = image::load_from_memory(image_bytes)?.to_rgb8();
-            let (w, h) = rgb.dimensions();
-
-            let (text_items, icon_items, icon_source) = with_onnx_state(
-                &self.cache_dir,
-                |state| {
-                    let text_items: Vec<(Bounds, String, f64)> = if let (Some(det), Some(rec)) =
-                        (state.det.as_mut(), state.rec.as_mut())
-                        && !state.dict.is_empty()
-                    {
-                        let boxes = run_dbnet_det(det, &rgb, options.auto_invert_dark)?;
-                        run_ppocr_rec_batch(rec, &state.dict, &rgb, &boxes, options.min_confidence)?
-                    } else {
-                        tracing::warn!(
-                            "ONNX OCR models incomplete in '{}' (need {}, {}, {}); falling back to Tesseract for text",
-                            state.cache_dir.display(),
-                            OCR_DET_FILENAME,
-                            KOREAN_REC_FILENAME,
-                            KOREAN_DICT_FILENAME
-                        );
-                        let text_els = TesseractEngine::default().extract(
-                            image_bytes,
-                            &OcrOptions {
-                                offset_x: 0,
-                                offset_y: 0,
-                                ..options.clone()
-                            },
-                        )?;
-                        text_els
-                            .into_iter()
-                            .map(|e| (e.bounds, e.label, e.confidence.unwrap_or(80.0)))
-                            .collect()
-                    };
-
-                    let has_primary = state.aether.is_some();
-                    let has_omega_candidate = state.aether_omega.is_some()
-                        || (!state.aether_omega_attempted
-                            && state.cache_dir.join(AETHER_UI_OMEGA_FILENAME).is_file());
-                    let aether_slot = select_aether_detector_slot(
-                        options.prefer_semantic_roles,
-                        has_primary,
-                        has_omega_candidate,
-                    );
-
-                    let (icon_items, icon_source): (
-                        Vec<(Bounds, f64, &'static str)>,
-                        &'static str,
-                    ) = if aether_slot == Some("aether-ui-omega")
-                        && let Some(omega) = state.ensure_aether_omega()
-                    {
-                        (
-                            preserve_ocr_on_icon_detector_error_with_roles(
-                                "aether-ui-omega-onnx",
-                                Self::detect_icons_with_dfine_roles_opts(
-                                    omega,
-                                    &rgb,
-                                    None,
-                                    true,
-                                    options.auto_invert_dark,
-                                ),
-                            ),
-                            "aether-ui-omega",
-                        )
-                    } else if let Some(aether) = state.aether.as_mut() {
-                        (
-                            preserve_ocr_on_icon_detector_error_with_roles(
-                                "aether-ui-onnx",
-                                Self::detect_icons_with_dfine_roles_opts(
-                                    aether,
-                                    &rgb,
-                                    None,
-                                    true,
-                                    options.auto_invert_dark,
-                                ),
-                            ),
-                            "aether-ui",
-                        )
-                    } else if let Some(omega) = state.ensure_aether_omega() {
-                        (
-                            preserve_ocr_on_icon_detector_error_with_roles(
-                                "aether-ui-omega-onnx",
-                                Self::detect_icons_with_dfine_roles_opts(
-                                    omega,
-                                    &rgb,
-                                    None,
-                                    true,
-                                    options.auto_invert_dark,
-                                ),
-                            ),
-                            "aether-ui-omega",
-                        )
-                    } else if let Some(dfine) = state.dfine.as_mut() {
-                        (
-                            preserve_ocr_on_icon_detector_error_with_roles(
-                                "dfine-n-onnx",
-                                Self::detect_icons_with_dfine_roles_opts(
-                                    dfine,
-                                    &rgb,
-                                    Some(DEFAULT_DFINE_CONF),
-                                    false,
-                                    options.auto_invert_dark,
-                                ),
-                            ),
-                            "dfine",
-                        )
-                    } else if let Some(omni) = state.omni.as_mut() {
-                        (
-                            preserve_ocr_on_icon_detector_error(
-                                "omniparser-yolov8-onnx",
-                                Self::detect_icons_with_session(omni, &rgb, 0.07),
-                            )
-                            .into_iter()
-                            .map(|(b, c)| (b, c, "button"))
-                            .collect(),
-                            "omniparser",
-                        )
-                    } else {
-                        (Vec::new(), "omniparser")
-                    };
-
-                    Ok((text_items, icon_items, icon_source))
-                },
-            )?;
-
-            let is_cropped = options.offset_x != 0 || options.offset_y != 0;
-            let mut fused = fuse_text_and_icons_with_roles(
-                &text_items,
-                &icon_items,
-                w as i32,
-                h as i32,
-                is_cropped,
-                icon_source,
-            );
-            annotate_switch_states(&mut fused, &rgb);
-            if is_cropped {
-                Ok(fused
-                    .into_iter()
-                    .map(|el| el.with_offset(options.offset_x, options.offset_y))
-                    .collect())
-            } else {
-                Ok(fused)
-            }
+            self.extract_rgb(&rgb, Some(image_bytes), options)
         }
-    }
-
-    #[derive(Debug, serde::Deserialize)]
-    struct IconPrototypeTable {
-        dim: usize,
-        labels: Vec<String>,
-        embeddings: Vec<Vec<f32>>,
-    }
-
-    struct CachedIconClsState {
-        fingerprint: CacheDirFingerprint,
-        session: Option<Session>,
-        labels: Vec<String>,
-        embeddings: Vec<f32>, // flattened & L2-normalized [num_classes * dim]
-        dim: usize,
-    }
-
-    static ICON_CLS_CACHE: OnceLock<Mutex<Option<CachedIconClsState>>> = OnceLock::new();
-
-    pub(crate) fn classify_remaining_icons_impl(
-        image_bytes: &[u8],
-        elements: &mut [UiElement],
-        offset_x: i32,
-        offset_y: i32,
-        cache_dir: Option<&Path>,
-        min_similarity: f32,
-    ) -> usize {
-        // Fast path: if AX fusion already labeled all icons, do zero disk/ML work.
-        let target_indices: Vec<usize> = elements
-            .iter()
-            .enumerate()
-            .filter(|(_, el)| is_icon_placeholder_label(&el.label))
-            .map(|(i, _)| i)
-            .collect();
-        if target_indices.is_empty() {
-            return 0;
-        }
-
-        let base_dir = cache_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(resolve_vision_cache_dir);
-        let cls_dir = base_dir.join(crate::onnx_vision::ICON_CLS_SUBDIR);
-        let model_path = cls_dir.join(crate::onnx_vision::ICON_CLS_MODEL_FILENAME);
-        let proto_path = cls_dir.join(crate::onnx_vision::ICON_CLS_PROTOTYPES_FILENAME);
-        if !model_path.is_file() || !proto_path.is_file() {
-            return 0;
-        }
-
-        let rgb = match image::load_from_memory(image_bytes) {
-            Ok(im) => im.to_rgb8(),
-            Err(e) => {
-                tracing::warn!("icon_cls failed to decode screenshot: {e}");
-                return 0;
-            }
-        };
-
-        let mutex = ICON_CLS_CACHE.get_or_init(|| Mutex::new(None));
-        let Ok(mut guard) = mutex.lock() else {
-            tracing::warn!("icon_cls mutex poisoned");
-            return 0;
-        };
-        let current_fp = compute_cache_dir_fingerprint(&cls_dir, &ICON_CLS_WATCHED_FILES);
-        let needs_init =
-            onnx_session_cache_needs_reload(guard.as_ref().map(|st| &st.fingerprint), &current_fp);
-        if needs_init {
-            let env = match shared_ort_env() {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!("icon_cls failed to initialize shared ORT environment: {e}");
-                    return 0;
-                }
-            };
-            let session =
-                load_ort_session(env, &cls_dir, crate::onnx_vision::ICON_CLS_MODEL_FILENAME);
-            let proto: Option<IconPrototypeTable> = std::fs::read_to_string(&proto_path)
-                .map_err(|e| tracing::warn!("icon_cls failed reading prototypes: {e}"))
-                .ok()
-                .and_then(|s| {
-                    serde_json::from_str(&s)
-                        .map_err(|e| tracing::warn!("icon_cls invalid prototypes JSON: {e}"))
-                        .ok()
-                });
-            let (labels, embeddings, dim) = match proto {
-                Some(p) => normalize_prototype_table(p.labels, &p.embeddings, p.dim),
-                None => (Vec::new(), Vec::new(), 0),
-            };
-            *guard = Some(CachedIconClsState {
-                fingerprint: current_fp,
-                session,
-                labels,
-                embeddings,
-                dim,
-            });
-        }
-
-        let Some(state) = guard.as_mut() else {
-            return 0;
-        };
-        let Some(session) = state.session.as_mut() else {
-            return 0;
-        };
-        if state.labels.is_empty() || state.dim == 0 {
-            return 0;
-        }
-
-        const SIZE: usize = 256;
-        const HW: usize = SIZE * SIZE;
-        let mut prepared: Vec<(usize, image::RgbImage)> = Vec::with_capacity(target_indices.len());
-        for &el_idx in &target_indices {
-            let b = &elements[el_idx].bounds;
-            if let Some(resized) = prepare_icon_cls_crop(&rgb, b, offset_x, offset_y, SIZE as u32) {
-                prepared.push((el_idx, resized));
-            }
-        }
-        if prepared.is_empty() {
-            return 0;
-        }
-
-        let input_name = session.inputs()[0].name().to_string();
-        let dim = state.dim;
-        let num_classes = state.labels.len();
-        let mut sims = vec![0.0f32; num_classes];
-        let mut enriched = 0usize;
-
-        // Chunk inference in batches of 8 to bound peak memory and latency on dense toolbars.
-        for chunk in prepared.chunks(8) {
-            let batch_n = chunk.len();
-            let mut input_data = vec![0.0f32; batch_n * 3 * HW];
-            for (b_idx, (_, resized)) in chunk.iter().enumerate() {
-                let base = b_idx * 3 * HW;
-                for y in 0..SIZE {
-                    for x in 0..SIZE {
-                        let p = resized.get_pixel(x as u32, y as u32);
-                        let idx = y * SIZE + x;
-                        input_data[base + idx] = f32::from(p[0]) / 255.0;
-                        input_data[base + HW + idx] = f32::from(p[1]) / 255.0;
-                        input_data[base + 2 * HW + idx] = f32::from(p[2]) / 255.0;
-                    }
-                }
-            }
-            let tensor = match Tensor::from_array(([batch_n, 3, SIZE, SIZE], input_data)) {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("icon_cls failed creating input tensor: {e}");
-                    continue;
-                }
-            };
-            let outputs = match session.run(ort::inputs![input_name.as_str() => tensor]) {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!("icon_cls inference failed: {e}");
-                    continue;
-                }
-            };
-            let (shape, out_data) = match outputs[0].try_extract_tensor::<f32>() {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("icon_cls failed extracting output tensor: {e}");
-                    continue;
-                }
-            };
-            if shape.len() != 2 || (shape[1] as usize) != dim {
-                tracing::warn!("icon_cls unexpected output shape {shape:?}, expected [N, {dim}]");
-                continue;
-            }
-
-            for (b_idx, &(el_idx, _)) in chunk.iter().enumerate() {
-                let emb = &out_data[b_idx * dim..(b_idx + 1) * dim];
-                let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
-
-                for (c, sim_slot) in sims.iter_mut().enumerate() {
-                    let proto = &state.embeddings[c * dim..(c + 1) * dim];
-                    let dot: f32 = emb.iter().zip(proto.iter()).map(|(a, b)| a * b).sum();
-                    *sim_slot = dot / norm;
-                }
-
-                if let Some((label, best_sim)) =
-                    select_icon_cls_label(&sims, &state.labels, min_similarity, ICON_CLS_MIN_MARGIN)
-                {
-                    let el = &mut elements[el_idx];
-                    el.label = label.to_string();
-                    if !el.source.ends_with("+clip") {
-                        el.source = format!("{}+clip", el.source);
-                    }
-                    el.confidence = Some(((f64::from(best_sim) * 1000.0).round()) / 10.0);
-                    enriched += 1;
-                }
-            }
-        }
-
-        enriched
-    }
-}
-
-/// Optional 2nd-tier zero-shot icon classifier (MobileCLIP2-S0 `visual.onnx` + 80KB prototypes).
-///
-/// Only runs on elements that still have placeholder `"ICON"` labels after AX fusion.
-/// Returns the number of icons enriched; returns `0` immediately (0 ms / 0 MB) when no
-/// `"ICON"` placeholders remain or when the optional `icon_cls` model is not cached.
-pub fn classify_remaining_icons(
-    image_bytes: &[u8],
-    elements: &mut [UiElement],
-    offset_x: i32,
-    offset_y: i32,
-    cache_dir: Option<&Path>,
-    min_similarity: f32,
-) -> usize {
-    #[cfg(feature = "onnx")]
-    {
-        onnx_runtime::classify_remaining_icons_impl(
-            image_bytes,
-            elements,
-            offset_x,
-            offset_y,
-            cache_dir,
-            min_similarity,
-        )
-    }
-    #[cfg(not(feature = "onnx"))]
-    {
-        let _ = (
-            image_bytes,
-            elements,
-            offset_x,
-            offset_y,
-            cache_dir,
-            min_similarity,
-        );
-        0
     }
 }
 
@@ -5000,7 +4764,7 @@ mod tests {
         assert!(info.omniparser_cached);
         assert!(!info.korean_rec_cached);
         assert!(!info.models_cached);
-        assert_eq!(info.icon_detector_available, cfg!(feature = "onnx"));
+        assert_eq!(info.icon_detector_available, ort_runtime_available());
     }
 
     #[test]
@@ -5032,7 +4796,7 @@ mod tests {
         assert!(info.omniparser_cached);
         assert_eq!(
             info.icon_detector.as_deref(),
-            if cfg!(feature = "onnx") {
+            if ort_runtime_available() {
                 Some("omniparser-yolov8-onnx")
             } else {
                 None
@@ -5258,82 +5022,40 @@ mod tests {
     }
 
     #[test]
-    fn icon_crop_expands_and_letterboxes_with_border_median() {
-        let bg = image::Rgb([12, 24, 36]);
-        let mut img = image::RgbImage::from_pixel(120, 120, bg);
-        for y in 50..70 {
-            for x in 40..80 {
-                img.put_pixel(x, y, image::Rgb([240, 240, 240]));
-            }
-        }
-        let bounds = Bounds {
-            x: 40,
-            y: 50,
-            width: 40,
-            height: 20,
-        };
-        let out = prepare_icon_cls_crop(&img, &bounds, 0, 0, 256).expect("valid crop");
-        assert_eq!(out.dimensions(), (256, 256));
-        // Top letterbox margin should match border median color.
-        assert_eq!(*out.get_pixel(128, 2), bg);
-        // Center should contain the bright icon.
-        assert!(out.get_pixel(128, 128)[0] > 200);
-    }
+    fn gpu_ep_cascade_defaults_and_per_model_disable_scoping() {
+        assert_eq!(
+            execution_provider_cascade(None),
+            vec!["coreml", "cuda", "directml", "webgpu", "cpu"]
+        );
+        assert_eq!(execution_provider_cascade(Some("")), DEFAULT_EP_CASCADE);
+        assert_eq!(
+            execution_provider_cascade(Some("bogus")),
+            DEFAULT_EP_CASCADE
+        );
+        assert_eq!(
+            execution_provider_cascade(Some("DML, cuda,cuda coreml,onednn")),
+            vec!["directml", "cuda", "coreml", "dnnl", "cpu"]
+        );
+        assert_eq!(execution_provider_cascade(Some("cpu")), vec!["cpu"]);
+        assert_eq!(
+            execution_provider_cascade(Some("cpu,coreml")),
+            vec!["coreml", "cpu"]
+        );
+        assert_eq!(normalize_ep_name("CoreMLExecutionProvider"), Some("coreml"));
+        assert_eq!(normalize_ep_name("CUDAExecutionProvider"), Some("cuda"));
+        assert_eq!(normalize_ep_name("WebGPU"), Some("webgpu"));
+        assert_eq!(normalize_ep_name("oneDNN"), Some("dnnl"));
+        assert_eq!(normalize_ep_name("tensorrt"), None);
 
-    #[test]
-    fn icon_cls_placeholder_margin_and_reject_handling() {
-        assert!(is_icon_placeholder_label("ICON"));
-        assert!(is_icon_placeholder_label(""));
-        assert!(is_icon_placeholder_label("→"));
-        assert!(is_icon_placeholder_label("✓"));
-        assert!(!is_icon_placeholder_label("OK"));
-        assert!(!is_icon_placeholder_label("42"));
-        assert!(!is_icon_placeholder_label("홈"));
+        let mut state = EpState::new();
+        let model_a = PathBuf::from("/models/aether_ui_detect.onnx");
+        let model_b = PathBuf::from("/models/ocr_det.onnx");
+        state.disable_ep(&model_a, "coreml");
+        assert!(state.is_ep_disabled(&model_a, "coreml"));
+        assert!(!state.is_ep_disabled(&model_a, "cuda"));
+        assert!(!state.is_ep_disabled(&model_b, "coreml"));
 
-        let labels = vec![
-            "reply".to_string(),
-            "repost".to_string(),
-            "__reject_photo".to_string(),
-        ];
-        assert_eq!(
-            select_icon_cls_label(
-                &[0.29, 0.25, 0.10],
-                &labels,
-                DEFAULT_ICON_CLS_MIN_SIMILARITY,
-                ICON_CLS_MIN_MARGIN
-            ),
-            Some(("reply", 0.29))
-        );
-        // Margin too small (0.28 - 0.265 = 0.015 < 0.025)
-        assert_eq!(
-            select_icon_cls_label(
-                &[0.28, 0.265, 0.10],
-                &labels,
-                DEFAULT_ICON_CLS_MIN_SIMILARITY,
-                ICON_CLS_MIN_MARGIN
-            ),
-            None
-        );
-        // Below min similarity (0.24 < 0.25)
-        assert_eq!(
-            select_icon_cls_label(
-                &[0.24, 0.10, 0.05],
-                &labels,
-                DEFAULT_ICON_CLS_MIN_SIMILARITY,
-                ICON_CLS_MIN_MARGIN
-            ),
-            None
-        );
-        // __reject_* winner must be skipped
-        assert_eq!(
-            select_icon_cls_label(
-                &[0.20, 0.18, 0.45],
-                &labels,
-                DEFAULT_ICON_CLS_MIN_SIMILARITY,
-                ICON_CLS_MIN_MARGIN
-            ),
-            None
-        );
+        assert!(DEFAULT_EP_CASCADE.contains(&active_execution_provider()));
     }
 
     #[test]
@@ -5621,31 +5343,43 @@ mod tests {
         std::fs::write(dir.path().join(KOREAN_REC_FILENAME), b"rec").unwrap();
         std::fs::write(dir.path().join(KOREAN_DICT_FILENAME), b"dict\n").unwrap();
 
-        // Non-macOS with ONNX feature enabled and OCR-only cache (no OmniParser / D-FINE):
-        let linux_onnx = detect_vision_info_for_runtime(dir.path(), true, false);
+        // Non-macOS with ONNX feature enabled, ORT runtime available, and OCR-only cache:
+        let linux_onnx = detect_vision_info_for_runtime(dir.path(), true, true, false);
         assert!(linux_onnx.available);
         assert!(linux_onnx.ocr_available);
         assert!(!linux_onnx.icon_detector_available);
+        assert!(linux_onnx.ort_runtime_available);
         assert!(linux_onnx.models_cached);
         assert!(!linux_onnx.omniparser_cached);
         assert!(linux_onnx.korean_rec_cached);
         assert_eq!(linux_onnx.ocr_engine.as_deref(), Some("ort-rapidocr"));
         assert_eq!(linux_onnx.icon_detector, None);
 
+        // Non-macOS with ONNX feature enabled + models cached, but ORT runtime dylib MISSING:
+        // must honestly report available == false (prevents false-positive doctor/capabilities).
+        let linux_no_dylib = detect_vision_info_for_runtime(dir.path(), true, false, false);
+        assert!(!linux_no_dylib.available);
+        assert!(!linux_no_dylib.ocr_available);
+        assert!(!linux_no_dylib.icon_detector_available);
+        assert!(linux_no_dylib.onnx_feature_enabled);
+        assert!(!linux_no_dylib.ort_runtime_available);
+        assert!(linux_no_dylib.models_cached);
+        assert_eq!(linux_no_dylib.ocr_engine, None);
+
         // Non-macOS with empty cache reports available == false:
         let empty = tempfile::tempdir().unwrap();
-        let linux_empty = detect_vision_info_for_runtime(empty.path(), true, false);
+        let linux_empty = detect_vision_info_for_runtime(empty.path(), true, true, false);
         assert!(!linux_empty.available);
         assert!(!linux_empty.ocr_available);
         assert!(!linux_empty.icon_detector_available);
         assert!(!linux_empty.models_cached);
         assert_eq!(linux_empty.ocr_engine, None);
 
-        // Host detect_vision_info agrees with runtime flags and inspect_model_cache:
+        // Host detect_vision_info agrees with runtime flags (including ort_runtime_available):
         let host = detect_vision_info(Some(dir.path()));
         assert_eq!(
             host.ocr_available,
-            cfg!(target_os = "macos") || cfg!(feature = "onnx")
+            cfg!(target_os = "macos") || ort_runtime_available()
         );
         assert!(!host.icon_detector_available);
         assert_eq!(
@@ -6046,14 +5780,6 @@ mod tests {
         std::fs::remove_file(&det_path).unwrap();
         let fp_removed = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
         assert!(onnx_session_cache_needs_reload(Some(&fp_v3), &fp_removed));
-
-        // Icon classifier cache fingerprint also invalidates on prototype update.
-        let proto_path = dir.path().join(ICON_CLS_PROTOTYPES_FILENAME);
-        std::fs::write(&proto_path, b"{\"dim\":1,\"labels\":[],\"embeddings\":[]}").unwrap();
-        let cls_v1 = compute_cache_dir_fingerprint(dir.path(), &ICON_CLS_WATCHED_FILES);
-        std::fs::write(&proto_path, b"{\"dim\":2,\"labels\":[],\"embeddings\":[]}").unwrap();
-        let cls_v2 = compute_cache_dir_fingerprint(dir.path(), &ICON_CLS_WATCHED_FILES);
-        assert!(onnx_session_cache_needs_reload(Some(&cls_v1), &cls_v2));
     }
 
     #[test]
@@ -6061,14 +5787,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(OMNIPARSER_FILENAME), b"omni").unwrap();
         std::fs::write(dir.path().join(DFINE_ICON_DETECT_FILENAME), b"dfine").unwrap();
-        let before = detect_vision_info_for_runtime(dir.path(), true, false);
+        let before = detect_vision_info_for_runtime(dir.path(), true, true, false);
         assert_eq!(before.icon_detector.as_deref(), Some("dfine-n-onnx"));
 
         let fp_before = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
 
         // Installing AetherUI-Omega takes priority over D-FINE and OmniParser.
         std::fs::write(dir.path().join(AETHER_UI_OMEGA_FILENAME), b"omega").unwrap();
-        let omega_info = detect_vision_info_for_runtime(dir.path(), true, false);
+        let omega_info = detect_vision_info_for_runtime(dir.path(), true, true, false);
         assert_eq!(
             omega_info.icon_detector.as_deref(),
             Some("aether-ui-omega-onnx")
@@ -6079,7 +5805,7 @@ mod tests {
 
         // Installing canonical aether_ui_detect.onnx takes top priority and triggers reload.
         std::fs::write(dir.path().join(AETHER_UI_DETECT_FILENAME), b"aether-v31").unwrap();
-        let aether_info = detect_vision_info_for_runtime(dir.path(), true, false);
+        let aether_info = detect_vision_info_for_runtime(dir.path(), true, true, false);
         assert_eq!(aether_info.icon_detector.as_deref(), Some("aether-ui-onnx"));
         let fp_aether = compute_cache_dir_fingerprint(dir.path(), &ONNX_SESSION_WATCHED_FILES);
         assert!(onnx_session_cache_needs_reload(Some(&fp_omega), &fp_aether));
@@ -6797,16 +6523,6 @@ mod tests {
             ),
             None
         );
-
-        // #030: Prototype L2 normalization
-        let (lbls, emb, dim) = normalize_prototype_table(
-            vec!["home".into(), "zero".into()],
-            &[vec![3.0, 4.0], vec![0.0, 0.0]],
-            2,
-        );
-        assert_eq!(dim, 2);
-        assert_eq!(lbls, vec!["home"]);
-        assert!((emb[0] - 0.6).abs() < 1e-5 && (emb[1] - 0.8).abs() < 1e-5);
 
         // #031: 1-token soup + wide row chevron collapse + multi-span row absorption
         assert!(is_symbol_soup_ocr_label("$..."));

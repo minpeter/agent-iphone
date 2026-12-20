@@ -15,17 +15,20 @@
 //! * each fake-TCP connection becomes a [`MuxChannel`] — a bounded inbound queue
 //!   plus a handle for outbound bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use bytes::Bytes;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::error::MuxError;
 use crate::frame::{
     FrameDecoder, MAX_TCP_PAYLOAD_V2, MUX_MAGIC, MUX_PROTO_CONTROL, MUX_PROTO_TCP,
-    MUX_PROTO_VERSION, MuxPacket, MuxVersion, TCP_WINDOW, TcpHeader, USB_MRU, VersionHeader,
-    is_accepted_magic, tcp_flags,
+    MUX_PROTO_VERSION, MuxHeader, MuxPacket, MuxVersion, TCP_WINDOW, TcpHeader, USB_MRU,
+    VersionHeader, is_accepted_magic, tcp_flags,
 };
 use crate::usb::UsbMuxDevice;
 
@@ -39,6 +42,21 @@ const CONN_QUEUE: usize = 128;
 const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
 /// Maximum time to wait for a device's initial handshake response.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Coalesce up to this many in-order data segments before emitting an immediate ACK
+/// (RFC 1122 delayed-ACK style).
+const ACK_COALESCE_SEGMENTS: u32 = 2;
+/// Always emit an immediate ACK once this many inbound payload bytes are unacked.
+const ACK_COALESCE_BYTES: u32 = 32_768;
+/// Maximum delay before flushing a pending coalesced ACK when no outbound data
+/// piggybacks it and no second segment arrives.
+const ACK_DELAY: Duration = Duration::from_millis(2);
+/// Upper bound on per-connection overflow bytes buffered when an in-flight USB
+/// segment races with our zero-window ACK. Exceeding this resets the connection
+/// with `RST` instead of silently dropping bytes.
+const MAX_OVERFLOW_BYTES: usize = (TCP_WINDOW as usize) * 2;
+/// Minimum scaled window delta (25% of `TCP_WINDOW`) before emitting a proactive
+/// window-update ACK on a non-zero window.
+const WINDOW_UPDATE_MIN_DELTA: u16 = (TCP_WINDOW >> 10) as u16;
 
 /// Commands accepted by the engine task.
 pub(crate) enum Command {
@@ -76,8 +94,26 @@ struct Connection {
     dest_port: u16,
     tx_seq: u32,
     rx_seq: u32,
+    /// Peer's advertised receive window (bounds our outbound sends).
     rx_window: u32,
-    inbound: Option<mpsc::Sender<Vec<u8>>>,
+    inbound: Option<mpsc::Sender<Bytes>>,
+    /// Bounded overflow buffer for in-flight inbound segments that arrive right
+    /// as `inbound` fills (while our `window = 0` ACK is in flight).
+    overflow: VecDeque<Bytes>,
+    overflow_bytes: usize,
+    /// Set when the peer sent `FIN` while `overflow` still had unread bytes;
+    /// once `overflow` drains into `inbound`, the connection is removed so the
+    /// client observes EOF strictly after all buffered data.
+    peer_fin_received: bool,
+    /// Flag shared with [`MuxChannel`] / [`MuxReceiver`] so client reads wake
+    /// the engine whenever backpressure or overflow is active.
+    window_watch: Option<Arc<AtomicBool>>,
+    /// Last host receive window (`bytes >> 8`) advertised to the device.
+    last_advertised_window: u16,
+    /// Whether an in-order data segment is awaiting a coalesced ACK.
+    ack_pending: bool,
+    unacked_segments: u32,
+    unacked_bytes: u32,
     /// Present while the `SYN` is still in flight.
     pending_connect: Option<oneshot::Sender<Result<MuxChannel, String>>>,
 }
@@ -91,6 +127,16 @@ struct ConnView {
     connecting: bool,
 }
 
+/// Send parameters computed by [`TcpState::plan_send`].
+#[derive(Debug, Clone, Copy)]
+struct SendPlan {
+    dest_port: u16,
+    tx_seq: u32,
+    rx_seq: u32,
+    chunk_size: usize,
+    advertised_window: u16,
+}
+
 /// Side effects produced by [`TcpState::handle_inbound`] for the transport loop
 /// to perform without holding borrows across `.await`.
 struct InboundEffect {
@@ -99,25 +145,73 @@ struct InboundEffect {
 }
 
 /// Pure fake-TCP connection table separated from USB I/O so flow control,
-/// `FIN` teardown, backpressure, and port-wrap allocation can be unit-tested.
+/// `FIN` teardown, backpressure, ACK coalescing, and port-wrap allocation can
+/// be unit-tested.
 #[derive(Debug)]
 struct TcpState {
     next_source_port: u16,
     connections: BTreeMap<u16, Connection>,
     conn_queue_cap: usize,
+    max_overflow_bytes: usize,
+    window_notify: Arc<Notify>,
 }
 
 impl TcpState {
-    fn new(seed_port: u16) -> Self {
-        Self::with_queue_cap(seed_port, CONN_QUEUE)
+    fn new(seed_port: u16, window_notify: Arc<Notify>) -> Self {
+        Self::with_limits(seed_port, CONN_QUEUE, MAX_OVERFLOW_BYTES, window_notify)
     }
 
+    #[cfg(test)]
     fn with_queue_cap(seed_port: u16, conn_queue_cap: usize) -> Self {
+        Self::with_limits(
+            seed_port,
+            conn_queue_cap,
+            MAX_OVERFLOW_BYTES,
+            Arc::new(Notify::new()),
+        )
+    }
+
+    fn with_limits(
+        seed_port: u16,
+        conn_queue_cap: usize,
+        max_overflow_bytes: usize,
+        window_notify: Arc<Notify>,
+    ) -> Self {
         Self {
             next_source_port: seed_port.max(1),
             connections: BTreeMap::new(),
             conn_queue_cap: conn_queue_cap.max(1),
+            max_overflow_bytes,
+            window_notify,
         }
+    }
+
+    /// Computes the dynamic host receive window (`bytes >> 8`) to advertise to
+    /// the device based on available client channel and overflow capacity.
+    fn advertised_window_for(conn: &Connection, conn_queue_cap: usize) -> u16 {
+        if !conn.overflow.is_empty() {
+            return 0;
+        }
+        let Some(inbound) = conn.inbound.as_ref() else {
+            return (TCP_WINDOW >> 8) as u16;
+        };
+        let free_slots = inbound.capacity();
+        if free_slots == 0 {
+            return 0;
+        }
+        let max_slots = conn_queue_cap.max(1);
+        let scaled_bytes =
+            (u64::from(TCP_WINDOW) * free_slots.min(max_slots) as u64) / max_slots as u64;
+        ((scaled_bytes >> 8) as u16).max(1)
+    }
+
+    /// Current dynamic host receive window (`bytes >> 8`) for `source_port`.
+    fn advertised_window(&self, source_port: u16) -> u16 {
+        self.connections
+            .get(&source_port)
+            .map_or((TCP_WINDOW >> 8) as u16, |c| {
+                Self::advertised_window_for(c, self.conn_queue_cap)
+            })
     }
 
     /// Allocates the next unused host-side port in `1..=u16::MAX`, skipping
@@ -160,11 +254,7 @@ impl TcpState {
     }
 
     /// Looks up send parameters for `source_port`, rejecting a zero peer window.
-    fn plan_send(
-        &self,
-        source_port: u16,
-        data_len: usize,
-    ) -> Result<Option<(u16, u32, u32, usize)>, MuxError> {
+    fn plan_send(&self, source_port: u16, data_len: usize) -> Result<Option<SendPlan>, MuxError> {
         let conn = self
             .connections
             .get(&source_port)
@@ -179,7 +269,14 @@ impl TcpState {
         }
         let window_cap = usize::try_from(conn.rx_window).unwrap_or(MAX_TCP_PAYLOAD_V2);
         let chunk_size = MAX_TCP_PAYLOAD_V2.min(window_cap);
-        Ok(Some((conn.dest_port, conn.tx_seq, conn.rx_seq, chunk_size)))
+        let advertised_window = Self::advertised_window_for(conn, self.conn_queue_cap);
+        Ok(Some(SendPlan {
+            dest_port: conn.dest_port,
+            tx_seq: conn.tx_seq,
+            rx_seq: conn.rx_seq,
+            chunk_size,
+            advertised_window,
+        }))
     }
 
     fn advance_tx_seq(&mut self, source_port: u16, delta: u32) {
@@ -188,21 +285,161 @@ impl TcpState {
         }
     }
 
+    /// Clears any pending coalesced ACK after an outbound segment has already
+    /// piggybacked `rx_seq` and `window`.
+    fn record_ack_sent(&mut self, source_port: u16, window: u16) {
+        if let Some(entry) = self.connections.get_mut(&source_port) {
+            entry.ack_pending = false;
+            entry.unacked_segments = 0;
+            entry.unacked_bytes = 0;
+            entry.last_advertised_window = window;
+        }
+    }
+
+    /// True if at least one connection has a deferred coalesced ACK waiting for
+    /// the delayed-ACK flush timer.
+    fn has_pending_acks(&self) -> bool {
+        self.connections.values().any(|c| c.ack_pending)
+    }
+
+    /// Emits one coalesced ACK header per connection with pending unacked data.
+    fn take_pending_acks(&mut self) -> Vec<TcpHeader> {
+        let cap = self.conn_queue_cap;
+        let mut out = Vec::new();
+        for (&source_port, entry) in &mut self.connections {
+            if !entry.ack_pending {
+                continue;
+            }
+            let window = Self::advertised_window_for(entry, cap);
+            entry.ack_pending = false;
+            entry.unacked_segments = 0;
+            entry.unacked_bytes = 0;
+            entry.last_advertised_window = window;
+            out.push(TcpHeader {
+                source_port,
+                dest_port: entry.dest_port,
+                seq: entry.tx_seq,
+                ack: entry.rx_seq,
+                flags: tcp_flags::ACK,
+                window,
+                checksum: 0,
+                urgent: 0,
+            });
+        }
+        out
+    }
+
+    /// Flushes any buffered overflow segments into freed client channel slots
+    /// and emits window-update ACKs (or `RST` if a client dropped its receiver)
+    /// when a previously throttled/zero window opens up.
+    fn flush_overflow_and_window_updates(&mut self) -> Vec<TcpHeader> {
+        let cap = self.conn_queue_cap;
+        let half_window = ((TCP_WINDOW >> 8) as u16) / 2;
+        let mut outbound = Vec::new();
+        let mut to_reset = Vec::new();
+        let mut to_remove_after_fin = Vec::new();
+
+        for (&source_port, entry) in &mut self.connections {
+            if entry.pending_connect.is_some() {
+                continue;
+            }
+
+            // Drain any queued overflow segments into newly freed channel slots.
+            if let Some(inbound) = entry.inbound.as_ref() {
+                while let Some(front) = entry.overflow.pop_front() {
+                    let len = front.len();
+                    match inbound.try_send(front) {
+                        Ok(()) => {
+                            entry.overflow_bytes = entry.overflow_bytes.saturating_sub(len);
+                        }
+                        Err(mpsc::error::TrySendError::Full(unsent)) => {
+                            entry.overflow.push_front(unsent);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            entry.overflow.clear();
+                            entry.overflow_bytes = 0;
+                            to_reset.push(source_port);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if to_reset.last() == Some(&source_port) {
+                continue;
+            }
+
+            // If peer already sent FIN and overflow is now empty, remove the
+            // connection so dropping `inbound` delivers clean EOF after data.
+            if entry.peer_fin_received && entry.overflow.is_empty() {
+                to_remove_after_fin.push(source_port);
+                continue;
+            }
+
+            let new_window = Self::advertised_window_for(entry, cap);
+            let reopened_from_zero = entry.last_advertised_window == 0 && new_window > 0;
+            let grew_significantly = new_window > entry.last_advertised_window
+                && new_window.saturating_sub(entry.last_advertised_window)
+                    >= WINDOW_UPDATE_MIN_DELTA;
+
+            if reopened_from_zero || grew_significantly {
+                entry.last_advertised_window = new_window;
+                entry.ack_pending = false;
+                entry.unacked_segments = 0;
+                entry.unacked_bytes = 0;
+                outbound.push(TcpHeader {
+                    source_port,
+                    dest_port: entry.dest_port,
+                    seq: entry.tx_seq,
+                    ack: entry.rx_seq,
+                    flags: tcp_flags::ACK,
+                    window: new_window,
+                    checksum: 0,
+                    urgent: 0,
+                });
+            }
+
+            if entry.overflow.is_empty() && new_window >= half_window {
+                if let Some(watch) = entry.window_watch.as_ref() {
+                    watch.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        for port in to_remove_after_fin {
+            self.connections.remove(&port);
+        }
+        for port in to_reset {
+            if let Some(rst) = self.close(port) {
+                outbound.push(rst);
+            }
+        }
+
+        outbound
+    }
+
     /// Builds a `FIN|ACK` header to half-close the host->device direction while
     /// preserving the connection entry so remaining device->host bytes still drain.
     fn half_close(&mut self, source_port: u16) -> Option<TcpHeader> {
+        let cap = self.conn_queue_cap;
         let entry = self.connections.get_mut(&source_port)?;
+        let window = Self::advertised_window_for(entry, cap);
         let header = TcpHeader {
             source_port,
             dest_port: entry.dest_port,
             seq: entry.tx_seq,
             ack: entry.rx_seq,
             flags: tcp_flags::FIN | tcp_flags::ACK,
-            window: (TCP_WINDOW >> 8) as u16,
+            window,
             checksum: 0,
             urgent: 0,
         };
         entry.tx_seq = entry.tx_seq.wrapping_add(1);
+        entry.ack_pending = false;
+        entry.unacked_segments = 0;
+        entry.unacked_bytes = 0;
+        entry.last_advertised_window = window;
         Some(header)
     }
 
@@ -215,7 +452,7 @@ impl TcpState {
             seq: connection.tx_seq,
             ack: connection.rx_seq,
             flags: tcp_flags::RST,
-            window: (TCP_WINDOW >> 8) as u16,
+            window: 0,
             checksum: 0,
             urgent: 0,
         })
@@ -225,7 +462,7 @@ impl TcpState {
     fn handle_inbound(
         &mut self,
         header: TcpHeader,
-        data: &[u8],
+        mut data: Bytes,
         commands_tx: &mpsc::Sender<Command>,
     ) -> InboundEffect {
         let source_port = header.dest_port;
@@ -264,12 +501,16 @@ impl TcpState {
             let rx_seq = header.seq.wrapping_add(1);
             let peer_window = u32::from(header.window) << 8;
             let (inbound_tx, inbound_rx) = mpsc::channel(self.conn_queue_cap);
+            let window_watch = Arc::new(AtomicBool::new(false));
+            let window = (TCP_WINDOW >> 8) as u16;
             let reply = match self.connections.get_mut(&source_port) {
                 Some(entry) => {
                     entry.tx_seq = tx_seq;
                     entry.rx_seq = rx_seq;
                     entry.rx_window = peer_window;
                     entry.inbound = Some(inbound_tx);
+                    entry.window_watch = Some(Arc::clone(&window_watch));
+                    entry.last_advertised_window = window;
                     entry.pending_connect.take()
                 }
                 None => None,
@@ -281,7 +522,7 @@ impl TcpState {
                 seq: tx_seq,
                 ack: rx_seq,
                 flags: tcp_flags::ACK,
-                window: (TCP_WINDOW >> 8) as u16,
+                window,
                 checksum: 0,
                 urgent: 0,
             };
@@ -294,6 +535,8 @@ impl TcpState {
                         dest_port: view.dest_port,
                         inbound: inbound_rx,
                         commands: commands_tx.clone(),
+                        window_watch,
+                        window_notify: Arc::clone(&self.window_notify),
                     },
                 )
             });
@@ -313,9 +556,18 @@ impl TcpState {
 
         // Always track the peer's advertised receive window on established segments.
         let peer_window = u32::from(header.window) << 8;
-        if let Some(entry) = self.connections.get_mut(&source_port) {
-            entry.rx_window = peer_window;
-        }
+        let expected_seq = match self.connections.get_mut(&source_port) {
+            Some(entry) => {
+                entry.rx_window = peer_window;
+                entry.rx_seq
+            }
+            None => {
+                return InboundEffect {
+                    outbound_header: None,
+                    connect_ready: None,
+                };
+            }
+        };
 
         let is_fin = header.has(tcp_flags::FIN);
         if data.is_empty() && !is_fin {
@@ -326,45 +578,188 @@ impl TcpState {
             };
         }
 
-        // Deliver payload BEFORE advancing `rx_seq` or sending an `ACK`. If the
-        // client's inbound queue is full, we withhold the `ACK` rather than
-        // acknowledging dropped bytes and silently corrupting the stream.
+        // Validate sequence continuity strictly before delivering bytes or
+        // advancing `rx_seq`. Never unconditionally overwrite `rx_seq` across a
+        // forward gap, which would silently corrupt the stream.
+        let seq_diff = header.seq.wrapping_sub(expected_seq) as i32;
+        if seq_diff > 0 {
+            tracing::warn!(
+                source_port,
+                expected_seq,
+                got_seq = header.seq,
+                gap = seq_diff,
+                "unexpected TCP sequence gap; resetting connection to prevent silent stream corruption"
+            );
+            let rst = self.close(source_port);
+            return InboundEffect {
+                outbound_header: rst,
+                connect_ready: None,
+            };
+        }
+        if seq_diff < 0 {
+            let already_have = expected_seq.wrapping_sub(header.seq) as usize;
+            if already_have > data.len() || (already_have == data.len() && !is_fin) {
+                // Pure duplicate of already-acknowledged bytes: re-ACK current
+                // `expected_seq` and dynamic window without duplicating data.
+                let cap = self.conn_queue_cap;
+                let window = if let Some(entry) = self.connections.get_mut(&source_port) {
+                    let w = Self::advertised_window_for(entry, cap);
+                    entry.last_advertised_window = w;
+                    entry.ack_pending = false;
+                    entry.unacked_segments = 0;
+                    entry.unacked_bytes = 0;
+                    w
+                } else {
+                    0
+                };
+                return InboundEffect {
+                    outbound_header: Some(TcpHeader {
+                        source_port,
+                        dest_port: view.dest_port,
+                        seq: view.tx_seq,
+                        ack: expected_seq,
+                        flags: tcp_flags::ACK,
+                        window,
+                        checksum: 0,
+                        urgent: 0,
+                    }),
+                    connect_ready: None,
+                };
+            }
+            // Partial overlap retransmission: trim the already-received prefix.
+            data = data.slice(already_have..);
+        }
+
+        // Deliver accepted payload without silent drops. Opportunistically
+        // flush any earlier overflow first; if the client channel is full,
+        // buffer the in-flight segment into the bounded overflow queue and
+        // advertise `window = 0`. If even the overflow safety cap is exceeded,
+        // reset the connection cleanly with `RST`.
+        let accepted_len = data.len();
         if !data.is_empty() {
-            let inbound = self
-                .connections
-                .get(&source_port)
-                .and_then(|entry| entry.inbound.clone());
-            if let Some(inbound) = inbound {
-                match inbound.try_send(data.to_vec()) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!(
-                            source_port,
-                            len = data.len(),
-                            "client inbound queue full; withholding ACK to prevent silent stream corruption"
-                        );
-                        return InboundEffect {
-                            outbound_header: None,
-                            connect_ready: None,
-                        };
+            let cap_limit = self.max_overflow_bytes;
+            let mut reset_needed = false;
+            if let Some(entry) = self.connections.get_mut(&source_port) {
+                if let Some(inbound) = entry.inbound.as_ref() {
+                    // Drain any previously buffered overflow first to preserve strict FIFO order.
+                    while let Some(front) = entry.overflow.pop_front() {
+                        let flen = front.len();
+                        match inbound.try_send(front) {
+                            Ok(()) => {
+                                entry.overflow_bytes = entry.overflow_bytes.saturating_sub(flen);
+                            }
+                            Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                entry.overflow.push_front(unsent);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                reset_needed = true;
+                                break;
+                            }
+                        }
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        let rst = self.close(source_port);
-                        return InboundEffect {
-                            outbound_header: rst,
-                            connect_ready: None,
-                        };
+
+                    if !reset_needed {
+                        if entry.overflow.is_empty() {
+                            match inbound.try_send(data) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                    if entry.overflow_bytes.saturating_add(unsent.len())
+                                        <= cap_limit
+                                    {
+                                        entry.overflow_bytes += unsent.len();
+                                        entry.overflow.push_back(unsent);
+                                        if let Some(watch) = entry.window_watch.as_ref() {
+                                            watch.store(true, Ordering::Release);
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            source_port,
+                                            overflow_bytes = entry.overflow_bytes,
+                                            incoming = unsent.len(),
+                                            cap_limit,
+                                            "client backpressure overflow cap exceeded; resetting connection"
+                                        );
+                                        reset_needed = true;
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    reset_needed = true;
+                                }
+                            }
+                        } else if inbound.is_closed() {
+                            reset_needed = true;
+                        } else if entry.overflow_bytes.saturating_add(data.len()) <= cap_limit {
+                            entry.overflow_bytes += data.len();
+                            entry.overflow.push_back(data);
+                            if let Some(watch) = entry.window_watch.as_ref() {
+                                watch.store(true, Ordering::Release);
+                            }
+                        } else {
+                            tracing::warn!(
+                                source_port,
+                                overflow_bytes = entry.overflow_bytes,
+                                incoming = data.len(),
+                                cap_limit,
+                                "client backpressure overflow cap exceeded; resetting connection"
+                            );
+                            reset_needed = true;
+                        }
                     }
                 }
             }
+
+            if reset_needed {
+                let rst = self.close(source_port);
+                return InboundEffect {
+                    outbound_header: rst,
+                    connect_ready: None,
+                };
+            }
         }
 
-        let mut next_rx_seq = header.seq.wrapping_add(data.len() as u32);
+        let mut next_rx_seq = expected_seq.wrapping_add(accepted_len as u32);
         if is_fin {
-            // FIN consumes one sequence number; send FIN|ACK and remove the entry
-            // so the dropped `inbound` sender delivers EOF to the client after any
-            // payload enqueued above.
+            // FIN consumes one sequence number. If no overflow remains, drop
+            // the entry immediately so the client gets EOF right after queued
+            // segments; otherwise defer removal until overflow finishes draining.
             next_rx_seq = next_rx_seq.wrapping_add(1);
+            let has_overflow = self
+                .connections
+                .get(&source_port)
+                .is_some_and(|e| !e.overflow.is_empty());
+            if has_overflow {
+                let (tx_seq, dest_port) = match self.connections.get_mut(&source_port) {
+                    Some(entry) => {
+                        entry.rx_seq = next_rx_seq;
+                        entry.peer_fin_received = true;
+                        entry.ack_pending = false;
+                        entry.unacked_segments = 0;
+                        entry.unacked_bytes = 0;
+                        entry.last_advertised_window = 0;
+                        if let Some(watch) = entry.window_watch.as_ref() {
+                            watch.store(true, Ordering::Release);
+                        }
+                        (entry.tx_seq, entry.dest_port)
+                    }
+                    None => (view.tx_seq, view.dest_port),
+                };
+                return InboundEffect {
+                    outbound_header: Some(TcpHeader {
+                        source_port,
+                        dest_port,
+                        seq: tx_seq,
+                        ack: next_rx_seq,
+                        flags: tcp_flags::FIN | tcp_flags::ACK,
+                        window: 0,
+                        checksum: 0,
+                        urgent: 0,
+                    }),
+                    connect_ready: None,
+                };
+            }
+
+            let window = self.advertised_window(source_port);
             let (tx_seq, dest_port) = match self.connections.remove(&source_port) {
                 Some(entry) => (entry.tx_seq, entry.dest_port),
                 None => (view.tx_seq, view.dest_port),
@@ -375,7 +770,7 @@ impl TcpState {
                 seq: tx_seq,
                 ack: next_rx_seq,
                 flags: tcp_flags::FIN | tcp_flags::ACK,
-                window: (TCP_WINDOW >> 8) as u16,
+                window,
                 checksum: 0,
                 urgent: 0,
             };
@@ -385,23 +780,51 @@ impl TcpState {
             };
         }
 
-        if let Some(entry) = self.connections.get_mut(&source_port) {
+        let cap = self.conn_queue_cap;
+        let half_window = ((TCP_WINDOW >> 8) as u16) / 2;
+        let outbound_header = if let Some(entry) = self.connections.get_mut(&source_port) {
             entry.rx_seq = next_rx_seq;
-        }
+            let new_window = Self::advertised_window_for(entry, cap);
+            if new_window == 0 || new_window < half_window {
+                if let Some(watch) = entry.window_watch.as_ref() {
+                    watch.store(true, Ordering::Release);
+                }
+            }
 
-        let ack = TcpHeader {
-            source_port,
-            dest_port: view.dest_port,
-            seq: view.tx_seq,
-            ack: next_rx_seq,
-            flags: tcp_flags::ACK,
-            window: (TCP_WINDOW >> 8) as u16,
-            checksum: 0,
-            urgent: 0,
+            entry.unacked_segments = entry.unacked_segments.saturating_add(1);
+            entry.unacked_bytes = entry.unacked_bytes.saturating_add(accepted_len as u32);
+            entry.ack_pending = true;
+
+            let window_dropped_sharply =
+                new_window == 0 || new_window.saturating_mul(2) <= entry.last_advertised_window;
+            let emit_now = window_dropped_sharply
+                || entry.unacked_segments >= ACK_COALESCE_SEGMENTS
+                || entry.unacked_bytes >= ACK_COALESCE_BYTES;
+
+            if emit_now {
+                entry.ack_pending = false;
+                entry.unacked_segments = 0;
+                entry.unacked_bytes = 0;
+                entry.last_advertised_window = new_window;
+                Some(TcpHeader {
+                    source_port,
+                    dest_port: entry.dest_port,
+                    seq: entry.tx_seq,
+                    ack: next_rx_seq,
+                    flags: tcp_flags::ACK,
+                    window: new_window,
+                    checksum: 0,
+                    urgent: 0,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         InboundEffect {
-            outbound_header: Some(ack),
+            outbound_header,
             connect_ready: None,
         }
     }
@@ -425,6 +848,14 @@ impl Connection {
             rx_seq: 0,
             rx_window: TCP_WINDOW,
             inbound: None,
+            overflow: VecDeque::new(),
+            overflow_bytes: 0,
+            peer_fin_received: false,
+            window_watch: None,
+            last_advertised_window: (TCP_WINDOW >> 8) as u16,
+            ack_pending: false,
+            unacked_segments: 0,
+            unacked_bytes: 0,
             pending_connect: None,
         }
     }
@@ -550,8 +981,10 @@ pub struct MuxChannel {
     pub source_port: u16,
     /// Device-side port.
     pub dest_port: u16,
-    inbound: mpsc::Receiver<Vec<u8>>,
+    inbound: mpsc::Receiver<Bytes>,
     commands: mpsc::Sender<Command>,
+    window_watch: Arc<AtomicBool>,
+    window_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for MuxChannel {
@@ -575,6 +1008,8 @@ impl MuxChannel {
             },
             MuxReceiver {
                 inbound: self.inbound,
+                window_watch: self.window_watch,
+                window_notify: self.window_notify,
             },
         )
     }
@@ -599,9 +1034,19 @@ impl MuxChannel {
             .map_err(|_| "mux engine dropped the send request".to_string())?
     }
 
+    /// Waits for the next inbound chunk as a zero-copy [`Bytes`] buffer, or
+    /// `None` when the connection closed.
+    pub(crate) async fn recv_bytes(&mut self) -> Option<Bytes> {
+        let chunk = self.inbound.recv().await?;
+        if self.window_watch.load(Ordering::Acquire) {
+            self.window_notify.notify_one();
+        }
+        Some(chunk)
+    }
+
     /// Waits for the next inbound chunk, or `None` when the connection closed.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.inbound.recv().await
+        self.recv_bytes().await.map(|b| b.to_vec())
     }
 }
 
@@ -610,7 +1055,7 @@ impl MuxChannel {
     pub(crate) fn from_test_parts(
         source_port: u16,
         dest_port: u16,
-        inbound: mpsc::Receiver<Vec<u8>>,
+        inbound: mpsc::Receiver<Bytes>,
         commands: mpsc::Sender<Command>,
     ) -> Self {
         Self {
@@ -618,6 +1063,8 @@ impl MuxChannel {
             dest_port,
             inbound,
             commands,
+            window_watch: Arc::new(AtomicBool::new(false)),
+            window_notify: Arc::new(Notify::new()),
         }
     }
 }
@@ -682,7 +1129,9 @@ impl MuxSender {
 
 /// Inbound half of a [`MuxChannel`].
 pub struct MuxReceiver {
-    inbound: mpsc::Receiver<Vec<u8>>,
+    inbound: mpsc::Receiver<Bytes>,
+    window_watch: Arc<AtomicBool>,
+    window_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for MuxReceiver {
@@ -692,9 +1141,19 @@ impl std::fmt::Debug for MuxReceiver {
 }
 
 impl MuxReceiver {
+    /// Waits for the next inbound chunk as a zero-copy [`Bytes`] buffer, or
+    /// `None` when the connection closed.
+    pub(crate) async fn recv_bytes(&mut self) -> Option<Bytes> {
+        let chunk = self.inbound.recv().await?;
+        if self.window_watch.load(Ordering::Acquire) {
+            self.window_notify.notify_one();
+        }
+        Some(chunk)
+    }
+
     /// Waits for the next inbound chunk, or `None` when the connection closed.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.inbound.recv().await
+        self.recv_bytes().await.map(|b| b.to_vec())
     }
 }
 
@@ -889,6 +1348,7 @@ struct Engine {
     mux_tx_seq: u16,
     mux_rx_seq: u16,
     tcp: TcpState,
+    window_notify: Arc<Notify>,
     commands_tx: mpsc::Sender<Command>,
     commands: mpsc::Receiver<Command>,
     chunks: mpsc::Receiver<Result<Vec<u8>, String>>,
@@ -922,6 +1382,7 @@ impl Engine {
             }
         });
 
+        let window_notify = Arc::new(Notify::new());
         Self {
             dev,
             decoder,
@@ -933,7 +1394,8 @@ impl Engine {
             // previous host may still deliver packets addressed to the ports
             // that host used, and reusing port 1 would hand that noise to a
             // brand-new connection.
-            tcp: TcpState::new(seed_source_port()),
+            tcp: TcpState::new(seed_source_port(), Arc::clone(&window_notify)),
+            window_notify,
             commands_tx,
             commands,
             chunks,
@@ -943,12 +1405,13 @@ impl Engine {
 
     async fn run(mut self) -> Result<(), MuxError> {
         let mut consecutive_frame_errors = 0usize;
+        let mut ack_deadline: Option<tokio::time::Instant> = None;
         loop {
             loop {
-                match self.decoder.next_packet() {
-                    Ok(Some(packet)) => {
+                match self.decoder.next_frame_bytes() {
+                    Ok(Some((header, payload))) => {
                         consecutive_frame_errors = 0;
-                        self.handle_packet(packet).await?;
+                        self.handle_packet(header, payload).await?;
                     }
                     Ok(None) => break,
                     Err(e) if e.is_recoverable() => {
@@ -971,6 +1434,32 @@ impl Engine {
                 }
             }
 
+            // Opportunistically drain already-queued USB IN chunks so
+            // back-to-back segments coalesce ACKs cleanly before sleeping.
+            let mut drained_more = false;
+            while let Ok(chunk_res) = self.chunks.try_recv() {
+                match chunk_res {
+                    Ok(bytes) => {
+                        self.decoder.extend_from_slice(&bytes);
+                        drained_more = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "usb read failed; engine exiting");
+                        self.reader.abort();
+                        return Ok(());
+                    }
+                }
+            }
+            if drained_more {
+                continue;
+            }
+
+            if self.tcp.has_pending_acks() {
+                ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + ACK_DELAY);
+            } else {
+                ack_deadline = None;
+            }
+
             tokio::select! {
                 command = self.commands.recv() => {
                     let Some(command) = command else { break };
@@ -984,6 +1473,22 @@ impl Engine {
                             break;
                         }
                         None => break,
+                    }
+                }
+                () = self.window_notify.notified() => {
+                    for header in self.tcp.flush_overflow_and_window_updates() {
+                        self.write_tcp(&header, &[]).await?;
+                    }
+                }
+                () = async {
+                    match ack_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    ack_deadline = None;
+                    for header in self.tcp.take_pending_acks() {
+                        self.write_tcp(&header, &[]).await?;
                     }
                 }
             }
@@ -1028,20 +1533,19 @@ impl Engine {
     }
 
     async fn send_data(&mut self, source_port: u16, data: &[u8]) -> Result<(), MuxError> {
-        let Some((dest_port, mut tx_seq, rx_seq, chunk_size)) =
-            self.tcp.plan_send(source_port, data.len())?
-        else {
+        let Some(plan) = self.tcp.plan_send(source_port, data.len())? else {
             return Ok(());
         };
+        let mut tx_seq = plan.tx_seq;
 
-        for chunk in data.chunks(chunk_size) {
+        for chunk in data.chunks(plan.chunk_size) {
             let header = TcpHeader {
                 source_port,
-                dest_port,
+                dest_port: plan.dest_port,
                 seq: tx_seq,
-                ack: rx_seq,
+                ack: plan.rx_seq,
                 flags: tcp_flags::ACK,
-                window: (TCP_WINDOW >> 8) as u16,
+                window: plan.advertised_window,
                 checksum: 0,
                 urgent: 0,
             };
@@ -1049,41 +1553,44 @@ impl Engine {
             let delta = chunk.len() as u32;
             tx_seq = tx_seq.wrapping_add(delta);
             self.tcp.advance_tx_seq(source_port, delta);
+            self.tcp
+                .record_ack_sent(source_port, plan.advertised_window);
         }
         Ok(())
     }
 
-    async fn handle_packet(&mut self, packet: MuxPacket) -> Result<(), MuxError> {
-        self.mux_rx_seq = packet.rx_seq;
-        if packet.version == MuxVersion::V2 && packet.magic != 0 {
-            self.magic = packet.magic;
+    async fn handle_packet(&mut self, header: MuxHeader, payload: Bytes) -> Result<(), MuxError> {
+        self.mux_rx_seq = header.rx_seq;
+        if header.version == MuxVersion::V2 && header.magic != 0 {
+            self.magic = header.magic;
         }
 
-        match packet.protocol {
+        match header.protocol {
             MUX_PROTO_CONTROL => {
-                if let Some(kind) = packet.payload.first() {
-                    let text = String::from_utf8_lossy(&packet.payload[1..]);
+                if let Some(kind) = payload.first() {
+                    let text = String::from_utf8_lossy(&payload[1..]);
                     tracing::debug!(kind, message = %text, "device control message");
                 }
                 Ok(())
             }
             MUX_PROTO_TCP => {
-                let Ok((header, data)) = MuxPacket::split_tcp(&packet.payload) else {
+                let Ok((tcp_header, tcp_header_len)) = TcpHeader::decode(&payload) else {
                     return Ok(());
                 };
-                self.handle_tcp(header, data).await
+                self.handle_tcp(tcp_header, payload.slice(tcp_header_len..))
+                    .await
             }
             _ => Ok(()),
         }
     }
 
-    async fn handle_tcp(&mut self, header: TcpHeader, data: &[u8]) -> Result<(), MuxError> {
+    async fn handle_tcp(&mut self, header: TcpHeader, data: Bytes) -> Result<(), MuxError> {
         if !data.is_empty() {
             tracing::trace!(
                 source_port = header.dest_port,
                 seq = header.seq,
                 len = data.len(),
-                head = %hex_prefix(data, 32),
+                head = %hex_prefix(&data, 32),
                 "inbound tcp data"
             );
         }
@@ -1141,10 +1648,9 @@ async fn read_chunk(
     }
     let completion = ep.next_complete().await;
     completion.status?;
-    let actual_len = completion.actual_len;
-    let mut buffer = completion.buffer;
-    buffer.set_requested_len(actual_len);
-    Ok(buffer.to_vec())
+    let mut out = completion.buffer.into_vec();
+    out.truncate(completion.actual_len);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1171,7 +1677,7 @@ mod tests {
             window: peer_window_scaled,
             ..TcpHeader::default()
         };
-        let effect = tcp.handle_inbound(syn_ack, &[], cmd_tx);
+        let effect = tcp.handle_inbound(syn_ack, Bytes::new(), cmd_tx);
         let ack = effect.outbound_header.expect("SYN|ACK must produce ACK");
         assert!(ack.has(tcp_flags::ACK));
         assert_eq!(ack.ack, 101);
@@ -1183,7 +1689,7 @@ mod tests {
 
     #[test]
     fn port_allocation_skips_occupied_ports_on_wraparound() {
-        let mut tcp = TcpState::new(u16::MAX);
+        let mut tcp = TcpState::new(u16::MAX, Arc::new(Notify::new()));
         let (r1, _rx1) = oneshot::channel();
         let (p1, _) = tcp.start_connect(62078, r1).unwrap();
         assert_eq!(p1, u16::MAX);
@@ -1217,7 +1723,7 @@ mod tests {
             window: 0x200,
             ..TcpHeader::default()
         };
-        let effect = tcp.handle_inbound(fin, b"goodbye", &cmd_tx);
+        let effect = tcp.handle_inbound(fin, Bytes::from_static(b"goodbye"), &cmd_tx);
         let reply = effect.outbound_header.expect("FIN must be acknowledged");
         assert!(reply.has(tcp_flags::FIN | tcp_flags::ACK));
         // 101 + 7 payload bytes + 1 FIN sequence number = 109.
@@ -1244,7 +1750,7 @@ mod tests {
             window: 0x200,
             ..TcpHeader::default()
         };
-        let effect = tcp.handle_inbound(fin, b"", &cmd_tx);
+        let effect = tcp.handle_inbound(fin, Bytes::new(), &cmd_tx);
         let reply = effect.outbound_header.expect("empty FIN must emit FIN|ACK");
         assert!(reply.has(tcp_flags::FIN | tcp_flags::ACK));
         assert_eq!(reply.ack, 102);
@@ -1269,7 +1775,7 @@ mod tests {
             window: 0,
             ..TcpHeader::default()
         };
-        let effect = tcp.handle_inbound(zero_win, b"", &cmd_tx);
+        let effect = tcp.handle_inbound(zero_win, Bytes::new(), &cmd_tx);
         assert!(effect.outbound_header.is_none());
         assert_eq!(tcp.connections[&source_port].rx_window, 0);
         assert!(tcp.plan_send(source_port, 16).is_err());
@@ -1279,19 +1785,79 @@ mod tests {
             window: 0x0010,
             ..zero_win
         };
-        let _ = tcp.handle_inbound(open_win, b"", &cmd_tx);
+        let _ = tcp.handle_inbound(open_win, Bytes::new(), &cmd_tx);
         assert_eq!(tcp.connections[&source_port].rx_window, 0x0010 << 8);
-        let (_, _, _, chunk_size) = tcp.plan_send(source_port, 8192).unwrap().unwrap();
-        assert_eq!(chunk_size, 0x0010 << 8);
+        let plan = tcp.plan_send(source_port, 8192).unwrap().unwrap();
+        assert_eq!(plan.chunk_size, 0x0010 << 8);
     }
 
     #[tokio::test]
-    async fn full_inbound_queue_withholds_ack_for_unaccepted_segment() {
+    async fn dynamic_rx_window_advertises_zero_buffers_inflight_and_reopens_on_drain() {
         let (cmd_tx, _cmd_rx) = mpsc::channel(8);
-        let mut tcp = TcpState::with_queue_cap(40, 1);
+        let mut tcp = TcpState::with_queue_cap(40, 2);
+        let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+        assert_eq!(tcp.advertised_window(source_port), (TCP_WINDOW >> 8) as u16);
+
+        let base_hdr = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+
+        // Segment 1 fills 1 of 2 slots -> window halves to 64 KiB (0x0100) and
+        // emits immediate ACK because window dropped by >= 50%.
+        let eff1 = tcp.handle_inbound(base_hdr, Bytes::from_static(b"first"), &cmd_tx);
+        let ack1 = eff1.outbound_header.expect("50% window drop emits ACK");
+        assert_eq!(ack1.ack, 106);
+        assert_eq!(ack1.window, (TCP_WINDOW >> 9) as u16);
+
+        // Segment 2 fills 2 of 2 slots -> advertises window = 0 immediately!
+        let seg2 = TcpHeader {
+            seq: 106,
+            ..base_hdr
+        };
+        let eff2 = tcp.handle_inbound(seg2, Bytes::from_static(b"second"), &cmd_tx);
+        let ack2 = eff2.outbound_header.expect("zero window must emit ACK");
+        assert_eq!(ack2.ack, 112);
+        assert_eq!(ack2.window, 0);
+
+        // Segment 3 arrives in-flight while channel is full -> MUST NOT be
+        // silently dropped; buffered in overflow and ACKed with window = 0.
+        let seg3 = TcpHeader {
+            seq: 112,
+            ..base_hdr
+        };
+        let eff3 = tcp.handle_inbound(seg3, Bytes::from_static(b"inflight"), &cmd_tx);
+        let ack3 = eff3
+            .outbound_header
+            .expect("buffered overflow segment emits zero-window ACK");
+        assert_eq!(ack3.ack, 120);
+        assert_eq!(ack3.window, 0);
+        assert_eq!(tcp.connections[&source_port].rx_seq, 120);
+
+        // Client drains first two segments; flushing moves `inflight` into the
+        // channel and re-opens the advertised window (> 0)!
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"first"[..]));
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"second"[..]));
+        let updates = tcp.flush_overflow_and_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].ack, 120);
+        assert!(updates[0].window > 0, "window must reopen after drain");
+
+        // All 3 segments arrive strictly in order with zero silent loss.
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"inflight"[..]));
+    }
+
+    #[tokio::test]
+    async fn backpressure_overflow_cap_exceeded_resets_instead_of_dropping() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_limits(45, 1, 8, Arc::new(Notify::new()));
         let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
 
-        // First segment fills the 1-slot queue and IS acknowledged.
         let seg1 = TcpHeader {
             source_port: 62078,
             dest_port: source_port,
@@ -1301,18 +1867,101 @@ mod tests {
             window: 0x200,
             ..TcpHeader::default()
         };
-        let eff1 = tcp.handle_inbound(seg1, b"first", &cmd_tx);
-        assert_eq!(eff1.outbound_header.unwrap().ack, 106);
-        assert_eq!(tcp.connections[&source_port].rx_seq, 106);
+        let eff1 = tcp.handle_inbound(seg1, Bytes::from_static(b"12345"), &cmd_tx);
+        assert_eq!(eff1.outbound_header.unwrap().window, 0);
 
-        // Second segment overflows the queue: MUST NOT advance rx_seq or emit ACK.
+        // Exceeds 8-byte overflow cap: MUST emit RST and tear down cleanly.
         let seg2 = TcpHeader { seq: 106, ..seg1 };
-        let eff2 = tcp.handle_inbound(seg2, b"dropped", &cmd_tx);
-        assert!(eff2.outbound_header.is_none());
+        let eff2 = tcp.handle_inbound(seg2, Bytes::from_static(b"0123456789"), &cmd_tx);
+        let rst = eff2
+            .outbound_header
+            .expect("overflow cap exhaustion must emit RST");
+        assert!(rst.has(tcp_flags::RST));
+        assert!(!tcp.connections.contains_key(&source_port));
+
+        // First accepted segment still arrives, followed by EOF (no silent gap).
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"12345"[..]));
+        assert_eq!(channel.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn sequence_gap_emits_rst_and_never_overwrites_rx_seq() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(50, 8);
+        let (source_port, mut channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+
+        // Deliver valid first segment (seq 101..106).
+        let seg1 = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        let _ = tcp.handle_inbound(seg1, Bytes::from_static(b"hello"), &cmd_tx);
         assert_eq!(tcp.connections[&source_port].rx_seq, 106);
 
-        // Client still reads the first accepted segment intact.
-        assert_eq!(channel.recv().await.as_deref(), Some(&b"first"[..]));
+        // Retransmission of exact duplicate (seq 101..106) is re-ACKed without
+        // duplicating data or modifying rx_seq.
+        let dup = tcp.handle_inbound(seg1, Bytes::from_static(b"hello"), &cmd_tx);
+        let dup_ack = dup.outbound_header.expect("duplicate should be re-ACKed");
+        assert!(dup_ack.has(tcp_flags::ACK));
+        assert_eq!(dup_ack.ack, 106);
+        assert_eq!(tcp.connections[&source_port].rx_seq, 106);
+
+        // Forward sequence gap (seq 120 instead of 106): MUST emit RST!
+        let gap = TcpHeader { seq: 120, ..seg1 };
+        let eff = tcp.handle_inbound(gap, Bytes::from_static(b"corrupt"), &cmd_tx);
+        let rst = eff.outbound_header.expect("sequence gap must emit RST");
+        assert!(rst.has(tcp_flags::RST));
+        assert_eq!(rst.ack, 106);
+        assert!(!tcp.connections.contains_key(&source_port));
+
+        // Client receives only the valid segment, then EOF (no duplicate, no gap).
+        assert_eq!(channel.recv().await.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(channel.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn ack_coalescing_batches_two_segments_and_flushes_pending_acks() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut tcp = TcpState::with_queue_cap(60, 16);
+        let (source_port, _channel) = establish_conn(&mut tcp, 62078, 0x200, &cmd_tx);
+
+        let seg1 = TcpHeader {
+            source_port: 62078,
+            dest_port: source_port,
+            seq: 101,
+            ack: 1,
+            flags: tcp_flags::ACK | tcp_flags::PSH,
+            window: 0x200,
+            ..TcpHeader::default()
+        };
+        // First small segment with ample window defers ACK for coalescing.
+        let eff1 = tcp.handle_inbound(seg1, Bytes::from_static(b"aaaa"), &cmd_tx);
+        assert!(eff1.outbound_header.is_none());
+        assert!(tcp.has_pending_acks());
+
+        // Second segment coalesces into a single ACK covering both segments.
+        let seg2 = TcpHeader { seq: 105, ..seg1 };
+        let eff2 = tcp.handle_inbound(seg2, Bytes::from_static(b"bbbb"), &cmd_tx);
+        let ack = eff2
+            .outbound_header
+            .expect("second segment must emit coalesced ACK");
+        assert_eq!(ack.ack, 109);
+        assert!(!tcp.has_pending_acks());
+
+        // Third single segment leaves pending ACK that timer flush drains cleanly.
+        let seg3 = TcpHeader { seq: 109, ..seg1 };
+        let eff3 = tcp.handle_inbound(seg3, Bytes::from_static(b"cc"), &cmd_tx);
+        assert!(eff3.outbound_header.is_none());
+        assert!(tcp.has_pending_acks());
+        let flushed = tcp.take_pending_acks();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].ack, 111);
+        assert!(!tcp.has_pending_acks());
     }
 
     #[test]

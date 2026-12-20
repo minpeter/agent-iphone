@@ -1,5 +1,5 @@
 //! `agent-iphone-mcp`: Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP server crate
-//! with full (29-tool) and compact (5-tool) profiles, dynamic workflow loading,
+//! with full (30-tool) and compact (5-tool) profiles, dynamic workflow loading,
 //! Codex `ui://` MCP App sidebar resource, OAuth 2.1 + RFC 7591 DCR, bounded sessions,
 //! and `phone_audio` system audio perception.
 

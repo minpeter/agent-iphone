@@ -8,7 +8,7 @@
 //! (`hvc1` + `hvcC` + `stco`/`co64`) atomically via `<path>.part` -> rename.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,10 +19,31 @@ pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
 pub const NAL_AUD: u8 = 35;
 
-pub const DEFAULT_TIMESCALE: u32 = 90_000;
+/// Apple CoreDevice `DisplayService` HEVC RTP media clock (24 kHz, measured against iOS 27+
+/// RTCP Sender Reports — NOT 90 kHz, which caused 3.75x sped-up recordings).
+pub const DEFAULT_TIMESCALE: u32 = 24_000;
 pub const DEFAULT_CHUNK_SAMPLES: usize = 30;
 const EPOCH_1904: u64 = 2_082_844_800;
 const MDAT_HEADER_SIZE: u64 = 16;
+const MP4_WRITER_BUF_BYTES: usize = 64 * 1024;
+
+/// Compute the forward 32-bit RTP timestamp delta between consecutive frames,
+/// guarding against backwards/reordered timestamps (`delta > u32::MAX / 2 => 1`)
+/// and zero deltas (`delta == 0 => 1`) while cleanly handling 32-bit wraparound.
+pub const fn guarded_rtp_timestamp_delta(prev_ts: u32, cur_ts: u32) -> u32 {
+    let delta = cur_ts.wrapping_sub(prev_ts);
+    if delta == 0 || delta > u32::MAX / 2 {
+        1
+    } else {
+        delta
+    }
+}
+
+/// Convert a wall-clock duration into MP4 media ticks at `timescale` Hz (clamped to `>= 1`).
+pub fn ticks_from_duration(elapsed: std::time::Duration, timescale: u32) -> u32 {
+    let ticks = elapsed.as_nanos().saturating_mul(u128::from(timescale)) / 1_000_000_000;
+    (ticks.min(u128::from(u32::MAX)) as u32).max(1)
+}
 
 /// HEVC NAL unit type from the first header byte.
 pub fn nal_type(nal: &[u8]) -> u8 {
@@ -696,7 +717,7 @@ pub struct Mp4Writer {
     timescale: u32,
     chunk_samples: usize,
     creation_unix_secs: u64,
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     mdat_offset: u64,
     data_start: u64,
     data_bytes: u64,
@@ -734,7 +755,7 @@ impl Mp4Writer {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&part_path)?;
+        let mut file = BufWriter::with_capacity(MP4_WRITER_BUF_BYTES, opts.open(&part_path)?);
         let ftyp = ftyp_box();
         let mdat_offset = ftyp.len() as u64;
         file.write_all(&ftyp)?;
@@ -771,6 +792,10 @@ impl Mp4Writer {
 
     pub fn frames(&self) -> usize {
         self.sizes.len()
+    }
+
+    pub const fn timescale(&self) -> u32 {
+        self.timescale
     }
 
     pub fn keyframes(&self) -> usize {
@@ -851,11 +876,12 @@ impl Mp4Writer {
         )?;
 
         let end_of_data = self.data_start + self.data_bytes;
-        let mut file = self
+        let mut buffered = self
             .file
             .take()
             .ok_or_else(|| ProtocolError::Mp4("the writer is closed".into()))?;
-        file.flush()?;
+        buffered.flush()?;
+        let mut file = buffered.into_inner().map_err(|e| e.into_error())?;
         file.seek(SeekFrom::Start(end_of_data))?;
         file.write_all(&moov)?;
         file.set_len(end_of_data + moov.len() as u64)?;
@@ -991,8 +1017,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let out_path = tmp.path().join("screen.mp4");
         let mut writer = Mp4Writer::create(&out_path).unwrap();
+        assert_eq!(writer.timescale(), 24_000);
         writer.append(&sample, true).unwrap();
-        writer.set_last_duration(3000);
+        writer.set_last_duration(800);
         let size = writer.finish(&params, 0, None).unwrap();
 
         let bytes = std::fs::read(&out_path).unwrap();
@@ -1003,6 +1030,53 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"hvc1"));
         assert!(bytes.windows(4).any(|w| w == b"hvcC"));
         assert!(!part_path_for(&out_path).exists());
+
+        // Verify `mdhd` box carries 24,000 Hz timescale (NOT 90,000 Hz).
+        let mdhd_pos = bytes
+            .windows(4)
+            .position(|w| w == b"mdhd")
+            .expect("mdhd box present");
+        // mdhd v0 layout after 4-byte type: version+flags(4) + ctime(4) + mtime(4) + timescale(4)
+        let mdhd_timescale = u32::from_be_bytes(
+            bytes[mdhd_pos + 16..mdhd_pos + 20]
+                .try_into()
+                .expect("4-byte timescale"),
+        );
+        assert_eq!(mdhd_timescale, 24_000);
+    }
+
+    #[test]
+    fn guards_rtp_timestamp_backwards_and_wraparound_deltas() {
+        // Normal 30 fps step at 24 kHz = 800 ticks.
+        assert_eq!(guarded_rtp_timestamp_delta(1_000, 1_800), 800);
+        // Zero / duplicate timestamp clamps to 1.
+        assert_eq!(guarded_rtp_timestamp_delta(1_000, 1_000), 1);
+        // Backwards / reordered timestamp wraps > u32::MAX / 2 -> clamped to 1.
+        assert_eq!(guarded_rtp_timestamp_delta(1_000, 999), 1);
+        assert_eq!(guarded_rtp_timestamp_delta(10_000, 5_000), 1);
+        // Exact boundary (> u32::MAX / 2 clamps to 1, <= u32::MAX / 2 passes through).
+        assert_eq!(guarded_rtp_timestamp_delta(0, u32::MAX / 2), u32::MAX / 2);
+        assert_eq!(guarded_rtp_timestamp_delta(0, u32::MAX / 2 + 1), 1);
+        // 32-bit wraparound forward step works cleanly.
+        assert_eq!(guarded_rtp_timestamp_delta(u32::MAX - 99, 700), 800);
+    }
+
+    #[test]
+    fn converts_wall_clock_duration_to_24khz_ticks() {
+        use std::time::Duration;
+        assert_eq!(
+            ticks_from_duration(Duration::from_secs(1), DEFAULT_TIMESCALE),
+            24_000
+        );
+        assert_eq!(
+            ticks_from_duration(Duration::from_millis(500), DEFAULT_TIMESCALE),
+            12_000
+        );
+        assert_eq!(ticks_from_duration(Duration::ZERO, DEFAULT_TIMESCALE), 1);
+        assert_eq!(
+            ticks_from_duration(Duration::from_secs(1_000_000), DEFAULT_TIMESCALE),
+            u32::MAX
+        );
     }
 
     #[test]

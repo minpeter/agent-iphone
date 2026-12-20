@@ -56,7 +56,7 @@ pub const LEGACY_DDI_FILES: &[&str] =
     &["DeveloperDiskImage.dmg", "DeveloperDiskImage.dmg.signature"];
 
 /// Canonical RSD service name for `cryptexd` on iOS 27+.
-pub const RSD_SVC_CRYPTEXD: &str = "com.apple.mobile.cryptexd";
+pub const RSD_SVC_CRYPTEXD: &str = "com.apple.security.cryptexd.remote";
 /// Canonical lockdown service name for `mobile_image_mounter`.
 pub const SVC_MOBILE_IMAGE_MOUNTER: &str = "com.apple.mobile.mobile_image_mounter";
 
@@ -1880,29 +1880,39 @@ pub async fn mount_personalized_ddi_usb_for_device(
     board_id: Option<u64>,
     chip_id: Option<u64>,
 ) -> ProtocolResult<()> {
-    let assets = discover_personalized_ddi_assets_for_device(restore_dir, board_id, chip_id)?;
-    let build_manifest_path = assets.build_manifest_path.ok_or_else(|| ProtocolError::Service {
+    let restore_dir_owned = restore_dir.to_path_buf();
+    let (build_manifest, image, trust_cache) = tokio::task::spawn_blocking(move || {
+        let assets =
+            discover_personalized_ddi_assets_for_device(&restore_dir_owned, board_id, chip_id)?;
+        let build_manifest_path = assets.build_manifest_path.ok_or_else(|| ProtocolError::Service {
+            service: SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
+            message: format!(
+                "missing BuildManifest.plist in {} (required for PersonalizedDMG TSS personalization)",
+                assets.restore_dir.display()
+            ),
+        })?;
+        let build_manifest = read_bounded_file(
+            &build_manifest_path,
+            MAX_BUILD_MANIFEST_BYTES,
+            "BuildManifest.plist",
+        )?;
+        let image = read_bounded_file(
+            &assets.image_path,
+            DEFAULT_MAX_DDI_ARTIFACT_BYTES,
+            "PersonalizedDMG",
+        )?;
+        let trust_cache = read_bounded_file(
+            &assets.trustcache_path,
+            DEFAULT_MAX_DDI_ARTIFACT_BYTES,
+            "LoadableTrustCache",
+        )?;
+        Ok::<_, ProtocolError>((build_manifest, image, trust_cache))
+    })
+    .await
+    .map_err(|e| ProtocolError::Service {
         service: SVC_MOBILE_IMAGE_MOUNTER.to_owned(),
-        message: format!(
-            "missing BuildManifest.plist in {} (required for PersonalizedDMG TSS personalization)",
-            assets.restore_dir.display()
-        ),
-    })?;
-    let build_manifest = read_bounded_file(
-        &build_manifest_path,
-        MAX_BUILD_MANIFEST_BYTES,
-        "BuildManifest.plist",
-    )?;
-    let image = read_bounded_file(
-        &assets.image_path,
-        DEFAULT_MAX_DDI_ARTIFACT_BYTES,
-        "PersonalizedDMG",
-    )?;
-    let trust_cache = read_bounded_file(
-        &assets.trustcache_path,
-        DEFAULT_MAX_DDI_ARTIFACT_BYTES,
-        "LoadableTrustCache",
-    )?;
+        message: format!("DDI bundle read task failed: {e}"),
+    })??;
 
     let mut mounter = ImageMounter::connect(provider).await?;
     mounter

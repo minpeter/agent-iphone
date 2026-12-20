@@ -7,13 +7,16 @@ use std::future::Future;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use idevice::services::heartbeat::HeartbeatClient;
+use idevice::{HeartbeatError, IdeviceError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::error::{ProtocolError, ProtocolResult};
@@ -57,6 +60,28 @@ pub enum HeartbeatState {
     StoppedSleepyTime,
     StoppedEof,
     StoppedTimeout,
+}
+
+impl HeartbeatState {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Inactive => 0,
+            Self::Running => 1,
+            Self::StoppedSleepyTime => 2,
+            Self::StoppedEof => 3,
+            Self::StoppedTimeout => 4,
+        }
+    }
+
+    const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Running,
+            2 => Self::StoppedSleepyTime,
+            3 => Self::StoppedEof,
+            4 => Self::StoppedTimeout,
+            _ => Self::Inactive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +569,36 @@ impl ConnectionSupervisor {
         self.rescan_notify.notified().await;
     }
 
+    /// Register an already-established USB or Wi-Fi tunnel with the supervisor, allocating a
+    /// fresh monotonic `tunnel_generation` so heartbeat termination and cache invalidation stay
+    /// coupled to the active tunnel epoch.
+    pub async fn register_external_session(
+        &self,
+        device_id: &str,
+        mut route: RouteCandidate,
+    ) -> SupervisedSession {
+        let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let now_ms = now_epoch_ms();
+        route.identity_verified = true;
+        route.heartbeat_state = HeartbeatState::Running;
+        route.tunnel_generation = generation;
+        route.last_good_at_ms = Some(now_ms);
+        let session = SupervisedSession {
+            device_id: device_id.to_owned(),
+            generation,
+            route,
+            tunnel_port: None,
+            secondary_addr: None,
+            connected_at_ms: now_ms,
+        };
+        self.state
+            .lock()
+            .await
+            .sessions
+            .insert(device_id.to_owned(), session.clone());
+        session
+    }
+
     pub async fn connect_or_reuse(&self, device_id: &str) -> ProtocolResult<SupervisedSession> {
         {
             let guard = self.state.lock().await;
@@ -787,6 +842,138 @@ impl ConnectionSupervisor {
         Err(last_error.unwrap_or_else(|| {
             ProtocolError::DeviceNotFound(format!("all route candidates failed for '{device_id}'"))
         }))
+    }
+}
+
+/// Default initial Marco-Polo wait interval in seconds before iOS supplies its own interval.
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
+
+/// Lightweight [`RouteConnector`] used by `ProtocolSession` to wire [`ConnectionSupervisor`]
+/// tunnel generations and cache invalidation into live USB/Wi-Fi sessions.
+#[derive(Debug)]
+pub struct SessionInvalidationConnector {
+    invalidated_generation: Arc<AtomicU64>,
+}
+
+impl SessionInvalidationConnector {
+    pub fn new(invalidated_generation: Arc<AtomicU64>) -> Self {
+        Self {
+            invalidated_generation,
+        }
+    }
+}
+
+#[async_trait]
+impl RouteConnector for SessionInvalidationConnector {
+    async fn discover_candidates(&self, _device_id: &str) -> ProtocolResult<Vec<RouteCandidate>> {
+        Ok(Vec::new())
+    }
+
+    async fn verify_and_open_tunnel(
+        &self,
+        candidate: &RouteCandidate,
+    ) -> ProtocolResult<(String, Option<u16>)> {
+        Ok((candidate.device_id.clone(), None))
+    }
+
+    async fn connect_secondary_port(
+        &self,
+        _candidate: &RouteCandidate,
+        _secondary_addr: SocketAddr,
+    ) -> ProtocolResult<()> {
+        Ok(())
+    }
+
+    async fn invalidate_session_caches(&self, _device_id: &str, expired_generation: u64) {
+        self.invalidated_generation
+            .fetch_max(expired_generation, Ordering::AcqRel);
+    }
+}
+
+/// Live background `com.apple.mobile.heartbeat` Marco-Polo keepalive task coupled to a
+/// [`ConnectionSupervisor`] tunnel generation.
+pub struct LiveHeartbeatMonitor {
+    device_id: String,
+    generation: u64,
+    state: Arc<AtomicU8>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveHeartbeatMonitor {
+    /// Spawn a background `HeartbeatClient` keepalive loop that replies `Polo` to every `Marco`
+    /// and notifies `supervisor` immediately on `SleepyTime`, timeout, or EOF.
+    pub fn spawn(
+        mut client: HeartbeatClient,
+        supervisor: Arc<ConnectionSupervisor>,
+        device_id: String,
+        generation: u64,
+    ) -> Self {
+        let state = Arc::new(AtomicU8::new(HeartbeatState::Running.to_u8()));
+        let state_bg = Arc::clone(&state);
+        let device_bg = device_id.clone();
+        let task = tokio::spawn(async move {
+            let mut interval_secs = DEFAULT_HEARTBEAT_INTERVAL_SECS;
+            let termination = loop {
+                match client.get_marco(interval_secs.saturating_add(5)).await {
+                    Ok(next_interval) => {
+                        interval_secs = next_interval.clamp(5, 60);
+                        if let Err(err) = client.send_polo().await {
+                            debug!(
+                                device = %device_bg,
+                                generation,
+                                "heartbeat send_polo failed: {err}"
+                            );
+                            break HeartbeatTerminationReason::Eof;
+                        }
+                    }
+                    Err(IdeviceError::Heartbeat(HeartbeatError::SleepyTime)) => {
+                        debug!(device = %device_bg, generation, "heartbeat received SleepyTime");
+                        break HeartbeatTerminationReason::SleepyTime;
+                    }
+                    Err(IdeviceError::Heartbeat(HeartbeatError::Timeout)) => {
+                        debug!(device = %device_bg, generation, "heartbeat timed out");
+                        break HeartbeatTerminationReason::Timeout;
+                    }
+                    Err(err) => {
+                        debug!(device = %device_bg, generation, "heartbeat ended: {err}");
+                        break HeartbeatTerminationReason::Eof;
+                    }
+                }
+            };
+            state_bg.store(termination.to_state().to_u8(), Ordering::Release);
+            let _ = supervisor
+                .on_heartbeat_terminated(&device_bg, generation, termination)
+                .await;
+        });
+
+        Self {
+            device_id,
+            generation,
+            state,
+            task,
+        }
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn state(&self) -> HeartbeatState {
+        HeartbeatState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state() == HeartbeatState::Running && !self.task.is_finished()
+    }
+}
+
+impl Drop for LiveHeartbeatMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

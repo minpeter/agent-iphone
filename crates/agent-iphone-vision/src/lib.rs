@@ -200,7 +200,11 @@ fn extract_elements_with_errors(
             {
                 let onnx = onnx_vision::onnx_runtime::OnnxVisionEngine::new(None);
                 if onnx.is_available() {
-                    match onnx.extract(image_bytes, options) {
+                    let mut onnx_opts = options.clone();
+                    if mode == ElementsMode::Ocr {
+                        onnx_opts.skip_icon_detector = true;
+                    }
+                    match onnx.extract(image_bytes, &onnx_opts) {
                         Ok(els) => return Ok((els, onnx.name(), fallback_errors)),
                         Err(err) => {
                             tracing::warn!(

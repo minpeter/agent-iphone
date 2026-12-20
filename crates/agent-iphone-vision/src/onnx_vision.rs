@@ -3175,8 +3175,13 @@ fn compute_subsampled_mean_luma(img: &image::RgbImage) -> f32 {
 }
 
 #[cfg(any(feature = "onnx", test))]
+fn should_gamma_lift_dark_mode(img: &image::RgbImage) -> bool {
+    compute_subsampled_mean_luma(img) < 85.0
+}
+
+#[cfg(test)]
 fn maybe_gamma_lift_dark_mode(img: &image::RgbImage) -> Option<image::RgbImage> {
-    if compute_subsampled_mean_luma(img) >= 85.0 {
+    if !should_gamma_lift_dark_mode(img) {
         return None;
     }
     let lut = &*DARK_MODE_GAMMA_LUT;
@@ -3746,17 +3751,18 @@ pub mod onnx_runtime {
     use crate::ocr::{Bounds, OcrEngine, OcrOptions, TesseractEngine, UiElement};
     use crate::onnx_vision::{
         AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, ArtifactFileFingerprint,
-        DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME, DFINE_ICON_DETECT_UINT8_FILENAME,
-        KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME, OCR_DET_FILENAME, OMNIPARSER_FILENAME,
-        OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, accept_rec_token_with_min_conf,
-        annotate_switch_states, compute_dbnet_resize_dims, ctc_valid_steps,
-        decode_centernet_ui_outputs, decode_ctc_sequence, decode_dfine_outputs_with_roles_xy,
-        detect_vision_info, ep_state, execution_provider_cascade, extract_dbnet_boxes,
-        fill_rec_batch_tensor, fingerprint_artifact_file, fuse_text_and_icons_with_roles,
-        maybe_gamma_lift_dark_mode, nms_boxes_xyxy, partition_rec_batches,
-        preserve_ocr_on_icon_detector_error, preserve_ocr_on_icon_detector_error_with_roles,
-        resolve_aether_ui_min_conf, resolve_onnx_input_hw, resolve_onnx_intra_threads,
-        resolve_vision_cache_dir, select_aether_detector_slot,
+        DARK_MODE_GAMMA_LUT, DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME,
+        DFINE_ICON_DETECT_UINT8_FILENAME, KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME,
+        OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV,
+        accept_rec_token_with_min_conf, annotate_switch_states, compute_dbnet_resize_dims,
+        ctc_valid_steps, decode_centernet_ui_outputs, decode_ctc_sequence,
+        decode_dfine_outputs_with_roles_xy, detect_vision_info, ep_state,
+        execution_provider_cascade, extract_dbnet_boxes, fill_rec_batch_tensor,
+        fingerprint_artifact_file, fuse_text_and_icons_with_roles, nms_boxes_xyxy,
+        partition_rec_batches, preserve_ocr_on_icon_detector_error,
+        preserve_ocr_on_icon_detector_error_with_roles, resolve_aether_ui_min_conf,
+        resolve_onnx_input_hw, resolve_onnx_intra_threads, resolve_vision_cache_dir,
+        select_aether_detector_slot, should_gamma_lift_dark_mode,
     };
     use image::imageops::FilterType;
     use ort::environment::Environment;
@@ -4051,28 +4057,30 @@ pub mod onnx_runtime {
         auto_invert_dark: bool,
     ) -> VisionResult<Vec<Bounds>> {
         let (full_w, full_h) = img.dimensions();
-        let lifted = if auto_invert_dark {
-            maybe_gamma_lift_dark_mode(img)
-        } else {
-            None
-        };
-        let src_img = lifted.as_ref().unwrap_or(img);
+        let gamma_lift = auto_invert_dark && should_gamma_lift_dark_mode(img);
         let (nw, nh) = compute_dbnet_resize_dims(full_w, full_h, None);
-        let resized = image::imageops::resize(src_img, nw, nh, FilterType::Triangle);
+        let resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
 
         let hw = (nh as usize) * (nw as usize);
         let mut input_data = vec![0.0f32; 3 * hw];
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const STD: [f32; 3] = [0.229, 0.224, 0.225];
-        for y in 0..nh as usize {
-            for x in 0..nw as usize {
-                let p = resized.get_pixel(x as u32, y as u32);
-                let idx = y * (nw as usize) + x;
-                // BGR order matching OpenCV/PaddleOCR
-                input_data[idx] = (f32::from(p[2]) / 255.0 - MEAN[0]) / STD[0];
-                input_data[hw + idx] = (f32::from(p[1]) / 255.0 - MEAN[1]) / STD[1];
-                input_data[2 * hw + idx] = (f32::from(p[0]) / 255.0 - MEAN[2]) / STD[2];
-            }
+        let lut = &*DARK_MODE_GAMMA_LUT;
+        let raw = resized.as_raw();
+        for (idx, px) in raw.as_chunks::<3>().0.iter().enumerate() {
+            let (r, g, b) = if gamma_lift {
+                (
+                    lut[usize::from(px[0])],
+                    lut[usize::from(px[1])],
+                    lut[usize::from(px[2])],
+                )
+            } else {
+                (px[0], px[1], px[2])
+            };
+            // BGR order matching OpenCV/PaddleOCR
+            input_data[idx] = (f32::from(b) / 255.0 - MEAN[0]) / STD[0];
+            input_data[hw + idx] = (f32::from(g) / 255.0 - MEAN[1]) / STD[1];
+            input_data[2 * hw + idx] = (f32::from(r) / 255.0 - MEAN[2]) / STD[2];
         }
 
         let input_name = session.inputs()[0].name().to_string();
@@ -4235,20 +4243,25 @@ pub mod onnx_runtime {
             let scale = 960.0f32 / (full_w.max(full_h) as f32);
             let nw = (((full_w as f32 * scale / 32.0).round() as u32) * 32).max(32);
             let nh = (((full_h as f32 * scale / 32.0).round() as u32) * 32).max(32);
-            let lifted_img = maybe_gamma_lift_dark_mode(img);
-            let src_img = lifted_img.as_ref().unwrap_or(img);
-            let resized = image::imageops::resize(src_img, nw, nh, FilterType::Triangle);
+            let gamma_lift = should_gamma_lift_dark_mode(img);
+            let resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
 
             let hw = (nh as usize) * (nw as usize);
             let mut input_data = vec![0.0f32; 3 * hw];
-            for y in 0..nh as usize {
-                for x in 0..nw as usize {
-                    let p = resized.get_pixel(x as u32, y as u32);
-                    let idx = y * (nw as usize) + x;
-                    input_data[idx] = f32::from(p[0]) / 255.0;
-                    input_data[hw + idx] = f32::from(p[1]) / 255.0;
-                    input_data[2 * hw + idx] = f32::from(p[2]) / 255.0;
-                }
+            let lut = &*DARK_MODE_GAMMA_LUT;
+            for (idx, px) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
+                let (r, g, b) = if gamma_lift {
+                    (
+                        lut[usize::from(px[0])],
+                        lut[usize::from(px[1])],
+                        lut[usize::from(px[2])],
+                    )
+                } else {
+                    (px[0], px[1], px[2])
+                };
+                input_data[idx] = f32::from(r) / 255.0;
+                input_data[hw + idx] = f32::from(g) / 255.0;
+                input_data[2 * hw + idx] = f32::from(b) / 255.0;
             }
 
             let input_name = session.inputs()[0].name().to_string();
@@ -4350,12 +4363,7 @@ pub mod onnx_runtime {
                     .is_some_and(|dims| dims.len() == 4 && dims[1] == 5);
 
             let (orig_w, orig_h) = rgb.dimensions();
-            let lifted = if auto_invert_dark {
-                maybe_gamma_lift_dark_mode(rgb)
-            } else {
-                None
-            };
-            let src_img = lifted.as_ref().unwrap_or(rgb);
+            let gamma_lift = auto_invert_dark && should_gamma_lift_dark_mode(rgb);
 
             let scale =
                 (input_w as f32 / orig_w.max(1) as f32).min(input_h as f32 / orig_h.max(1) as f32);
@@ -4365,19 +4373,31 @@ pub mod onnx_runtime {
             let pad_y = (input_h - new_h) / 2;
             let scale_x = new_w as f32 / orig_w.max(1) as f32;
             let scale_y = new_h as f32 / orig_h.max(1) as f32;
-            let resized = image::imageops::resize(src_img, new_w, new_h, FilterType::Triangle);
+            let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Triangle);
 
             let hw = (input_h as usize) * (input_w as usize);
             let mut input_data = vec![114.0f32 / 255.0; 3 * hw];
+            let lut = &*DARK_MODE_GAMMA_LUT;
+            let raw = resized.as_raw();
+            let stride = (new_w as usize) * 3;
             for y in 0..new_h as usize {
                 let dst_y = y + pad_y as usize;
-                for x in 0..new_w as usize {
-                    let dst_x = x + pad_x as usize;
-                    let idx = dst_y * (input_w as usize) + dst_x;
-                    let p = resized.get_pixel(x as u32, y as u32);
-                    input_data[idx] = f32::from(p[0]) / 255.0;
-                    input_data[hw + idx] = f32::from(p[1]) / 255.0;
-                    input_data[2 * hw + idx] = f32::from(p[2]) / 255.0;
+                let row = &raw[y * stride..(y + 1) * stride];
+                let dst_row = dst_y * (input_w as usize) + pad_x as usize;
+                for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+                    let idx = dst_row + x;
+                    let (r, g, b) = if gamma_lift {
+                        (
+                            lut[usize::from(px[0])],
+                            lut[usize::from(px[1])],
+                            lut[usize::from(px[2])],
+                        )
+                    } else {
+                        (px[0], px[1], px[2])
+                    };
+                    input_data[idx] = f32::from(r) / 255.0;
+                    input_data[hw + idx] = f32::from(g) / 255.0;
+                    input_data[2 * hw + idx] = f32::from(b) / 255.0;
                 }
             }
 
@@ -4532,8 +4552,12 @@ pub mod onnx_runtime {
             let det_sess = cached_ort_session(&self.cache_dir.join(OCR_DET_FILENAME))?;
             let rec_sess = cached_ort_session(&self.cache_dir.join(KOREAN_REC_FILENAME))?;
             let dict = cached_dict(&self.cache_dir);
-            let detector_pair =
-                resolve_detector_session(&self.cache_dir, options.prefer_semantic_roles)?;
+            let detector_pair = if options.skip_icon_detector {
+                None
+            } else {
+                resolve_detector_session(&self.cache_dir, options.prefer_semantic_roles)?
+            };
+            let has_detector = detector_pair.is_some();
 
             let run_ocr = || -> VisionResult<Vec<(Bounds, String, f64)>> {
                 if let (Some(det_arc), Some(rec_arc)) = (det_sess, rec_sess)
@@ -4642,16 +4666,21 @@ pub mod onnx_runtime {
                 }
             };
 
-            // Run OCR and UI box detection in parallel on separate per-model session locks.
-            let (text_items_res, (icon_items, icon_source)) = std::thread::scope(|s| {
-                let det_handle = s.spawn(run_detector);
-                let ocr_res = run_ocr();
-                let det_res = det_handle.join().unwrap_or_else(|_| {
-                    tracing::warn!("ONNX detector thread panicked; preserving OCR elements");
-                    (Vec::new(), "omniparser")
-                });
-                (ocr_res, det_res)
-            });
+            // Run OCR directly when icon detection is skipped (text-only fast path), or run OCR
+            // and UI box detection in parallel on separate per-model session locks.
+            let (text_items_res, (icon_items, icon_source)) = if !has_detector {
+                (run_ocr(), (Vec::new(), "ocr_only"))
+            } else {
+                std::thread::scope(|s| {
+                    let det_handle = s.spawn(run_detector);
+                    let ocr_res = run_ocr();
+                    let det_res = det_handle.join().unwrap_or_else(|_| {
+                        tracing::warn!("ONNX detector thread panicked; preserving OCR elements");
+                        (Vec::new(), "omniparser")
+                    });
+                    (ocr_res, det_res)
+                })
+            };
             let text_items = text_items_res?;
 
             let is_cropped = options.offset_x != 0 || options.offset_y != 0;

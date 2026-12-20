@@ -2518,6 +2518,7 @@ impl McpServer {
                     stable_poll_interval: p.stable_poll_interval,
                     stable_threshold: p.stable_threshold,
                     session_key: self.resolve_session_key(p.session_key),
+                    skip_icon_detector: false,
                 };
                 let mut obs = Box::pin(client.observe(&opts)).await?;
                 let img = obs.inline_image.take();

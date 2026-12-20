@@ -580,6 +580,89 @@ impl AxScreen {
         self.elements.iter().find(|e| e.id == id)
     }
 
+    /// Detect and rotate iOS/iPadOS `remoteAXService` child frames emitted in hardware portrait
+    /// coordinates (`0..height` × `0..width`) inside a landscape `application` root (`width > height`).
+    ///
+    /// On iPadOS 27+ in landscape orientation (`1180×820`), `remoteAXService` reports the
+    /// `application` root in landscape points while all child `AXFrame`s remain in hardware
+    /// portrait points (`x ∈ [0, 820]`, `y ∈ [0, 1180]`). Without rotating child frames into
+    /// interface orientation space (`landscape_left` / `landscape_right`), `ax_fast` overlays,
+    /// `read`/`find` frames, and AX-resolved taps land 90° rotated (or off-screen).
+    ///
+    /// Returns `true` if child frames were rotated; strictly a no-op on portrait screens and on
+    /// landscape screens whose child frames are already in landscape coordinates.
+    pub fn normalize_orientation_frames(&mut self, orientation: &str) -> bool {
+        if self.width <= self.height || self.height <= 0.0 || self.elements.is_empty() {
+            return false;
+        }
+        let panel_w = self.height;
+        let panel_h = self.width;
+        let is_right = orientation.eq_ignore_ascii_case("landscape_right");
+        let is_left = orientation.eq_ignore_ascii_case("landscape_left")
+            || orientation.is_empty()
+            || orientation.eq_ignore_ascii_case("portrait");
+        if !is_left && !is_right {
+            return false;
+        }
+
+        let mut any_exceeds_landscape_h = false;
+        let mut any_exceeds_portrait_w = false;
+        for el in &self.elements {
+            if el.role == "application" || el.role == "window" {
+                continue;
+            }
+            let Some(f) = el.frame else { continue };
+            if f.w <= 0.0 || f.h <= 0.0 {
+                continue;
+            }
+            if f.y >= -32.0 && f.y < panel_h + 32.0 && f.x + f.w > panel_w + 8.0 {
+                any_exceeds_portrait_w = true;
+            }
+            if f.x >= -32.0
+                && f.x + f.w <= panel_w + 16.0
+                && f.y + f.h > panel_w + 4.0
+                && f.y + f.h <= panel_h + 32.0
+            {
+                any_exceeds_landscape_h = true;
+            }
+        }
+        if !any_exceeds_landscape_h || any_exceeds_portrait_w {
+            return false;
+        }
+
+        let logical_bounds = AxRect {
+            x: 0.0,
+            y: 0.0,
+            w: self.width,
+            h: self.height,
+        };
+        for el in &mut self.elements {
+            if el.role == "application" || el.role == "window" {
+                continue;
+            }
+            let Some(f) = el.frame else { continue };
+            let rotated = if is_right {
+                AxRect {
+                    x: panel_h - (f.y + f.h),
+                    y: f.x,
+                    w: f.h,
+                    h: f.w,
+                }
+            } else {
+                // `landscape_left` (matches `inverse_transform_hid_point`: (hx, hy) -> (hy, 1 - hx))
+                AxRect {
+                    x: f.y,
+                    y: panel_w - (f.x + f.w),
+                    w: f.h,
+                    h: f.w,
+                }
+            };
+            el.frame = Some(rotated);
+            el.on_screen = rotated.intersection(&logical_bounds).is_some();
+        }
+        true
+    }
+
     pub fn element_at(&self, x: f64, y: f64) -> Option<&AxElement> {
         let mut best: Option<&AxElement> = None;
         let mut best_area = f64::INFINITY;
@@ -715,13 +798,50 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
             }
         }
     }
-    let bounds = AxRect {
+    let mut bounds = AxRect {
         x: 0.0,
         y: 0.0,
         w: width,
         h: height,
     };
     let has_bounds = bounds.area() > 0.0;
+
+    // On iPadOS 27+ in landscape (`width > height`, e.g. `1180×820`), `remoteAXService` reports
+    // the `application` frame in landscape points while child `AXFrame`s remain in hardware
+    // portrait space (`0..height` × `0..width`). Detect that mismatch before `on_screen` clipping
+    // so elements in the right third of the landscape screen (`y ∈ [height, width]`) are not
+    // silently dropped.
+    if has_bounds && width > height {
+        let mut any_exceeds_landscape_h = false;
+        let mut any_exceeds_portrait_w = false;
+        for el in dump.elements.values() {
+            if el.is_application {
+                continue;
+            }
+            let Some(f) = frame_of(el) else { continue };
+            if f.w <= 0.0 || f.h <= 0.0 {
+                continue;
+            }
+            if f.y >= -32.0 && f.y < width + 32.0 && f.x + f.w > height + 8.0 {
+                any_exceeds_portrait_w = true;
+            }
+            if f.x >= -32.0
+                && f.x + f.w <= height + 16.0
+                && f.y + f.h > height + 4.0
+                && f.y + f.h <= width + 32.0
+            {
+                any_exceeds_landscape_h = true;
+            }
+        }
+        if any_exceeds_landscape_h && !any_exceeds_portrait_w {
+            bounds = AxRect {
+                x: 0.0,
+                y: 0.0,
+                w: height,
+                h: width,
+            };
+        }
+    }
 
     let mut seen: HashSet<ObjKey> = HashSet::new();
     let mut used_ids: HashSet<String> = HashSet::new();
@@ -1748,5 +1868,191 @@ mod tests {
         let resolved =
             resolve_row_anchor(&after_scroll, &anchor).expect("should resolve Bluetooth toggle");
         assert_eq!(resolved.id, "new-sw-2");
+    }
+
+    #[test]
+    fn landscape_ipad_ax_preserves_right_third_and_rotates_portrait_frames() {
+        use crate::ax_archive::KaObject;
+
+        let obj_key_ka = |key: ObjKey| -> KaValue {
+            let mut fields = BTreeMap::new();
+            fields.insert("pid".to_string(), KaValue::Int(key.pid));
+            fields.insert("objectID".to_string(), KaValue::UInt(key.object_id));
+            KaValue::Object(KaObject {
+                class_name: "AXPTranslationObject".to_string(),
+                fields,
+            })
+        };
+        let rect_ka = |rect: AxRect| -> KaValue {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "NS.rectval".to_string(),
+                KaValue::String(format!(
+                    "{{{{{}, {}}}, {{{}, {}}}}}",
+                    rect.x, rect.y, rect.w, rect.h
+                )),
+            );
+            KaValue::Object(KaObject {
+                class_name: "NSValue".to_string(),
+                fields,
+            })
+        };
+        let mk_raw = |is_app: bool,
+                      label: Option<&str>,
+                      rect: AxRect,
+                      children: Vec<ObjKey>|
+         -> RawElement {
+            let mut attrs = BTreeMap::new();
+            if let Some(l) = label {
+                attrs.insert(ATTR_LABEL, KaValue::String(l.into()));
+            }
+            attrs.insert(ATTR_FRAME, rect_ka(rect));
+            if !children.is_empty() {
+                attrs.insert(
+                    ATTR_CHILDREN,
+                    KaValue::Array(children.into_iter().map(obj_key_ka).collect()),
+                );
+            }
+            RawElement {
+                is_application: is_app,
+                attrs,
+                singles: BTreeMap::new(),
+            }
+        };
+
+        let app_key = ObjKey {
+            pid: 200,
+            object_id: 1,
+        };
+        let chatgpt_key = ObjKey {
+            pid: 200,
+            object_id: 2,
+        };
+        let notes_key = ObjKey {
+            pid: 200,
+            object_id: 3,
+        };
+        let dock_key = ObjKey {
+            pid: 200,
+            object_id: 4,
+        };
+        let mut elements = BTreeMap::new();
+        elements.insert(
+            app_key,
+            mk_raw(
+                true,
+                None,
+                AxRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1180.0,
+                    h: 820.0,
+                },
+                vec![chatgpt_key, notes_key, dock_key],
+            ),
+        );
+        // Hardware-portrait frames captured live from iPad Air 4 (landscape_left, 2360x1640 @2x):
+        elements.insert(
+            chatgpt_key,
+            mk_raw(
+                false,
+                Some("ChatGPT"),
+                AxRect {
+                    x: 650.5,
+                    y: 308.0,
+                    w: 95.5,
+                    h: 72.0,
+                },
+                vec![],
+            ),
+        );
+        // Right-third icon (`y=964 > 820`) previously clipped as off-screen!
+        elements.insert(
+            notes_key,
+            mk_raw(
+                false,
+                Some("메모"),
+                AxRect {
+                    x: 650.5,
+                    y: 964.0,
+                    w: 95.5,
+                    h: 72.0,
+                },
+                vec![],
+            ),
+        );
+        elements.insert(
+            dock_key,
+            mk_raw(
+                false,
+                Some("메시지"),
+                AxRect {
+                    x: 27.0,
+                    y: 30.5,
+                    w: 67.0,
+                    h: 67.0,
+                },
+                vec![],
+            ),
+        );
+
+        let dump = Dump {
+            kind: DumpKind::Initial,
+            dump_type: "AXPTreeDumpTypeInitialDump".to_string(),
+            elements,
+            applications: vec![app_key],
+            order: vec![app_key, chatgpt_key, notes_key, dock_key],
+        };
+        let mut screen = build_screen(&dump, false, false);
+        assert_eq!(screen.width, 1180.0);
+        assert_eq!(screen.height, 820.0);
+        assert!(
+            screen
+                .elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("메모") && e.on_screen),
+            "right-third portrait child (y=964 > 820) must not be clipped on landscape iPad"
+        );
+
+        assert!(screen.normalize_orientation_frames("landscape_left"));
+        let chatgpt = screen
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("ChatGPT"))
+            .unwrap()
+            .frame
+            .unwrap();
+        // Exact match to live iPad Air 4 @2x: center (344*2=688, 121.75*2=243.5)
+        assert!((chatgpt.x - 308.0).abs() < 0.01);
+        assert!((chatgpt.y - 74.0).abs() < 0.01);
+        assert!((chatgpt.w - 72.0).abs() < 0.01);
+        assert!((chatgpt.h - 95.5).abs() < 0.01);
+
+        let notes = screen
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("메모"))
+            .unwrap()
+            .frame
+            .unwrap();
+        // Exact match to live iPad Air 4 @2x: center (1000*2=2000, 121.75*2=243.5)
+        assert!((notes.x - 964.0).abs() < 0.01);
+        assert!((notes.y - 74.0).abs() < 0.01);
+
+        // Calling a second time must be a strict no-op (children are now in landscape space).
+        assert!(!screen.normalize_orientation_frames("landscape_left"));
+
+        // Verify landscape_right rotation too.
+        let mut screen_right = build_screen(&dump, false, false);
+        assert!(screen_right.normalize_orientation_frames("landscape_right"));
+        let dock_r = screen_right
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("메시지"))
+            .unwrap()
+            .frame
+            .unwrap();
+        assert!((dock_r.x - (1180.0 - (30.5 + 67.0))).abs() < 0.01);
+        assert!((dock_r.y - 27.0).abs() < 0.01);
     }
 }

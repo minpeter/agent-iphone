@@ -3798,47 +3798,67 @@ impl PhoneClient {
 
     /// Capture the latest upright screenshot directly from an active live HEVC display/recording
     /// stream (`subscribe_hevc_stream()`) via host `ffmpeg`, avoiding multi-megabyte Wi-Fi PNG
-    /// transfers (~40–80 ms vs 2.5–5.0 s on bright iPad screens). Returns `None` if no live HEVC
-    /// stream is active or `ffmpeg` is unavailable so callers cleanly fall back to ScreenCapture.
+    /// transfers (~100–250 ms vs 2.5–5.0 s on bright iPad screens).
+    ///
+    /// `subscribe_hevc_stream()` automatically triggers an on-demand RTCP `PLI+FIR` keyframe
+    /// request so this captures a brand-new post-action IDR frame rather than a stale cached
+    /// keyframe (falling back to the cached IDR only if the screen is completely static).
+    /// Returns `None` if no live HEVC stream is active or `ffmpeg` is unavailable so callers
+    /// cleanly fall back to ScreenCapture.
     async fn capture_live_stream_screenshot(&self, prefer_jpeg: bool) -> Option<Vec<u8>> {
         let (cached_kf, mut rx) = self.subscribe_hevc_stream().await.ok().flatten()?;
+        let cached_seq = cached_kf.as_ref().map(|kf| kf.seq).unwrap_or(0);
         let mut annex_b = Vec::with_capacity(64 * 1024);
         let mut last_seq = 0u64;
-        if let Some(kf) = cached_kf {
-            last_seq = kf.seq;
-            annex_b.extend_from_slice(&kf.annex_b);
-        }
-        if annex_b.is_empty() {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
-                    Ok(Ok(f)) if f.is_keyframe => {
-                        last_seq = f.seq;
-                        annex_b.extend_from_slice(&f.annex_b);
-                        break;
-                    }
-                    Ok(Ok(_)) => continue,
-                    _ => break,
+
+        // Wait briefly for the on-demand PLI+FIR fresh IDR keyframe so recent UI/drawing mutations
+        // are guaranteed to appear instead of decoding an older cached IDR.
+        let fresh_wait = if cached_kf.is_some() {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(750)
+        };
+        let deadline = Instant::now() + fresh_wait;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem.min(Duration::from_millis(50)), rx.recv()).await {
+                Ok(Ok(f)) if f.is_keyframe && f.seq > cached_seq => {
+                    last_seq = f.seq;
+                    annex_b.extend_from_slice(&f.annex_b);
+                    break;
                 }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => continue,
             }
         }
+
         if annex_b.is_empty() {
-            return None;
-        }
-        let mut extra_frames = 0usize;
-        while extra_frames < 180 {
-            match rx.try_recv() {
-                Ok(f) => {
-                    if f.is_keyframe {
-                        annex_b.clear();
+            let kf = cached_kf?;
+            annex_b.extend_from_slice(&kf.annex_b);
+        } else {
+            // Drain any immediately-queued contiguous delta frames (or a newer IDR) following our
+            // fresh keyframe without skipping across sequence gaps.
+            let mut extra_frames = 0usize;
+            while extra_frames < 60 {
+                match rx.try_recv() {
+                    Ok(f) => {
+                        if f.is_keyframe {
+                            annex_b.clear();
+                            last_seq = f.seq;
+                            annex_b.extend_from_slice(&f.annex_b);
+                            extra_frames += 1;
+                        } else if f.seq == last_seq.saturating_add(1) {
+                            last_seq = f.seq;
+                            annex_b.extend_from_slice(&f.annex_b);
+                            extra_frames += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    if f.seq >= last_seq {
-                        last_seq = f.seq;
-                        annex_b.extend_from_slice(&f.annex_b);
-                        extra_frames += 1;
-                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
         let orient = {
@@ -6118,9 +6138,12 @@ impl PhoneClient {
                         });
                     }
                     let gap_ms = req.gap_ms.unwrap_or(18);
+                    let total_frames =
+                        agent_iphone_protocol::estimate_stroke_batch_frames(&segments);
                     let count = self.backend.strokes(&segments, gap_ms).await?;
                     extra.insert("stroke_count".into(), Value::from(count));
                     extra.insert("total_points".into(), Value::from(total_pts));
+                    extra.insert("total_frames".into(), Value::from(total_frames));
                     extra.insert("gap_ms".into(), Value::from(gap_ms));
                 }
                 "svg_path" => {
@@ -6194,7 +6217,7 @@ impl PhoneClient {
                         for &(px, py) in path {
                             hid_pts.push(to_oriented_hid_point(px, py, space, geom.as_ref())?);
                         }
-                        let seg_dur = (total_dur * (len / total_len)).clamp(0.08, 10.0);
+                        let seg_dur = (total_dur * (len / total_len)).clamp(0.04, 10.0);
                         total_pts += hid_pts.len();
                         segments.push(agent_iphone_protocol::StrokeSegment {
                             points: hid_pts,
@@ -6203,9 +6226,12 @@ impl PhoneClient {
                         });
                     }
                     let gap_ms = req.gap_ms.unwrap_or(18);
+                    let total_frames =
+                        agent_iphone_protocol::estimate_stroke_batch_frames(&segments);
                     let count = self.backend.strokes(&segments, gap_ms).await?;
                     extra.insert("stroke_count".into(), Value::from(count));
                     extra.insert("total_points".into(), Value::from(total_pts));
+                    extra.insert("total_frames".into(), Value::from(total_frames));
                     extra.insert("gap_ms".into(), Value::from(gap_ms));
                 }
                 "pinch" => {
@@ -22878,6 +22904,7 @@ mod wait_ready_tests {
         assert_eq!(batch["ok"], true);
         assert_eq!(batch["stroke_count"], 2);
         assert_eq!(batch["total_points"], 5);
+        assert!(batch["total_frames"].as_u64().unwrap_or(0) >= 28);
         assert_eq!(batch["gap_ms"], 15);
 
         let svg = client

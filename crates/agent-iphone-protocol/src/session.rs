@@ -474,6 +474,130 @@ pub struct StrokeSegment {
     pub samples: Option<usize>,
 }
 
+/// Choose a geometry-aware default HID contact sample count for a stroke polyline.
+///
+/// - **Straight segments** (2 distinct endpoints or collinear polylines) need only `3..=6`
+///   samples proportional to HID arc length because UIKit/PencilKit interpolates linearly
+///   between contact points, cutting HID wire traffic 3x-5x on straight lines, grids, rays,
+///   text strokes, and SVG `L/H/V` subpaths.
+/// - **Piecewise-straight sharp polygons** (every interior vertex turns > 40 deg, such as
+///   squares, triangles, stars, lightning bolts, and angular glyphs) allocate `2..=5` samples
+///   per edge rather than inflating by `duration * 90`, preserving exact corner dwell frames.
+/// - **Smooth curves** (circles, Beziers, arcs, dense freehand) retain smooth `90 Hz`
+///   resampling (`8..=1200`, at least `clean.len()`).
+pub fn default_stroke_samples(points: &[(u16, u16)], duration_secs: f64) -> usize {
+    let clamped_duration = if duration_secs.is_finite() {
+        duration_secs.clamp(0.04, 30.0)
+    } else {
+        0.30
+    };
+    let mut clean: Vec<(u16, u16)> = Vec::with_capacity(points.len());
+    for &p in points {
+        if clean.last().copied() != Some(p) {
+            clean.push(p);
+        }
+    }
+    if clean.len() <= 1 {
+        return 2;
+    }
+    if clean.len() == 2 {
+        let dx = f64::from(clean[1].0) - f64::from(clean[0].0);
+        let dy = f64::from(clean[1].1) - f64::from(clean[0].1);
+        let dist = (dx * dx + dy * dy).sqrt();
+        return ((dist / 8192.0).ceil() as usize + 1).clamp(3, 6);
+    }
+
+    const SHARP_TURN_COS_THRESHOLD: f64 = 0.766;
+    const COLLINEAR_COS_THRESHOLD: f64 = 0.998;
+    let interior_count = clean.len() - 2;
+    let mut sharp_count = 0usize;
+    let mut collinear_count = 0usize;
+    let mut total_len = 0.0f64;
+    let mut edge_samples = 1usize;
+
+    for pair in clean.windows(2) {
+        let dx = f64::from(pair[1].0) - f64::from(pair[0].0);
+        let dy = f64::from(pair[1].1) - f64::from(pair[0].1);
+        let len = (dx * dx + dy * dy).sqrt();
+        total_len += len;
+        edge_samples += ((len / 12000.0).ceil() as usize + 1).clamp(2, 5);
+    }
+    for i in 1..(clean.len() - 1) {
+        let v1x = f64::from(clean[i].0) - f64::from(clean[i - 1].0);
+        let v1y = f64::from(clean[i].1) - f64::from(clean[i - 1].1);
+        let v2x = f64::from(clean[i + 1].0) - f64::from(clean[i].0);
+        let v2y = f64::from(clean[i + 1].1) - f64::from(clean[i].1);
+        let l1 = (v1x * v1x + v1y * v1y).sqrt();
+        let l2 = (v2x * v2x + v2y * v2y).sqrt();
+        if l1 > 1e-6 && l2 > 1e-6 {
+            let cos_theta = ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamp(-1.0, 1.0);
+            if cos_theta < SHARP_TURN_COS_THRESHOLD {
+                sharp_count += 1;
+            } else if cos_theta > COLLINEAR_COS_THRESHOLD {
+                collinear_count += 1;
+            }
+        }
+    }
+
+    if collinear_count == interior_count {
+        return ((total_len / 8192.0).ceil() as usize + 1).clamp(3, 6);
+    }
+    if sharp_count == interior_count {
+        return edge_samples.clamp(clean.len().max(4), 256);
+    }
+
+    ((clamped_duration * 90.0).round() as usize)
+        .max(clean.len())
+        .clamp(8, 1200)
+}
+
+/// Estimate the total UniversalHID touchscreen frames (contact frames + release frame per stroke)
+/// that [`ProtocolSession::hid_strokes`] will transmit for `strokes`.
+pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
+    strokes
+        .iter()
+        .map(|seg| {
+            if seg.points.len() < 2 {
+                return 0;
+            }
+            let dur = if seg.duration_secs.is_finite() {
+                seg.duration_secs.clamp(0.04, 30.0)
+            } else {
+                0.30
+            };
+            let target_samples = seg
+                .samples
+                .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
+                .clamp(2, 2000);
+            resample_stroke_path_with_corners(&seg.points, target_samples, 2).len() + 1
+        })
+        .sum()
+}
+
+/// Compute frame-aware extra timeout headroom for a single or batched HID stroke call so high-RTT
+/// Wi-Fi / Tailscale transports never trip premature timeouts mid-batch.
+pub fn stroke_batch_timeout_extra(strokes: &[StrokeSegment], gap_ms: u64) -> Duration {
+    let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+    let total_dur: f64 = strokes
+        .iter()
+        .map(|s| {
+            if s.duration_secs.is_finite() {
+                s.duration_secs.clamp(0.04, 30.0)
+            } else {
+                0.30
+            }
+        })
+        .sum();
+    let total_frames = estimate_stroke_batch_frames(strokes);
+    let pacing_budget = Duration::from_secs_f64(total_dur)
+        + gap * (strokes.len().saturating_sub(1) as u32)
+        + Duration::from_millis((strokes.len() as u64).saturating_mul(30));
+    let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
+    pacing_budget
+        .max(frame_headroom)
+        .min(Duration::from_secs(240))
+}
+
 /// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
 /// smoothstep easing, and [`PINCH_LIFT_SETTLE_FRAMES`] (4) stationary hold frames at the end.
 pub fn plan_pinch_contacts(
@@ -3850,7 +3974,8 @@ impl ProtocolSession {
             *sent_any = true;
         }
         // Brief tail settle so PencilKit / UIKit commits the final stroke tip before lift.
-        tokio::time::sleep(Duration::from_millis(16)).await;
+        let tail_settle_ms = if duration_secs <= 0.08 { 10 } else { 16 };
+        tokio::time::sleep(Duration::from_millis(tail_settle_ms)).await;
         let &(lx, ly) = trajectory.last().unwrap();
         hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, lx, ly, None)
             .await?;
@@ -3878,15 +4003,16 @@ impl ProtocolSession {
             0.4
         };
         let target_samples = samples
-            .unwrap_or_else(|| {
-                ((clamped_duration * 90.0).round() as usize)
-                    .max(points.len())
-                    .clamp(8, 1200)
-            })
+            .unwrap_or_else(|| default_stroke_samples(points, clamped_duration))
             .clamp(2, 2000);
         let trajectory = resample_stroke_path_with_corners(points, target_samples, 2);
         let &(end_x, end_y) = trajectory.last().unwrap();
-        let extra = Duration::from_secs_f64(clamped_duration);
+        let total_frames = trajectory.len() + 1;
+        let extra = Duration::from_secs_f64(clamped_duration)
+            .max(Duration::from_millis(
+                (total_frames as u64).saturating_mul(35),
+            ))
+            .min(Duration::from_secs(120));
         let timeout = self.io_timeout + extra;
         self.active_touch_contacts = Some(ActiveTouchContacts::Single(end_x, end_y));
 
@@ -3941,6 +4067,7 @@ impl ProtocolSession {
         }
         let mut trajectories: Vec<(Vec<(u16, u16)>, f64)> = Vec::with_capacity(strokes.len());
         let mut total_dur = 0.0f64;
+        let mut total_frames = 0usize;
         for (i, seg) in strokes.iter().enumerate() {
             if seg.points.len() < 2 {
                 return Err(ProtocolError::InvalidArgument(format!(
@@ -3954,13 +4081,10 @@ impl ProtocolSession {
             };
             let target_samples = seg
                 .samples
-                .unwrap_or_else(|| {
-                    ((dur * 90.0).round() as usize)
-                        .max(seg.points.len())
-                        .clamp(8, 1200)
-                })
+                .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
                 .clamp(2, 2000);
             let traj = resample_stroke_path_with_corners(&seg.points, target_samples, 2);
+            total_frames += traj.len() + 1;
             total_dur += dur;
             trajectories.push((traj, dur));
         }
@@ -3970,9 +4094,13 @@ impl ProtocolSession {
         self.auto_lift_stale_contacts().await;
 
         let last_pt = *trajectories.last().unwrap().0.last().unwrap();
-        let extra = Duration::from_secs_f64(total_dur)
+        let pacing_budget = Duration::from_secs_f64(total_dur)
             + gap * (trajectories.len().saturating_sub(1) as u32)
-            + Duration::from_millis((trajectories.len() as u64) * 30);
+            + Duration::from_millis((trajectories.len() as u64).saturating_mul(30));
+        let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
+        let extra = pacing_budget
+            .max(frame_headroom)
+            .min(Duration::from_secs(240));
         let timeout = self.io_timeout + extra;
         self.active_touch_contacts = Some(ActiveTouchContacts::Single(last_pt.0, last_pt.1));
 
@@ -4896,6 +5024,22 @@ impl ProtocolSession {
             Err(ProtocolError::Connection(
                 "DisplayService media tap unavailable".into(),
             ))
+        }
+    }
+
+    /// Request an immediate on-demand IDR keyframe via RTCP PLI+FIR on the active video stream.
+    /// Returns `true` if a live video stream was active and notified.
+    pub fn request_hevc_keyframe(&self) -> bool {
+        if let Some(ref rec) = self.recording {
+            rec.request_keyframe();
+            true
+        } else if let Some(ref gate) = self.hid_gate
+            && gate.has_video()
+        {
+            gate.request_keyframe();
+            true
+        } else {
+            false
         }
     }
 
@@ -9367,5 +9511,70 @@ mod tests {
             .collect();
         let fluid = resample_stroke_path_with_corners(&circle, 72, 2);
         assert_eq!(fluid.len(), 72);
+    }
+
+    #[test]
+    fn default_stroke_samples_adapts_to_straight_polygon_and_curve_geometry() {
+        // 1. Short 2-point straight ray -> compact 3 samples (not inflated by dur * 90).
+        let short_ray = [(10_000, 10_000), (14_000, 10_000)];
+        assert_eq!(default_stroke_samples(&short_ray, 0.30), 3);
+
+        // 2. Full-screen diagonal 2-point straight line -> capped at 6 samples.
+        let long_diag = [(0, 0), (65_000, 65_000)];
+        assert_eq!(default_stroke_samples(&long_diag, 0.50), 6);
+
+        // 3. Collinear 3-point straight segment -> treated as straight line.
+        let collinear = [(10_000, 10_000), (12_000, 10_000), (14_000, 10_000)];
+        assert_eq!(default_stroke_samples(&collinear, 0.40), 3);
+
+        // 4. Piecewise-straight square -> per-edge samples, far lighter than dur * 90.
+        let square = [
+            (10_000, 10_000),
+            (22_000, 10_000),
+            (22_000, 22_000),
+            (10_000, 22_000),
+            (10_000, 10_000),
+        ];
+        let sq_samples = default_stroke_samples(&square, 0.80);
+        assert!(
+            (9..=20).contains(&sq_samples),
+            "expected compact polygon sampling, got {sq_samples}"
+        );
+
+        // 5. Smooth 36-point circle -> preserves fluid >= 36 samples.
+        let circle: Vec<(u16, u16)> = (0..=36)
+            .map(|i| {
+                let a = (2.0 * std::f64::consts::PI * i as f64) / 36.0;
+                (
+                    (32_000.0 + 10_000.0 * a.cos()).round() as u16,
+                    (32_000.0 + 10_000.0 * a.sin()).round() as u16,
+                )
+            })
+            .collect();
+        let circle_samples = default_stroke_samples(&circle, 0.40);
+        assert!(
+            circle_samples >= 36,
+            "expected smooth circle sampling >= 36, got {circle_samples}"
+        );
+    }
+
+    #[test]
+    fn stroke_batch_timeout_extra_scales_with_frame_count() {
+        let mut strokes = Vec::new();
+        for _ in 0..40 {
+            strokes.push(StrokeSegment {
+                points: vec![(10_000, 10_000), (20_000, 20_000)],
+                duration_secs: 0.05,
+                samples: Some(25),
+            });
+        }
+        // 40 strokes * (25 contact + 1 release) = 1040 HID frames.
+        assert_eq!(estimate_stroke_batch_frames(&strokes), 1040);
+        let extra = stroke_batch_timeout_extra(&strokes, 12);
+        // Frame headroom (1040 * 35ms = 36.4s) must dominate short nominal duration (~3.6s).
+        assert!(
+            extra >= Duration::from_secs(36),
+            "expected frame-aware timeout >= 36s, got {extra:?}"
+        );
     }
 }

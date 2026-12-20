@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.13 - 2026-12-21
+
+### Performance & Reliability
+
+- **Geometry-aware default stroke sampling (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Added `default_stroke_samples()` so 2-point/collinear straight segments automatically use compact `3..=6` HID samples and piecewise-straight sharp polygons use compact per-edge samples (instead of inflating to `duration * 90`), cutting HID wire traffic 3×–5× on straight lines, grids, rays, text strokes, and SVG `L/H/V` subpaths while keeping smooth curves (`circles`, Beziers, arcs) at full `90 Hz` fluidity.
+  - Lowered `svg_path` per-subpath duration floor from `80ms` to `40ms` (matching `hid_strokes`), scaled rapid-stroke tail settle (`<= 80ms`) from `16ms` to `10ms`, and added `total_frames` telemetry to `strokes` and `svg_path` responses.
+- **Dynamic frame-aware stroke timeout budgeting (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Added `estimate_stroke_batch_frames()` and `stroke_batch_timeout_extra()` so both `ProtocolSession::hid_stroke` / `hid_strokes` and `IosCoreDeviceBackend::stroke` / `strokes` allocate per-frame transport headroom (`35ms/frame`, capped at `240s`), preventing premature mid-batch timeouts over high-RTT Wi-Fi / Tailscale links.
+- **Instant on-demand `PLI+FIR` keyframe refresh for live HEVC stream screenshots & mirror joins (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Added `request_keyframe()` (backed by `tokio::sync::Notify` wakeups with `100ms` cooldown) on `HidAuthGate`, `ActiveRecording`, and `ProtocolSession::request_hevc_keyframe()`.
+  - `subscribe_video()` now triggers an immediate on-demand RTCP `PLI+FIR` IDR request, and `capture_live_stream_screenshot()` (`--via-stream` / `method="stream"`) waits up to `450ms` for the brand-new post-action IDR frame (only falling back to the cached IDR on static screens), eliminating up-to-3-second stale-keyframe captures while staying ~200–300ms fast.
+
 ## 0.4.12 - 2026-12-21
 
 ### Features & Performance

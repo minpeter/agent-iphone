@@ -607,6 +607,8 @@ impl AxScreen {
 
         let mut any_exceeds_landscape_h = false;
         let mut any_exceeds_portrait_w = false;
+        let mut tall_labeled = 0usize;
+        let mut wide_labeled = 0usize;
         for el in &self.elements {
             if el.role == "application" || el.role == "window" {
                 continue;
@@ -620,13 +622,29 @@ impl AxScreen {
             }
             if f.x >= -32.0
                 && f.x + f.w <= panel_w + 16.0
-                && f.y + f.h > panel_w + 4.0
+                && f.y >= -32.0
                 && f.y + f.h <= panel_h + 32.0
             {
-                any_exceeds_landscape_h = true;
+                if f.y + f.h > panel_w + 4.0 {
+                    any_exceeds_landscape_h = true;
+                }
+                if f.w.max(f.h) >= 48.0
+                    && f.w.min(f.h) >= 12.0
+                    && el
+                        .label
+                        .as_deref()
+                        .is_some_and(|l| l.trim().chars().count() >= 4)
+                {
+                    if f.h >= f.w * 1.6 {
+                        tall_labeled += 1;
+                    } else if f.w >= f.h * 1.6 {
+                        wide_labeled += 1;
+                    }
+                }
             }
         }
-        if !any_exceeds_landscape_h || any_exceeds_portrait_w {
+        let sparse_portrait_strips = tall_labeled >= 2 && wide_labeled == 0;
+        if any_exceeds_portrait_w || (!any_exceeds_landscape_h && !sparse_portrait_strips) {
             return false;
         }
 
@@ -814,6 +832,8 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
     if has_bounds && width > height {
         let mut any_exceeds_landscape_h = false;
         let mut any_exceeds_portrait_w = false;
+        let mut tall_labeled = 0usize;
+        let mut wide_labeled = 0usize;
         for el in dump.elements.values() {
             if el.is_application {
                 continue;
@@ -827,13 +847,28 @@ pub fn build_screen(dump: &Dump, include_offscreen: bool, include_raw: bool) -> 
             }
             if f.x >= -32.0
                 && f.x + f.w <= height + 16.0
-                && f.y + f.h > height + 4.0
+                && f.y >= -32.0
                 && f.y + f.h <= width + 32.0
             {
-                any_exceeds_landscape_h = true;
+                if f.y + f.h > height + 4.0 {
+                    any_exceeds_landscape_h = true;
+                }
+                let lbl = trimmed_text(el.attrs.get(&ATTR_LABEL))
+                    .or_else(|| trimmed_text(el.attrs.get(&ATTR_LABEL_PLAIN)));
+                if f.w.max(f.h) >= 48.0
+                    && f.w.min(f.h) >= 12.0
+                    && lbl.as_deref().is_some_and(|l| l.chars().count() >= 4)
+                {
+                    if f.h >= f.w * 1.6 {
+                        tall_labeled += 1;
+                    } else if f.w >= f.h * 1.6 {
+                        wide_labeled += 1;
+                    }
+                }
             }
         }
-        if any_exceeds_landscape_h && !any_exceeds_portrait_w {
+        let sparse_portrait_strips = tall_labeled >= 2 && wide_labeled == 0;
+        if !any_exceeds_portrait_w && (any_exceeds_landscape_h || sparse_portrait_strips) {
             bounds = AxRect {
                 x: 0.0,
                 y: 0.0,
@@ -2054,5 +2089,165 @@ mod tests {
             .unwrap();
         assert!((dock_r.x - (1180.0 - (30.5 + 67.0))).abs() < 0.01);
         assert!((dock_r.y - 27.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sparse_centered_landscape_lockscreen_ax_rotates_to_pixel_exact_landscape() {
+        // Exact live iPad Air 4 (1180x820 @2x, landscape_left) Lock Screen AX frames where
+        // every centered element happens to stay below `y + h <= 820`.
+        let mut screen = AxScreen {
+            width: 1180.0,
+            height: 820.0,
+            apps: vec![AxAppInfo {
+                name: None,
+                pid: 300,
+                bundle_id: None,
+            }],
+            elements: vec![
+                AxElement {
+                    id: "app".into(),
+                    role: "application".into(),
+                    label: None,
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1180.0,
+                        h: 820.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 0,
+                    pid: 300,
+                    app_pid: Some(300),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "date".into(),
+                    role: "text".into(),
+                    label: Some("12월 21일 (월)".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 724.0,
+                        y: 404.0,
+                        w: 36.0,
+                        h: 372.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app".into()),
+                    depth: 1,
+                    pid: 300,
+                    app_pid: Some(300),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "clock".into(),
+                    role: "text".into(),
+                    label: Some("오전 5:11".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 596.5,
+                        y: 437.0,
+                        w: 149.5,
+                        h: 303.5,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app".into()),
+                    depth: 1,
+                    pid: 300,
+                    app_pid: Some(300),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "notif".into(),
+                    role: "button".into(),
+                    label: Some("THREADS, 2분 전, 새로운 좋아요 1개".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 66.0,
+                        y: 377.5,
+                        w: 115.0,
+                        h: 425.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app".into()),
+                    depth: 1,
+                    pid: 300,
+                    app_pid: Some(300),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                AxElement {
+                    id: "lock".into(),
+                    role: "text".into(),
+                    label: Some("잠김".into()),
+                    value: None,
+                    identifier: None,
+                    hint: None,
+                    frame: Some(AxRect {
+                        x: 773.5,
+                        y: 582.6,
+                        w: 21.5,
+                        h: 14.7,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: false,
+                    focused: false,
+                    parent: Some("app".into()),
+                    depth: 1,
+                    pid: 300,
+                    app_pid: Some(300),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ],
+            element_count: 5,
+        };
+
+        assert!(screen.normalize_orientation_frames("landscape_left"));
+        let date = screen.by_id("date").unwrap().frame.unwrap();
+        // Matches Vision ground truth (1179, 157) at @2x -> (590, 78) in points!
+        assert!((date.x - 404.0).abs() < 0.01);
+        assert!((date.y - 60.0).abs() < 0.01);
+        assert!((date.w - 372.0).abs() < 0.01);
+        assert!((date.h - 36.0).abs() < 0.01);
+
+        let notif = screen.by_id("notif").unwrap().frame.unwrap();
+        assert!((notif.x - 377.5).abs() < 0.01);
+        assert!((notif.y - 639.0).abs() < 0.01);
+        assert!((notif.w - 425.0).abs() < 0.01);
+        assert!((notif.h - 115.0).abs() < 0.01);
+
+        // Must be strictly idempotent on a second call.
+        assert!(!screen.normalize_orientation_frames("landscape_left"));
     }
 }

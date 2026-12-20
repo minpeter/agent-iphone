@@ -549,7 +549,7 @@ mod tests {
         let ipad_status = serde_json::json!({
             "ok": true,
             "device_name": null,
-            "device_class": "i_pad",
+            "device_class": "ipad",
             "product_type": "iPad13,1",
             "ios_version": "27.2.1",
             "udid": "00008101-TEST",

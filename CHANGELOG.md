@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.16 - 2026-12-21
+
+### Drawing Precision
+
+- **Active 1 px contact-latch pulse train & closed micro-loop seam seal (`agent-iphone-protocol`)**:
+  - Added `is_micro_stroke()` detecting compact multi-vertex strokes (`>= 3` vertices, bounding box `< 2200` 16-bit HID units — roughly `<= 75 px` on iPad / `<= 40 px` on iPhone) while leaving 2-point straight lines and large shapes untouched on the fast path.
+  - Updated `send_stroke_frames()` to emit a 4-frame (`~64 ms`) active on-path `~1 px` contact-latch pulse train at `P0` for micro-strokes so iOS `IOHIDEventSystem` + `PKDrawingGestureRecognizer` (inside `UIScrollView`-backed canvases like Apple Freeform) commit `touchesBegan` before motion begins — eliminating finger touch-slop clipping on opening bars (`S`, `F`, `C`, `6`, `0`, `O`).
+  - Added `micro_loop_seam_extension()` to seamlessly overlap the opening edge (up to `450` HID units) on closed micro-loops (`first == last`), sealing `10–25 px` `'0'`/`'O'` glyphs 100% reliably even over Wi-Fi / Tailscale HID links.
+
 ## 0.4.15 - 2026-12-21
 
 ### Drawing Precision

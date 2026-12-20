@@ -582,6 +582,99 @@ pub fn effective_stroke_duration(points: &[(u16, u16)], requested_secs: f64) -> 
     base.max(min_floor).min(30.0)
 }
 
+/// Returns `true` when `points` represents a compact multi-vertex micro-stroke (`>= 3` distinct
+/// vertices whose bounding box stays below `2200` 16-bit HID units, roughly `<= 75 px` on iPad
+/// or `<= 40 px` on iPhone — e.g. `10–30 px` vector typography `'S'`, `'F'`, `'0'`, `'O'`, `'6'`).
+///
+/// On iOS `UIScrollView` / `PKCanvasView` (such as Apple Freeform), capacitive finger strokes
+/// smaller than `PKDrawingGestureRecognizer`'s initial touch-slop window benefit from an active
+/// touch-down contact-latch pulse train so the opening segment is never clipped.
+pub fn is_micro_stroke(points: &[(u16, u16)]) -> bool {
+    let mut clean_count = 0usize;
+    let mut prev: Option<(u16, u16)> = None;
+    let mut min_x = u16::MAX;
+    let mut max_x = 0u16;
+    let mut min_y = u16::MAX;
+    let mut max_y = 0u16;
+    for &p in points {
+        if prev != Some(p) {
+            clean_count += 1;
+            prev = Some(p);
+            min_x = min_x.min(p.0);
+            max_x = max_x.max(p.0);
+            min_y = min_y.min(p.1);
+            max_y = max_y.max(p.1);
+        }
+    }
+    if clean_count < 3 {
+        return false;
+    }
+    let width = max_x.saturating_sub(min_x);
+    let height = max_y.saturating_sub(min_y);
+    width.max(height) < 2200
+}
+
+/// For a closed micro-loop (`clean.len() >= 4`, `first == last`, and [`is_micro_stroke`]),
+/// returns a short seam-closing overlap waypoint along the opening edge `clean[0] -> clean[1]`
+/// (capped at `450` HID units) so tiny closed glyphs (`'0'`, `'O'`, small rings) seal their top
+/// seam reliably even under Wi-Fi / Tailscale HID jitter.
+pub fn micro_loop_seam_extension(points: &[(u16, u16)]) -> Option<(u16, u16)> {
+    if !is_micro_stroke(points) {
+        return None;
+    }
+    let mut clean: Vec<(u16, u16)> = Vec::with_capacity(points.len());
+    for &p in points {
+        if clean.last().copied() != Some(p) {
+            clean.push(p);
+        }
+    }
+    if clean.len() < 4 || clean.first() != clean.last() {
+        return None;
+    }
+    let p0 = clean[0];
+    let p1 = clean[1];
+    let dx = f64::from(p1.0) - f64::from(p0.0);
+    let dy = f64::from(p1.1) - f64::from(p0.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 1e-6 {
+        return None;
+    }
+    let frac = (450.0 / len).min(1.0);
+    let ex = (f64::from(p0.0) + dx * frac).round().clamp(0.0, 65535.0) as u16;
+    let ey = (f64::from(p0.1) + dy * frac).round().clamp(0.0, 65535.0) as u16;
+    Some((ex, ey))
+}
+
+struct PreparedStroke {
+    trajectory: Vec<(u16, u16)>,
+    duration_secs: f64,
+    micro_latch: bool,
+}
+
+fn prepare_stroke_trajectory(
+    points: &[(u16, u16)],
+    duration_secs: f64,
+    samples: Option<usize>,
+) -> PreparedStroke {
+    let dur = effective_stroke_duration(points, duration_secs);
+    let target_samples = samples
+        .unwrap_or_else(|| default_stroke_samples(points, dur))
+        .clamp(2, 2000);
+    let mut trajectory = resample_stroke_path_with_corners(points, target_samples, 2);
+    let micro_latch = is_micro_stroke(points);
+    if let (Some(seam_ext), Some(&last)) = (micro_loop_seam_extension(points), trajectory.last()) {
+        if seam_ext != last {
+            let seam = resample_stroke_path(&[last, seam_ext], 3);
+            trajectory.extend_from_slice(&seam[1..]);
+        }
+    }
+    PreparedStroke {
+        trajectory,
+        duration_secs: dur,
+        micro_latch,
+    }
+}
+
 /// Estimate the total UniversalHID touchscreen frames (contact frames + release frame per stroke)
 /// that [`ProtocolSession::hid_strokes`] will transmit for `strokes`.
 pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
@@ -591,12 +684,8 @@ pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
             if seg.points.len() < 2 {
                 return 0;
             }
-            let dur = effective_stroke_duration(&seg.points, seg.duration_secs);
-            let target_samples = seg
-                .samples
-                .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
-                .clamp(2, 2000);
-            resample_stroke_path_with_corners(&seg.points, target_samples, 2).len() + 1
+            let prepared = prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
+            prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 }
         })
         .sum()
 }
@@ -612,7 +701,7 @@ pub fn stroke_batch_timeout_extra(strokes: &[StrokeSegment], gap_ms: u64) -> Dur
     let total_frames = estimate_stroke_batch_frames(strokes);
     let pacing_budget = Duration::from_secs_f64(total_dur)
         + gap * (strokes.len().saturating_sub(1) as u32)
-        + Duration::from_millis((strokes.len() as u64).saturating_mul(45));
+        + Duration::from_millis((strokes.len() as u64).saturating_mul(85));
     let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
     pacing_budget
         .max(frame_headroom)
@@ -3977,19 +4066,51 @@ impl ProtocolSession {
         hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
         trajectory: &[(u16, u16)],
         duration_secs: f64,
+        micro_latch: bool,
         sent_any: &mut bool,
     ) -> ProtocolResult<()> {
         let Some((&(x0, y0), rest)) = trajectory.split_first() else {
             return Ok(());
         };
-        // Land initial touch contact and anchor briefly (~1 iOS 60 Hz frame) before starting
-        // motion so UIKit / PencilKit latches touchesBegan at the exact start coordinate without
-        // swallowing the opening edge of tiny micro-typography loops ('0', 'O', 'C', '6').
+        // Land initial touch contact at the exact start coordinate.
         hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x0, y0, None)
             .await?;
         *sent_any = true;
-        let anchor_ms = if trajectory.len() <= 4 { 10 } else { 16 };
-        tokio::time::sleep(Duration::from_millis(anchor_ms)).await;
+        if micro_latch {
+            // For compact micro-strokes (< 2200 HID units, e.g. 10-30 px glyphs), emit a
+            // 4-frame (~64 ms) active on-path 1 px contact-latch pulse train so iOS
+            // IOHIDEventSystem + PKDrawingGestureRecognizer commit touchesBegan before motion
+            // begins, eliminating finger touch-slop clipping on opening bars ('S', 'F', '0', 'O').
+            let (mx, my) = rest.iter().copied().find(|&p| p != (x0, y0)).map_or(
+                (x0.saturating_add(1), y0),
+                |(x1, y1)| {
+                    let dx = f64::from(x1) - f64::from(x0);
+                    let dy = f64::from(y1) - f64::from(y0);
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let step = 32.0f64.min(dist * 0.5).max(1.0);
+                    let nx = (f64::from(x0) + dx / dist * step)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                    let ny = (f64::from(y0) + dy / dist * step)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                    if (nx, ny) == (x0, y0) {
+                        (x0.saturating_add(1), y0)
+                    } else {
+                        (nx, ny)
+                    }
+                },
+            );
+            for &(px, py) in &[(mx, my), (x0, y0), (mx, my), (x0, y0)] {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+                hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, px, py, None)
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        } else {
+            let anchor_ms = if trajectory.len() <= 4 { 10 } else { 16 };
+            tokio::time::sleep(Duration::from_millis(anchor_ms)).await;
+        }
         if !rest.is_empty() {
             let step_count = rest.len() as f64;
             let total_dur = Duration::from_secs_f64(duration_secs.max(0.04));
@@ -4028,20 +4149,21 @@ impl ProtocolSession {
         }
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
-        let clamped_duration = effective_stroke_duration(
+        let PreparedStroke {
+            trajectory,
+            duration_secs: clamped_duration,
+            micro_latch,
+        } = prepare_stroke_trajectory(
             points,
             if duration_secs.is_finite() {
                 duration_secs
             } else {
                 0.4
             },
+            samples,
         );
-        let target_samples = samples
-            .unwrap_or_else(|| default_stroke_samples(points, clamped_duration))
-            .clamp(2, 2000);
-        let trajectory = resample_stroke_path_with_corners(points, target_samples, 2);
         let &(end_x, end_y) = trajectory.last().unwrap();
-        let total_frames = trajectory.len() + 1;
+        let total_frames = trajectory.len() + 1 + if micro_latch { 4 } else { 0 };
         let extra = Duration::from_secs_f64(clamped_duration)
             .max(Duration::from_millis(
                 (total_frames as u64).saturating_mul(35),
@@ -4053,7 +4175,14 @@ impl ProtocolSession {
         let mut sent_any = false;
         let first_attempt = with_io_timeout(timeout, "hid_stroke", async {
             let hid = self.ensure_hid_client().await?;
-            Self::send_stroke_frames(hid, &trajectory, clamped_duration, &mut sent_any).await
+            Self::send_stroke_frames(
+                hid,
+                &trajectory,
+                clamped_duration,
+                micro_latch,
+                &mut sent_any,
+            )
+            .await
         })
         .await;
 
@@ -4070,7 +4199,14 @@ impl ProtocolSession {
             let mut retry_sent = false;
             let retry = with_io_timeout(timeout, "hid_stroke(retry)", async {
                 let hid = self.ensure_hid_client().await?;
-                Self::send_stroke_frames(hid, &trajectory, clamped_duration, &mut retry_sent).await
+                Self::send_stroke_frames(
+                    hid,
+                    &trajectory,
+                    clamped_duration,
+                    micro_latch,
+                    &mut retry_sent,
+                )
+                .await
             })
             .await;
             if let Err(retry_err) = retry {
@@ -4099,7 +4235,7 @@ impl ProtocolSession {
                 "hid_strokes requires between 1 and 512 strokes".into(),
             ));
         }
-        let mut trajectories: Vec<(Vec<(u16, u16)>, f64)> = Vec::with_capacity(strokes.len());
+        let mut trajectories: Vec<PreparedStroke> = Vec::with_capacity(strokes.len());
         let mut total_dur = 0.0f64;
         let mut total_frames = 0usize;
         for (i, seg) in strokes.iter().enumerate() {
@@ -4108,25 +4244,21 @@ impl ProtocolSession {
                     "hid_strokes[{i}] requires at least 2 waypoints"
                 )));
             }
-            let dur = effective_stroke_duration(&seg.points, seg.duration_secs);
-            let target_samples = seg
-                .samples
-                .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
-                .clamp(2, 2000);
-            let traj = resample_stroke_path_with_corners(&seg.points, target_samples, 2);
-            total_frames += traj.len() + 1;
-            total_dur += dur;
-            trajectories.push((traj, dur));
+            let prepared = prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
+            total_frames +=
+                prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 };
+            total_dur += prepared.duration_secs;
+            trajectories.push(prepared);
         }
 
         let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
 
-        let last_pt = *trajectories.last().unwrap().0.last().unwrap();
+        let last_pt = *trajectories.last().unwrap().trajectory.last().unwrap();
         let pacing_budget = Duration::from_secs_f64(total_dur)
             + gap * (trajectories.len().saturating_sub(1) as u32)
-            + Duration::from_millis((trajectories.len() as u64).saturating_mul(45));
+            + Duration::from_millis((trajectories.len() as u64).saturating_mul(85));
         let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
         let extra = pacing_budget
             .max(frame_headroom)
@@ -4137,8 +4269,15 @@ impl ProtocolSession {
         let mut sent_any = false;
         let first_attempt = with_io_timeout(timeout, "hid_strokes", async {
             let hid = self.ensure_hid_client().await?;
-            for (idx, (traj, dur)) in trajectories.iter().enumerate() {
-                Self::send_stroke_frames(hid, traj, *dur, &mut sent_any).await?;
+            for (idx, stroke) in trajectories.iter().enumerate() {
+                Self::send_stroke_frames(
+                    hid,
+                    &stroke.trajectory,
+                    stroke.duration_secs,
+                    stroke.micro_latch,
+                    &mut sent_any,
+                )
+                .await?;
                 if idx + 1 < trajectories.len() {
                     tokio::time::sleep(gap).await;
                 }
@@ -4160,8 +4299,15 @@ impl ProtocolSession {
             let mut retry_sent = false;
             let retry = with_io_timeout(timeout, "hid_strokes(retry)", async {
                 let hid = self.ensure_hid_client().await?;
-                for (idx, (traj, dur)) in trajectories.iter().enumerate() {
-                    Self::send_stroke_frames(hid, traj, *dur, &mut retry_sent).await?;
+                for (idx, stroke) in trajectories.iter().enumerate() {
+                    Self::send_stroke_frames(
+                        hid,
+                        &stroke.trajectory,
+                        stroke.duration_secs,
+                        stroke.micro_latch,
+                        &mut retry_sent,
+                    )
+                    .await?;
                     if idx + 1 < trajectories.len() {
                         tokio::time::sleep(gap).await;
                     }
@@ -9641,5 +9787,47 @@ mod tests {
         );
         // Longer explicit durations pass through unchanged.
         assert!((effective_stroke_duration(&micro_o, 0.45) - 0.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn micro_stroke_detection_and_seam_extension_target_only_compact_glyphs() {
+        // 2-point straight lines never trigger micro-latching even when tiny.
+        let tiny_line = [(10_000, 10_000), (10_300, 10_000)];
+        assert!(!is_micro_stroke(&tiny_line));
+        assert_eq!(micro_loop_seam_extension(&tiny_line), None);
+
+        // Large closed polygon (> 2200 HID units) stays on the fast non-micro path.
+        let big_box = [
+            (10_000, 10_000),
+            (20_000, 10_000),
+            (20_000, 20_000),
+            (10_000, 20_000),
+            (10_000, 10_000),
+        ];
+        assert!(!is_micro_stroke(&big_box));
+        assert_eq!(micro_loop_seam_extension(&big_box), None);
+
+        // Open compact micro-glyph ('F' stroke) gets active contact-latch, no loop seam extension.
+        let micro_f = [(10_400, 10_000), (10_000, 10_000), (10_000, 10_900)];
+        assert!(is_micro_stroke(&micro_f));
+        assert_eq!(micro_loop_seam_extension(&micro_f), None);
+
+        // Closed compact micro-loop ('0' at 12x20 px) gets both active contact-latch and seam overlap.
+        let micro_zero = [
+            (10_056, 10_000),
+            (10_305, 10_000),
+            (10_361, 10_160),
+            (10_361, 10_719),
+            (10_305, 10_879),
+            (10_056, 10_879),
+            (10_000, 10_719),
+            (10_000, 10_160),
+            (10_056, 10_000),
+        ];
+        assert!(is_micro_stroke(&micro_zero));
+        assert_eq!(
+            micro_loop_seam_extension(&micro_zero),
+            Some((10_305, 10_000))
+        );
     }
 }

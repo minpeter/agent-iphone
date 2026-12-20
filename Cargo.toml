@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.15"
+version = "0.4.16"
 edition = "2024"
 authors = ["minpeter"]
 repository = "https://github.com/minpeter/agent-iphone"
@@ -19,11 +19,11 @@ keywords = ["ios", "iphone", "mcp", "automation", "coredevice"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-agent-iphone-mux = { path = "crates/agent-iphone-mux", version = "0.4.15" }
-agent-iphone-protocol = { path = "crates/agent-iphone-protocol", version = "0.4.15" }
-agent-iphone-vision = { path = "crates/agent-iphone-vision", version = "0.4.15" }
-agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.4.15" }
-agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.4.15" }
+agent-iphone-mux = { path = "crates/agent-iphone-mux", version = "0.4.16" }
+agent-iphone-protocol = { path = "crates/agent-iphone-protocol", version = "0.4.16" }
+agent-iphone-vision = { path = "crates/agent-iphone-vision", version = "0.4.16" }
+agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.4.16" }
+agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.4.16" }
 
 # iOS CoreDevice / RemotePairing / DTX / usbmuxd / AFC / Syslog protocol stack
 # Uses the latest crates.io release (0.1.68) so all workspace crates can publish to crates.io.

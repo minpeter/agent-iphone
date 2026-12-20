@@ -168,6 +168,36 @@ const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
 /// do not stall every subsequent `launch_app` / `act` call on AX-unresponsive iOS builds.
 const AX_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Fast re-probe timeout used when re-checking `remoteAXService` after a prior AX timeout on the
+/// same session so AX-unresponsive iOS builds do not stall 10–15 s every time a cooldown expires.
+const AX_REPROBE_FAST_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Exponential AX negative-cache cooldown by consecutive timeout streak (`60s -> 5m -> 15m`).
+pub(crate) fn ax_backoff_cooldown(consecutive_timeouts: u32) -> Duration {
+    match consecutive_timeouts {
+        0 | 1 => AX_UNHEALTHY_COOLDOWN,
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
+
+/// Returns `true` when `DisplayService` media stream setup failed due to a dead/broken tunnel
+/// socket (as opposed to an app-level `CoreDevice 9022` or media busy error), meaning the
+/// CDTunnel should be evicted and reconnected BEFORE transmitting any HID touch frames.
+pub(crate) fn is_fatal_hid_gate_socket_error(err: &ProtocolError) -> bool {
+    if matches!(err, ProtocolError::Io(_) | ProtocolError::Timeout(_)) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("device socket io failed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("not connected")
+        || msg.contains("channel closed")
+        || msg.contains("timed out")
+}
+
 /// Short TTL for cached backlight probes so rapid `launch_app` / `act` sequences do not repeat
 /// `getdisplayinfo` every few hundred milliseconds when `getlockstate` is unimplemented.
 const BACKLIGHT_PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -1155,6 +1185,7 @@ pub struct ProtocolSession {
     screencapture_jpeg_unsupported: bool,
     getlockstate_unsupported: bool,
     ax_unhealthy_until: Option<std::time::Instant>,
+    ax_consecutive_timeouts: u32,
     last_backlight_probe: Option<(std::time::Instant, DisplayAodState)>,
     pasteboard_pool: Option<PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>>,
     last_clipboard_restore_warning: Option<String>,
@@ -1275,6 +1306,7 @@ impl ProtocolSession {
             screencapture_jpeg_unsupported: false,
             getlockstate_unsupported: false,
             ax_unhealthy_until: None,
+            ax_consecutive_timeouts: 0,
             last_backlight_probe: None,
             pasteboard_pool: None,
             last_clipboard_restore_warning: None,
@@ -3256,9 +3288,23 @@ impl ProtocolSession {
     /// Also verifies that an existing `hid_gate` has not silently died on the device (for example
     /// after Face ID, App Store install sheets, Camera permissions, or AVAudioSession
     /// interruptions) and reopens it alongside a fresh `UniversalHidServiceClient` when stale.
+    /// Ensure the `DisplayService` HID authorization gate is active before any HID gesture.
+    ///
+    /// Propagates fatal tunnel/socket errors (`device socket io failed`, `BrokenPipe`, etc.) so
+    /// the backend can safely evict and reconnect a dead idle Wi-Fi tunnel BEFORE any touch
+    /// report is transmitted (`NoEffect`), avoiding 22 s stalls and failed first swipes after
+    /// `idle_stream` teardown.
+    pub async fn warm_hid_gate(&mut self) -> ProtocolResult<()> {
+        self.ensure_hid_gate_inner().await
+    }
+
     async fn ensure_hid_gate(&mut self) {
+        let _ = self.ensure_hid_gate_inner().await;
+    }
+
+    async fn ensure_hid_gate_inner(&mut self) -> ProtocolResult<()> {
         if self.recording.is_some() {
-            return;
+            return Ok(());
         }
         if let Some(ref mut gate) = self.hid_gate {
             let still_alive = if !gate.is_alive() {
@@ -3270,7 +3316,7 @@ impl ProtocolSession {
                 true
             };
             if still_alive {
-                return;
+                return Ok(());
             }
             warn!("existing DisplayService HID auth gate is stale/inactive; reopening");
             if let Some(dead_gate) = self.hid_gate.take() {
@@ -3278,7 +3324,7 @@ impl ProtocolSession {
             }
             self.reset_hid_client();
         }
-        let gate_timeout = self.io_timeout.min(Duration::from_secs(15));
+        let gate_timeout = self.io_timeout.min(Duration::from_secs(10));
         let mode = default_hid_gate_stream_mode();
         let display_id = self.resolved_display_id();
         if let TunnelTransport::Adapter(ref mut adapter) = self.tunnel {
@@ -3337,6 +3383,9 @@ impl ProtocolSession {
                                 );
                             }
                             Err(retry_err) => {
+                                if is_fatal_hid_gate_socket_error(&retry_err) {
+                                    return Err(retry_err);
+                                }
                                 warn!(
                                     "ensure_hid_gate retry failed ({retry_err}); proceeding without active DisplayService auth gate (dtuhidd may drop touches)"
                                 );
@@ -3345,12 +3394,16 @@ impl ProtocolSession {
                     }
                 }
                 Err(err) => {
+                    if is_fatal_hid_gate_socket_error(&err) {
+                        return Err(err);
+                    }
                     warn!(
                         "ensure_hid_gate failed ({err}); proceeding without active DisplayService auth gate (dtuhidd may drop touches)"
                     );
                 }
             }
         }
+        Ok(())
     }
 
     fn reset_hid_client(&mut self) {
@@ -4536,6 +4589,17 @@ impl ProtocolSession {
     /// healthy CDTunnel / `AppService` / `ScreenCapture` session is preserved. When an AX probe
     /// times out on an AX-unresponsive build, caches a negative cooldown (`AX_UNHEALTHY_COOLDOWN`)
     /// so subsequent probes fail fast in 0 ms.
+    fn note_ax_timeout(&mut self) {
+        self.ax_consecutive_timeouts = self.ax_consecutive_timeouts.saturating_add(1);
+        let cooldown = ax_backoff_cooldown(self.ax_consecutive_timeouts);
+        self.ax_unhealthy_until = Some(std::time::Instant::now() + cooldown);
+    }
+
+    fn clear_ax_unhealthy(&mut self) {
+        self.ax_unhealthy_until = None;
+        self.ax_consecutive_timeouts = 0;
+    }
+
     pub async fn read_ax_screen_probe(
         &mut self,
         max_age: Option<Duration>,
@@ -4562,7 +4626,7 @@ impl ProtocolSession {
         {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
-                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                self.note_ax_timeout();
                 return Err(ProtocolError::AxTimeout(format!(
                     "AX probe budget ({} ms) exhausted before open",
                     timeout.as_millis()
@@ -4570,8 +4634,7 @@ impl ProtocolSession {
             }
             if let Err(err) = self.open_ax_connection(rem).await {
                 if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
-                    self.ax_unhealthy_until =
-                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    self.note_ax_timeout();
                     return Err(ProtocolError::AxTimeout(err.to_string()));
                 }
                 return Err(err);
@@ -4580,7 +4643,7 @@ impl ProtocolSession {
         let rem = deadline.saturating_duration_since(std::time::Instant::now());
         if rem.is_zero() {
             self.ax_conn = None;
-            self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+            self.note_ax_timeout();
             return Err(ProtocolError::AxTimeout(format!(
                 "AX probe budget ({} ms) exhausted after open",
                 timeout.as_millis()
@@ -4601,13 +4664,13 @@ impl ProtocolSession {
         .await;
         match read_res {
             Ok(Ok((seq, mut screen))) => {
-                self.ax_unhealthy_until = None;
+                self.clear_ax_unhealthy();
                 self.enrich_ax_app_bundle_ids(&mut screen).await;
                 Ok((seq, screen))
             }
             Ok(Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_)))) => {
                 self.ax_conn = None;
-                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                self.note_ax_timeout();
                 Err(ProtocolError::AxTimeout(err.to_string()))
             }
             Ok(Err(err)) => {
@@ -4616,7 +4679,7 @@ impl ProtocolSession {
             }
             Err(_) => {
                 self.ax_conn = None;
-                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                self.note_ax_timeout();
                 Err(ProtocolError::AxTimeout(format!(
                     "AX probe timed out after {} ms",
                     timeout.as_millis()
@@ -4651,7 +4714,12 @@ impl ProtocolSession {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let open_timeout = self.io_timeout.min(Duration::from_secs(8));
+        let prior_timeout_streak = self.ax_consecutive_timeouts > 0;
+        let open_timeout = if prior_timeout_streak {
+            self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
+        } else {
+            self.io_timeout.min(Duration::from_secs(8))
+        };
         if self
             .ax_conn
             .as_ref()
@@ -4659,16 +4727,18 @@ impl ProtocolSession {
         {
             if let Err(err) = self.open_ax_connection(open_timeout).await {
                 if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
-                    self.ax_unhealthy_until =
-                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    self.note_ax_timeout();
                     return Err(ProtocolError::AxTimeout(err.to_string()));
                 }
                 return Err(err);
             }
         }
-        let read_timeout = self
-            .io_timeout
-            .clamp(Duration::from_secs(6), Duration::from_secs(10));
+        let read_timeout = if prior_timeout_streak {
+            self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
+        } else {
+            self.io_timeout
+                .clamp(Duration::from_secs(6), Duration::from_secs(10))
+        };
         let first = {
             let conn = self.ax_conn.as_ref().unwrap();
             match tokio::time::timeout(
@@ -4691,6 +4761,11 @@ impl ProtocolSession {
                 | ProtocolError::Timeout(_)
                 | ProtocolError::Io(_)),
             ) => {
+                if prior_timeout_streak {
+                    self.ax_conn = None;
+                    self.note_ax_timeout();
+                    return Err(ProtocolError::AxTimeout(err.to_string()));
+                }
                 tracing::warn!(
                     "read_ax_screen stalled ({err}); self-healing ax_conn and retrying with fast InitialDump pass"
                 );
@@ -4701,8 +4776,7 @@ impl ProtocolSession {
                 }
                 if let Err(open_err) = self.open_ax_connection(open_timeout).await {
                     self.ax_conn = None;
-                    self.ax_unhealthy_until =
-                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    self.note_ax_timeout();
                     return Err(ProtocolError::AxTimeout(open_err.to_string()));
                 }
                 let retry_timeout = self.io_timeout.min(Duration::from_secs(5));
@@ -4723,15 +4797,14 @@ impl ProtocolSession {
                     // Never leave a known-stalled stream cached, and arm negative cooldown so
                     // best-effort preflight probes don't keep stalling subsequent actions.
                     self.ax_conn = None;
-                    self.ax_unhealthy_until =
-                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    self.note_ax_timeout();
                 }
                 retry
             }
             Err(other) => Err(other),
         };
         let (seq, mut screen) = result?;
-        self.ax_unhealthy_until = None;
+        self.clear_ax_unhealthy();
         self.enrich_ax_app_bundle_ids(&mut screen).await;
         Ok((seq, screen))
     }
@@ -4758,7 +4831,12 @@ impl ProtocolSession {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let open_timeout = self.io_timeout.min(Duration::from_secs(8));
+        let prior_timeout_streak = self.ax_consecutive_timeouts > 0;
+        let open_timeout = if prior_timeout_streak {
+            self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
+        } else {
+            self.io_timeout.min(Duration::from_secs(8))
+        };
         if self
             .ax_conn
             .as_ref()
@@ -4766,14 +4844,17 @@ impl ProtocolSession {
         {
             if let Err(err) = self.open_ax_connection(open_timeout).await {
                 if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
-                    self.ax_unhealthy_until =
-                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    self.note_ax_timeout();
                     return Err(ProtocolError::AxTimeout(err.to_string()));
                 }
                 return Err(err);
             }
         }
-        let read_timeout = self.io_timeout.min(Duration::from_secs(8));
+        let read_timeout = if prior_timeout_streak {
+            self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
+        } else {
+            self.io_timeout.min(Duration::from_secs(8))
+        };
         let conn = self.ax_conn.as_ref().unwrap();
         let res = conn
             .read_screen_with_options(AxReadOptions {
@@ -4787,12 +4868,12 @@ impl ProtocolSession {
             .await;
         let (seq, mut screen) = match res {
             Ok(pair) => {
-                self.ax_unhealthy_until = None;
+                self.clear_ax_unhealthy();
                 pair
             }
             Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_))) => {
                 self.ax_conn = None;
-                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                self.note_ax_timeout();
                 return Err(err);
             }
             Err(other) => return Err(other),
@@ -8772,5 +8853,24 @@ mod tests {
         assert!(is_getlockstate_unimplemented_error(&unimpl));
         let transient = ProtocolError::Timeout("getlockstate timed out".into());
         assert!(!is_getlockstate_unimplemented_error(&transient));
+    }
+
+    #[test]
+    fn ax_backoff_scales_exponentially_and_classifies_fatal_hid_gate_socket_errors() {
+        assert_eq!(ax_backoff_cooldown(1), Duration::from_secs(60));
+        assert_eq!(ax_backoff_cooldown(2), Duration::from_secs(300));
+        assert_eq!(ax_backoff_cooldown(3), Duration::from_secs(900));
+        assert_eq!(ax_backoff_cooldown(9), Duration::from_secs(900));
+
+        assert!(is_fatal_hid_gate_socket_error(&ProtocolError::Connection(
+            "device socket io failed".into()
+        )));
+        assert!(is_fatal_hid_gate_socket_error(&ProtocolError::Timeout(
+            "start_media_stream timed out".into()
+        )));
+        assert!(!is_fatal_hid_gate_socket_error(&ProtocolError::Service {
+            service: "displayservice".into(),
+            message: "CoreDevice 9022 busy".into(),
+        }));
     }
 }

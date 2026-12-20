@@ -195,6 +195,8 @@ enum Commands {
     Tap(Box<TapArgs>),
     /// Swipe in a direction (up/down/left/right/back/home_bar) or between coordinates.
     Swipe(Box<SwipeArgs>),
+    /// Scroll viewport content in a semantic direction (`down` reveals content below, `up`, `left`, `right`).
+    Scroll(Box<ScrollArgs>),
     /// Type text (IME-safe Pasteboard Cmd+V for Korean/Unicode, or raw ASCII HID).
     Type {
         text: String,
@@ -332,7 +334,7 @@ enum Commands {
         display_id: Option<u32>,
         #[arg(long)]
         rotation: Option<u16>,
-        #[arg(long)]
+        #[arg(long, alias = "duration")]
         max_seconds: Option<f64>,
     },
     /// List built-in and saved QuickJS scripts.
@@ -839,6 +841,39 @@ struct SwipeArgs {
     #[arg(long)]
     observe_after: bool,
     /// Permit swipes while the iPhone is locked (e.g. wake/dismiss lock screen).
+    #[arg(long)]
+    allow_while_locked: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+struct ScrollArgs {
+    /// Viewport scroll direction (`down` reveals content below, `up`, `left`, `right`).
+    #[arg(default_value = "down")]
+    direction: String,
+    #[arg(long)]
+    x: Option<f64>,
+    #[arg(long)]
+    y: Option<f64>,
+    #[arg(long)]
+    x2: Option<f64>,
+    #[arg(long)]
+    y2: Option<f64>,
+    #[arg(long, default_value = "pixel")]
+    coord_space: String,
+    #[arg(long)]
+    duration: Option<f64>,
+    #[arg(long)]
+    steps: Option<usize>,
+    /// Optional selector to scroll until matched.
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    max_steps: Option<usize>,
+    #[arg(long)]
+    confirm_risky: bool,
+    #[arg(long)]
+    observe_after: bool,
+    /// Permit scrolling while the iPhone is locked.
     #[arg(long)]
     allow_while_locked: bool,
 }
@@ -3428,6 +3463,44 @@ async fn run_subcommand_inner(
                     y2,
                     coord_space: Some(coord_space),
                     duration,
+                    confirm_risky,
+                    observe_after,
+                    allow_while_locked,
+                    include_image: Some(false),
+                    session_key: session,
+                    ..Default::default()
+                })
+                .await
+        }
+        Commands::Scroll(scroll_args) => {
+            let ScrollArgs {
+                direction,
+                x,
+                y,
+                x2,
+                y2,
+                coord_space,
+                duration,
+                steps,
+                until,
+                max_steps,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
+            } = *scroll_args;
+            client
+                .act(&PhoneAction {
+                    action: Some("scroll".into()),
+                    direction: Some(direction),
+                    x,
+                    y,
+                    x2,
+                    y2,
+                    coord_space: Some(coord_space),
+                    duration,
+                    steps,
+                    until: until.map(Value::String),
+                    max_steps,
                     confirm_risky,
                     observe_after,
                     allow_while_locked,
@@ -6076,6 +6149,50 @@ async fn try_dispatch_via_daemon_at(
                 Err(e) => return Some(Err(e.into())),
             }
         }
+        Commands::Scroll(scroll_args) => {
+            let ScrollArgs {
+                direction,
+                x,
+                y,
+                x2,
+                y2,
+                coord_space,
+                duration,
+                steps,
+                until,
+                max_steps,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
+            } = scroll_args.as_ref();
+            if !cli.allow_control {
+                return Some(Err(control_disabled_error(
+                    "Mutating device control requires --allow-control.",
+                )));
+            }
+            let act = PhoneAction {
+                action: Some("scroll".into()),
+                direction: Some(direction.clone()),
+                x: *x,
+                y: *y,
+                x2: *x2,
+                y2: *y2,
+                coord_space: Some(coord_space.clone()),
+                duration: *duration,
+                steps: *steps,
+                until: until.clone().map(Value::String),
+                max_steps: *max_steps,
+                confirm_risky: *confirm_risky,
+                observe_after: *observe_after,
+                allow_while_locked: *allow_while_locked,
+                session_key: session,
+                ..Default::default()
+            };
+            match serde_json::to_value(act) {
+                Ok(v) => ("act", v),
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
         Commands::Type {
             text,
             method,
@@ -7203,6 +7320,49 @@ mod cli_tests {
                 assert!(ip.is_none());
             }
             other => panic!("expected Connect, got {other:?}"),
+        }
+
+        let cli_scroll = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "scroll",
+            "down",
+            "--duration",
+            "0.4",
+            "--allow-while-locked",
+        ])
+        .unwrap();
+        match cli_scroll.command {
+            Commands::Scroll(args) => {
+                assert_eq!(args.direction, "down");
+                assert_eq!(args.duration, Some(0.4));
+                assert!(args.allow_while_locked);
+            }
+            other => panic!("expected Scroll, got {other:?}"),
+        }
+
+        let cli_rec = Cli::try_parse_from([
+            "agent-iphone",
+            "record",
+            "start",
+            "--output",
+            "demo.mp4",
+            "--duration",
+            "5",
+        ])
+        .unwrap();
+        match cli_rec.command {
+            Commands::Record {
+                action,
+                output,
+                max_seconds,
+                ..
+            } => {
+                assert_eq!(action, "start");
+                assert_eq!(output.as_deref(), Some("demo.mp4"));
+                assert_eq!(max_seconds, Some(5.0));
+            }
+            other => panic!("expected Record, got {other:?}"),
         }
     }
 

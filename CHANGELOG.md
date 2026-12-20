@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.7 - 2026-12-21
+
+### Features & Fixes
+
+- **Idle HID gate preflight & automatic Wi-Fi tunnel recovery (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Added `ProtocolSession::warm_hid_gate()` propagating fatal tunnel/socket errors (`device socket io failed`, `BrokenPipe`, `Timeout`) BEFORE any HID touch frame is transmitted (`NoEffect`), paired with `IosCoreDeviceBackend::ensure_hid_gate_ready()` single-reconnect recovery across `tap`, `tap_with_hold`, `double_tap`, `long_press`, `drag`, and `pinch`. Eliminates the ~22 s `device socket io failed` failure on the first gesture after `idle_stream` teardown without ever auto-retrying after touch transmission.
+- **Exponential AX negative-cache backoff & fast re-probe (`agent-iphone-protocol`)**:
+  - Added consecutive timeout tracking (`ax_consecutive_timeouts`) with exponential cooldown (`60s -> 5m -> 15m`) and capped re-probe timeout (`2.5s`, no double self-heal retry) in `read_ax_screen()` and `read_ax_screen_fast()`, eliminating recurring ~10–12 s stalls every 60 s on AX-unresponsive iOS/iPadOS 27.2.1 builds.
+- **First-class `agent-iphone scroll` CLI subcommand & Vision fallback for `scroll --until` (`agent-iphone`, `agent-iphone-core`)**:
+  - Added `agent-iphone scroll <down|up|left|right>` (supporting `--duration`, `--steps`, `--until`, `--max-steps`, `--observe-after`, `--allow-while-locked`) across both local and daemon dispatch paths.
+  - Added automatic Vision/OCR fallback inside `act(action="scroll", until=...)` when `remoteAXService` is unavailable.
+- **`record --duration` CLI alias (`agent-iphone`)**:
+  - Added `--duration` alias for `--max-seconds` on `agent-iphone record start` / `clip`.
+
 ## 0.4.6 - 2026-12-21
 
 ### Features & Fixes

@@ -5647,10 +5647,23 @@ impl PhoneClient {
                         let mut prev_anchors: Option<Vec<(String, i32, i32)>> = None;
                         let mut stagnant_steps = 0usize;
                         for _ in 0..max_s {
-                            let (_, screen) = self
+                            let screen = match self
                                 .backend
                                 .read_ax(None, sel.needs_identifier(), false, false)
-                                .await?;
+                                .await
+                            {
+                                Ok((_, scr)) => scr,
+                                Err(err) if is_ax_unavailable_error(&err) => {
+                                    let obs = Box::pin(self.observe(&ObserveOptions {
+                                        elements_mode: Some("vision".to_string()),
+                                        include_image: false,
+                                        ..ObserveOptions::default()
+                                    }))
+                                    .await?;
+                                    vision_elements_to_ax_screen(&obs.elements, &obs.geometry)
+                                }
+                                Err(err) => return Err(err),
+                            };
                             if !sel.find_in_screen(&screen).is_empty() {
                                 found = true;
                                 stopped_reason = "found";

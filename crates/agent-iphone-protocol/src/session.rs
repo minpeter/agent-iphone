@@ -444,7 +444,10 @@ pub fn resample_stroke_path_with_corners(
     for (idx, pair) in split_indices.windows(2).enumerate() {
         let sub = &clean[pair[0]..=pair[1]];
         let share = ((n as f64) * (sub_lens[idx] / total_len)).round() as usize;
-        let sub_samples = share.max(2);
+        // Anchor straight edges between sharp corners with >= 2 interior tangent samples
+        // (start, 1/3, 2/3, end) so PencilKit's spline smoother cannot bow edges outward.
+        let min_edge_samples = if sub_lens[idx] > 400.0 { 4 } else { 2 };
+        let sub_samples = share.max(min_edge_samples);
         let resampled = resample_stroke_path(sub, sub_samples);
         if idx == 0 {
             out.extend_from_slice(&resampled);
@@ -481,8 +484,9 @@ pub struct StrokeSegment {
 ///   between contact points, cutting HID wire traffic 3x-5x on straight lines, grids, rays,
 ///   text strokes, and SVG `L/H/V` subpaths.
 /// - **Piecewise-straight sharp polygons** (every interior vertex turns > 40 deg, such as
-///   squares, triangles, stars, lightning bolts, and angular glyphs) allocate `2..=5` samples
-///   per edge rather than inflating by `duration * 90`, preserving exact corner dwell frames.
+///   squares, triangles, stars, lightning bolts, and angular glyphs) allocate `4..=8` samples
+///   per edge (at least 2 interior tangent-anchoring points per side) rather than inflating by
+///   `duration * 90`, keeping PencilKit corners razor-sharp without bowing edges.
 /// - **Smooth curves** (circles, Beziers, arcs, dense freehand) retain smooth `90 Hz`
 ///   resampling (`8..=1200`, at least `clean.len()`).
 pub fn default_stroke_samples(points: &[(u16, u16)], duration_secs: f64) -> usize {
@@ -520,7 +524,8 @@ pub fn default_stroke_samples(points: &[(u16, u16)], duration_secs: f64) -> usiz
         let dy = f64::from(pair[1].1) - f64::from(pair[0].1);
         let len = (dx * dx + dy * dy).sqrt();
         total_len += len;
-        edge_samples += ((len / 12000.0).ceil() as usize + 1).clamp(2, 5);
+        let per_edge = ((len / 3500.0).ceil() as usize + 2).clamp(4, 8);
+        edge_samples += per_edge - 1;
     }
     for i in 1..(clean.len() - 1) {
         let v1x = f64::from(clean[i].0) - f64::from(clean[i - 1].0);
@@ -9527,7 +9532,8 @@ mod tests {
         let collinear = [(10_000, 10_000), (12_000, 10_000), (14_000, 10_000)];
         assert_eq!(default_stroke_samples(&collinear, 0.40), 3);
 
-        // 4. Piecewise-straight square -> per-edge samples, far lighter than dur * 90.
+        // 4. Piecewise-straight square -> tangent-anchored per-edge samples (4..=8 per edge),
+        // crisp for PencilKit corners yet still far lighter than dur * 90 (= 72).
         let square = [
             (10_000, 10_000),
             (22_000, 10_000),
@@ -9537,8 +9543,15 @@ mod tests {
         ];
         let sq_samples = default_stroke_samples(&square, 0.80);
         assert!(
-            (9..=20).contains(&sq_samples),
-            "expected compact polygon sampling, got {sq_samples}"
+            (16..=32).contains(&sq_samples),
+            "expected crisp tangent-anchored polygon sampling, got {sq_samples}"
+        );
+        // Every side of the square must carry interior tangent points (not bare corner-to-corner jumps).
+        let sq_traj = resample_stroke_path_with_corners(&square, sq_samples, 2);
+        assert!(
+            sq_traj.len() >= 22,
+            "expected >= 22 trajectory frames for sharp square with interior edge points, got {}",
+            sq_traj.len()
         );
 
         // 5. Smooth 36-point circle -> preserves fluid >= 36 samples.

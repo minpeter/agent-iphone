@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.14 - 2026-12-21
+
+### Drawing Precision
+
+- **Tangent-anchored sharp polygon edge sampling (`agent-iphone-protocol`)**:
+  - Raised the piecewise-straight polygon per-edge allocation in `default_stroke_samples()` from `2..=5` to `4..=8` samples per edge (`((len / 3500.0).ceil() + 2).clamp(4, 8)`) and added a `>= 4` sample floor for non-trivial straight edges (`> 400` HID units) in `resample_stroke_path_with_corners()`.
+  - Guarantees at least two interior tangent-anchoring points along every straight polygon side entering/exiting a sharp corner, preventing PencilKit's spline smoother from bowing or rounding angular shapes (squares, lightning bolts, stars) while keeping 2-point straight lines/rays at compact `3..=6` frames with zero slowdown.
+
 ## 0.4.13 - 2026-12-21
 
 ### Performance & Reliability

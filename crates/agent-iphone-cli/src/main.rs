@@ -322,7 +322,7 @@ enum Commands {
         after: Option<u64>,
         #[arg(long)]
         grep: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "limit")]
         max: Option<usize>,
     },
     /// Screen recording (`start`, `stop`, `status`, or `clip` to record `seconds` into an MP4).
@@ -334,7 +334,7 @@ enum Commands {
         display_id: Option<u32>,
         #[arg(long)]
         rotation: Option<u16>,
-        #[arg(long, alias = "duration")]
+        #[arg(long, aliases = ["duration", "seconds"])]
         max_seconds: Option<f64>,
     },
     /// List built-in and saved QuickJS scripts.
@@ -7363,6 +7363,40 @@ mod cli_tests {
                 assert_eq!(max_seconds, Some(5.0));
             }
             other => panic!("expected Record, got {other:?}"),
+        }
+
+        let cli_clip = Cli::try_parse_from([
+            "agent-iphone",
+            "record",
+            "clip",
+            "--seconds",
+            "2.5",
+            "--output",
+            "clip.mp4",
+        ])
+        .unwrap();
+        match cli_clip.command {
+            Commands::Record {
+                action,
+                output,
+                max_seconds,
+                ..
+            } => {
+                assert_eq!(action, "clip");
+                assert_eq!(output.as_deref(), Some("clip.mp4"));
+                assert_eq!(max_seconds, Some(2.5));
+            }
+            other => panic!("expected Record clip, got {other:?}"),
+        }
+
+        let cli_syslog =
+            Cli::try_parse_from(["agent-iphone", "syslog", "read", "--limit", "10"]).unwrap();
+        match cli_syslog.command {
+            Commands::Syslog { action, max, .. } => {
+                assert_eq!(action, "read");
+                assert_eq!(max, Some(10));
+            }
+            other => panic!("expected Syslog read, got {other:?}"),
         }
     }
 

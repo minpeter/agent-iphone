@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.8 - 2026-12-21
+
+### Features, Speedups & Fixes
+
+- **Landscape iPad/iPhone AX frame clipping & coordinate rotation (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Detected hardware-portrait child `AXFrame`s emitted inside landscape `application` roots (`width > height`, e.g. iPadOS 27 `1180×820`) in `ax_tree::build_screen()` so the right third of landscape screens is no longer silently dropped as off-screen.
+  - Added `AxScreen::normalize_orientation_frames()` and wired it across `read`, `ax`, `find`, `observe`, `tap`, `type`, `scroll --until`, `wait`, and `settle_paste_permission`, rotating portrait child frames into interface landscape space (`landscape_left` / `landscape_right`) for pixel-exact `@eN` overlays and AX taps.
+- **Text-only OCR fast path, zero-alloc gamma lift, zero-decode PNG IHDR & real `.jpg` output (`agent-iphone-vision`, `agent-iphone-core`)**:
+  - Added `OcrOptions::skip_icon_detector` and routed `ElementsMode::Ocr`, `wait --text`, and text-only `find`/`tap`/`scroll --until` fallbacks directly through local `&RgbImage` OCR (`onnx-ocr`) without re-decoding PNGs or running the 33 MB `aether_ui_omega_detect.onnx` icon detector; routed pure `wait --changed` directly through `ElementsMode::None`.
+  - Moved dark-mode gamma lifting into the post-resize NCHW normalization loop across DBNet, AetherUI/D-FINE, and OmniParser (eliminating two 11.6 MB full-res RGB passes per frame).
+  - Added a 26-byte PNG IHDR fast path for `observe --elements-mode none` / `screenshot` (skipping full PNG pixel decode when no overlays or inline encoding are needed), and encoded genuine JPEG bytes (`0xFF 0xD8`) when `--output *.jpg` / `*.jpeg` is requested.
+- **CLI & QuickJS ergonomics (`agent-iphone`, `agent-iphone-core`)**:
+  - Fixed `agent-iphone --human status` to report `iPad (<product_type>) (iPadOS ...)` on iPads instead of hardcoded `iPhone`.
+  - Added `--seconds` alias on `record` (matching `record --help`) and `--limit` alias on `syslog`.
+  - Added `phone.scroll(direction, opts)` and options forwarding on `phone.home(opts)`, `phone.launch(bundle_id, opts)`, and `phone.key(key, opts)` in QuickJS scripts.
+
 ## 0.4.7 - 2026-12-21
 
 ### Features & Fixes

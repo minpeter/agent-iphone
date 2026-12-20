@@ -686,10 +686,16 @@ fn run_script_blocking(
                 },
                 type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
                 swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
-                key(key, count) { return this.act({ action: "press_key", key, count: count || 1 }); },
+                scroll(direction, opts) { return this.act(Object.assign({ action: "scroll", direction }, opts || {})); },
+                key(key, count) {
+                    if (count && typeof count === "object") {
+                        return this.act(Object.assign({ action: "press_key", key }, count));
+                    }
+                    return this.act({ action: "press_key", key, count: count || 1 });
+                },
                 button(button) { return this.act({ action: "press_button", button }); },
-                home() { return this.act({ action: "home" }); },
-                launch(bundle_id) { return this.act({ action: "launch_app", bundle_id }); },
+                home(opts) { return this.act(Object.assign({ action: "home" }, opts || {})); },
+                launch(bundle_id, opts) { return this.act(Object.assign({ action: "launch_app", bundle_id }, opts || {})); },
                 sleep(ms) { return __unwrap(__hostCall("sleep", JSON.stringify(ms || 100))); },
                 log(...parts) { return __unwrap(__hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
             };

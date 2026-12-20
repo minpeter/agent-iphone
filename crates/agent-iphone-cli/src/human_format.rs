@@ -381,11 +381,31 @@ fn format_canvas(val: &Value, lang: Lang) -> String {
 
 fn format_status(val: &Value, lang: Lang) -> String {
     let mut lines = Vec::new();
+    let product_type = val
+        .get("product_type")
+        .or_else(|| val.get("device").and_then(|d| d.get("product_type")))
+        .and_then(Value::as_str);
+    let device_class = val
+        .get("device_class")
+        .or_else(|| val.get("device").and_then(|d| d.get("device_class")))
+        .and_then(Value::as_str);
+    let is_ipad = device_class.is_some_and(|c| c.to_ascii_lowercase().contains("pad"))
+        || product_type.is_some_and(|p| p.starts_with("iPad"));
+    let os_label = if is_ipad { "iPadOS" } else { "iOS" };
+    let default_name = match (is_ipad, product_type) {
+        (true, Some(pt)) => format!("iPad ({pt})"),
+        (true, None) => "iPad".to_string(),
+        (false, Some(pt)) => format!("iPhone ({pt})"),
+        (false, None) => "iPhone".to_string(),
+    };
     let name = val
         .get("device_name")
         .or_else(|| val.get("name"))
+        .or_else(|| val.get("device").and_then(|d| d.get("device_name")))
         .and_then(Value::as_str)
-        .unwrap_or("iPhone");
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(default_name);
     let ios = val
         .get("ios_version")
         .and_then(Value::as_str)
@@ -397,9 +417,10 @@ fn format_status(val: &Value, lang: Lang) -> String {
         None => lang.t("UNKNOWN", "확인 불가"),
     };
     lines.push(format!(
-        "{}: {} (iOS {}, UDID: {}, {}: {})",
+        "{}: {} ({} {}, UDID: {}, {}: {})",
         lang.t("Device", "기기"),
         name,
+        os_label,
         ios,
         udid,
         lang.t("state", "상태"),
@@ -524,5 +545,18 @@ mod tests {
         let ko_d = format_human_payload("doctor", &doctor, Lang::Ko);
         assert!(en_d.contains("aether-nano-v1"));
         assert!(ko_d.contains("환경 진단") && ko_d.contains("경고"));
+
+        let ipad_status = serde_json::json!({
+            "ok": true,
+            "device_name": null,
+            "device_class": "i_pad",
+            "product_type": "iPad13,1",
+            "ios_version": "27.2.1",
+            "udid": "00008101-TEST",
+            "locked": null
+        });
+        let en_s = format_human_payload("status", &ipad_status, Lang::En);
+        assert!(en_s.contains("iPad (iPad13,1)"), "got: {en_s}");
+        assert!(en_s.contains("iPadOS 27.2.1"), "got: {en_s}");
     }
 }

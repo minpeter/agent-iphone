@@ -870,6 +870,9 @@ pub struct OcrOptions {
     /// prefer the 10-role semantic `aether_ui_omega_detect.onnx` detector when cached, falling back
     /// cleanly to primary `aether_ui_detect.onnx` if absent.
     pub prefer_semantic_roles: bool,
+    /// When `true` (e.g., `ElementsMode::Ocr`, `wait --text`, text-only `find`/`scroll --until`),
+    /// run text OCR only and skip the heavy AetherUI / D-FINE icon detector model.
+    pub skip_icon_detector: bool,
 }
 
 impl Default for OcrOptions {
@@ -882,6 +885,7 @@ impl Default for OcrOptions {
             auto_invert_dark: true,
             multi_scale: true,
             prefer_semantic_roles: false,
+            skip_icon_detector: false,
         }
     }
 }

@@ -51,7 +51,8 @@ use agent_iphone_vision::{
         OtpRedactionConfig, contains_otp_keyword, detect_otp_elements, redact_otp_boxes_in_rgb,
         scrub_otp_text,
     },
-    recover_bottom_tab_bar_slots, resolve_element_target, stabilize_element_refs, to_hid_point,
+    recover_bottom_tab_bar_slots, resolve_element_target, stabilize_element_refs,
+    to_oriented_hid_point,
     wireframe::{WireframeConfig, detect_drm_blank_screen, render_ax_wireframe_rgba},
 };
 use serde::{Deserialize, Serialize};
@@ -564,6 +565,17 @@ impl PhoneClient {
             Arc::new(MockPhoneBackend::default()),
             ControlPolicy::new(allow_control, dry_run),
         )
+    }
+
+    /// Return a client handle whose `policy.allow_control` is monotonically clamped to
+    /// `self.policy.allow_control && requested_allow_control`, sharing the live backend and state.
+    pub fn with_allow_control_clamped(&self, requested_allow_control: bool) -> Self {
+        if requested_allow_control || !self.policy.allow_control {
+            return self.clone();
+        }
+        let mut cloned = self.clone();
+        cloned.policy = Arc::new(self.policy.with_allow_control_clamped(false));
+        cloned
     }
 
     pub fn with_runtime_dir(mut self, dir: PathBuf) -> Self {
@@ -1863,7 +1875,7 @@ impl PhoneClient {
         if passcode_keypad(&screen).is_none()
             && let Some((x, y)) = use_passcode_button(&screen).and_then(frame_centre)
         {
-            let (hx, hy) = to_hid_point(x, y, CoordinateSpace::Point, Some(&geom))?;
+            let (hx, hy) = to_oriented_hid_point(x, y, CoordinateSpace::Point, Some(&geom))?;
             self.backend.tap(hx, hy).await?;
             screen = self
                 .wait_for_unlock_screen(PROMPT_TIMEOUT, |s| passcode_keypad(s).is_some())
@@ -1887,7 +1899,7 @@ impl PhoneClient {
             .into_iter()
             .map(|digit| {
                 let (x, y) = keypad[digit];
-                to_hid_point(x, y, CoordinateSpace::Point, Some(&geom))
+                to_oriented_hid_point(x, y, CoordinateSpace::Point, Some(&geom))
             })
             .collect::<Result<Vec<_>, _>>()?;
         drop(secret);
@@ -4040,14 +4052,15 @@ impl PhoneClient {
             ) {
                 return None;
             }
-            match tokio::time::timeout(
-                Duration::from_millis(1800),
-                self.backend
-                    .read_ax(Some(Duration::from_millis(1500)), false, false, false),
-            )
-            .await
+            match self
+                .backend
+                .probe_ax_fast(
+                    Some(Duration::from_millis(1500)),
+                    Duration::from_millis(1800),
+                )
+                .await
             {
-                Ok(Ok((_, screen))) if !screen.elements.is_empty() => {
+                Ok((_, screen)) if !screen.elements.is_empty() => {
                     let skew_ms = shot_done_at.elapsed().as_millis() as u64;
                     Some((screen, skew_ms))
                 }
@@ -4436,10 +4449,24 @@ impl PhoneClient {
                 })
                 .unwrap_or_else(|| if full_w.min(full_h) >= 1000 { 3.0 } else { 2.0 })
         };
+        let prev_orientation = self
+            .state
+            .lock()
+            .await
+            .last_geometry
+            .as_ref()
+            .map(|g| g.orientation.clone());
         let orientation = if full_w > full_h {
-            "landscape"
+            match prev_orientation.as_deref() {
+                Some("landscape_right") => "landscape_right",
+                Some("landscape_left") => "landscape_left",
+                _ => "landscape_left",
+            }
         } else {
-            "portrait"
+            match prev_orientation.as_deref() {
+                Some("portrait_upside_down") => "portrait_upside_down",
+                _ => "portrait",
+            }
         };
         let screen_geom = ScreenGeometry::new(full_w, full_h, orientation, scale)?;
         let obs_geom = ObservationGeometry {
@@ -5257,8 +5284,12 @@ impl PhoneClient {
                                 if el.frame.is_some() {
                                     let (cx, cy) = select_fill_focus_tap_point(&el, &resolved_scr);
                                     let geom = self.ensure_geometry().await?;
-                                    let (hx, hy) =
-                                        to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                                    let (hx, hy) = to_oriented_hid_point(
+                                        cx,
+                                        cy,
+                                        CoordinateSpace::Point,
+                                        Some(&geom),
+                                    )?;
                                     tap_target = Some((hx, hy, el.label.clone(), scrolled));
                                 }
                             }
@@ -5655,7 +5686,8 @@ impl PhoneClient {
                             PrePressTargetSnapshot::from_element(&el, &pre_screen, &display_label);
                         let (cx, cy) = select_safe_tap_point(&el, &pre_screen);
                         let geom = self.ensure_geometry().await?;
-                        let (hx, hy) = to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                        let (hx, hy) =
+                            to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
                         self.backend.tap_with_hold(hx, hy, hold_secs).await?;
                         last_hid = Some([hx, hy]);
                         pressed.push(display_label.clone());
@@ -5825,10 +5857,18 @@ impl PhoneClient {
                                     .unwrap_or_else(|| track_frame.center());
                                 let to_pt =
                                     screen_point.unwrap_or_else(|| track_frame.center());
-                                let (hx1, hy1) =
-                                    to_hid_point(from_pt.0, from_pt.1, CoordinateSpace::Point, Some(&geom))?;
-                                let (hx2, hy2) =
-                                    to_hid_point(to_pt.0, to_pt.1, CoordinateSpace::Point, Some(&geom))?;
+                                let (hx1, hy1) = to_oriented_hid_point(
+                                    from_pt.0,
+                                    from_pt.1,
+                                    CoordinateSpace::Point,
+                                    Some(&geom),
+                                )?;
+                                let (hx2, hy2) = to_oriented_hid_point(
+                                    to_pt.0,
+                                    to_pt.1,
+                                    CoordinateSpace::Point,
+                                    Some(&geom),
+                                )?;
                                 self.backend
                                     .drag(hx1, hy1, hx2, hy2, step_dur, step_pts)
                                     .await?;
@@ -8375,7 +8415,7 @@ impl PhoneClient {
         let scale = info
             .scale
             .unwrap_or(if w.min(h) >= 1000 { 3.0 } else { 2.0 });
-        let geom = ScreenGeometry::new(w, h, info.orientation.as_legacy_str(), scale)?;
+        let geom = ScreenGeometry::new(w, h, info.orientation.as_canonical_str(), scale)?;
         self.state.lock().await.last_geometry = Some(geom.clone());
         Ok(geom)
     }
@@ -8433,13 +8473,13 @@ impl PhoneClient {
         if let Some(obstruction) = detect_bottom_chrome_obstruction(&orig_el, &screen) {
             let geom = self.ensure_geometry().await?;
             let mid_x = (screen.width * 0.5).max(1.0);
-            let (hx1, hy1) = to_hid_point(
+            let (hx1, hy1) = to_oriented_hid_point(
                 mid_x,
                 obstruction.scroll_from_y,
                 CoordinateSpace::Point,
                 Some(&geom),
             )?;
-            let (hx2, hy2) = to_hid_point(
+            let (hx2, hy2) = to_oriented_hid_point(
                 mid_x,
                 obstruction.scroll_to_y,
                 CoordinateSpace::Point,
@@ -8569,7 +8609,7 @@ impl PhoneClient {
                 return Ok(false);
             };
             let geom = self.ensure_geometry().await?;
-            let (hx, hy) = to_hid_point(px, py, CoordinateSpace::Point, Some(&geom))?;
+            let (hx, hy) = to_oriented_hid_point(px, py, CoordinateSpace::Point, Some(&geom))?;
             self.backend
                 .tap_with_hold(hx, hy, DEFAULT_TAP_HOLD_SECS)
                 .await?;
@@ -8605,7 +8645,7 @@ impl PhoneClient {
             &geometry.orientation,
             scale,
         )?;
-        let (hx, hy) = to_hid_point(
+        let (hx, hy) = to_oriented_hid_point(
             f64::from(el.center.x),
             f64::from(el.center.y),
             CoordinateSpace::Pixel,
@@ -8630,20 +8670,21 @@ impl PhoneClient {
     ) -> CoreResult<Option<(u16, u16, Option<String>, bool)>> {
         if let (Some(x), Some(y)) = (req.x, req.y) {
             let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-            let geom = if matches!(space, CoordinateSpace::Pixel | CoordinateSpace::Point) {
-                Some(self.ensure_geometry().await?)
-            } else {
+            let geom = if matches!(space, CoordinateSpace::Hid) {
                 None
+            } else {
+                Some(self.ensure_geometry().await?)
             };
-            let (hx, hy) = to_hid_point(x, y, space, geom.as_ref())?;
+            let (hx, hy) = to_oriented_hid_point(x, y, space, geom.as_ref())?;
             let hit_label = {
                 let st = self.state.lock().await;
                 st.last_observation.as_ref().and_then(|obs| {
-                    crate::pilot::hit_test_elements_at_hid(
+                    crate::pilot::hit_test_elements_at_hid_oriented(
                         hx,
                         hy,
                         obs.geometry.width,
                         obs.geometry.height,
+                        &obs.geometry.orientation,
                         &obs.elements,
                     )
                 })
@@ -8661,7 +8702,7 @@ impl PhoneClient {
                 .ok_or_else(|| CoreError::coded("NO_FRAME", "matched AX element has no frame"))?;
             let (cx, cy) = select_safe_tap_point(&el, &screen);
             let geom = self.ensure_geometry().await?;
-            let (hx, hy) = to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+            let (hx, hy) = to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
             return Ok(Some((hx, hy, el.label.clone(), scrolled)));
         }
         if req.element_ref.is_some() || req.label.is_some() || req.identifier.is_some() {
@@ -8676,12 +8717,10 @@ impl PhoneClient {
             // Scroll-surviving RowAnchorRef resolution: if `@eN` was anchored to an AX row and the
             // live AX tree shifted (e.g., after a table/list scroll), follow the row's new frame!
             if let Some(ref anchor) = cached_anchor
-                && let Ok(Ok((_, live_scr))) = tokio::time::timeout(
-                    Duration::from_millis(600),
-                    self.backend
-                        .read_ax(Some(Duration::from_millis(500)), false, false, false),
-                )
-                .await
+                && let Ok((_, live_scr)) = self
+                    .backend
+                    .probe_ax_fast(Some(Duration::from_millis(500)), Duration::from_millis(600))
+                    .await
                 && let Some(live_el) = resolve_row_anchor(&live_scr, anchor)
                 && let Some(frame) = live_el.frame
             {
@@ -8691,13 +8730,13 @@ impl PhoneClient {
                 if let Some(obstruction) = detect_bottom_chrome_obstruction(live_el, &live_scr) {
                     let geom = self.ensure_geometry().await?;
                     let mid_x = (live_scr.width * 0.5).max(1.0);
-                    let (hx1, hy1) = to_hid_point(
+                    let (hx1, hy1) = to_oriented_hid_point(
                         mid_x,
                         obstruction.scroll_from_y,
                         CoordinateSpace::Point,
                         Some(&geom),
                     )?;
-                    let (hx2, hy2) = to_hid_point(
+                    let (hx2, hy2) = to_oriented_hid_point(
                         mid_x,
                         obstruction.scroll_to_y,
                         CoordinateSpace::Point,
@@ -8719,7 +8758,7 @@ impl PhoneClient {
                 }
                 let (cx, cy) = target_frame.center();
                 let geom = self.ensure_geometry().await?;
-                let (hx, hy) = to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                let (hx, hy) = to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
                 return Ok(Some((hx, hy, target_label, scrolled)));
             }
             if let Some(obs) = last_obs.as_ref() {
@@ -8769,7 +8808,8 @@ impl PhoneClient {
                 if el.frame.is_some() {
                     let (cx, cy) = select_safe_tap_point(&el, &screen);
                     let geom = self.ensure_geometry().await?;
-                    let (hx, hy) = to_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                    let (hx, hy) =
+                        to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
                     return Ok(Some((hx, hy, el.label.clone(), scrolled)));
                 }
             }
@@ -8798,13 +8838,13 @@ impl PhoneClient {
     async fn resolve_scroll_coords(&self, req: &PhoneAction) -> CoreResult<(u16, u16, u16, u16)> {
         if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (req.x, req.y, req.x2, req.y2) {
             let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-            let geom = if matches!(space, CoordinateSpace::Pixel | CoordinateSpace::Point) {
-                Some(self.ensure_geometry().await?)
-            } else {
+            let geom = if matches!(space, CoordinateSpace::Hid) {
                 None
+            } else {
+                Some(self.ensure_geometry().await?)
             };
-            let (hx1, hy1) = to_hid_point(x1, y1, space, geom.as_ref())?;
-            let (hx2, hy2) = to_hid_point(x2, y2, space, geom.as_ref())?;
+            let (hx1, hy1) = to_oriented_hid_point(x1, y1, space, geom.as_ref())?;
+            let (hx2, hy2) = to_oriented_hid_point(x2, y2, space, geom.as_ref())?;
             return Ok((hx1, hy1, hx2, hy2));
         }
         // Viewport/content scroll semantics:
@@ -8817,21 +8857,24 @@ impl PhoneClient {
             .trim()
             .to_ascii_lowercase();
         let (nx1, ny1, nx2, ny2) = scroll_direction_to_norm_drag(&dir)?;
-        let (hx1, hy1) = to_hid_point(nx1, ny1, CoordinateSpace::Normalized, None)?;
-        let (hx2, hy2) = to_hid_point(nx2, ny2, CoordinateSpace::Normalized, None)?;
+        let geom = self.ensure_geometry().await.ok();
+        let (hx1, hy1) =
+            to_oriented_hid_point(nx1, ny1, CoordinateSpace::Normalized, geom.as_ref())?;
+        let (hx2, hy2) =
+            to_oriented_hid_point(nx2, ny2, CoordinateSpace::Normalized, geom.as_ref())?;
         Ok((hx1, hy1, hx2, hy2))
     }
 
     async fn resolve_swipe_coords(&self, req: &PhoneAction) -> CoreResult<(u16, u16, u16, u16)> {
         if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (req.x, req.y, req.x2, req.y2) {
             let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-            let geom = if matches!(space, CoordinateSpace::Pixel | CoordinateSpace::Point) {
-                Some(self.ensure_geometry().await?)
-            } else {
+            let geom = if matches!(space, CoordinateSpace::Hid) {
                 None
+            } else {
+                Some(self.ensure_geometry().await?)
             };
-            let (hx1, hy1) = to_hid_point(x1, y1, space, geom.as_ref())?;
-            let (hx2, hy2) = to_hid_point(x2, y2, space, geom.as_ref())?;
+            let (hx1, hy1) = to_oriented_hid_point(x1, y1, space, geom.as_ref())?;
+            let (hx2, hy2) = to_oriented_hid_point(x2, y2, space, geom.as_ref())?;
             return Ok((hx1, hy1, hx2, hy2));
         }
         let dir = req
@@ -8854,8 +8897,11 @@ impl PhoneClient {
                 ));
             }
         };
-        let (hx1, hy1) = to_hid_point(nx1, ny1, CoordinateSpace::Normalized, None)?;
-        let (hx2, hy2) = to_hid_point(nx2, ny2, CoordinateSpace::Normalized, None)?;
+        let geom = self.ensure_geometry().await.ok();
+        let (hx1, hy1) =
+            to_oriented_hid_point(nx1, ny1, CoordinateSpace::Normalized, geom.as_ref())?;
+        let (hx2, hy2) =
+            to_oriented_hid_point(nx2, ny2, CoordinateSpace::Normalized, geom.as_ref())?;
         Ok((hx1, hy1, hx2, hy2))
     }
 
@@ -8867,8 +8913,9 @@ impl PhoneClient {
         }
         let (fx, fy) = agent_iphone_vision::BANNER_DISMISS_FROM_NORM;
         let (tx, ty) = agent_iphone_vision::BANNER_DISMISS_TO_NORM;
-        let (hx1, hy1) = to_hid_point(fx, fy, CoordinateSpace::Normalized, None)?;
-        let (hx2, hy2) = to_hid_point(tx, ty, CoordinateSpace::Normalized, None)?;
+        let geom = self.ensure_geometry().await.ok();
+        let (hx1, hy1) = to_oriented_hid_point(fx, fy, CoordinateSpace::Normalized, geom.as_ref())?;
+        let (hx2, hy2) = to_oriented_hid_point(tx, ty, CoordinateSpace::Normalized, geom.as_ref())?;
         self.backend.drag(hx1, hy1, hx2, hy2, 0.2, 10).await?;
         let deadline = Instant::now() + Duration::from_secs_f64(wait_timeout_s.max(0.2));
         while Instant::now() < deadline {
@@ -10879,8 +10926,13 @@ impl PhoneClient {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let req_allow_control = params
+                    .get("allow_control")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(self.policy.allow_control);
+                let script_client = Arc::new(self.with_allow_control_clamped(req_allow_control));
                 let res = crate::scripting::run_script(
-                    Arc::new(self.clone()),
+                    script_client,
                     code,
                     crate::scripting::ScriptRunOptions {
                         args: script_args,
@@ -21246,5 +21298,97 @@ mod wait_ready_tests {
             .await
             .expect("home with allow_while_locked=true should succeed when lock state is unknown");
         assert!(home_res["ok"].as_bool().unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn daemon_script_clamps_allow_control_and_landscape_tap_rotates_hid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let daemon_client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Read-only `script` routed to a control-enabled daemon MUST succeed for reads
+        //    and reject mutations (`CONTROL_DISABLED`) via monotonic `allow_control` clamping.
+        let ro_read = daemon_client
+            .dispatch_ipc_method(
+                "script",
+                serde_json::json!({
+                    "code": "phone.status().product_type",
+                    "allow_control": false
+                }),
+            )
+            .await
+            .expect("read-only script read should succeed through daemon");
+        assert_eq!(ro_read["ok"], Value::Bool(true));
+
+        let ro_mutate_err = daemon_client
+            .dispatch_ipc_method(
+                "script",
+                serde_json::json!({
+                    "code": "phone.home()",
+                    "allow_control": false
+                }),
+            )
+            .await
+            .expect_err("clamped read-only script must reject phone.home()");
+        assert!(
+            ro_mutate_err.to_string().contains("CONTROL_DISABLED"),
+            "expected CONTROL_DISABLED from clamped read-only script, got {ro_mutate_err:?}"
+        );
+
+        let ro_daemon = PhoneClient::with_allow_control_clamped(&daemon_client, false);
+        let ro_escalate_err = ro_daemon
+            .dispatch_ipc_method(
+                "script",
+                serde_json::json!({
+                    "code": "phone.home()",
+                    "allow_control": true
+                }),
+            )
+            .await
+            .expect_err("read-only daemon must never allow request allow_control=true escalation");
+        assert!(
+            ro_escalate_err.to_string().contains("CONTROL_DISABLED"),
+            "expected CONTROL_DISABLED when read-only daemon rejects escalation, got {ro_escalate_err:?}"
+        );
+
+        // 2. Landscape-left geometry (2360x1640) must rotate tap pixel coordinates into physical
+        //    portrait HID coordinates `(1 - sy, sx)`.
+        {
+            let mut st = daemon_client.state.lock().await;
+            st.last_geometry =
+                Some(ScreenGeometry::new(2360, 1640, "landscape_left", 2.0).unwrap());
+        }
+        let tap_res = daemon_client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(1736.0),
+                y: Some(1017.0),
+                coord_space: Some("pixel".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("landscape tap should succeed");
+        let hid = tap_res["hid"].as_array().expect("hid array");
+        let hx = hid[0].as_u64().unwrap() as u16;
+        let hy = hid[1].as_u64().unwrap() as u16;
+        // Expected rotated HID for (1736/2359, 1017/1639) under landscape_left: ~(24871, 48228)
+        assert!(
+            (i32::from(hx) - 24871).abs() <= 50 && (i32::from(hy) - 48228).abs() <= 50,
+            "expected landscape_left rotated HID ~(24871, 48228), got ({hx}, {hy})"
+        );
+
+        // 3. Heavy Wi-Fi RPCs (`observe`, `crashes`, `qa`) get >= 75s client IPC timeout.
+        assert!(
+            crate::ipc::recommended_ipc_timeout("observe", &serde_json::json!({}))
+                >= Duration::from_secs(75)
+        );
+        assert!(
+            crate::ipc::recommended_ipc_timeout("crashes", &serde_json::json!({}))
+                >= Duration::from_secs(75)
+        );
     }
 }

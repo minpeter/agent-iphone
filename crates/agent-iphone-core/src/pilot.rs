@@ -16,7 +16,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use agent_iphone_vision::{CoordinateSpace, to_hid_point};
+use agent_iphone_vision::{CoordinateSpace, from_hid_point, to_oriented_hid_point};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1149,17 +1149,35 @@ fn is_policy_risky_label(label: &str) -> bool {
 ///
 /// Prefers any containing commit-like/risky element (so a nested benign sub-label cannot mask a
 /// risky button), otherwise returns the smallest-area containing labeled element.
-pub(crate) fn hit_test_elements_at_hid(
+pub(crate) fn hit_test_elements_at_hid_oriented(
     hx: u16,
     hy: u16,
     pixel_width: u32,
     pixel_height: u32,
+    orientation: &str,
     elements: &[agent_iphone_vision::UiElement],
 ) -> Option<String> {
     let px_w = f64::from(pixel_width.max(1));
     let px_h = f64::from(pixel_height.max(1));
-    let px = (f64::from(hx) / 65535.0) * px_w;
-    let py = (f64::from(hy) / 65535.0) * px_h;
+    let scale = if pixel_width.min(pixel_height) >= 1000 {
+        3.0
+    } else {
+        2.0
+    };
+    let (px, py) = agent_iphone_vision::ScreenGeometry::new(
+        pixel_width.max(1),
+        pixel_height.max(1),
+        orientation,
+        scale,
+    )
+    .ok()
+    .and_then(|geom| from_hid_point(hx, hy, CoordinateSpace::Pixel, Some(&geom)).ok())
+    .unwrap_or_else(|| {
+        (
+            (f64::from(hx) / 65535.0) * px_w,
+            (f64::from(hy) / 65535.0) * px_h,
+        )
+    });
 
     let mut best_risky: Option<(f64, String)> = None;
     let mut best_any: Option<(f64, String)> = None;
@@ -1208,12 +1226,13 @@ fn hit_test_action_coords_label(
     let space = CoordinateSpace::parse(action.coord_space.as_deref().unwrap_or("pixel")).ok()?;
     let fallback_geom = screen_geometry_for_observation(obs);
     let geom_ref = screen_geom.or(fallback_geom.as_ref());
-    let (hx, hy) = to_hid_point(x, y, space, geom_ref).ok()?;
-    hit_test_elements_at_hid(
+    let (hx, hy) = to_oriented_hid_point(x, y, space, geom_ref).ok()?;
+    hit_test_elements_at_hid_oriented(
         hx,
         hy,
         obs.geometry.width,
         obs.geometry.height,
+        &obs.geometry.orientation,
         &obs.elements,
     )
 }

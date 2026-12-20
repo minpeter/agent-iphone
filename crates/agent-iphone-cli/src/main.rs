@@ -6603,9 +6603,11 @@ async fn try_dispatch_via_daemon_at(
             args_json,
             timeout_s,
         } => {
-            // Keep `--show` local and never let a read-only or `--require-human-approval` CLI
-            // escalate through a less-strict daemon (matches McpServer::try_dispatch_via_daemon).
-            if show.is_some() || !cli.allow_control || cli.require_human_approval {
+            // Keep `--show` local and never let `--require-human-approval` bypass a stricter local
+            // approval flow; read-only scripts (`allow_control = false`) STILL route through the
+            // targeted daemon with monotonic `allow_control` clamping so multi-device
+            // `AGENT_IPHONE_SOCKET` routing never falls back to a different local USB device.
+            if show.is_some() || cli.require_human_approval {
                 return None;
             }
             let args_map: Map<String, Value> = match args_json {
@@ -6623,6 +6625,7 @@ async fn try_dispatch_via_daemon_at(
                     "args": args_map,
                     "timeout_s": timeout_s,
                     "session_key": session,
+                    "allow_control": cli.allow_control,
                 }),
             )
         }
@@ -7312,18 +7315,26 @@ mod cli_tests {
                 .expect_err("read-only mutating command must fail");
             assert_eq!(err.code(), "CONTROL_DISABLED");
         }
-        // Read-only `script` returns None so read-only scripts run against the local read-only policy.
+        // Read-only `script` MUST route through the targeted daemon with `allow_control: false`
+        // (monotonic clamping) so multi-device `AGENT_IPHONE_SOCKET` targeting never falls back to
+        // an unrelated local USB device.
         let ro_script =
             Cli::try_parse_from(["agent-iphone", "script", "-c", "phone.status()"]).unwrap();
-        assert!(
-            try_dispatch_via_daemon_at(&readonly_ctx, &ro_script.command, &sock)
-                .await
-                .is_none()
-        );
-        assert!(
-            dispatcher.calls.lock().unwrap().is_empty(),
-            "daemon should have received zero calls from blocked read-only commands"
-        );
+        let ro_script_res = try_dispatch_via_daemon_at(&readonly_ctx, &ro_script.command, &sock)
+            .await
+            .expect("read-only script must route through targeted daemon")
+            .expect("read-only script daemon dispatch should succeed");
+        assert!(ro_script_res["ok"].as_bool().unwrap_or(false));
+        {
+            let calls = dispatcher.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "daemon should have received only the read-only script call (zero blocked mutating calls)"
+            );
+            assert_eq!(calls[0].0, "script");
+            assert_eq!(calls[0].1["allow_control"], Value::Bool(false));
+        }
 
         // Read-only CLI `status` and `capabilities` must both mask `control_enabled: false`.
         for argv in [

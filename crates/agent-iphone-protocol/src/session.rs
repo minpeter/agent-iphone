@@ -1168,6 +1168,7 @@ pub struct ProtocolSession {
     supervisor: Arc<ConnectionSupervisor>,
     supervisor_generation: u64,
     invalidated_generation: Arc<AtomicU64>,
+    last_applied_invalidation_generation: u64,
     heartbeat_monitor: Option<LiveHeartbeatMonitor>,
     location_sim: Option<ActiveLocationSimulation>,
     geometry_fence: GestureGeometryFence,
@@ -1287,6 +1288,7 @@ impl ProtocolSession {
             supervisor,
             supervisor_generation: 0,
             invalidated_generation,
+            last_applied_invalidation_generation: 0,
             heartbeat_monitor: None,
             location_sim: None,
             geometry_fence: GestureGeometryFence::new(),
@@ -1345,7 +1347,11 @@ impl ProtocolSession {
 
     fn sync_supervisor_invalidation(&mut self) {
         let invalidated = self.invalidated_generation.load(Ordering::Acquire);
-        if self.supervisor_generation > 0 && invalidated >= self.supervisor_generation {
+        if self.supervisor_generation > 0
+            && invalidated >= self.supervisor_generation
+            && invalidated > self.last_applied_invalidation_generation
+        {
+            self.last_applied_invalidation_generation = invalidated;
             self.reset_hid_client();
             self.indigo_hid_client = None;
             self.app_service_client = None;
@@ -1377,6 +1383,10 @@ impl ProtocolSession {
         self.supervisor_generation = supervised.generation;
 
         let hb_timeout = self.io_timeout.min(Duration::from_secs(3));
+        // Only spawn lockdownd `HeartbeatClient` over USB (`usb_provider`). Over Wi-Fi/Tailscale
+        // RemotePairing tunnels, `com.apple.mobile.heartbeat.shim.remote` drops immediately with
+        // `device socket io failed` on iOS/iPadOS 27.2.1, which would falsely mark a healthy
+        // Wi-Fi CDTunnel invalidated.
         let hb_client = if let Some(ref provider) = self.usb_provider {
             match tokio::time::timeout(hb_timeout, HeartbeatClient::connect(provider)).await {
                 Ok(Ok(client)) => Some(client),
@@ -1385,22 +1395,6 @@ impl ProtocolSession {
                     None
                 }
                 Err(_) => None,
-            }
-        } else if self
-            .handshake
-            .services
-            .contains_key("com.apple.mobile.heartbeat.shim.remote")
-        {
-            match self
-                .tunnel
-                .connect_service_with_timeout::<HeartbeatClient>(&mut self.handshake, hb_timeout)
-                .await
-            {
-                Ok(client) => Some(client),
-                Err(err) => {
-                    debug!("RSD HeartbeatClient connect skipped ({err})");
-                    None
-                }
             }
         } else {
             None

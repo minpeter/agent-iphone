@@ -163,6 +163,51 @@ pub const DRAG_RELEASE_SETTLE: Duration = Duration::from_millis(20);
 /// Bounded TTL for Darwin-generation-keyed lock classification cache entries.
 const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
 
+/// Negative-cache cooldown after an accessibility tree read/probe times out so best-effort
+/// preflight probes (`resolve_foreground_context`, `ensure_input_unlocked`, `probe_ax_lock_signal`)
+/// do not stall every subsequent `launch_app` / `act` call on AX-unresponsive iOS builds.
+const AX_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(20);
+
+/// Short TTL for cached backlight probes so rapid `launch_app` / `act` sequences do not repeat
+/// `getdisplayinfo` every few hundred milliseconds when `getlockstate` is unimplemented.
+const BACKLIGHT_PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Minimum per-attempt timeout for Wi-Fi `ScreenCaptureServiceClient` screenshots so high-entropy
+/// 16-bit Display-P3 PNG frames (e.g. live Camera / Magnifier viewfinders, ~15–17 MB) finish
+/// transferring over Wi-Fi/Tailscale instead of timing out mid-stream at 20 s.
+const WIFI_SCREENSHOT_MIN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Returns `true` when CoreDevice `ScreenCaptureService` explicitly rejected `requestedFormat`
+/// (e.g. `NSCocoaErrorDomain 4864: Cannot initialize ScreenshotImageFormat from invalid String value jpeg`).
+/// Such errors are deterministic schema rejections, so reconnecting and retrying JPEG is pointless.
+pub fn is_screenshot_format_rejected_error(err: &ProtocolError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("screenshotimageformat")
+        || msg.contains("requestedformat")
+        || msg.contains("invalid string value jpeg")
+        || (msg.contains("nscocoaerrordomain") && msg.contains("4864"))
+}
+
+/// Returns `true` when CoreDevice `deviceinfo` explicitly reports that `getlockstate` is not
+/// implemented on the running iOS build (e.g. iOS 27.2.1 `CoreDevice.ActionError` code 2).
+pub fn is_getlockstate_unimplemented_error(err: &ProtocolError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not implemented") && msg.contains("getlockstate")
+}
+
+/// Returns `true` when a screenshot attempt failed with a transient transport/socket error that
+/// warrants a brief backoff + fresh `ScreenCaptureServiceClient` retry (e.g. Metal/AVCapture
+/// surface transition immediately after launching Camera, FaceTime, or Magnifier).
+pub fn is_transient_screenshot_error(err: &ProtocolError) -> bool {
+    matches!(
+        err,
+        ProtocolError::Idevice(_)
+            | ProtocolError::Io(_)
+            | ProtocolError::Connection(_)
+            | ProtocolError::Timeout(_)
+    ) && !is_screenshot_format_rejected_error(err)
+}
+
 /// Compute a path-MTU-aware TCP MSS for a Wi-Fi or Tailscale RemotePairing tunnel.
 ///
 /// Caps Tailscale (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) to `1220` bytes and standard LAN
@@ -1108,6 +1153,9 @@ pub struct ProtocolSession {
     screen_capture_client:
         Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     screencapture_jpeg_unsupported: bool,
+    getlockstate_unsupported: bool,
+    ax_unhealthy_until: Option<std::time::Instant>,
+    last_backlight_probe: Option<(std::time::Instant, DisplayAodState)>,
     pasteboard_pool: Option<PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>>,
     last_clipboard_restore_warning: Option<String>,
     darwin_push: DarwinPushEngine,
@@ -1224,6 +1272,9 @@ impl ProtocolSession {
             active_display_unique_id: None,
             screen_capture_client: None,
             screencapture_jpeg_unsupported: false,
+            getlockstate_unsupported: false,
+            ax_unhealthy_until: None,
+            last_backlight_probe: None,
             pasteboard_pool: None,
             last_clipboard_restore_warning: None,
             darwin_push: DarwinPushEngine::new(),
@@ -2134,6 +2185,9 @@ impl ProtocolSession {
     /// that as "carry on" rather than "locked": an unanswerable query must never
     /// block work that would have succeeded.
     pub async fn lock_state(&mut self) -> ProtocolResult<Option<bool>> {
+        if self.getlockstate_unsupported {
+            return Ok(None);
+        }
         let timeout = self.io_timeout;
         match self
             .invoke_device_info_cached(
@@ -2150,8 +2204,14 @@ impl ProtocolSession {
                 }
                 Ok(locked)
             }
-            Err(ProtocolError::Service { .. }) => Ok(None),
+            Err(ProtocolError::Service { .. }) => {
+                self.getlockstate_unsupported = true;
+                Ok(None)
+            }
             Err(err) => {
+                if is_getlockstate_unimplemented_error(&err) {
+                    self.getlockstate_unsupported = true;
+                }
                 // iOS 27.3 beta safe path: never surface "PasswordProtected" in
                 // place of a lock state, and never guess "locked" here.
                 debug!("getlockstate unavailable while checking lock state: {err}");
@@ -2261,6 +2321,12 @@ impl ProtocolSession {
     /// expose (`getlockstate` answers "not implemented"), and it distinguishes a
     /// sleeping display from an awake one.
     async fn probe_backlight(&mut self) -> DisplayAodState {
+        let now = std::time::Instant::now();
+        if let Some((probed_at, state)) = self.last_backlight_probe
+            && now.saturating_duration_since(probed_at) < BACKLIGHT_PROBE_CACHE_TTL
+        {
+            return state;
+        }
         let timeout = self.io_timeout.min(Duration::from_secs(5));
         let probe = self
             .invoke_device_info_cached(
@@ -2285,17 +2351,21 @@ impl ProtocolSession {
         };
         if state != DisplayAodState::Unknown {
             self.darwin_push.update_aod_state(state).await;
+            self.last_backlight_probe = Some((now, state));
         }
         state
     }
 
     /// One bounded AX read, reduced to a lock signal.
     async fn probe_ax_lock_signal(&mut self) -> AxProbeSignal {
-        // AX is normally the fastest service on a healthy device; bound it so a
-        // wedged tunnel cannot turn a precheck into a second timeout.
-        let budget = Duration::from_secs(8);
-        match tokio::time::timeout(budget, self.read_ax_screen(None, false, false, false)).await {
-            Ok(Ok((_, screen))) => {
+        // AX is normally the fastest service on a healthy device; bound it tightly and respect
+        // `ax_unhealthy_until` so an AX-unresponsive build does not stall every `launch_app` by 8s.
+        let budget = Duration::from_secs(3);
+        match self
+            .read_ax_screen_probe(Some(Duration::from_secs(5)), budget)
+            .await
+        {
+            Ok((_, screen)) => {
                 if classify_lock_from_ax(&screen) == Some(true) {
                     AxProbeSignal::CoverSheetDetected
                 } else if screen.elements.is_empty() {
@@ -2304,11 +2374,11 @@ impl ProtocolSession {
                     AxProbeSignal::AvailableUnlocked
                 }
             }
-            Ok(Err(err)) => {
+            Err(ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_)) => AxProbeSignal::TimedOut,
+            Err(err) => {
                 debug!("AX lock probe failed: {err}");
                 AxProbeSignal::Unavailable
             }
-            Err(_) => AxProbeSignal::TimedOut,
         }
     }
 
@@ -2409,21 +2479,46 @@ impl ProtocolSession {
                     debug!("getdisplayinfo failed (continuing with partial info): {err}");
                 }
             }
-            match self
-                .invoke_device_info_cached(
-                    "com.apple.coredevice.feature.getlockstate",
-                    plist::Dictionary::new(),
-                    timeout,
-                )
-                .await
-            {
-                Ok(p) => {
-                    lock_res = parse_lockstate_response(&plist_to_json(&p));
+            if self.getlockstate_unsupported {
+                if let Some(push_locked) = self.darwin_push.snapshot().await.known_lock_state() {
+                    lock_res = crate::lockstate::LockStateResult {
+                        locked: Some(push_locked),
+                        source: "darwin_push".to_string(),
+                        warning: None,
+                    };
+                } else {
+                    lock_res = fallback_on_lockstate_error("getlockstate not implemented", None);
                 }
-                Err(err @ ProtocolError::Timeout(_)) => return Err(err),
-                Err(err) => {
-                    // iOS 27.3 beta safe path: NEVER fall back to PasswordProtected!
-                    lock_res = fallback_on_lockstate_error(&err.to_string(), None);
+            } else {
+                match self
+                    .invoke_device_info_cached(
+                        "com.apple.coredevice.feature.getlockstate",
+                        plist::Dictionary::new(),
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(p) => {
+                        lock_res = parse_lockstate_response(&plist_to_json(&p));
+                    }
+                    Err(err @ ProtocolError::Timeout(_)) => return Err(err),
+                    Err(err) => {
+                        if is_getlockstate_unimplemented_error(&err) {
+                            self.getlockstate_unsupported = true;
+                        }
+                        // iOS 27.3 beta safe path: NEVER fall back to PasswordProtected!
+                        if let Some(push_locked) =
+                            self.darwin_push.snapshot().await.known_lock_state()
+                        {
+                            lock_res = crate::lockstate::LockStateResult {
+                                locked: Some(push_locked),
+                                source: "darwin_push".to_string(),
+                                warning: None,
+                            };
+                        } else {
+                            lock_res = fallback_on_lockstate_error(&err.to_string(), None);
+                        }
+                    }
                 }
             }
         } else {
@@ -2594,40 +2689,68 @@ impl ProtocolSession {
         } else {
             ImageFormat::Png
         };
-        let display_uid = self.active_display_unique_id.clone();
-        let timeout = self.io_timeout;
-        let first = with_io_timeout(timeout, "screenshot", async {
-            let client = self.ensure_screen_capture_client().await?;
-            client
-                .take_screenshot(display_uid.as_deref(), fmt)
-                .await
-                .map_err(ProtocolError::Idevice)
-        })
-        .await;
-        match first {
-            Ok(bytes) => Ok(bytes),
-            Err(err) => {
-                self.screen_capture_client = None;
-                if matches!(err, ProtocolError::Timeout(_)) {
-                    return Err(err);
+        let timeout = if self.transport_kind == crate::types::TransportKind::Wifi {
+            self.io_timeout.max(WIFI_SCREENSHOT_MIN_TIMEOUT)
+        } else {
+            self.io_timeout
+        };
+        let mut display_uid = self.active_display_unique_id.clone();
+        // Transient socket resets happen right after launching Metal/AVCapture camera apps
+        // (Camera, FaceTime, Magnifier). Allow up to 2 fresh-client retries with brief backoff
+        // for PNG, but never retry deterministic format rejections (such as unsupported JPEG).
+        let retry_backoffs: &[Duration] = if jpeg {
+            &[]
+        } else {
+            &[Duration::from_millis(300), Duration::from_millis(700)]
+        };
+
+        let mut attempt = 0usize;
+        loop {
+            let op = if attempt == 0 {
+                "screenshot"
+            } else {
+                "screenshot(retry)"
+            };
+            let uid_arg = display_uid.clone();
+            let res = with_io_timeout(timeout, op, async {
+                let client = self.ensure_screen_capture_client().await?;
+                client
+                    .take_screenshot(uid_arg.as_deref(), fmt)
+                    .await
+                    .map_err(ProtocolError::Idevice)
+            })
+            .await;
+
+            match res {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    if is_screenshot_format_rejected_error(&err) {
+                        // Schema rejection leaves the XPC channel completely healthy; do not drop
+                        // the persistent client or waste a reconnect retrying the same format.
+                        return Err(err);
+                    }
+                    self.screen_capture_client = None;
+                    if matches!(err, ProtocolError::Timeout(_))
+                        || !is_transient_screenshot_error(&err)
+                        || attempt >= retry_backoffs.len()
+                    {
+                        return Err(err);
+                    }
+                    let backoff = retry_backoffs[attempt];
+                    debug!(
+                        attempt = attempt + 1,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "persistent ScreenCaptureServiceClient failed ({err}); reconnecting after backoff"
+                    );
+                    // If an explicit displayUniqueID was rejected (e.g. after fold/camera
+                    // transition), fall back to `None` on retry so capture self-heals cleanly.
+                    if display_uid.is_some() {
+                        self.active_display_unique_id = None;
+                        display_uid = None;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
                 }
-                debug!("persistent ScreenCaptureServiceClient failed ({err}); reconnecting once");
-                // If an explicit displayUniqueID was rejected (e.g. after fold transition), fall
-                // back to `None` on the single retry so screenshot capture self-heals cleanly.
-                let retry_uid = if display_uid.is_some() {
-                    self.active_display_unique_id = None;
-                    None
-                } else {
-                    None
-                };
-                with_io_timeout(timeout, "screenshot(retry)", async {
-                    let client = self.ensure_screen_capture_client().await?;
-                    client
-                        .take_screenshot(retry_uid, fmt)
-                        .await
-                        .map_err(ProtocolError::Idevice)
-                })
-                .await
             }
         }
     }
@@ -4411,6 +4534,103 @@ impl ProtocolSession {
         Ok(())
     }
 
+    /// Best-effort tightly bounded AX probe for preflight guards (`resolve_foreground_context`,
+    /// `ensure_input_unlocked`, `probe_ax_lock_signal`).
+    ///
+    /// Enforces `timeout` strictly *inside* `ProtocolSession` and returns `ProtocolError::AxTimeout`
+    /// on timeout so `IosCoreDeviceBackend`'s `SessionSlotGuard` is never cancelled and the
+    /// healthy CDTunnel / `AppService` / `ScreenCapture` session is preserved. When an AX probe
+    /// times out on an AX-unresponsive build, caches a negative cooldown (`AX_UNHEALTHY_COOLDOWN`)
+    /// so subsequent probes fail fast in 0 ms.
+    pub async fn read_ax_screen_probe(
+        &mut self,
+        max_age: Option<Duration>,
+        timeout: Duration,
+    ) -> ProtocolResult<(u64, AxScreen)> {
+        self.sync_supervisor_invalidation();
+        let now = std::time::Instant::now();
+        if self.ax_unhealthy_until.is_some_and(|until| now < until) {
+            return Err(ProtocolError::AxTimeout(
+                "AX probe skipped during recent AX-timeout cooldown".into(),
+            ));
+        }
+        let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
+        if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
+            self.last_seen_ax_invalidation_epoch = current_ax_epoch;
+            self.invalidate_ax_cache().await;
+        }
+        let started = std::time::Instant::now();
+        let deadline = started + timeout;
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                return Err(ProtocolError::AxTimeout(format!(
+                    "AX probe budget ({} ms) exhausted before open",
+                    timeout.as_millis()
+                )));
+            }
+            if let Err(err) = self.open_ax_connection(rem).await {
+                if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
+                    self.ax_unhealthy_until =
+                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    return Err(ProtocolError::AxTimeout(err.to_string()));
+                }
+                return Err(err);
+            }
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            self.ax_conn = None;
+            self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+            return Err(ProtocolError::AxTimeout(format!(
+                "AX probe budget ({} ms) exhausted after open",
+                timeout.as_millis()
+            )));
+        }
+        let conn = self.ax_conn.as_ref().unwrap();
+        let read_res = tokio::time::timeout(
+            rem,
+            conn.read_screen_with_options(AxReadOptions {
+                max_age,
+                full: false,
+                initial_dump_only: true,
+                include_offscreen: false,
+                raw: false,
+                timeout: rem,
+            }),
+        )
+        .await;
+        match read_res {
+            Ok(Ok((seq, mut screen))) => {
+                self.ax_unhealthy_until = None;
+                self.enrich_ax_app_bundle_ids(&mut screen).await;
+                Ok((seq, screen))
+            }
+            Ok(Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_)))) => {
+                self.ax_conn = None;
+                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                Err(ProtocolError::AxTimeout(err.to_string()))
+            }
+            Ok(Err(err)) => {
+                self.ax_conn = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.ax_conn = None;
+                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                Err(ProtocolError::AxTimeout(format!(
+                    "AX probe timed out after {} ms",
+                    timeout.as_millis()
+                )))
+            }
+        }
+    }
+
     /// Read the foreground accessibility tree via persistent `remoteAXService` DTX connection.
     ///
     /// Self-heals stalled `axauditd` DTX streams: on `AxTimeout` / `Timeout` / `Io`, sends a
@@ -4439,12 +4659,18 @@ impl ProtocolSession {
         let read_timeout = self.io_timeout.max(Duration::from_secs(16));
         let first = {
             let conn = self.ax_conn.as_ref().unwrap();
-            with_io_timeout(
+            match tokio::time::timeout(
                 read_timeout,
-                "read_ax_screen",
                 conn.read_screen(max_age, full, include_offscreen, raw),
             )
             .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(ProtocolError::AxTimeout(format!(
+                    "read_ax_screen timed out after {:.1}s",
+                    read_timeout.as_secs_f64()
+                ))),
+            }
         };
         let result = match first {
             Ok(ok) => Ok(ok),
@@ -4464,21 +4690,31 @@ impl ProtocolSession {
                 self.open_ax_connection(open_timeout).await?;
                 let retry_timeout = self.io_timeout.min(Duration::from_secs(10));
                 let conn = self.ax_conn.as_ref().unwrap();
-                let retry = with_io_timeout(
+                let retry = match tokio::time::timeout(
                     retry_timeout,
-                    "read_ax_screen_retry",
                     conn.read_screen(None, false, include_offscreen, raw),
                 )
-                .await;
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(ProtocolError::AxTimeout(format!(
+                        "read_ax_screen_retry timed out after {:.1}s",
+                        retry_timeout.as_secs_f64()
+                    ))),
+                };
                 if retry.is_err() {
-                    // Never leave a known-stalled stream cached.
+                    // Never leave a known-stalled stream cached, and arm negative cooldown so
+                    // best-effort preflight probes don't keep stalling subsequent actions.
                     self.ax_conn = None;
+                    self.ax_unhealthy_until =
+                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
                 }
                 retry
             }
             Err(other) => Err(other),
         };
         let (seq, mut screen) = result?;
+        self.ax_unhealthy_until = None;
         self.enrich_ax_app_bundle_ids(&mut screen).await;
         Ok((seq, screen))
     }
@@ -8439,5 +8675,40 @@ mod tests {
         assert!(caps.motion_service);
         assert!(!caps.observe_darwin_notification);
         assert!(!caps.stream_process_list);
+    }
+
+    #[test]
+    fn classifies_ios_27_screenshot_format_rejection_and_transient_errors() {
+        let format_err = ProtocolError::Service {
+            service: "screencaptureservice".into(),
+            message: "NSCocoaErrorDomain code 4864: Cannot initialize ScreenshotImageFormat from invalid String value jpeg".into(),
+        };
+        assert!(is_screenshot_format_rejected_error(&format_err));
+        assert!(!is_transient_screenshot_error(&format_err));
+
+        let jpeg_err = ProtocolError::Connection("invalid String value jpeg".into());
+        assert!(is_screenshot_format_rejected_error(&jpeg_err));
+        assert!(!is_transient_screenshot_error(&jpeg_err));
+
+        let socket_err = ProtocolError::Connection("device socket io failed".into());
+        assert!(!is_screenshot_format_rejected_error(&socket_err));
+        assert!(is_transient_screenshot_error(&socket_err));
+
+        let timeout_err = ProtocolError::Timeout("screenshot timed out after 45.0s".into());
+        assert!(is_transient_screenshot_error(&timeout_err));
+
+        let io_err = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        ));
+        assert!(is_transient_screenshot_error(&io_err));
+
+        let unimpl = ProtocolError::Service {
+            service: "deviceinfo".into(),
+            message: "CoreDevice.ActionError code 2: com.apple.coredevice.feature.getlockstate is not implemented".into(),
+        };
+        assert!(is_getlockstate_unimplemented_error(&unimpl));
+        let transient = ProtocolError::Timeout("getlockstate timed out".into());
+        assert!(!is_getlockstate_unimplemented_error(&transient));
     }
 }

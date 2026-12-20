@@ -160,6 +160,25 @@ pub trait PhoneBackend: Send + Sync {
         raw: bool,
     ) -> CoreResult<(u64, AxScreen)>;
 
+    /// Bounded, non-evicting accessibility probe for hot-path guards (`resolve_foreground_context`,
+    /// `ensure_input_unlocked`). Implementations that hold a persistent session should enforce
+    /// `timeout` inside the session so a slow/unresponsive AX server never tears down the tunnel.
+    async fn probe_ax_fast(
+        &self,
+        max_age: Option<Duration>,
+        timeout: Duration,
+    ) -> CoreResult<(u64, AxScreen)> {
+        match tokio::time::timeout(timeout, self.read_ax(max_age, false, false, false)).await {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Protocol(
+                agent_iphone_protocol::ProtocolError::AxTimeout(format!(
+                    "probe_ax_fast timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )),
+            )),
+        }
+    }
+
     /// File transfer.
     async fn push_file(
         &self,
@@ -908,7 +927,27 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
-        ios_call!(self, "screenshot", |s| s.screenshot(jpeg))
+        // Large 16-bit Display-P3 PNG frames from active camera/Metal viewfinders (~16 MB)
+        // over Wi-Fi/Tailscale can exceed the default 30s call timeout; keep at least 55s headroom.
+        let timeout = self.call_timeout().max(Duration::from_secs(55));
+        let first = ios_call_timeout!(self, "screenshot", timeout, |s| s.screenshot(jpeg));
+        match first {
+            Ok(bytes) => Ok(bytes),
+            Err(CoreError::Protocol(ref proto_err))
+                if agent_iphone_protocol::is_transient_screenshot_error(proto_err) =>
+            {
+                // Screenshot is purely read-only: if a Metal/AVCapture transition wedged the
+                // tunnel or capture socket mid-frame, evict the session and perform one clean
+                // reconnect + retry after a short settle delay.
+                {
+                    let mut guard = self.session.lock().await;
+                    *guard = None;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                ios_call_timeout!(self, "screenshot_retry", timeout, |s| s.screenshot(jpeg))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn list_apps(
@@ -1131,6 +1170,19 @@ impl PhoneBackend for IosCoreDeviceBackend {
             include_offscreen,
             raw
         ))
+    }
+
+    async fn probe_ax_fast(
+        &self,
+        max_age: Option<Duration>,
+        timeout: Duration,
+    ) -> CoreResult<(u64, AxScreen)> {
+        // Give the outer safety-net timeout generous headroom over `timeout` so the inner
+        // `read_ax_screen_probe` fires first and returns `ProtocolError::AxTimeout` without
+        // arming `SessionSlotGuard` to tear down the healthy CoreDevice tunnel.
+        let safety_timeout = timeout + Duration::from_secs(2);
+        ios_call_timeout!(self, "probe_ax_fast", safety_timeout, |s| s
+            .read_ax_screen_probe(max_age, timeout))
     }
 
     async fn push_file(

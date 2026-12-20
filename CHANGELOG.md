@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.15 - 2026-12-21
+
+### Drawing Precision
+
+- **Micro-stroke touch-down anchor & 60 Hz Nyquist cadence floor (`agent-iphone-protocol`)**:
+  - Added an initial touch-down contact anchor (`10ms` for simple straight segments, `16ms` / ~1 iOS 60 Hz frame for multi-vertex curves & closed loops) in `send_stroke_frames()` before starting the stroke motion clock, so UIKit / PencilKit latches `touchesBegan` at the exact start coordinate without swallowing opening strokes into touch-slop.
+  - Added `effective_stroke_duration()` enforcing a `60 Hz` Nyquist duration floor (`60ms` for 3-vertex angles, up to `120ms` for 8+ vertex closed loops) while keeping 2-point straight lines fast down to `40ms` — closing `10–20px` micro-typography loops (`0`, `O`, `C`, `6`, `S`) cleanly without manual duration tuning.
+
 ## 0.4.14 - 2026-12-21
 
 ### Drawing Precision

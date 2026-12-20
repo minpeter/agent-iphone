@@ -11,7 +11,9 @@ use serde_json::Value;
 #[serde(rename_all = "snake_case")]
 pub enum DeviceClass {
     #[default]
+    #[serde(rename = "iphone", alias = "i_phone")]
     IPhone,
+    #[serde(rename = "ipad", alias = "i_pad")]
     IPad,
     AppleTv,
     Watch,

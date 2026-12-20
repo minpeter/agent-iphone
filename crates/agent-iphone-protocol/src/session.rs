@@ -7824,11 +7824,20 @@ fn parse_display_info_fields(
             }
         });
 
-    let pw = (w / scale).round().max(1.0) as u32;
-    let ph = (h / scale).round().max(1.0) as u32;
+    let is_landscape = matches!(
+        orientation,
+        Orientation::LandscapeLeft | Orientation::LandscapeRight
+    );
+    let (eff_w, eff_h) = if (is_landscape && w < h) || (!is_landscape && w > h) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let pw = (eff_w / scale).round().max(1.0) as u32;
+    let ph = (eff_h / scale).round().max(1.0) as u32;
     (
-        Some(w.round() as u32),
-        Some(h.round() as u32),
+        Some(eff_w.round() as u32),
+        Some(eff_h.round() as u32),
         Some(pw),
         Some(ph),
         Some(scale),
@@ -8872,5 +8881,59 @@ mod tests {
             service: "displayservice".into(),
             message: "CoreDevice 9022 busy".into(),
         }));
+    }
+
+    #[test]
+    fn parse_display_info_fields_orients_landscape_dimensions_and_device_class_serializes_cleanly()
+    {
+        // Live iPad Air 4 CoreDevice display_info payload: hardware portrait panel [1640, 2360]
+        // with `currentDeviceOrientation: "landscapeLeft"`.
+        let ipad_landscape = serde_json::json!({
+            "displays": [{
+                "primary": true,
+                "currentMode": { "size": [1640, 2360], "scale": 2.0 }
+            }],
+            "orientation": { "currentDeviceOrientation": "landscapeLeft" }
+        });
+        let (sw, sh, pw, ph, scale, orient) = parse_display_info_fields(&ipad_landscape);
+        assert_eq!(sw, Some(2360));
+        assert_eq!(sh, Some(1640));
+        assert_eq!(pw, Some(1180));
+        assert_eq!(ph, Some(820));
+        assert_eq!(scale, Some(2.0));
+        assert_eq!(orient, Orientation::LandscapeLeft);
+
+        let iphone_portrait = serde_json::json!({
+            "displays": [{
+                "primary": true,
+                "currentMode": { "size": [1179, 2556], "scale": 3.0 }
+            }],
+            "orientation": { "currentDeviceOrientation": "portrait" }
+        });
+        let (sw, sh, pw, ph, scale, orient) = parse_display_info_fields(&iphone_portrait);
+        assert_eq!(sw, Some(1179));
+        assert_eq!(sh, Some(2556));
+        assert_eq!(pw, Some(393));
+        assert_eq!(ph, Some(852));
+        assert_eq!(scale, Some(3.0));
+        assert_eq!(orient, Orientation::Portrait);
+
+        // DeviceClass serializes as canonical "ipad"/"iphone" and accepts legacy "i_pad"/"i_phone".
+        assert_eq!(
+            serde_json::to_string(&DeviceClass::IPad).unwrap(),
+            "\"ipad\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeviceClass::IPhone).unwrap(),
+            "\"iphone\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DeviceClass>("\"i_pad\"").unwrap(),
+            DeviceClass::IPad
+        );
+        assert_eq!(
+            serde_json::from_str::<DeviceClass>("\"i_phone\"").unwrap(),
+            DeviceClass::IPhone
+        );
     }
 }

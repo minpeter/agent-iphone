@@ -339,9 +339,11 @@ enum Commands {
     },
     /// List built-in and saved QuickJS scripts.
     Scripts,
-    /// Run an inline QuickJS script (`--code` / `-c`) or saved script (`--name`).
+    /// Run an inline QuickJS script (`--code` / `-c` / `-e` / positional expression) or saved script (`--name`).
     Script {
-        #[arg(short = 'c', long)]
+        /// Optional positional inline QuickJS expression (shorthand for `--code`).
+        expr: Option<String>,
+        #[arg(short = 'c', short_alias = 'e', long, alias = "eval")]
         code: Option<String>,
         #[arg(long)]
         name: Option<String>,
@@ -3893,6 +3895,7 @@ async fn run_subcommand_inner(
         }
         Commands::Scripts => Ok(serde_json::json!({ "ok": true, "scripts": list_scripts() })),
         Commands::Script {
+            expr,
             code,
             name,
             show,
@@ -3905,7 +3908,7 @@ async fn run_subcommand_inner(
                 })?;
                 return Ok(serde_json::json!({ "ok": true, "script": s }));
             }
-            let src = match (code, name) {
+            let src = match (code.or(expr), name) {
                 (Some(c), _) => c,
                 (None, Some(n)) => {
                     find_script(&n)
@@ -3920,7 +3923,7 @@ async fn run_subcommand_inner(
                 _ => {
                     return Err(agent_iphone_core::CoreError::coded(
                         "INVALID_PARAMS",
-                        "Provide --code, --name, or --show",
+                        "Provide --code / -e / positional expression, --name, or --show",
                     ));
                 }
             };
@@ -6016,16 +6019,14 @@ async fn try_dispatch_via_daemon_at(
             output,
             fast,
             max_dim,
-            budget_ms,
+            budget_ms: _,
         } => {
-            if *fast || budget_ms.is_some() {
-                return None;
-            }
             strip_inline_image = true;
+            let effective_max_dim = (*max_dim).or(if *fast { Some(720) } else { None });
             let opts = ObserveOptions {
                 output_path: output.clone(),
                 elements_mode: Some("none".into()),
-                max_dim: *max_dim,
+                max_dim: effective_max_dim,
                 include_image: false,
                 session_key: session,
                 ..Default::default()
@@ -6726,6 +6727,7 @@ async fn try_dispatch_via_daemon_at(
             )
         }
         Commands::Script {
+            expr,
             code,
             name,
             show,
@@ -6739,6 +6741,7 @@ async fn try_dispatch_via_daemon_at(
             if show.is_some() || cli.require_human_approval {
                 return None;
             }
+            let effective_code = code.as_ref().or(expr.as_ref());
             let args_map: Map<String, Value> = match args_json {
                 Some(raw) => match serde_json::from_str(raw) {
                     Ok(m) => m,
@@ -6749,7 +6752,7 @@ async fn try_dispatch_via_daemon_at(
             (
                 "script",
                 serde_json::json!({
-                    "code": code,
+                    "code": effective_code,
                     "name": name,
                     "args": args_map,
                     "timeout_s": timeout_s,
@@ -7105,8 +7108,25 @@ async fn try_dispatch_via_daemon_at(
         obj.insert("udid".into(), Value::String(target_udid.clone()));
     }
 
+    let ipc_started = Instant::now();
     match call_ipc(endpoint, method, params).await {
         Ok(mut val) => {
+            if let Commands::Screenshot {
+                fast, budget_ms, ..
+            } = cmd
+                && (*fast || budget_ms.is_some())
+                && let Some(obj) = val.as_object_mut()
+            {
+                let elapsed_ms = ipc_started.elapsed().as_millis() as u64;
+                let target_budget_ms = budget_ms.unwrap_or(2000);
+                obj.insert("fast_mode".into(), Value::Bool(*fast));
+                obj.insert("elapsed_ms".into(), serde_json::json!(elapsed_ms));
+                obj.insert("budget_ms".into(), serde_json::json!(target_budget_ms));
+                obj.insert(
+                    "within_budget".into(),
+                    Value::Bool(elapsed_ms <= target_budget_ms),
+                );
+            }
             if method == "diagnose"
                 && let Commands::Diagnose { html, otel_out, .. } = cmd
             {
@@ -7288,6 +7308,26 @@ mod cli_tests {
             } => {
                 assert_eq!(code.as_deref(), Some("1+1"));
                 assert_eq!(timeout_s, Some(12.0));
+            }
+            other => panic!("expected Script, got {other:?}"),
+        }
+
+        let cli_script_e =
+            Cli::try_parse_from(["agent-iphone", "script", "-e", "phone.status()"]).unwrap();
+        match cli_script_e.command {
+            Commands::Script { code, expr, .. } => {
+                assert_eq!(code.as_deref(), Some("phone.status()"));
+                assert!(expr.is_none());
+            }
+            other => panic!("expected Script, got {other:?}"),
+        }
+
+        let cli_script_pos =
+            Cli::try_parse_from(["agent-iphone", "script", "phone.status().ok"]).unwrap();
+        match cli_script_pos.command {
+            Commands::Script { code, expr, .. } => {
+                assert!(code.is_none());
+                assert_eq!(expr.as_deref(), Some("phone.status().ok"));
             }
             other => panic!("expected Script, got {other:?}"),
         }

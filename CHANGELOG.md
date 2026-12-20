@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.9 - 2026-12-21
+
+### Fixes & Ergonomics
+
+- **Orientation-consistent landscape `status` / `ensure_geometry` dimensions & canonical `device_class` (`agent-iphone-protocol`, `agent-iphone`)**:
+  - Updated `parse_display_info_fields()` so landscape CoreDevice `display_info` payloads (e.g. iPad Air 4 hardware panel `[1640, 2360]` with `currentDeviceOrientation: "landscapeLeft"`) report oriented `screen_width: 2360, screen_height: 1640, point_width: 1180, point_height: 820` matching `observe` pixel space instead of inverted portrait dimensions, preventing `ensure_geometry()` from caching transposed coordinates before the first `observe`.
+  - Fixed `DeviceClass` JSON serialization so `IPhone`/`IPad` emit `"iphone"`/`"ipad"` instead of `"i_phone"`/`"i_pad"` (while keeping `"i_phone"`/`"i_pad"` serde deserialization aliases for backward compatibility).
+- **Sparse centered landscape AX 90° rotation (`agent-iphone-protocol`)**:
+  - Extended portrait-in-landscape detection in `ax_tree::build_screen()` and `AxScreen::normalize_orientation_frames()` with a conservative rotated-text-strip heuristic (`tall_labeled >= 2 && wide_labeled == 0` inside portrait width) so sparse centered landscape screens (such as iPad Lock Screen where all centered elements stay below `y + h <= 820`) also rotate into pixel-exact landscape coordinates while remaining strictly idempotent.
+- **Warm-daemon `screenshot --fast` dispatch & `script -e` / positional expression shorthand (`agent-iphone`)**:
+  - Routed `agent-iphone screenshot --fast` / `--budget-ms` through the warm running daemon instead of bypassing IPC and opening a cold Wi-Fi tunnel, preserving `fast_mode`, `elapsed_ms`, `budget_ms`, and `within_budget` reporting.
+  - Added `-e` / `--eval` aliases and optional positional expression support on `agent-iphone script` (e.g. `agent-iphone script -e "phone.status()"` or `agent-iphone script "phone.status().ok"`).
+
 ## 0.4.8 - 2026-12-21
 
 ### Features, Speedups & Fixes

@@ -26,6 +26,7 @@ pub mod push_engine;
 pub mod remote_ax;
 pub mod session;
 pub mod slider;
+pub mod svg_path;
 pub mod syslog;
 pub mod tailnet;
 pub mod traffic;
@@ -181,10 +182,10 @@ pub use remote_ax::{AxReadOptions, POST_DUMP_QUIESCENCE, REMOTE_AX_SERVICE, Remo
 pub use session::{
     ConnectionConfig, DEFAULT_IO_TIMEOUT_SECS, DEFAULT_STREAM_ITEM_TIMEOUT_SECS,
     DRAG_RELEASE_SETTLE, MIN_TUNNEL_MSS, PINCH_INITIAL_HOLD, PINCH_LIFT_SETTLE_FRAMES,
-    PINCH_LIFT_SETTLE_INTERVAL, ProtocolSession, SharedProtocolSession, TAILNET_IP_ENV,
-    TAILSCALE_TUNNEL_MSS, TOUCH_PRIMER_COORD, TunnelTransport, USB_TUNNEL_MSS, WIFI_LAN_TUNNEL_MSS,
-    compute_wifi_tunnel_mss, darwin_notification_invalidates_ax, discover_devices,
-    discover_devices_with_options, ease_out_cubic, effective_transport_mode,
+    PINCH_LIFT_SETTLE_INTERVAL, ProtocolSession, SharedProtocolSession, StrokeSegment,
+    TAILNET_IP_ENV, TAILSCALE_TUNNEL_MSS, TOUCH_PRIMER_COORD, TunnelTransport, USB_TUNNEL_MSS,
+    WIFI_LAN_TUNNEL_MSS, compute_wifi_tunnel_mss, darwin_notification_invalidates_ax,
+    discover_devices, discover_devices_with_options, ease_out_cubic, effective_transport_mode,
     extract_coredevice_error_code, is_coredevice_error_10004_message,
     is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error,
     is_pair_verify_failed_error, is_screenshot_format_rejected_error,
@@ -197,6 +198,7 @@ pub use slider::{
     DEFAULT_SLIDER_STALL_EPSILON, DEFAULT_SLIDER_TOLERANCE, SliderConfig, SliderController,
     SliderOrientation, SliderStepAction, parse_ax_slider_ratio,
 };
+pub use svg_path::{SvgPathTransform, flatten_svg_path};
 pub use syslog::{SyslogEntry, SyslogFilter, SyslogHandle, SyslogRingBuffer, SyslogStatus};
 pub use tailnet::{
     DEFAULT_LOOPBACK_VIRTUAL_IPV4_CLIENT, DEFAULT_LOOPBACK_VIRTUAL_IPV4_PEER,

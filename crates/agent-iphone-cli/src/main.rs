@@ -152,12 +152,15 @@ enum Commands {
     Observe(Box<ObserveArgs>),
     /// Fast-budget screenshot (alias for `observe --elements-mode none` with optional latency budget).
     Screenshot {
-        /// Filename for the saved PNG inside the private runtime screenshots directory (any directory component is stripped for safety).
+        /// Filename for the saved PNG/JPG inside the private runtime screenshots directory (any directory component is stripped for safety).
         #[arg(long)]
         output: Option<String>,
         /// Enable fast-budget mode (compact max_dim=720 and latency budget reporting).
         #[arg(long)]
         fast: bool,
+        /// Decode the latest frame directly from an active live HEVC display stream/recording (~50ms) instead of ScreenCaptureService, falling back automatically if no stream is running.
+        #[arg(long)]
+        via_stream: bool,
         /// Optional maximum dimension in pixels for downscaling.
         #[arg(long)]
         max_dim: Option<u32>,
@@ -165,7 +168,7 @@ enum Commands {
         #[arg(long)]
         budget_ms: Option<u64>,
     },
-    /// Read full accessibility tree over remoteAXService.
+    /// Read full accessibility tree over remoteAXService (with optional `--fallback vision` for canvas/Metal apps).
     Read {
         #[arg(long, alias = "app")]
         app_only: bool,
@@ -177,6 +180,9 @@ enum Commands {
         raw: bool,
         #[arg(long)]
         max_age_ms: Option<u64>,
+        /// Optional fallback when RemoteAX is unavailable (`vision`, `auto`, or `ocr`).
+        #[arg(long)]
+        fallback: Option<String>,
     },
     /// Find accessibility tree elements matching a selector string.
     Find {
@@ -889,7 +895,28 @@ struct ScrollArgs {
 struct StrokeArgs {
     /// JSON array of waypoints: `[[x1,y1],[x2,y2],...]` or `[{"x":...,"y":...},...]`.
     #[arg(long)]
-    points: String,
+    points: Option<String>,
+    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn in one batched HID session.
+    #[arg(long)]
+    svg_path: Option<String>,
+    /// X origin / offset for `--svg-path`.
+    #[arg(long)]
+    x: Option<f64>,
+    /// Y origin / offset for `--svg-path`.
+    #[arg(long)]
+    y: Option<f64>,
+    /// Target bounding-box width for `--svg-path` (aspect-preserving fit with `--x`, `--y`, `--height`).
+    #[arg(long)]
+    width: Option<f64>,
+    /// Target bounding-box height for `--svg-path` (aspect-preserving fit with `--x`, `--y`, `--width`).
+    #[arg(long)]
+    height: Option<f64>,
+    /// Uniform scale factor for `--svg-path` when `--width`/`--height` are omitted.
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Inter-stroke gap in milliseconds when drawing multi-subpath `--svg-path` (default: 20).
+    #[arg(long)]
+    gap_ms: Option<u64>,
     #[arg(long, default_value = "pixel")]
     coord_space: String,
     #[arg(long)]
@@ -903,6 +930,62 @@ struct StrokeArgs {
     /// Permit drawing while the iPhone is locked.
     #[arg(long)]
     allow_while_locked: bool,
+}
+
+impl StrokeArgs {
+    fn to_phone_action(
+        &self,
+        session_key: Option<String>,
+        include_image: Option<bool>,
+    ) -> agent_iphone_core::CoreResult<PhoneAction> {
+        if let Some(ref svg) = self.svg_path {
+            return Ok(PhoneAction {
+                action: Some("svg_path".into()),
+                svg_path: Some(svg.clone()),
+                x: self.x,
+                y: self.y,
+                width: self.width,
+                height: self.height,
+                scale: self.scale,
+                gap_ms: self.gap_ms,
+                coord_space: Some(self.coord_space.clone()),
+                duration: self.duration,
+                steps: self.steps,
+                confirm_risky: self.confirm_risky,
+                observe_after: self.observe_after,
+                allow_while_locked: self.allow_while_locked,
+                include_image,
+                session_key,
+                ..Default::default()
+            });
+        }
+        let raw_points = self.points.as_deref().ok_or_else(|| {
+            agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                "stroke requires either --points <JSON> or --svg-path <SVG d>",
+            )
+        })?;
+        let parsed_points: Vec<agent_iphone_core::StrokePoint> = serde_json::from_str(raw_points)
+            .map_err(|e| {
+            agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                format!("invalid --points JSON array: {e}"),
+            )
+        })?;
+        Ok(PhoneAction {
+            action: Some("stroke".into()),
+            points: Some(parsed_points),
+            coord_space: Some(self.coord_space.clone()),
+            duration: self.duration,
+            steps: self.steps,
+            confirm_risky: self.confirm_risky,
+            observe_after: self.observe_after,
+            allow_while_locked: self.allow_while_locked,
+            include_image,
+            session_key,
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -3376,6 +3459,7 @@ async fn run_subcommand_inner(
         Commands::Screenshot {
             output,
             fast,
+            via_stream,
             max_dim,
             budget_ms,
         } => {
@@ -3384,6 +3468,7 @@ async fn run_subcommand_inner(
             let mut obs = client
                 .observe(&ObserveOptions {
                     output_path: output,
+                    method: via_stream.then(|| "stream".into()),
                     elements_mode: Some("none".into()),
                     max_dim: effective_max_dim,
                     include_image: false,
@@ -3414,9 +3499,17 @@ async fn run_subcommand_inner(
             full,
             raw,
             max_age_ms,
+            fallback,
         } => {
             client
-                .read(app_only, include_offscreen, full, raw, max_age_ms)
+                .read_with_fallback(
+                    app_only,
+                    include_offscreen,
+                    full,
+                    raw,
+                    max_age_ms,
+                    fallback.as_deref(),
+                )
                 .await
         }
         Commands::Find {
@@ -3538,37 +3631,8 @@ async fn run_subcommand_inner(
                 .await
         }
         Commands::Stroke(stroke_args) => {
-            let StrokeArgs {
-                points,
-                coord_space,
-                duration,
-                steps,
-                confirm_risky,
-                observe_after,
-                allow_while_locked,
-            } = *stroke_args;
-            let parsed_points: Vec<agent_iphone_core::StrokePoint> = serde_json::from_str(&points)
-                .map_err(|e| {
-                    agent_iphone_core::CoreError::coded(
-                        "INVALID_PARAMS",
-                        format!("invalid --points JSON array: {e}"),
-                    )
-                })?;
-            client
-                .act(&PhoneAction {
-                    action: Some("stroke".into()),
-                    points: Some(parsed_points),
-                    coord_space: Some(coord_space),
-                    duration,
-                    steps,
-                    confirm_risky,
-                    observe_after,
-                    allow_while_locked,
-                    include_image: Some(false),
-                    session_key: session,
-                    ..Default::default()
-                })
-                .await
+            let act = stroke_args.to_phone_action(session, Some(false))?;
+            client.act(&act).await
         }
         Commands::Type {
             text,
@@ -6086,6 +6150,7 @@ async fn try_dispatch_via_daemon_at(
         Commands::Screenshot {
             output,
             fast,
+            via_stream,
             max_dim,
             budget_ms: _,
         } => {
@@ -6093,6 +6158,7 @@ async fn try_dispatch_via_daemon_at(
             let effective_max_dim = (*max_dim).or(if *fast { Some(720) } else { None });
             let opts = ObserveOptions {
                 output_path: output.clone(),
+                method: (*via_stream).then(|| "stream".into()),
                 elements_mode: Some("none".into()),
                 max_dim: effective_max_dim,
                 include_image: false,
@@ -6110,6 +6176,7 @@ async fn try_dispatch_via_daemon_at(
             full,
             raw,
             max_age_ms,
+            fallback,
         } => (
             "read",
             serde_json::json!({
@@ -6118,6 +6185,7 @@ async fn try_dispatch_via_daemon_at(
                 "full": full,
                 "raw": raw,
                 "max_age_ms": max_age_ms,
+                "fallback": fallback,
             }),
         ),
         Commands::Find {
@@ -6263,41 +6331,14 @@ async fn try_dispatch_via_daemon_at(
             }
         }
         Commands::Stroke(stroke_args) => {
-            let StrokeArgs {
-                points,
-                coord_space,
-                duration,
-                steps,
-                confirm_risky,
-                observe_after,
-                allow_while_locked,
-            } = stroke_args.as_ref();
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
                     "Mutating device control requires --allow-control.",
                 )));
             }
-            let parsed_points: Vec<agent_iphone_core::StrokePoint> =
-                match serde_json::from_str(points) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Some(Err(agent_iphone_core::CoreError::coded(
-                            "INVALID_PARAMS",
-                            format!("invalid --points JSON array: {e}"),
-                        )));
-                    }
-                };
-            let act = PhoneAction {
-                action: Some("stroke".into()),
-                points: Some(parsed_points),
-                coord_space: Some(coord_space.clone()),
-                duration: *duration,
-                steps: *steps,
-                confirm_risky: *confirm_risky,
-                observe_after: *observe_after,
-                allow_while_locked: *allow_while_locked,
-                session_key: session,
-                ..Default::default()
+            let act = match stroke_args.to_phone_action(session, None) {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
             };
             match serde_json::to_value(act) {
                 Ok(v) => ("act", v),
@@ -7534,11 +7575,73 @@ mod cli_tests {
         .unwrap();
         match cli_stroke.command {
             Commands::Stroke(args) => {
-                assert_eq!(args.points, "[[100,200],[300,400],[500,200]]");
+                assert_eq!(
+                    args.points.as_deref(),
+                    Some("[[100,200],[300,400],[500,200]]")
+                );
                 assert_eq!(args.duration, Some(0.5));
                 assert_eq!(args.steps, Some(60));
             }
             other => panic!("expected Stroke, got {other:?}"),
+        }
+
+        let cli_svg = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "stroke",
+            "--svg-path",
+            "M0 0 L100 0 L50 100 Z",
+            "--x",
+            "300",
+            "--y",
+            "200",
+            "--width",
+            "400",
+            "--height",
+            "400",
+            "--gap-ms",
+            "15",
+        ])
+        .unwrap();
+        match cli_svg.command {
+            Commands::Stroke(args) => {
+                let act = args.to_phone_action(None, None).unwrap();
+                assert_eq!(act.action.as_deref(), Some("svg_path"));
+                assert_eq!(act.svg_path.as_deref(), Some("M0 0 L100 0 L50 100 Z"));
+                assert_eq!(act.x, Some(300.0));
+                assert_eq!(act.y, Some(200.0));
+                assert_eq!(act.width, Some(400.0));
+                assert_eq!(act.height, Some(400.0));
+                assert_eq!(act.gap_ms, Some(15));
+            }
+            other => panic!("expected Stroke, got {other:?}"),
+        }
+
+        let cli_read_fb =
+            Cli::try_parse_from(["agent-iphone", "read", "--fallback", "vision"]).unwrap();
+        match cli_read_fb.command {
+            Commands::Read { fallback, .. } => {
+                assert_eq!(fallback.as_deref(), Some("vision"));
+            }
+            other => panic!("expected Read, got {other:?}"),
+        }
+
+        let cli_stream_shot = Cli::try_parse_from([
+            "agent-iphone",
+            "screenshot",
+            "--via-stream",
+            "--output",
+            "live.jpg",
+        ])
+        .unwrap();
+        match cli_stream_shot.command {
+            Commands::Screenshot {
+                via_stream, output, ..
+            } => {
+                assert!(via_stream);
+                assert_eq!(output.as_deref(), Some("live.jpg"));
+            }
+            other => panic!("expected Screenshot, got {other:?}"),
         }
 
         let cli_rec = Cli::try_parse_from([

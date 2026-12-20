@@ -56,6 +56,11 @@ pub const DISCONTINUITY_FIR_COOLDOWN: Duration = Duration::from_secs(1);
 /// Stall duration without a decoded video access unit before emitting a `PLI+FIR` keyframe request.
 pub const VIDEO_STALL_RECOVERY_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Periodic `PLI+FIR` IDR keyframe refresh cadence during live display streams and MP4 recordings
+/// so recorded MP4 files have frequent seekable keyframes (~every 3 s) and cached in-memory
+/// keyframes stay fresh for fast stream-backed screenshots.
+pub const PERIODIC_RECORDING_KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
+
 /// Default age after which an uncleaned display stream marker is considered orphaned even if its
 /// PID was recycled (6 hours).
 pub const DEFAULT_ORPHAN_MARKER_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
@@ -1376,6 +1381,8 @@ impl HidAuthGate {
                 let mut frame_seq: u64 = 0;
                 let mut last_rctl_sent = Instant::now();
                 let mut last_liveness_sent = Instant::now();
+                let mut last_keyframe_at = Instant::now();
+                let mut last_periodic_fir_at = Instant::now();
                 let mut marker_recorded = initial_remote_ssrc != 0;
 
                 loop {
@@ -1390,11 +1397,16 @@ impl HidAuthGate {
                         last_liveness_sent = now;
                         let liveness = rtcp_stats.build_liveness_packet(now);
                         let _ = video_udp.send_to(peer_port, liveness).await;
-                        if rtcp_stats.should_send_stall_recovery(now)
+                        let needs_periodic_kf = now.saturating_duration_since(last_keyframe_at)
+                            >= PERIODIC_RECORDING_KEYFRAME_INTERVAL
+                            && now.saturating_duration_since(last_periodic_fir_at)
+                                >= PERIODIC_RECORDING_KEYFRAME_INTERVAL;
+                        if (rtcp_stats.should_send_stall_recovery(now) || needs_periodic_kf)
                             && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
                         {
+                            last_periodic_fir_at = now;
                             debug!(
-                                "video stream stalled >=3s without frame; sending PLI+FIR recovery"
+                                "video stream requesting IDR keyframe via PLI+FIR (periodic={needs_periodic_kf})"
                             );
                             let _ = video_udp.send_to(peer_port, kf_req).await;
                         }
@@ -1519,6 +1531,7 @@ impl HidAuthGate {
                                     annex_b: framed,
                                 };
                                 if is_key {
+                                    last_keyframe_at = recv_now;
                                     if let Ok(mut slot) = latest_kf_bg.lock() {
                                         *slot = Some(live_frame.clone());
                                     }
@@ -2207,6 +2220,8 @@ impl ActiveRecording {
             let mut packets: u64 = 0;
             let mut last_rctl_sent = started;
             let mut last_liveness_sent = started;
+            let mut last_keyframe_at = started;
+            let mut last_periodic_fir_at = started;
             let mut marker_recorded = initial_remote_ssrc != 0;
 
             while !stop_bg.load(Ordering::SeqCst) {
@@ -2225,10 +2240,17 @@ impl ActiveRecording {
                     last_liveness_sent = now;
                     let liveness = rtcp_stats.build_liveness_packet(now);
                     let _ = video_udp.send_to(peer_port, liveness).await;
-                    if rtcp_stats.should_send_stall_recovery(now)
+                    let needs_periodic_kf = now.saturating_duration_since(last_keyframe_at)
+                        >= PERIODIC_RECORDING_KEYFRAME_INTERVAL
+                        && now.saturating_duration_since(last_periodic_fir_at)
+                            >= PERIODIC_RECORDING_KEYFRAME_INTERVAL;
+                    if (rtcp_stats.should_send_stall_recovery(now) || needs_periodic_kf)
                         && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
                     {
-                        debug!("recording stalled >=3s without frame; sending PLI+FIR recovery");
+                        last_periodic_fir_at = now;
+                        debug!(
+                            "recording requesting IDR keyframe via PLI+FIR (periodic={needs_periodic_kf})"
+                        );
                         let _ = video_udp.send_to(peer_port, kf_req).await;
                     }
                 }
@@ -2376,6 +2398,7 @@ impl ActiveRecording {
                                 annex_b: framed,
                             };
                             if is_key {
+                                last_keyframe_at = recv_now;
                                 if let Ok(mut slot) = latest_kf_bg.lock() {
                                     *slot = Some(live_frame.clone());
                                 }

@@ -2889,12 +2889,13 @@ impl McpServer {
             "phone_read" => {
                 let p: ReadParams = serde_json::from_value(args)?;
                 let res = client
-                    .read(
+                    .read_with_fallback(
                         p.app_only.unwrap_or(false),
                         p.include_offscreen.unwrap_or(false),
                         p.full.unwrap_or(false),
                         p.raw.unwrap_or(false),
                         p.max_age_ms,
+                        p.fallback.as_deref(),
                     )
                     .await?;
                 Ok((res, None))

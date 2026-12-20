@@ -114,7 +114,7 @@ pub struct RegionParam {
 pub struct ObserveParams {
     /// Optional screenshot output filename/path (`.png` or `.jpg`) confined inside `<runtime_dir>/screenshots/`.
     pub output_path: Option<String>,
-    /// Screen capture backend method: `auto` (default), `display_service`, `screenshot`, `simulator`, or `adb`.
+    /// Screen capture backend method: `auto` (default), `stream` (fast live HEVC stream frame decode when recording/streaming is active, with automatic fallback), `display_service`, `screenshot`, `simulator`, or `adb`.
     pub method: Option<String>,
     /// Element extraction mode: `auto` (default), `ax` (Accessibility tree), `hybrid` (AX + AetherUI/Omega vision + OCR), `vision` (AetherUI / AetherUI-Omega ONNX UI detector + OCR), `ocr` (OCR text only), or `none` (screenshot only).
     pub elements_mode: Option<String>,
@@ -180,6 +180,21 @@ pub struct ActParams {
     /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
+    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.2, "steps": 24}, ...]`) for `action="strokes"` executed on a single persistent HID stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Vec<Value>>,
+    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_path: Option<String>,
+    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_ms: Option<u64>,
+    /// Optional target bounding-box width for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `height`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// Optional target bounding-box height for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `width`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -426,6 +441,9 @@ pub struct ReadParams {
     pub full: Option<bool>,
     pub raw: Option<bool>,
     pub max_age_ms: Option<u64>,
+    /// Optional fallback when RemoteAX is unavailable (`"vision"`, `"auto"`, or `"ocr"`): captures a screenshot and returns Vision/OCR elements in the same schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     pub session_key: Option<String>,
     /// Optional target device UDID/serial for multi-device concurrent fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -748,6 +766,21 @@ pub struct CompactActParams {
     /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
+    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.2, "steps": 24}, ...]`) for `action="strokes"` executed on a single persistent HID stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Vec<Value>>,
+    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_path: Option<String>,
+    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_ms: Option<u64>,
+    /// Optional target bounding-box width for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `height`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// Optional target bounding-box height for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `width`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -1053,7 +1086,7 @@ fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_read".into(),
-            description: "Read the iPhone's full accessibility tree over remoteAXService with exact logical-point frames (id, role, label, value, identifier, frame, traits, enabled, focused).".into(),
+            description: "Read the iPhone's full accessibility tree over remoteAXService with exact logical-point frames (id, role, label, value, identifier, frame, traits, enabled, focused). Set `fallback=\"vision\"` (or `\"auto\"`/`\"ocr\"`) to seamlessly fall back to Vision/OCR element extraction on canvas/Metal apps where RemoteAX is unavailable.".into(),
             input_schema: schema_json::<ReadParams>(),
         },
         McpToolDefinition {
@@ -1141,7 +1174,7 @@ fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, stroke, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
+            description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, stroke, strokes, svg_path, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
             input_schema: schema_json::<CompactActParams>(),
         },
         McpToolDefinition {

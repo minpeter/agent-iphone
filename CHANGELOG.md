@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.3 - 2026-12-21
+
+### Fixes & Performance
+
+- **Eliminate ~35 s AX-unresponsive stalls on `launch_app` / `act` over Wi-Fi (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Replaced external 400 ms `tokio::time::timeout` cancellation of `read_ax` in `resolve_foreground_context_detailed()` (which dropped `SessionSlotGuard` and evicted the entire Wi-Fi CDTunnel on every `act()`) with an internal bounded `PhoneBackend::probe_ax_fast` / `ProtocolSession::read_ax_screen_probe` returning `ProtocolError::AxTimeout` so the healthy tunnel stays warm.
+  - Bounded `ensure_input_unlocked()` and foreground-settle AX probes via `probe_ax_fast`, added a 20 s negative AX cooldown (`AX_UNHEALTHY_COOLDOWN`) after stalled probes, cached unimplemented `getlockstate` (`CoreDevice.ActionError` code 2 on iOS 27.2.1), cached `probe_backlight()` (5 s TTL), and wired fresh `DarwinPushSnapshot::known_lock_state()` fallback into `device_info()`.
+- **Fix Camera / FaceTime / Magnifier Wi-Fi screenshot captures (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Raised minimum Wi-Fi screenshot timeouts (`45 s` protocol / `55 s` backend) so 16-bit Display-P3 camera viewfinder PNGs (~16 MB) complete cleanly over Tailscale/Wi-Fi.
+  - Stopped wasting a reconnect retrying `"jpeg"` when iOS 27.2.1 rejects `ScreenshotImageFormat` (`NSCocoaErrorDomain` 4864), falling straight back to PNG without dropping the capture client.
+  - Added bounded backoff retries (`300 ms` / `700 ms` with `display_uid` reset at protocol layer + one clean session reconnect retry at backend layer) for transient `device socket io failed` errors during Metal / `AVCaptureSession` transitions.
+- **CLI `--allow-while-locked` for `home` and `launch` (`agent-iphone`)**:
+  - Added `--allow-while-locked` to `agent-iphone home` and `agent-iphone launch` (both local `--no-daemon` and daemon RPC paths) and updated the `DEVICE_LOCK_UNKNOWN` hint to document the flag.
+
 ## 0.4.2 - 2026-12-20
 
 ### Performance

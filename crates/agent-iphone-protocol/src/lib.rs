@@ -186,8 +186,10 @@ pub use session::{
     compute_wifi_tunnel_mss, darwin_notification_invalidates_ax, discover_devices,
     discover_devices_with_options, ease_out_cubic, effective_transport_mode,
     extract_coredevice_error_code, is_coredevice_error_10004_message,
-    is_coredevice_launch_pid_error, is_pair_verify_failed_error, pair_remote_over_usb,
-    plan_drag_trajectory, plan_pinch_contacts, smoothstep, verify_wifi_endpoint,
+    is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error,
+    is_pair_verify_failed_error, is_screenshot_format_rejected_error,
+    is_transient_screenshot_error, pair_remote_over_usb, plan_drag_trajectory, plan_pinch_contacts,
+    smoothstep, verify_wifi_endpoint,
 };
 pub use slider::{
     DEFAULT_SLIDER_DAMPING, DEFAULT_SLIDER_KP, DEFAULT_SLIDER_MAX_ITERATIONS,

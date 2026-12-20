@@ -2393,12 +2393,10 @@ impl PhoneClient {
     }
 
     async fn resolve_foreground_context_detailed(&self) -> (Option<String>, Vec<AxElement>, bool) {
-        if let Ok(Ok((_, screen))) = tokio::time::timeout(
-            Duration::from_millis(400),
-            self.backend
-                .read_ax(Some(Duration::from_millis(500)), false, false, false),
-        )
-        .await
+        if let Ok((_, screen)) = self
+            .backend
+            .probe_ax_fast(Some(Duration::from_millis(500)), Duration::from_millis(400))
+            .await
         {
             let mut fg_bundle = screen.apps.iter().find_map(|a| {
                 a.bundle_id
@@ -2503,9 +2501,10 @@ impl PhoneClient {
                 return None;
             }
             let probe_budget = remaining.min(Duration::from_secs(2));
-            if let Ok((apps, ax_locked, _)) =
-                tokio::time::timeout(probe_budget, self.inspect_foreground_apps()).await
-            {
+            let (apps, ax_locked, _) = self
+                .inspect_foreground_apps_with_timeout(Some(Duration::ZERO), Some(probe_budget))
+                .await;
+            if !apps.is_empty() || ax_locked.is_some() {
                 if ax_locked == Some(true) {
                     return None;
                 }
@@ -2554,11 +2553,20 @@ impl PhoneClient {
     }
 
     async fn inspect_foreground_apps(&self) -> (Vec<Value>, Option<bool>, Option<String>) {
-        let screen = match self
-            .backend
-            .read_ax(Some(Duration::ZERO), false, false, false)
+        self.inspect_foreground_apps_with_timeout(Some(Duration::ZERO), None)
             .await
-        {
+    }
+
+    async fn inspect_foreground_apps_with_timeout(
+        &self,
+        max_age: Option<Duration>,
+        ax_timeout: Option<Duration>,
+    ) -> (Vec<Value>, Option<bool>, Option<String>) {
+        let ax_res = match ax_timeout {
+            Some(timeout) => self.backend.probe_ax_fast(max_age, timeout).await,
+            None => self.backend.read_ax(max_age, false, false, false).await,
+        };
+        let screen = match ax_res {
             Ok((_, scr)) => scr,
             Err(err) => return (Vec::new(), None, Some(err.to_string())),
         };
@@ -4743,7 +4751,7 @@ impl PhoneClient {
                         let err = CoreError::with_hint(
                             "DEVICE_LOCK_UNKNOWN",
                             "home escape refused: foreground app is unresponsive and device lock state could not be confirmed unlocked within 3s.",
-                            "Ensure the iPhone is unlocked and reachable, or pass allow_while_locked=true.",
+                            "Ensure the iPhone is unlocked and reachable, or pass allow_while_locked=true (CLI: --allow-while-locked).",
                         );
                         self.journal.record(
                             action,
@@ -8514,7 +8522,14 @@ impl PhoneClient {
         if allow_while_locked {
             return Ok(());
         }
-        let (_, locked, _) = self.inspect_foreground_apps().await;
+        let locked = match self
+            .backend
+            .probe_ax_fast(Some(Duration::from_secs(2)), Duration::from_millis(1500))
+            .await
+        {
+            Ok((_, screen)) => classify_lock_from_ax(&screen),
+            Err(_) => None,
+        };
         if locked != Some(true) {
             return Ok(());
         }
@@ -20992,5 +21007,244 @@ mod wait_ready_tests {
             "saved screenshot must be normalized to 8-bit"
         );
         assert_eq!((decoded.width(), decoded.height()), (200, 300));
+    }
+
+    #[tokio::test]
+    async fn launch_app_does_not_stall_when_ax_server_hangs_and_home_allow_while_locked_succeeds() {
+        struct HangingAxUnknownLockBackend {
+            inner: MockPhoneBackend,
+            probe_calls: std::sync::atomic::AtomicUsize,
+            read_ax_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for HangingAxUnknownLockBackend {
+            fn platform(&self) -> &'static str {
+                self.inner.platform()
+            }
+            async fn list_devices(
+                &self,
+            ) -> CoreResult<Vec<agent_iphone_protocol::DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                let mut info = self.inner.status().await?;
+                info.locked = None;
+                Ok(info)
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&std::collections::HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.inner.tap(x, y).await
+            }
+            async fn double_tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.inner.double_tap(x, y).await
+            }
+            async fn long_press(&self, x: u16, y: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(x, y, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(
+                &self,
+                b: agent_iphone_protocol::HardwareButton,
+                h: u64,
+            ) -> CoreResult<()> {
+                self.inner.press_button(b, h).await
+            }
+            async fn read_ax(
+                &self,
+                _m: Option<Duration>,
+                _f: bool,
+                _o: bool,
+                _r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.read_ax_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err(CoreError::Protocol(
+                    agent_iphone_protocol::ProtocolError::AxTimeout("hung".into()),
+                ))
+            }
+            async fn probe_ax_fast(
+                &self,
+                _max_age: Option<Duration>,
+                _timeout: Duration,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.probe_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(CoreError::Protocol(
+                    agent_iphone_protocol::ProtocolError::AxTimeout("ax cooldown".into()),
+                ))
+            }
+            async fn push_file(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &std::path::Path,
+                o: bool,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &agent_iphone_protocol::SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(HangingAxUnknownLockBackend {
+            inner: MockPhoneBackend::default(),
+            probe_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_ax_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        let t0 = Instant::now();
+        let res = client
+            .act(&PhoneAction {
+                action: Some("launch_app".into()),
+                bundle_id: Some("com.apple.calculator".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("launch_app should succeed promptly even when AX is unhealthy");
+        assert!(res["ok"].as_bool().unwrap_or(false));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "launch_app stalled for {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            backend
+                .read_ax_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "hot-path guards must use probe_ax_fast instead of unbounded read_ax"
+        );
+        assert!(
+            backend
+                .probe_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let home_res = client
+            .act(&PhoneAction {
+                action: Some("home".into()),
+                allow_while_locked: true,
+                ..Default::default()
+            })
+            .await
+            .expect("home with allow_while_locked=true should succeed when lock state is unknown");
+        assert!(home_res["ok"].as_bool().unwrap_or(false));
     }
 }

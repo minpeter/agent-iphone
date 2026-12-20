@@ -225,13 +225,20 @@ enum Commands {
         hold: Option<f64>,
     },
     /// Press the Home button.
-    Home,
+    Home {
+        /// Permit pressing Home even when the device is locked or its lock state cannot be confirmed.
+        #[arg(long)]
+        allow_while_locked: bool,
+    },
     /// Launch an app by bundle ID.
     #[command(alias = "open")]
     Launch {
         bundle_id: String,
         #[arg(long)]
         kill_existing: bool,
+        /// Permit launching even when the lock-screen AX guard cannot confirm unlock state.
+        #[arg(long)]
+        allow_while_locked: bool,
     },
     /// Terminate an app by bundle ID.
     Terminate { bundle_id: String },
@@ -3467,10 +3474,11 @@ async fn run_subcommand_inner(
                 })
                 .await
         }
-        Commands::Home => {
+        Commands::Home { allow_while_locked } => {
             client
                 .act(&PhoneAction {
                     action: Some("home".into()),
+                    allow_while_locked,
                     session_key: session,
                     ..Default::default()
                 })
@@ -3479,12 +3487,14 @@ async fn run_subcommand_inner(
         Commands::Launch {
             bundle_id,
             kill_existing,
+            allow_while_locked,
         } => {
             client
                 .act(&PhoneAction {
                     action: Some("launch_app".into()),
                     bundle_id: Some(bundle_id),
                     kill_existing,
+                    allow_while_locked,
                     session_key: session,
                     ..Default::default()
                 })
@@ -6122,7 +6132,7 @@ async fn try_dispatch_via_daemon_at(
                 Err(e) => return Some(Err(e.into())),
             }
         }
-        Commands::Home => {
+        Commands::Home { allow_while_locked } => {
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
                     "Mutating device control requires --allow-control.",
@@ -6130,6 +6140,7 @@ async fn try_dispatch_via_daemon_at(
             }
             let act = PhoneAction {
                 action: Some("home".into()),
+                allow_while_locked: *allow_while_locked,
                 session_key: session,
                 ..Default::default()
             };
@@ -6141,6 +6152,7 @@ async fn try_dispatch_via_daemon_at(
         Commands::Launch {
             bundle_id,
             kill_existing,
+            allow_while_locked,
         } => {
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
@@ -6151,6 +6163,7 @@ async fn try_dispatch_via_daemon_at(
                 action: Some("launch_app".into()),
                 bundle_id: Some(bundle_id.clone()),
                 kill_existing: *kill_existing,
+                allow_while_locked: *allow_while_locked,
                 session_key: session,
                 ..Default::default()
             };
@@ -10113,6 +10126,42 @@ mod cli_tests {
                     "documented command in {doc_name} failed Clap parse: {cmd_part:?} -> {sanitized:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parses_allow_while_locked_for_home_and_launch() {
+        let cli_home = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "home",
+            "--allow-while-locked",
+        ])
+        .expect("home --allow-while-locked should parse");
+        match cli_home.command {
+            Commands::Home { allow_while_locked } => assert!(allow_while_locked),
+            other => panic!("expected Commands::Home, got {other:?}"),
+        }
+
+        let cli_launch = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "launch",
+            "com.apple.calculator",
+            "--allow-while-locked",
+        ])
+        .expect("launch --allow-while-locked should parse");
+        match cli_launch.command {
+            Commands::Launch {
+                bundle_id,
+                kill_existing,
+                allow_while_locked,
+            } => {
+                assert_eq!(bundle_id, "com.apple.calculator");
+                assert!(!kill_existing);
+                assert!(allow_while_locked);
+            }
+            other => panic!("expected Commands::Launch, got {other:?}"),
         }
     }
 }

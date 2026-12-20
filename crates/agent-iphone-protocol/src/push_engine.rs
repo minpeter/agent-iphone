@@ -220,6 +220,22 @@ impl DarwinPushSnapshot {
     pub const fn needs_lock_reprobe(&self) -> bool {
         self.lock_state_dirty
     }
+
+    /// Return a known lock-state boolean from fresh (non-dirty) Darwin push telemetry, if any.
+    pub const fn known_lock_state(&self) -> Option<bool> {
+        if self.lock_state_dirty {
+            return None;
+        }
+        if self.indicates_locked_or_blanked() {
+            Some(true)
+        } else if matches!(self.springboard_locked, Some(false))
+            || matches!(self.keybag_locked, Some(false))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]

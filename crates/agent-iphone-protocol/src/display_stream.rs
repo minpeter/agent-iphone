@@ -61,6 +61,10 @@ pub const VIDEO_STALL_RECOVERY_INTERVAL: Duration = Duration::from_secs(3);
 /// keyframes stay fresh for fast stream-backed screenshots.
 pub const PERIODIC_RECORDING_KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Minimum cooldown between explicit on-demand RTCP PLI+FIR keyframe requests triggered by
+/// `subscribe_video()` or `request_keyframe()` (e.g. live HEVC stream screenshots or mirror joins).
+pub const ON_DEMAND_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
+
 /// Default age after which an uncleaned display stream marker is considered orphaned even if its
 /// PID was recycled (6 hours).
 pub const DEFAULT_ORPHAN_MARKER_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
@@ -1294,6 +1298,8 @@ pub struct HidAuthGate {
     audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
     health: Arc<std::sync::Mutex<StreamHealth>>,
     latest_keyframe: Arc<std::sync::Mutex<Option<LiveHevcFrame>>>,
+    keyframe_requested: Arc<AtomicBool>,
+    keyframe_notify: Arc<tokio::sync::Notify>,
 }
 
 impl HidAuthGate {
@@ -1319,6 +1325,8 @@ impl HidAuthGate {
             ..StreamHealth::default()
         }));
         let latest_keyframe = Arc::new(std::sync::Mutex::new(None));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let keyframe_notify = Arc::new(tokio::sync::Notify::new());
 
         let audio_remote_ssrc = stop_ctx.as_ref().map(|c| Arc::clone(&c.audio_remote_ssrc));
         let marker_session_id = stop_ctx.as_ref().map(|c| c.client_session_id.clone());
@@ -1350,6 +1358,8 @@ impl HidAuthGate {
                 h.stream_alive = true;
             }
             let latest_kf_bg = Arc::clone(&latest_keyframe);
+            let kf_req_bg = Arc::clone(&keyframe_requested);
+            let kf_notify_bg = Arc::clone(&keyframe_notify);
             let local_ssrc = stop_ctx
                 .as_ref()
                 .and_then(|c| c.video_local_ssrc)
@@ -1383,10 +1393,24 @@ impl HidAuthGate {
                 let mut last_liveness_sent = Instant::now();
                 let mut last_keyframe_at = Instant::now();
                 let mut last_periodic_fir_at = Instant::now();
+                let mut last_on_demand_fir_at: Option<Instant> = None;
                 let mut marker_recorded = initial_remote_ssrc != 0;
 
                 loop {
                     let now = Instant::now();
+                    if kf_req_bg.swap(false, Ordering::AcqRel)
+                        && last_on_demand_fir_at
+                            .map(|t| {
+                                now.saturating_duration_since(t) >= ON_DEMAND_KEYFRAME_COOLDOWN
+                            })
+                            .unwrap_or(true)
+                        && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
+                    {
+                        last_on_demand_fir_at = Some(now);
+                        last_periodic_fir_at = now;
+                        debug!("video stream requesting on-demand IDR keyframe via PLI+FIR");
+                        let _ = video_udp.send_to(peer_port, kf_req).await;
+                    }
                     if now.saturating_duration_since(last_rctl_sent) >= VIDEO_RCTL_INTERVAL {
                         last_rctl_sent = now;
                         let rctl = rtcp_stats.build_rctl(now);
@@ -1412,7 +1436,12 @@ impl HidAuthGate {
                         }
                     }
 
-                    match tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()).await {
+                    let recv_res = tokio::select! {
+                        biased;
+                        _ = kf_notify_bg.notified() => continue,
+                        res = tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()) => res,
+                    };
+                    match recv_res {
                         Ok(Ok(dg)) => {
                             let recv_now = Instant::now();
                             if dg.source_port != 0 {
@@ -1583,6 +1612,8 @@ impl HidAuthGate {
             audio_tx,
             health,
             latest_keyframe,
+            keyframe_requested,
+            keyframe_notify,
         }
     }
 
@@ -1673,14 +1704,22 @@ impl HidAuthGate {
         self.health.lock().ok().and_then(|g| g.last_motion)
     }
 
+    /// Request an immediate on-demand IDR keyframe via RTCP PLI+FIR on the active video stream.
+    pub fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+        self.keyframe_notify.notify_one();
+    }
+
     pub fn subscribe_video(
         &self,
     ) -> (
         Option<LiveHevcFrame>,
         tokio::sync::broadcast::Receiver<LiveHevcFrame>,
     ) {
+        let rx = self.video_tx.subscribe();
         let kf = self.latest_keyframe.lock().ok().and_then(|g| g.clone());
-        (kf, self.video_tx.subscribe())
+        self.request_keyframe();
+        (kf, rx)
     }
 
     pub fn subscribe_audio(&self) -> tokio::sync::broadcast::Receiver<LiveAudioPacket> {
@@ -2091,6 +2130,8 @@ pub struct ActiveRecording {
     video_tx: tokio::sync::broadcast::Sender<LiveHevcFrame>,
     audio_tx: tokio::sync::broadcast::Sender<LiveAudioPacket>,
     latest_keyframe: Arc<std::sync::Mutex<Option<LiveHevcFrame>>>,
+    keyframe_requested: Arc<AtomicBool>,
+    keyframe_notify: Arc<tokio::sync::Notify>,
     audio_task: Option<tokio::task::JoinHandle<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -2126,6 +2167,8 @@ impl ActiveRecording {
         let (video_tx, _) = tokio::sync::broadcast::channel(32);
         let (audio_tx, _) = tokio::sync::broadcast::channel(256);
         let latest_keyframe = Arc::new(std::sync::Mutex::new(None));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let keyframe_notify = Arc::new(tokio::sync::Notify::new());
         let audio_remote_ssrc = stop_ctx.as_ref().map(|c| Arc::clone(&c.audio_remote_ssrc));
         let marker_session_id = stop_ctx.as_ref().map(|c| c.client_session_id.clone());
         let audio_task = spawn_audio_tap(
@@ -2144,6 +2187,8 @@ impl ActiveRecording {
         let loss_stats_bg = Arc::clone(&loss_stats);
         let video_tx_bg = video_tx.clone();
         let latest_kf_bg = Arc::clone(&latest_keyframe);
+        let kf_req_bg = Arc::clone(&keyframe_requested);
+        let kf_notify_bg = Arc::clone(&keyframe_notify);
 
         let task = tokio::spawn(async move {
             let Some(video_udp) = video_udp else {
@@ -2222,6 +2267,7 @@ impl ActiveRecording {
             let mut last_liveness_sent = started;
             let mut last_keyframe_at = started;
             let mut last_periodic_fir_at = started;
+            let mut last_on_demand_fir_at: Option<Instant> = None;
             let mut marker_recorded = initial_remote_ssrc != 0;
 
             while !stop_bg.load(Ordering::SeqCst) {
@@ -2230,6 +2276,17 @@ impl ActiveRecording {
                     if now.saturating_duration_since(started) >= limit {
                         break;
                     }
+                }
+                if kf_req_bg.swap(false, Ordering::AcqRel)
+                    && last_on_demand_fir_at
+                        .map(|t| now.saturating_duration_since(t) >= ON_DEMAND_KEYFRAME_COOLDOWN)
+                        .unwrap_or(true)
+                    && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
+                {
+                    last_on_demand_fir_at = Some(now);
+                    last_periodic_fir_at = now;
+                    debug!("recording requesting on-demand IDR keyframe via PLI+FIR");
+                    let _ = video_udp.send_to(peer_port, kf_req).await;
                 }
                 if now.saturating_duration_since(last_rctl_sent) >= VIDEO_RCTL_INTERVAL {
                     last_rctl_sent = now;
@@ -2255,7 +2312,12 @@ impl ActiveRecording {
                     }
                 }
 
-                match tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()).await {
+                let recv_res = tokio::select! {
+                    biased;
+                    _ = kf_notify_bg.notified() => continue,
+                    res = tokio::time::timeout(VIDEO_RCTL_INTERVAL, video_udp.recv()) => res,
+                };
+                match recv_res {
                     Ok(Ok(dg)) => {
                         let recv_now = Instant::now();
                         if dg.source_port != 0 {
@@ -2487,6 +2549,8 @@ impl ActiveRecording {
             video_tx,
             audio_tx,
             latest_keyframe,
+            keyframe_requested,
+            keyframe_notify,
             audio_task: Some(audio_task),
             task: Some(task),
         }
@@ -2509,14 +2573,22 @@ impl ActiveRecording {
         self.health.lock().await.last_motion
     }
 
+    /// Request an immediate on-demand IDR keyframe via RTCP PLI+FIR on the active video stream.
+    pub fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+        self.keyframe_notify.notify_one();
+    }
+
     pub fn subscribe_video(
         &self,
     ) -> (
         Option<LiveHevcFrame>,
         tokio::sync::broadcast::Receiver<LiveHevcFrame>,
     ) {
+        let rx = self.video_tx.subscribe();
         let kf = self.latest_keyframe.lock().ok().and_then(|g| g.clone());
-        (kf, self.video_tx.subscribe())
+        self.request_keyframe();
+        (kf, rx)
     }
 
     pub fn subscribe_audio(&self) -> tokio::sync::broadcast::Receiver<LiveAudioPacket> {
@@ -2987,9 +3059,17 @@ mod tests {
             video_tx,
             audio_tx,
             latest_keyframe: Arc::new(std::sync::Mutex::new(None)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            keyframe_notify: Arc::new(tokio::sync::Notify::new()),
             audio_task: Some(audio_task),
             task: Some(video_task),
         };
+        assert!(!rec.keyframe_requested.load(Ordering::Acquire));
+        let (_kf, _rx) = rec.subscribe_video();
+        assert!(
+            rec.keyframe_requested.load(Ordering::Acquire),
+            "subscribe_video must flag an on-demand PLI+FIR keyframe request"
+        );
         drop(rec);
         tokio::task::yield_now().await;
 

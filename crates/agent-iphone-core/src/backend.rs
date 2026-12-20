@@ -1292,7 +1292,13 @@ impl PhoneBackend for IosCoreDeviceBackend {
     ) -> CoreResult<()> {
         self.ensure_hid_gate_ready().await?;
         let owned: Vec<(u16, u16)> = points.to_vec();
-        let extra = safe_extra_duration(duration_secs, 30.0);
+        let single_seg = [agent_iphone_protocol::StrokeSegment {
+            points: owned.clone(),
+            duration_secs,
+            samples,
+        }];
+        let extra = agent_iphone_protocol::stroke_batch_timeout_extra(&single_seg, 0)
+            .max(safe_extra_duration(duration_secs, 30.0));
         ios_call_timeout!(self, "stroke", self.call_timeout() + extra, |s| s
             .hid_stroke(&owned, duration_secs, samples))
     }
@@ -1304,18 +1310,7 @@ impl PhoneBackend for IosCoreDeviceBackend {
     ) -> CoreResult<usize> {
         self.ensure_hid_gate_ready().await?;
         let owned: Vec<agent_iphone_protocol::StrokeSegment> = strokes.to_vec();
-        let total_dur: f64 = owned
-            .iter()
-            .map(|s| {
-                if s.duration_secs.is_finite() {
-                    s.duration_secs.clamp(0.04, 30.0)
-                } else {
-                    0.30
-                }
-            })
-            .sum::<f64>()
-            + (owned.len().saturating_sub(1) as f64) * (gap_ms.clamp(10, 2000) as f64 / 1000.0);
-        let extra = safe_extra_duration(total_dur, 120.0);
+        let extra = agent_iphone_protocol::stroke_batch_timeout_extra(&owned, gap_ms);
         ios_call_timeout!(self, "strokes", self.call_timeout() + extra, |s| s
             .hid_strokes(&owned, gap_ms))
     }

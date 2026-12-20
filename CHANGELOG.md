@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.2 - 2026-12-20
+
+### Performance
+
+- **CoreDevice XPC client reuse & fast `AudioOnly` HID warmup (`agent-iphone-protocol`)**:
+  - Reuses persistent XPC clients (`hid`, `indigo`, `app_service`, `device_info`) across commands with epoch-coupled invalidation on error, sleep, and supervisor heartbeat termination.
+  - Wakes the default `AudioOnly` HID auth gate immediately on the first received audio RTP packet (keeping `UIScreen.main.isCaptured == false`), uses a 24 kHz AAC-ELD audio clock, 1024 Hz RCTL cadence, 5 s keyframe stall watchdog, and selective SSRC stream stop.
+  - Offloaded blocking MP4/PNG/IPA/DDI/audio/MITM/pairing I/O and crypto onto `tokio::task::spawn_blocking` / `tokio::fs` with 64 KiB `BufWriter` MP4 output, and filters/sorts/truncates crash logs before AFC `get_file_info` to eliminate N+1 stat roundtrips.
+- **Fast RemoteAX & embedded USB mux (`agent-iphone-protocol`, `agent-iphone-mux`)**:
+  - Tuned RemoteAX quiescence debounce (100 ms), initial wait (20 ms), and multi-chunk assembly, added `ProcessBundleCache` `bundle_id` enrichment, and attributed `WKWebView`/child-process elements with `app_pid`.
+  - Added zero-copy mux frame slicing, USB bulk ZLP framing, Apple T2 (`0x1905`) PID support, and usbmuxd device-change watch streaming.
+- **Single-decode `observe()` & `ort 2.0.0-rc.15` GPU EPs (`agent-iphone-vision`, `agent-iphone-core`)**:
+  - Decodes captured PNG screenshots once per `observe()` call (including 16-bit Display P3 PNG downscaling) and shares the decoded image across OTP redaction, OCR, AetherUI ONNX, and SoM rendering.
+  - Upgraded `ort` to `2.0.0-rc.15` with soft-fallback GPU execution providers (`CoreML -> CUDA -> DirectML -> WebGPU -> CPU`), per-model session locks, `ort_runtime_available()` gating, and removed the legacy `MobileCLIP2-S0` path.
+- **Compact MCP envelopes (`agent-iphone-mcp`)**:
+  - Switched `tools/call` success and error JSON payloads to compact single-line `serde_json::to_string` (~20–35% lower token usage) and updated tool catalog docs (`30 Full / 5 Compact`).
+
+### Compatibility, Reliability & Security
+
+- **iOS 27.3 / CoreDevice 699.2 & connection supervision (`agent-iphone-protocol`)**:
+  - Added optional CoreDevice 699.2 DDI metadata, shake simulation, and orientation helpers with clean fallback on older iOS builds, wired active display `(displayId, uniqueId)` into capture/HID paths, and integrated `ConnectionSupervisor` + `LiveHeartbeatMonitor`.
+  - Guarded USB RemotePairing against overwriting cached pairing records except on `PairVerifyFailed`, added concurrent port `49152` + mDNS preflight, USB `WebInspector` blank-dict flush framing, and multi-interface IPv4 mDNS multicast joins.
+- **Input, OCR, QuickJS & lock hardening (`agent-iphone-protocol`, `agent-iphone-vision`, `agent-iphone-core`)**:
+  - Improved `app_only` filtering (`app_pid`), excluded iOS 26/27 EN+KR scroll-bar indicators from occlusion checks, added read-only `openApp` foreground settle + `Home` escape, biased `FillText` focus taps away from inline child controls, added secure password-mask readback verification + surrogate-safe `<=32` UTF-16 chunking, and upgraded macOS Apple Vision OCR to `topCandidates(3)` with CJK/digit tie-breaking.
+  - Upgraded `rquickjs` to `0.15.0` and added Promise/thenable + `rt.is_job_pending()` rejection (`SCRIPT_ASYNC_UNSUPPORTED`) so accidental `async`/`await` scripts fail fast instead of returning silent `ok: true`.
+  - Switched `ControlLock` lease expiry and `wait()` deadlines to monotonic `Instant` with replug-safe epoch floors, removed the direct `idevice` dependency leak from `agent-iphone-core` (via `fetch_usb_crash_reports_afc`), pruned unused `idevice` features, and dropped the unused `ndarray` dependency.
+
 ## 0.4.1 - 2026-12-17
 
 ### Fixes & Operator UX

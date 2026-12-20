@@ -3794,7 +3794,11 @@ pub mod onnx_runtime {
                         continue;
                     }
                 };
-                match builder.with_name("agent-iphone-vision").build() {
+                match builder
+                    .with_name("agent-iphone-vision")
+                    .with_telemetry(false)
+                    .build()
+                {
                     Ok(env) => return Ok(env),
                     Err(e) => {
                         last_err = format!(

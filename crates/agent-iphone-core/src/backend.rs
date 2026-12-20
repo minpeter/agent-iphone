@@ -684,6 +684,7 @@ pub struct IosCoreDeviceBackend {
     config: ConnectionConfig,
     session: Mutex<Option<ProtocolSession>>,
     tunnel_generation: AtomicU64,
+    last_device_info: std::sync::RwLock<Option<PhysicalDeviceInfo>>,
 }
 
 impl IosCoreDeviceBackend {
@@ -692,7 +693,120 @@ impl IosCoreDeviceBackend {
             config,
             session: Mutex::new(None),
             tunnel_generation: AtomicU64::new(0),
+            last_device_info: std::sync::RwLock::new(None),
         }
+    }
+
+    fn append_configured_wifi_device(&self, devices: &mut Vec<DiscoveredDevice>) {
+        let cached_info = self
+            .last_device_info
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        // Resolve configured Tailscale or Wi-Fi target (explicit config or env).
+        let (addr_opt, port_opt, mut conn_type, configured_udid) =
+            if let Ok(Some(target)) = self.config.resolved_tailnet_target() {
+                (
+                    Some(target.ip.to_string()),
+                    Some(target.remote_pairing_port),
+                    "Tailscale".to_string(),
+                    target.udid.or_else(|| self.known_udid()),
+                )
+            } else if let Some(raw_host) = self
+                .config
+                .wifi_host
+                .clone()
+                .or_else(|| std::env::var("AGENT_IPHONE_WIFI_HOST").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let (host, inline_port) = split_host_and_optional_port(&raw_host);
+                let env_port = std::env::var("AGENT_IPHONE_WIFI_PORT")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                let port = inline_port.or(self.config.wifi_port).or(env_port);
+                let ct = if is_tailscale_cgnat_ip(&host) {
+                    "Tailscale"
+                } else {
+                    "Wi-Fi"
+                };
+                (Some(host), port, ct.to_string(), self.known_udid())
+            } else if let Some(ref info) = cached_info
+                && info.transport == TransportKind::Wifi
+            {
+                (None, None, "Wi-Fi".to_string(), Some(info.udid.clone()))
+            } else {
+                return;
+            };
+
+        // Enrich with saved Wi-Fi endpoint metadata (UDID/port/name) if available.
+        let saved_match = addr_opt.as_deref().and_then(|addr| {
+            agent_iphone_protocol::list_saved_wifi_endpoints()
+                .into_iter()
+                .find(|ep| ep.ip == addr)
+        });
+        let cached_matches = cached_info.as_ref().filter(|info| {
+            info.transport == TransportKind::Wifi
+                || configured_udid
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&info.udid))
+                || saved_match
+                    .as_ref()
+                    .is_some_and(|ep| ep.udid.eq_ignore_ascii_case(&info.udid))
+        });
+
+        let udid = cached_matches
+            .map(|i| i.udid.clone())
+            .or_else(|| saved_match.as_ref().map(|ep| ep.udid.clone()))
+            .or(configured_udid)
+            .or_else(|| addr_opt.as_ref().map(|a| format!("wifi:{a}")))
+            .unwrap_or_else(|| "wifi:configured".to_string());
+        let port = port_opt.or_else(|| saved_match.as_ref().map(|ep| ep.port));
+        let name = cached_matches
+            .and_then(|i| i.device_name.clone())
+            .or_else(|| saved_match.as_ref().and_then(|ep| ep.name.clone()));
+        let product_type = cached_matches.and_then(|i| i.product_type.clone());
+        let ios_version = cached_matches.and_then(|i| i.ios_version.clone());
+        if let Some(ref addr) = addr_opt
+            && is_tailscale_cgnat_ip(addr)
+        {
+            conn_type = "Tailscale".to_string();
+        }
+
+        // Deduplicate against already-discovered Wi-Fi/tunneld entries, enriching missing metadata.
+        if let Some(existing) = devices.iter_mut().find(|d| {
+            (addr_opt.is_some() && d.address == addr_opt)
+                || (d.transport == TransportKind::Wifi
+                    && !udid.starts_with("wifi:")
+                    && d.udid.eq_ignore_ascii_case(&udid))
+        }) {
+            if existing.name.is_none() {
+                existing.name = name;
+            }
+            if existing.product_type.is_none() {
+                existing.product_type = product_type;
+            }
+            if existing.ios_version.is_none() {
+                existing.ios_version = ios_version;
+            }
+            if existing.port.is_none() {
+                existing.port = port;
+            }
+            return;
+        }
+
+        devices.push(DiscoveredDevice {
+            udid,
+            connection_type: conn_type,
+            transport: TransportKind::Wifi,
+            name,
+            product_type,
+            ios_version,
+            address: addr_opt,
+            port,
+            paired: true,
+        });
     }
 
     /// Safety-net connect timeout (slightly above `ConnectionConfig::effective_timeout()`).
@@ -719,6 +833,31 @@ impl IosCoreDeviceBackend {
             }
         }
     }
+}
+
+fn split_host_and_optional_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return (sock.ip().to_string(), Some(sock.port()));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        return (host.to_string(), port);
+    }
+    if trimmed.matches(':').count() == 1
+        && let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host.to_string(), Some(port));
+    }
+    (trimmed.to_string(), None)
+}
+
+fn is_tailscale_cgnat_ip(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
 }
 
 macro_rules! ios_call_timeout {
@@ -930,18 +1069,27 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
-        Ok(discover_devices(self.config.tunneld_addr.as_deref()).await)
+        let mut devices = discover_devices(self.config.tunneld_addr.as_deref()).await;
+        self.append_configured_wifi_device(&mut devices);
+        Ok(devices)
     }
 
     async fn list_devices_with_mdns(
         &self,
         include_mdns: bool,
     ) -> CoreResult<(Vec<DiscoveredDevice>, Vec<DiscoveredWifiService>)> {
-        Ok(discover_devices_with_options(self.config.tunneld_addr.as_deref(), include_mdns).await)
+        let (mut devices, mdns) =
+            discover_devices_with_options(self.config.tunneld_addr.as_deref(), include_mdns).await;
+        self.append_configured_wifi_device(&mut devices);
+        Ok((devices, mdns))
     }
 
     async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
-        ios_call!(self, "status", |s| s.device_info())
+        let info = ios_call!(self, "status", |s| s.device_info())?;
+        if let Ok(mut slot) = self.last_device_info.write() {
+            *slot = Some(info.clone());
+        }
+        Ok(info)
     }
 
     async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
@@ -3834,5 +3982,63 @@ mod session_guard_tests {
         assert!(should_reset_session_on_protocol_error(
             &agent_iphone_protocol::ProtocolError::Timeout("timed out".into())
         ));
+    }
+
+    #[test]
+    fn append_configured_wifi_device_exposes_tailscale_target_without_duplication() {
+        let backend = IosCoreDeviceBackend::new(ConnectionConfig {
+            udid: Some("00008101-000478C60EF8001E".to_string()),
+            wifi_host: Some("100.75.223.56".to_string()),
+            wifi_port: Some(59761),
+            ..Default::default()
+        });
+        *backend.last_device_info.write().unwrap() = Some(PhysicalDeviceInfo {
+            connected: true,
+            udid: "00008101-000478C60EF8001E".to_string(),
+            device_name: Some("iPad Air".to_string()),
+            product_type: Some("iPad13,1".to_string()),
+            device_class: agent_iphone_protocol::DeviceClass::IPad,
+            ios_version: Some("27.2.1".to_string()),
+            build_version: None,
+            transport: TransportKind::Wifi,
+            screen_width: Some(1640),
+            screen_height: Some(2360),
+            point_width: Some(820),
+            point_height: Some(1180),
+            scale: Some(2.0),
+            orientation: agent_iphone_protocol::Orientation::LandscapeLeft,
+            locked: None,
+            lock_state_source: None,
+            warnings: Vec::new(),
+            developer_mode_enabled: Some(true),
+            ddi_mounted: Some(true),
+            rsd_services: Vec::new(),
+        });
+
+        let mut devices = vec![DiscoveredDevice {
+            udid: "00008140-000E49383A30801C".to_string(),
+            connection_type: "USB".to_string(),
+            transport: TransportKind::Usb,
+            name: None,
+            product_type: Some("iPhone17,3".to_string()),
+            ios_version: Some("27.2.1".to_string()),
+            address: None,
+            port: None,
+            paired: true,
+        }];
+        backend.append_configured_wifi_device(&mut devices);
+        assert_eq!(devices.len(), 2);
+        let wifi = &devices[1];
+        assert_eq!(wifi.udid, "00008101-000478C60EF8001E");
+        assert_eq!(wifi.transport, TransportKind::Wifi);
+        assert_eq!(wifi.connection_type, "Tailscale");
+        assert_eq!(wifi.address.as_deref(), Some("100.75.223.56"));
+        assert_eq!(wifi.port, Some(59761));
+        assert_eq!(wifi.product_type.as_deref(), Some("iPad13,1"));
+        assert_eq!(wifi.ios_version.as_deref(), Some("27.2.1"));
+
+        // Second call must not duplicate the entry.
+        backend.append_configured_wifi_device(&mut devices);
+        assert_eq!(devices.len(), 2);
     }
 }

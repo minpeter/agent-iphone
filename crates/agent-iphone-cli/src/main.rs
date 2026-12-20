@@ -713,6 +713,10 @@ struct TapArgs {
     /// Permit taps/typing while the iPhone is locked (the lock screen owns the passcode keypad).
     #[arg(long)]
     allow_while_locked: bool,
+    /// Keep the cached observation alive across this tap so consecutive `@eN` taps on static
+    /// screens (e.g. calculators, keypads) skip redundant `observe` re-captures.
+    #[arg(long)]
+    reuse_observation: bool,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -1122,6 +1126,10 @@ struct ActArgs {
     /// Permit taps/typing while the iPhone is locked (the lock screen owns the passcode keypad).
     #[arg(long)]
     allow_while_locked: bool,
+    /// Keep the cached observation alive across this tap so consecutive `@eN` taps on static
+    /// screens (e.g. calculators, keypads) skip redundant `observe` re-captures.
+    #[arg(long)]
+    reuse_observation: bool,
 }
 
 impl ActArgs {
@@ -3370,6 +3378,7 @@ async fn run_subcommand_inner(
                 confirm_risky,
                 observe_after,
                 allow_while_locked,
+                reuse_observation,
             } = *tap_args;
             let (element_ref, selector) = match (element_ref, target) {
                 (Some(r), _) => (Some(r), None),
@@ -3389,6 +3398,7 @@ async fn run_subcommand_inner(
                     confirm_risky,
                     observe_after,
                     allow_while_locked,
+                    reuse_observation,
                     include_image: Some(false),
                     session_key: session,
                     ..Default::default()
@@ -5994,6 +6004,7 @@ async fn try_dispatch_via_daemon_at(
                 confirm_risky,
                 observe_after,
                 allow_while_locked,
+                reuse_observation,
             } = tap_args.as_ref();
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
@@ -6017,6 +6028,7 @@ async fn try_dispatch_via_daemon_at(
                 confirm_risky: *confirm_risky,
                 observe_after: *observe_after,
                 allow_while_locked: *allow_while_locked,
+                reuse_observation: *reuse_observation,
                 include_image: Some(false),
                 session_key: session,
                 ..Default::default()
@@ -7166,12 +7178,20 @@ mod cli_tests {
 
     #[test]
     fn tap_hold_and_connect_pair_parse_cleanly() {
-        let cli_tap =
-            Cli::try_parse_from(["agent-iphone", "tap", "시작", "--hold", "0.15"]).unwrap();
+        let cli_tap = Cli::try_parse_from([
+            "agent-iphone",
+            "tap",
+            "시작",
+            "--hold",
+            "0.15",
+            "--reuse-observation",
+        ])
+        .unwrap();
         match cli_tap.command {
             Commands::Tap(args) => {
                 assert_eq!(args.target.as_deref(), Some("시작"));
                 assert_eq!(args.hold, Some(0.15));
+                assert!(args.reuse_observation);
             }
             other => panic!("expected Tap, got {other:?}"),
         }

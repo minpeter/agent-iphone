@@ -935,6 +935,19 @@ impl IosCoreDeviceBackend {
         }
     }
 
+    /// Pre-flight HID gate check run strictly BEFORE any touch frame is sent (`NoEffect`).
+    /// If the idle Wi-Fi tunnel dropped while asleep (`device socket io failed`), evicts the dead
+    /// session and performs one clean reconnect + gate warmup so the gesture succeeds immediately.
+    async fn ensure_hid_gate_ready(&self) -> CoreResult<()> {
+        match ios_call!(self, "warm_hid_gate", |s| s.warm_hid_gate()) {
+            Ok(()) => Ok(()),
+            Err(CoreError::Protocol(ref e)) if should_reset_session_on_protocol_error(e) => {
+                ios_call!(self, "warm_hid_gate_retry", |s| s.warm_hid_gate())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn mounted_cryptexes_impl(&self) -> CoreResult<Vec<(String, String)>> {
         let connect_timeout = self.connect_timeout();
         let call_timeout = self.call_timeout();
@@ -1174,20 +1187,24 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         ios_call!(self, "tap", |s| s.hid_tap(hx, hy))
     }
 
     async fn tap_with_hold(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         let extra = safe_extra_duration(hold_secs, 20.0);
         ios_call_timeout!(self, "tap_with_hold", self.call_timeout() + extra, |s| s
             .hid_tap_with_hold(hx, hy, hold_secs))
     }
 
     async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         ios_call!(self, "double_tap", |s| s.hid_double_tap(hx, hy))
     }
 
     async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         let extra = safe_extra_duration(hold_secs, 20.0);
         ios_call_timeout!(self, "long_press", self.call_timeout() + extra, |s| s
             .hid_long_press(hx, hy, hold_secs))
@@ -1202,6 +1219,7 @@ impl PhoneBackend for IosCoreDeviceBackend {
         duration_secs: f64,
         steps: usize,
     ) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         let extra = safe_extra_duration(duration_secs, 30.0);
         ios_call_timeout!(self, "drag", self.call_timeout() + extra, |s| s.hid_drag(
             x1,
@@ -1222,6 +1240,7 @@ impl PhoneBackend for IosCoreDeviceBackend {
         duration_secs: f64,
         steps: usize,
     ) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
         let extra = safe_extra_duration(duration_secs, 30.0);
         ios_call_timeout!(self, "pinch", self.call_timeout() + extra, |s| s.hid_pinch(
             cx,

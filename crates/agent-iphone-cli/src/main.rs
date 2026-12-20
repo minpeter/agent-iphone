@@ -197,6 +197,8 @@ enum Commands {
     Swipe(Box<SwipeArgs>),
     /// Scroll viewport content in a semantic direction (`down` reveals content below, `up`, `left`, `right`).
     Scroll(Box<ScrollArgs>),
+    /// Trace a continuous multi-point freehand stroke without lifting contact (for Freeform / PencilKit drawing).
+    Stroke(Box<StrokeArgs>),
     /// Type text (IME-safe Pasteboard Cmd+V for Korean/Unicode, or raw ASCII HID).
     Type {
         text: String,
@@ -876,6 +878,26 @@ struct ScrollArgs {
     #[arg(long)]
     observe_after: bool,
     /// Permit scrolling while the iPhone is locked.
+    #[arg(long)]
+    allow_while_locked: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+struct StrokeArgs {
+    /// JSON array of waypoints: `[[x1,y1],[x2,y2],...]` or `[{"x":...,"y":...},...]`.
+    #[arg(long)]
+    points: String,
+    #[arg(long, default_value = "pixel")]
+    coord_space: String,
+    #[arg(long)]
+    duration: Option<f64>,
+    #[arg(long)]
+    steps: Option<usize>,
+    #[arg(long)]
+    confirm_risky: bool,
+    #[arg(long)]
+    observe_after: bool,
+    /// Permit drawing while the iPhone is locked.
     #[arg(long)]
     allow_while_locked: bool,
 }
@@ -3503,6 +3525,39 @@ async fn run_subcommand_inner(
                     steps,
                     until: until.map(Value::String),
                     max_steps,
+                    confirm_risky,
+                    observe_after,
+                    allow_while_locked,
+                    include_image: Some(false),
+                    session_key: session,
+                    ..Default::default()
+                })
+                .await
+        }
+        Commands::Stroke(stroke_args) => {
+            let StrokeArgs {
+                points,
+                coord_space,
+                duration,
+                steps,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
+            } = *stroke_args;
+            let parsed_points: Vec<agent_iphone_core::StrokePoint> = serde_json::from_str(&points)
+                .map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("invalid --points JSON array: {e}"),
+                    )
+                })?;
+            client
+                .act(&PhoneAction {
+                    action: Some("stroke".into()),
+                    points: Some(parsed_points),
+                    coord_space: Some(coord_space),
+                    duration,
+                    steps,
                     confirm_risky,
                     observe_after,
                     allow_while_locked,
@@ -6194,6 +6249,48 @@ async fn try_dispatch_via_daemon_at(
                 Err(e) => return Some(Err(e.into())),
             }
         }
+        Commands::Stroke(stroke_args) => {
+            let StrokeArgs {
+                points,
+                coord_space,
+                duration,
+                steps,
+                confirm_risky,
+                observe_after,
+                allow_while_locked,
+            } = stroke_args.as_ref();
+            if !cli.allow_control {
+                return Some(Err(control_disabled_error(
+                    "Mutating device control requires --allow-control.",
+                )));
+            }
+            let parsed_points: Vec<agent_iphone_core::StrokePoint> =
+                match serde_json::from_str(points) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(Err(agent_iphone_core::CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("invalid --points JSON array: {e}"),
+                        )));
+                    }
+                };
+            let act = PhoneAction {
+                action: Some("stroke".into()),
+                points: Some(parsed_points),
+                coord_space: Some(coord_space.clone()),
+                duration: *duration,
+                steps: *steps,
+                confirm_risky: *confirm_risky,
+                observe_after: *observe_after,
+                allow_while_locked: *allow_while_locked,
+                session_key: session,
+                ..Default::default()
+            };
+            match serde_json::to_value(act) {
+                Ok(v) => ("act", v),
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
         Commands::Type {
             text,
             method,
@@ -7379,6 +7476,27 @@ mod cli_tests {
                 assert!(args.allow_while_locked);
             }
             other => panic!("expected Scroll, got {other:?}"),
+        }
+
+        let cli_stroke = Cli::try_parse_from([
+            "agent-iphone",
+            "--allow-control",
+            "stroke",
+            "--points",
+            "[[100,200],[300,400],[500,200]]",
+            "--duration",
+            "0.5",
+            "--steps",
+            "60",
+        ])
+        .unwrap();
+        match cli_stroke.command {
+            Commands::Stroke(args) => {
+                assert_eq!(args.points, "[[100,200],[300,400],[500,200]]");
+                assert_eq!(args.duration, Some(0.5));
+                assert_eq!(args.steps, Some(60));
+            }
+            other => panic!("expected Stroke, got {other:?}"),
         }
 
         let cli_rec = Cli::try_parse_from([

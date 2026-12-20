@@ -104,6 +104,36 @@ pub trait PhoneBackend: Send + Sync {
         duration_secs: f64,
         steps: usize,
     ) -> CoreResult<()>;
+    /// Trace a continuous multi-point polyline stroke in 16-bit HID coordinates without lifting
+    /// contact between waypoints (ideal for PencilKit / Apple Freeform freehand drawing).
+    async fn stroke(
+        &self,
+        points: &[(u16, u16)],
+        duration_secs: f64,
+        samples: Option<usize>,
+    ) -> CoreResult<()> {
+        if points.len() < 2 {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "stroke requires at least 2 waypoints",
+            ));
+        }
+        let segs = points.len() - 1;
+        let per_seg_dur = (duration_secs / segs as f64).max(0.05);
+        let per_seg_steps = samples.map(|s| (s / segs).max(2)).unwrap_or(6);
+        for pair in points.windows(2) {
+            self.drag(
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1,
+                per_seg_dur,
+                per_seg_steps,
+            )
+            .await?;
+        }
+        Ok(())
+    }
     async fn pinch(
         &self,
         cx: u16,
@@ -1231,6 +1261,19 @@ impl PhoneBackend for IosCoreDeviceBackend {
         ))
     }
 
+    async fn stroke(
+        &self,
+        points: &[(u16, u16)],
+        duration_secs: f64,
+        samples: Option<usize>,
+    ) -> CoreResult<()> {
+        self.ensure_hid_gate_ready().await?;
+        let owned: Vec<(u16, u16)> = points.to_vec();
+        let extra = safe_extra_duration(duration_secs, 30.0);
+        ios_call_timeout!(self, "stroke", self.call_timeout() + extra, |s| s
+            .hid_stroke(&owned, duration_secs, samples))
+    }
+
     async fn pinch(
         &self,
         cx: u16,
@@ -2268,6 +2311,26 @@ impl PhoneBackend for MockPhoneBackend {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn stroke(
+        &self,
+        points: &[(u16, u16)],
+        duration_secs: f64,
+        samples: Option<usize>,
+    ) -> CoreResult<()> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "stroke",
+            serde_json::json!({
+                "points": points,
+                "point_count": points.len(),
+                "duration": duration_secs,
+                "samples": samples,
+            }),
+        )
+        .await;
         Ok(())
     }
 

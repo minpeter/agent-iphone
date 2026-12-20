@@ -177,6 +177,9 @@ pub struct ActParams {
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
+    /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<Value>>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -742,6 +745,9 @@ pub struct CompactActParams {
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
+    /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<Value>>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -1012,7 +1018,7 @@ fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform an input action on the iPhone via CoreDevice HID ({control_note}) Supports tap, double_tap, long_press, fill, swipe, drag, slider, type_text, press_key, press_button, home, rotate, launch_app (with optional locale), terminate_app, ax_press, pinch, scroll, webview_eval, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance."),
+            description: format!("Perform an input action on the iPhone via CoreDevice HID ({control_note}) Supports tap, double_tap, long_press, fill, swipe, drag, stroke (continuous multi-point polyline drawing), slider, type_text, press_key, press_button, home, rotate, launch_app (with optional locale), terminate_app, ax_press, pinch, scroll, webview_eval, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance."),
             input_schema: schema_json::<ActParams>(),
         },
         McpToolDefinition {
@@ -1135,7 +1141,7 @@ fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
+            description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, stroke, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
             input_schema: schema_json::<CompactActParams>(),
         },
         McpToolDefinition {

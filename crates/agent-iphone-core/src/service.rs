@@ -224,6 +224,23 @@ pub struct PhoneObservation {
     pub ax_screenshot_skew_ms: Option<u64>,
 }
 
+/// One 2D waypoint for `action="stroke"` (accepts either `[x, y]` or `{ "x": x, "y": y }`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StrokePoint {
+    Pair([f64; 2]),
+    Obj { x: f64, y: f64 },
+}
+
+impl StrokePoint {
+    pub const fn xy(self) -> (f64, f64) {
+        match self {
+            Self::Pair([x, y]) => (x, y),
+            Self::Obj { x, y } => (x, y),
+        }
+    }
+}
+
 /// Platform-neutral input action request (matches `phone_act` 1:1).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PhoneAction {
@@ -244,6 +261,9 @@ pub struct PhoneAction {
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
+    /// Multi-point waypoint list for `action="stroke"` (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<StrokePoint>>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -5791,6 +5811,49 @@ impl PhoneClient {
                     }
                     extra.insert("hid_from".into(), serde_json::json!([x1, y1]));
                     extra.insert("hid_to".into(), serde_json::json!([x2, y2]));
+                }
+                "stroke" => {
+                    let raw_pts = req.points.as_deref().ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "stroke requires 'points' with at least 2 waypoints",
+                        )
+                    })?;
+                    if raw_pts.len() < 2 || raw_pts.len() > 4096 {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!(
+                                "stroke requires between 2 and 4096 waypoints, got {}",
+                                raw_pts.len()
+                            ),
+                        ));
+                    }
+                    let space =
+                        CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+                    let geom = if matches!(space, CoordinateSpace::Hid) {
+                        None
+                    } else {
+                        Some(self.ensure_geometry().await?)
+                    };
+                    let mut hid_pts = Vec::with_capacity(raw_pts.len());
+                    for pt in raw_pts {
+                        let (x, y) = pt.xy();
+                        if !x.is_finite() || !y.is_finite() {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                "stroke waypoint coordinates must be finite numbers",
+                            ));
+                        }
+                        hid_pts.push(to_oriented_hid_point(x, y, space, geom.as_ref())?);
+                    }
+                    let dur = req.duration.unwrap_or(0.45);
+                    self.backend.stroke(&hid_pts, dur, req.steps).await?;
+                    let first = hid_pts[0];
+                    let last = *hid_pts.last().unwrap();
+                    extra.insert("point_count".into(), Value::from(hid_pts.len()));
+                    extra.insert("duration".into(), serde_json::json!(dur));
+                    extra.insert("hid_from".into(), serde_json::json!([first.0, first.1]));
+                    extra.insert("hid_to".into(), serde_json::json!([last.0, last.1]));
                 }
                 "pinch" => {
                     let (cx, cy) = match self.resolve_optional_target(req).await? {
@@ -12138,6 +12201,7 @@ fn is_hid_touch_or_key_action(action: &str) -> bool {
             | "double_tap"
             | "long_press"
             | "drag"
+            | "stroke"
             | "swipe"
             | "slider"
             | "scroll"
@@ -22335,5 +22399,42 @@ mod wait_ready_tests {
             parse_8bit_png_ihdr(&png_bytes),
             Some((obs_png.geometry.width, obs_png.geometry.height))
         );
+    }
+
+    #[tokio::test]
+    async fn stroke_action_maps_pair_and_object_waypoints_and_rejects_under_two_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+            .with_runtime_dir(tmp.path().to_path_buf());
+        let ok = client
+            .act(&PhoneAction {
+                action: Some("stroke".into()),
+                points: Some(vec![
+                    StrokePoint::Pair([100.0, 200.0]),
+                    StrokePoint::Obj { x: 300.0, y: 400.0 },
+                    StrokePoint::Pair([500.0, 200.0]),
+                ]),
+                duration: Some(0.4),
+                steps: Some(45),
+                ..Default::default()
+            })
+            .await
+            .expect("stroke with 3 waypoints should succeed");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["point_count"], 3);
+        assert!(ok["hid_from"].is_array());
+        assert!(ok["hid_to"].is_array());
+
+        let err = client
+            .act(&PhoneAction {
+                action: Some("stroke".into()),
+                points: Some(vec![StrokePoint::Pair([100.0, 200.0])]),
+                ..Default::default()
+            })
+            .await
+            .expect_err("stroke with <2 points must fail");
+        assert_eq!(err.code(), "INVALID_PARAMS");
     }
 }

@@ -687,6 +687,7 @@ fn run_script_blocking(
                 type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
                 swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
                 scroll(direction, opts) { return this.act(Object.assign({ action: "scroll", direction }, opts || {})); },
+                stroke(points, opts) { return this.act(Object.assign({ action: "stroke", points }, opts || {})); },
                 key(key, count) {
                     if (count && typeof count === "object") {
                         return this.act(Object.assign({ action: "press_key", key }, count));

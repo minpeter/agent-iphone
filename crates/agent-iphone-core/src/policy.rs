@@ -38,6 +38,7 @@ pub const MUTATING_ACTIONS: &[&str] = &[
     "fill_secret",
     "swipe",
     "drag",
+    "stroke",
     "slider",
     "type_text",
     "press_key",
@@ -187,6 +188,7 @@ pub fn normalize_action_name(action: &str) -> &str {
         "terminate" | "kill_app" => "terminate_app",
         "open_link" => "open_url",
         "set_slider" => "slider",
+        "draw_path" | "polyline" => "stroke",
         other => other,
     }
 }
@@ -1219,7 +1221,7 @@ impl ControlPolicy {
                     }
                 }
             }
-            "swipe" | "drag" | "scroll" => {
+            "swipe" | "drag" | "scroll" | "stroke" => {
                 if let Some(dur) = params.get("duration").and_then(Value::as_f64) {
                     if !(0.01..=self.max_swipe_duration_s).contains(&dur) {
                         return Err(CoreError::coded(

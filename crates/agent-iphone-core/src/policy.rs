@@ -39,6 +39,8 @@ pub const MUTATING_ACTIONS: &[&str] = &[
     "swipe",
     "drag",
     "stroke",
+    "strokes",
+    "svg_path",
     "slider",
     "type_text",
     "press_key",
@@ -189,6 +191,8 @@ pub fn normalize_action_name(action: &str) -> &str {
         "open_link" => "open_url",
         "set_slider" => "slider",
         "draw_path" | "polyline" => "stroke",
+        "draw_paths" | "polylines" => "strokes",
+        "draw_svg" => "svg_path",
         other => other,
     }
 }
@@ -1221,15 +1225,17 @@ impl ControlPolicy {
                     }
                 }
             }
-            "swipe" | "drag" | "scroll" | "stroke" => {
+            "swipe" | "drag" | "scroll" | "stroke" | "strokes" | "svg_path" => {
                 if let Some(dur) = params.get("duration").and_then(Value::as_f64) {
-                    if !(0.01..=self.max_swipe_duration_s).contains(&dur) {
+                    let max_dur = if matches!(action, "strokes" | "svg_path") {
+                        self.max_swipe_duration_s.max(60.0)
+                    } else {
+                        self.max_swipe_duration_s
+                    };
+                    if !(0.01..=max_dur).contains(&dur) {
                         return Err(CoreError::coded(
                             "INVALID_PARAMS",
-                            format!(
-                                "duration must be between 0.01 and {}s, got {dur}.",
-                                self.max_swipe_duration_s
-                            ),
+                            format!("duration must be between 0.01 and {max_dur}s, got {dur}."),
                         ));
                     }
                 }

@@ -134,6 +134,29 @@ pub trait PhoneBackend: Send + Sync {
         }
         Ok(())
     }
+    /// Trace a batch of continuous multi-point strokes over a single HID session with `gap_ms`
+    /// release separation between strokes.
+    async fn strokes(
+        &self,
+        strokes: &[agent_iphone_protocol::StrokeSegment],
+        gap_ms: u64,
+    ) -> CoreResult<usize> {
+        if strokes.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "strokes requires at least 1 stroke",
+            ));
+        }
+        let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+        for (idx, seg) in strokes.iter().enumerate() {
+            self.stroke(&seg.points, seg.duration_secs, seg.samples)
+                .await?;
+            if idx + 1 < strokes.len() {
+                tokio::time::sleep(gap).await;
+            }
+        }
+        Ok(strokes.len())
+    }
     async fn pinch(
         &self,
         cx: u16,
@@ -1274,6 +1297,29 @@ impl PhoneBackend for IosCoreDeviceBackend {
             .hid_stroke(&owned, duration_secs, samples))
     }
 
+    async fn strokes(
+        &self,
+        strokes: &[agent_iphone_protocol::StrokeSegment],
+        gap_ms: u64,
+    ) -> CoreResult<usize> {
+        self.ensure_hid_gate_ready().await?;
+        let owned: Vec<agent_iphone_protocol::StrokeSegment> = strokes.to_vec();
+        let total_dur: f64 = owned
+            .iter()
+            .map(|s| {
+                if s.duration_secs.is_finite() {
+                    s.duration_secs.clamp(0.04, 30.0)
+                } else {
+                    0.30
+                }
+            })
+            .sum::<f64>()
+            + (owned.len().saturating_sub(1) as f64) * (gap_ms.clamp(10, 2000) as f64 / 1000.0);
+        let extra = safe_extra_duration(total_dur, 120.0);
+        ios_call_timeout!(self, "strokes", self.call_timeout() + extra, |s| s
+            .hid_strokes(&owned, gap_ms))
+    }
+
     async fn pinch(
         &self,
         cx: u16,
@@ -2332,6 +2378,24 @@ impl PhoneBackend for MockPhoneBackend {
         )
         .await;
         Ok(())
+    }
+
+    async fn strokes(
+        &self,
+        strokes: &[agent_iphone_protocol::StrokeSegment],
+        gap_ms: u64,
+    ) -> CoreResult<usize> {
+        self.ensure_unlocked().await?;
+        self.record(
+            "strokes",
+            serde_json::json!({
+                "stroke_count": strokes.len(),
+                "total_points": strokes.iter().map(|s| s.points.len()).sum::<usize>(),
+                "gap_ms": gap_ms,
+            }),
+        )
+        .await;
+        Ok(strokes.len())
     }
 
     async fn pinch(

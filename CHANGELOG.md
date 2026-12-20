@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.12 - 2026-12-21
+
+### Features & Performance
+
+- **Batched multi-stroke `strokes` + Pure-Rust SVG Path Flattener `svg_path` (`agent-iphone-protocol`, `agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`)**:
+  - Added `ProtocolSession::hid_strokes()` transmitting up to 512 strokes over a single persistent `UniversalHID` stream with one HID gate preflight, configurable inter-stroke `gap_ms` (default 20ms), sharp-corner dwell preservation, strict no-auto-retry after first contact, and one post-batch AX invalidation — eliminating per-stroke IPC/lock/gate overhead for complex drawings.
+  - Added a zero-dependency pure-Rust W3C SVG path `d` flattener (`agent_iphone_protocol::svg_path`) supporting `M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a` (full W3C F.6.5 elliptical arc conversion), and `Z/z` with aspect-preserving `fit_box` (`x`, `y`, `width`, `height`) or `scale` + offset transforms.
+  - Exposed `action="strokes"` (`draw_paths`/`polylines`), `action="svg_path"` (`draw_svg`), QuickJS `phone.strokes(strokes, opts)` and `phone.svgPath(d, opts)`, MCP `phone_act` schema fields, and `agent-iphone stroke --svg-path "..." --x ... --y ... --width ... --height ...`.
+- **Periodic 3-second IDR Keyframe (`PLI+FIR`) refresh (`agent-iphone-protocol`)**:
+  - Updated `ScreenRecorder` and `DisplayStreamHandle` to periodically issue RTCP `PLI+FIR` keyframe requests every 3 seconds during active HEVC streaming/recording, giving recorded MP4s frequent seekable keyframes (~15–20 per 40s instead of 1) and keeping cached in-memory keyframes fresh.
+- **Vision/OCR fallback for `read` (`agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`)**:
+  - Added `PhoneClient::read_with_fallback(..., fallback)` (`"vision"`, `"auto"`, or `"ocr"`) across CLI (`agent-iphone read --fallback vision`), daemon IPC, MCP `phone_read`, and QuickJS `phone.read({ fallback: "vision" })` so Metal/Canvas apps where RemoteAX is unavailable (e.g. Apple Freeform) return structured Vision/OCR elements in the same schema (`source: "vision_fallback"`) instead of failing with `AX_UNAVAILABLE`.
+- **Fast Live HEVC Stream Screenshot (`--via-stream` / `method="stream"`) (`agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`)**:
+  - Added `method="stream"` (`live_hevc_stream`) in `PhoneClient::observe()` and `--via-stream` on `agent-iphone screenshot` to decode the latest frame directly from an active `DisplayStreamHandle` / `ScreenRecorder` HEVC stream via host `ffmpeg` with automatic orientation transpose (~50ms vs 2.5–5s PNG transfer over Wi-Fi), seamlessly falling back to `ScreenCaptureService` when no stream is active or `ffmpeg` is absent.
+
 ## 0.4.11 - 2026-12-21
 
 ### Improvements & Ergonomics

@@ -466,6 +466,14 @@ pub fn resample_stroke_path_with_corners(
     out
 }
 
+/// A single continuous stroke inside a batched [`ProtocolSession::hid_strokes`] sequence.
+#[derive(Debug, Clone)]
+pub struct StrokeSegment {
+    pub points: Vec<(u16, u16)>,
+    pub duration_secs: f64,
+    pub samples: Option<usize>,
+}
+
 /// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
 /// smoothstep easing, and [`PINCH_LIFT_SETTLE_FRAMES`] (4) stationary hold frames at the end.
 pub fn plan_pinch_contacts(
@@ -3915,6 +3923,104 @@ impl ProtocolSession {
         tokio::time::sleep(Duration::from_millis(25)).await;
         self.invalidate_ax_cache().await;
         Ok(())
+    }
+
+    /// Execute a batch of continuous multi-point strokes over the persistent UniversalHID
+    /// touchscreen channel with a single HID gate preflight and a single post-batch AX cache
+    /// invalidation, eliminating per-stroke IPC/gate/AX overhead for multi-stroke sketches,
+    /// vector handwriting, and flattened SVG paths.
+    pub async fn hid_strokes(
+        &mut self,
+        strokes: &[StrokeSegment],
+        gap_ms: u64,
+    ) -> ProtocolResult<usize> {
+        if strokes.is_empty() || strokes.len() > 512 {
+            return Err(ProtocolError::InvalidArgument(
+                "hid_strokes requires between 1 and 512 strokes".into(),
+            ));
+        }
+        let mut trajectories: Vec<(Vec<(u16, u16)>, f64)> = Vec::with_capacity(strokes.len());
+        let mut total_dur = 0.0f64;
+        for (i, seg) in strokes.iter().enumerate() {
+            if seg.points.len() < 2 {
+                return Err(ProtocolError::InvalidArgument(format!(
+                    "hid_strokes[{i}] requires at least 2 waypoints"
+                )));
+            }
+            let dur = if seg.duration_secs.is_finite() {
+                seg.duration_secs.clamp(0.04, 30.0)
+            } else {
+                0.30
+            };
+            let target_samples = seg
+                .samples
+                .unwrap_or_else(|| {
+                    ((dur * 90.0).round() as usize)
+                        .max(seg.points.len())
+                        .clamp(8, 1200)
+                })
+                .clamp(2, 2000);
+            let traj = resample_stroke_path_with_corners(&seg.points, target_samples, 2);
+            total_dur += dur;
+            trajectories.push((traj, dur));
+        }
+
+        let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+        self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
+
+        let last_pt = *trajectories.last().unwrap().0.last().unwrap();
+        let extra = Duration::from_secs_f64(total_dur)
+            + gap * (trajectories.len().saturating_sub(1) as u32)
+            + Duration::from_millis((trajectories.len() as u64) * 30);
+        let timeout = self.io_timeout + extra;
+        self.active_touch_contacts = Some(ActiveTouchContacts::Single(last_pt.0, last_pt.1));
+
+        let mut sent_any = false;
+        let first_attempt = with_io_timeout(timeout, "hid_strokes", async {
+            let hid = self.ensure_hid_client().await?;
+            for (idx, (traj, dur)) in trajectories.iter().enumerate() {
+                Self::send_stroke_frames(hid, traj, *dur, &mut sent_any).await?;
+                if idx + 1 < trajectories.len() {
+                    tokio::time::sleep(gap).await;
+                }
+            }
+            Ok(())
+        })
+        .await;
+
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
+            if sent_any || matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!(
+                "persistent UniversalHID batch strokes failed before first contact ({err}); reconnecting once"
+            );
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(last_pt.0, last_pt.1));
+            let mut retry_sent = false;
+            let retry = with_io_timeout(timeout, "hid_strokes(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                for (idx, (traj, dur)) in trajectories.iter().enumerate() {
+                    Self::send_stroke_frames(hid, traj, *dur, &mut retry_sent).await?;
+                    if idx + 1 < trajectories.len() {
+                        tokio::time::sleep(gap).await;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.invalidate_ax_cache().await;
+        Ok(trajectories.len())
     }
 
     async fn send_pinch_frames(

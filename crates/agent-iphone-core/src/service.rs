@@ -224,6 +224,20 @@ pub struct PhoneObservation {
     pub ax_screenshot_skew_ms: Option<u64>,
 }
 
+/// Single stroke definition inside `action="strokes"` (`[[x, y], ...]` or `{ points, duration?, steps? }`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StrokeSpec {
+    Points(Vec<StrokePoint>),
+    Detailed {
+        points: Vec<StrokePoint>,
+        #[serde(default)]
+        duration: Option<f64>,
+        #[serde(default)]
+        steps: Option<usize>,
+    },
+}
+
 /// One 2D waypoint for `action="stroke"` (accepts either `[x, y]` or `{ "x": x, "y": y }`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -264,6 +278,21 @@ pub struct PhoneAction {
     /// Multi-point waypoint list for `action="stroke"` (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<StrokePoint>>,
+    /// Batch of multi-point strokes for `action="strokes"` (each entry is a point list or `{ points, duration?, steps? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Vec<StrokeSpec>>,
+    /// SVG path `d="..."` string for `action="svg_path"` (flattened into continuous `strokes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_path: Option<String>,
+    /// Release gap between consecutive strokes in milliseconds for `strokes`/`svg_path` (default 18 ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_ms: Option<u64>,
+    /// Optional fit-box width for `svg_path` (combined with `x`, `y`, `height`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// Optional fit-box height for `svg_path` (combined with `x`, `y`, `width`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     pub coord_space: Option<String>,
     pub text: Option<String>,
     pub type_method: Option<String>,
@@ -3560,18 +3589,68 @@ impl PhoneClient {
         raw: bool,
         max_age_ms: Option<u64>,
     ) -> CoreResult<Value> {
+        self.read_with_fallback(app_only, include_offscreen, full, raw, max_age_ms, None)
+            .await
+    }
+
+    /// Read full accessibility tree via `remoteAXService`, optionally falling back to Vision/OCR
+    /// (`fallback = Some("vision" | "auto")`) when `remoteAXService` is unresponsive or in cooldown
+    /// (e.g. Metal/PencilKit apps like Apple Freeform).
+    pub async fn read_with_fallback(
+        &self,
+        app_only: bool,
+        include_offscreen: bool,
+        full: bool,
+        raw: bool,
+        max_age_ms: Option<u64>,
+        fallback: Option<&str>,
+    ) -> CoreResult<Value> {
         self.heal_orphaned_display_stream_if_needed().await;
         let max_age = max_age_ms.map(Duration::from_millis);
-        let (seq, mut screen) = self
+        let allow_vision_fallback = matches!(
+            fallback.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("vision" | "auto" | "ocr")
+        );
+        let read_res = self
             .read_ax_normalized(max_age, full, include_offscreen, raw)
-            .await
-            .map_err(|err| {
-                if is_ax_unavailable_error(&err) {
+            .await;
+        let (seq, mut screen) = match read_res {
+            Ok(pair) => pair,
+            Err(err) if is_ax_unavailable_error(&err) && allow_vision_fallback => {
+                let elements_mode = if fallback.is_some_and(|s| s.eq_ignore_ascii_case("ocr")) {
+                    "ocr"
+                } else {
+                    "vision"
+                };
+                let obs = Box::pin(self.observe(&ObserveOptions {
+                    elements_mode: Some(elements_mode.to_string()),
+                    include_image: false,
+                    skip_icon_detector: elements_mode == "ocr",
+                    ..ObserveOptions::default()
+                }))
+                .await?;
+                let mut vision_screen = vision_elements_to_ax_screen(&obs.elements, &obs.geometry);
+                scrub_otp_in_ax_elements(&mut vision_screen.elements);
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "source": "vision_fallback",
+                    "elements_engine": obs.elements_engine,
+                    "seq": 0,
+                    "width": vision_screen.width,
+                    "height": vision_screen.height,
+                    "apps": vision_screen.apps,
+                    "elements": vision_screen.elements,
+                    "element_count": vision_screen.element_count,
+                }));
+            }
+            Err(err) => {
+                return Err(if is_ax_unavailable_error(&err) {
                     ax_unavailable_hint_error("read", &err)
                 } else {
                     err
-                }
-            })?;
+                });
+            }
+        };
         if app_only {
             if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
                 screen
@@ -3583,6 +3662,7 @@ impl PhoneClient {
         scrub_otp_in_ax_elements(&mut screen.elements);
         Ok(serde_json::json!({
             "ok": true,
+            "source": "ax",
             "seq": seq,
             "width": screen.width,
             "height": screen.height,
@@ -3714,6 +3794,107 @@ impl PhoneClient {
             }
         }
         self.backend.screenshot(false).await
+    }
+
+    /// Capture the latest upright screenshot directly from an active live HEVC display/recording
+    /// stream (`subscribe_hevc_stream()`) via host `ffmpeg`, avoiding multi-megabyte Wi-Fi PNG
+    /// transfers (~40–80 ms vs 2.5–5.0 s on bright iPad screens). Returns `None` if no live HEVC
+    /// stream is active or `ffmpeg` is unavailable so callers cleanly fall back to ScreenCapture.
+    async fn capture_live_stream_screenshot(&self, prefer_jpeg: bool) -> Option<Vec<u8>> {
+        let (cached_kf, mut rx) = self.subscribe_hevc_stream().await.ok().flatten()?;
+        let mut annex_b = Vec::with_capacity(64 * 1024);
+        let mut last_seq = 0u64;
+        if let Some(kf) = cached_kf {
+            last_seq = kf.seq;
+            annex_b.extend_from_slice(&kf.annex_b);
+        }
+        if annex_b.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
+                    Ok(Ok(f)) if f.is_keyframe => {
+                        last_seq = f.seq;
+                        annex_b.extend_from_slice(&f.annex_b);
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
+        if annex_b.is_empty() {
+            return None;
+        }
+        let mut extra_frames = 0usize;
+        while extra_frames < 180 {
+            match rx.try_recv() {
+                Ok(f) => {
+                    if f.is_keyframe {
+                        annex_b.clear();
+                    }
+                    if f.seq >= last_seq {
+                        last_seq = f.seq;
+                        annex_b.extend_from_slice(&f.annex_b);
+                        extra_frames += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let orient = {
+            let guard = self.state.lock().await;
+            guard
+                .last_geometry
+                .as_ref()
+                .map(|g| g.orientation.clone())
+                .unwrap_or_else(|| "portrait".to_string())
+        };
+        let vf = match Self::recording_rotation_for_orientation(&orient) {
+            270 => Some("transpose=2"),
+            90 => Some("transpose=1"),
+            180 => Some("hflip,vflip"),
+            _ => None,
+        };
+        let ext = if prefer_jpeg { "jpg" } else { "png" };
+        let tmp_dir = tempfile::tempdir().ok()?;
+        let out_path = tmp_dir.path().join(format!("stream_frame.{ext}"));
+        let mut cmd = tokio::process::Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+        ]);
+        if let Some(filter) = vf {
+            cmd.args(["-vf", filter]);
+        }
+        if prefer_jpeg {
+            cmd.args(["-q:v", "3"]);
+        }
+        cmd.args(["-update", "1"]);
+        cmd.arg(&out_path);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&annex_b).await;
+            let _ = stdin.shutdown().await;
+        }
+        let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+            .await
+            .ok()?
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let bytes = std::fs::read(&out_path).ok()?;
+        if bytes.is_empty() { None } else { Some(bytes) }
     }
 
     /// Inspect live HEVC [`agent_iphone_protocol::StreamHealth`] (including zero-decode `MotionMeter`)
@@ -3956,6 +4137,14 @@ impl PhoneClient {
         // Phase 0: Capture screenshot first (avoids contending on the single `ProtocolSession`
         // mutex inside `IosCoreDeviceBackend`, which would otherwise burn `read_ax`'s timeout
         // while waiting for `screenshot` to release the session lock).
+        let wants_stream = matches!(
+            opts.method
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("stream" | "live_stream" | "live_hevc_stream" | "hevc")
+        );
+        let mut used_live_stream = false;
         let raw_png = if opts.wait_stable {
             let timeout = parse_validated_duration(
                 "stable_timeout",
@@ -4070,6 +4259,13 @@ impl PhoneClient {
                     }
                 }
                 cur_bytes
+            }
+        } else if wants_stream {
+            if let Some(bytes) = self.capture_live_stream_screenshot(prefer_jpeg).await {
+                used_live_stream = true;
+                bytes
+            } else {
+                self.capture_fast_screenshot(prefer_jpeg).await?
             }
         } else {
             self.capture_fast_screenshot(prefer_jpeg).await?
@@ -4663,16 +4859,19 @@ impl PhoneClient {
 
         let (obs_id, sha) = make_observation_id(&rendered_png);
         let ts = chrono::Utc::now().to_rfc3339();
-        let method_name = opts
-            .method
-            .clone()
-            .unwrap_or_else(|| "screencapture".into());
+        let method_name = if used_live_stream {
+            "live_hevc_stream".to_string()
+        } else {
+            opts.method
+                .clone()
+                .unwrap_or_else(|| "screencapture".into())
+        };
         let record = ObservationRecord {
             observation_id: obs_id.clone(),
             image_sha256: sha.clone(),
             screenshot_path: screenshot_path.to_string_lossy().into_owned(),
             geometry: obs_geom.clone(),
-            capture_method: method_name,
+            capture_method: method_name.clone(),
             captured_at: ts.clone(),
             elements: elements.clone(),
         };
@@ -4740,10 +4939,7 @@ impl PhoneClient {
             ok: true,
             observation_id: obs_id,
             timestamp: ts,
-            method: opts
-                .method
-                .clone()
-                .unwrap_or_else(|| "screencapture".into()),
+            method: method_name,
             elements_engine: engine_name,
             geometry: obs_geom,
             element_count: elements.len(),
@@ -5854,6 +6050,163 @@ impl PhoneClient {
                     extra.insert("duration".into(), serde_json::json!(dur));
                     extra.insert("hid_from".into(), serde_json::json!([first.0, first.1]));
                     extra.insert("hid_to".into(), serde_json::json!([last.0, last.1]));
+                }
+                "strokes" => {
+                    let raw_strokes = req.strokes.as_deref().ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "strokes requires 'strokes' with between 1 and 512 stroke entries",
+                        )
+                    })?;
+                    if raw_strokes.is_empty() || raw_strokes.len() > 512 {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!(
+                                "strokes requires between 1 and 512 entries, got {}",
+                                raw_strokes.len()
+                            ),
+                        ));
+                    }
+                    let space =
+                        CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+                    let geom = if matches!(space, CoordinateSpace::Hid) {
+                        None
+                    } else {
+                        Some(self.ensure_geometry().await?)
+                    };
+                    let default_dur = req.duration.unwrap_or(0.30);
+                    let mut segments = Vec::with_capacity(raw_strokes.len());
+                    let mut total_pts = 0usize;
+                    for (idx, spec) in raw_strokes.iter().enumerate() {
+                        let (pts, dur, steps) = match spec {
+                            StrokeSpec::Points(p) => (p.as_slice(), default_dur, req.steps),
+                            StrokeSpec::Detailed {
+                                points,
+                                duration,
+                                steps,
+                            } => (
+                                points.as_slice(),
+                                duration.unwrap_or(default_dur),
+                                (*steps).or(req.steps),
+                            ),
+                        };
+                        if pts.len() < 2 || pts.len() > 4096 {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                format!(
+                                    "strokes[{idx}] requires between 2 and 4096 waypoints, got {}",
+                                    pts.len()
+                                ),
+                            ));
+                        }
+                        let mut hid_pts = Vec::with_capacity(pts.len());
+                        for pt in pts {
+                            let (x, y) = pt.xy();
+                            if !x.is_finite() || !y.is_finite() {
+                                return Err(CoreError::coded(
+                                    "INVALID_PARAMS",
+                                    "strokes waypoint coordinates must be finite numbers",
+                                ));
+                            }
+                            hid_pts.push(to_oriented_hid_point(x, y, space, geom.as_ref())?);
+                        }
+                        total_pts += hid_pts.len();
+                        segments.push(agent_iphone_protocol::StrokeSegment {
+                            points: hid_pts,
+                            duration_secs: dur,
+                            samples: steps,
+                        });
+                    }
+                    let gap_ms = req.gap_ms.unwrap_or(18);
+                    let count = self.backend.strokes(&segments, gap_ms).await?;
+                    extra.insert("stroke_count".into(), Value::from(count));
+                    extra.insert("total_points".into(), Value::from(total_pts));
+                    extra.insert("gap_ms".into(), Value::from(gap_ms));
+                }
+                "svg_path" => {
+                    let d = req
+                        .svg_path
+                        .as_deref()
+                        .or(req.text.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::coded(
+                                "INVALID_PARAMS",
+                                "svg_path requires a non-empty 'svg_path' (or 'text') SVG d string",
+                            )
+                        })?;
+                    let fit_box = match (req.x, req.y, req.width, req.height) {
+                        (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+                        _ => None,
+                    };
+                    let transform = agent_iphone_protocol::SvgPathTransform {
+                        scale: req.scale,
+                        offset_x: if fit_box.is_some() {
+                            0.0
+                        } else {
+                            req.x.unwrap_or(0.0)
+                        },
+                        offset_y: if fit_box.is_some() {
+                            0.0
+                        } else {
+                            req.y.unwrap_or(0.0)
+                        },
+                        fit_box,
+                        curve_steps: req.steps.map(|s| s.clamp(4, 64)),
+                    };
+                    let polylines = agent_iphone_protocol::flatten_svg_path(d, transform)
+                        .map_err(|e| CoreError::coded("INVALID_PARAMS", e.to_string()))?;
+                    if polylines.len() > 512 {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("svg_path produced {} subpaths (max 512)", polylines.len()),
+                        ));
+                    }
+                    let space =
+                        CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+                    let geom = if matches!(space, CoordinateSpace::Hid) {
+                        None
+                    } else {
+                        Some(self.ensure_geometry().await?)
+                    };
+                    let sub_lens: Vec<f64> = polylines
+                        .iter()
+                        .map(|path| {
+                            path.windows(2)
+                                .map(|w| {
+                                    let dx = w[1].0 - w[0].0;
+                                    let dy = w[1].1 - w[0].1;
+                                    (dx * dx + dy * dy).sqrt()
+                                })
+                                .sum::<f64>()
+                                .max(1.0)
+                        })
+                        .collect();
+                    let total_len: f64 = sub_lens.iter().sum::<f64>().max(1.0);
+                    let total_dur = req
+                        .duration
+                        .unwrap_or_else(|| (polylines.len() as f64 * 0.30).clamp(0.25, 25.0));
+                    let mut segments = Vec::with_capacity(polylines.len());
+                    let mut total_pts = 0usize;
+                    for (path, len) in polylines.iter().zip(sub_lens.iter()) {
+                        let mut hid_pts = Vec::with_capacity(path.len());
+                        for &(px, py) in path {
+                            hid_pts.push(to_oriented_hid_point(px, py, space, geom.as_ref())?);
+                        }
+                        let seg_dur = (total_dur * (len / total_len)).clamp(0.08, 10.0);
+                        total_pts += hid_pts.len();
+                        segments.push(agent_iphone_protocol::StrokeSegment {
+                            points: hid_pts,
+                            duration_secs: seg_dur,
+                            samples: None,
+                        });
+                    }
+                    let gap_ms = req.gap_ms.unwrap_or(18);
+                    let count = self.backend.strokes(&segments, gap_ms).await?;
+                    extra.insert("stroke_count".into(), Value::from(count));
+                    extra.insert("total_points".into(), Value::from(total_pts));
+                    extra.insert("gap_ms".into(), Value::from(gap_ms));
                 }
                 "pinch" => {
                     let (cx, cy) = match self.resolve_optional_target(req).await? {
@@ -10964,7 +11317,7 @@ impl PhoneClient {
                 Box::pin(self.act(&act)).await
             }
             "read" | "phone_read" => {
-                self.read(
+                self.read_with_fallback(
                     params
                         .get("app_only")
                         .and_then(Value::as_bool)
@@ -10976,6 +11329,7 @@ impl PhoneClient {
                     params.get("full").and_then(Value::as_bool).unwrap_or(false),
                     params.get("raw").and_then(Value::as_bool).unwrap_or(false),
                     params.get("max_age_ms").and_then(Value::as_u64),
+                    params.get("fallback").and_then(Value::as_str),
                 )
                 .await
             }
@@ -12232,6 +12586,8 @@ fn is_hid_touch_or_key_action(action: &str) -> bool {
             | "long_press"
             | "drag"
             | "stroke"
+            | "strokes"
+            | "svg_path"
             | "swipe"
             | "slider"
             | "scroll"
@@ -22486,5 +22842,60 @@ mod wait_ready_tests {
             PhoneClient::recording_rotation_for_orientation("portrait_upside_down"),
             180
         );
+    }
+
+    #[tokio::test]
+    async fn strokes_and_svg_path_actions_batch_subpaths_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        let batch = client
+            .act(&PhoneAction {
+                action: Some("strokes".into()),
+                strokes: Some(vec![
+                    StrokeSpec::Points(vec![
+                        StrokePoint::Pair([100.0, 100.0]),
+                        StrokePoint::Pair([200.0, 100.0]),
+                    ]),
+                    StrokeSpec::Detailed {
+                        points: vec![
+                            StrokePoint::Obj { x: 200.0, y: 100.0 },
+                            StrokePoint::Obj { x: 200.0, y: 200.0 },
+                            StrokePoint::Obj { x: 100.0, y: 200.0 },
+                        ],
+                        duration: Some(0.25),
+                        steps: Some(24),
+                    },
+                ]),
+                gap_ms: Some(15),
+                ..Default::default()
+            })
+            .await
+            .expect("strokes batch should succeed");
+        assert_eq!(batch["ok"], true);
+        assert_eq!(batch["stroke_count"], 2);
+        assert_eq!(batch["total_points"], 5);
+        assert_eq!(batch["gap_ms"], 15);
+
+        let svg = client
+            .act(&PhoneAction {
+                action: Some("svg_path".into()),
+                svg_path: Some("M0 0 L24 0 L24 24 Z M4 12 C8 4 16 20 20 12".into()),
+                x: Some(300.0),
+                y: Some(300.0),
+                width: Some(400.0),
+                height: Some(400.0),
+                duration: Some(0.8),
+                gap_ms: Some(20),
+                ..Default::default()
+            })
+            .await
+            .expect("svg_path should flatten and draw");
+        assert_eq!(svg["ok"], true);
+        assert_eq!(svg["stroke_count"], 2);
+        assert!(svg["total_points"].as_u64().unwrap_or(0) >= 12);
     }
 }

@@ -528,13 +528,24 @@ fn run_script_blocking(
                         .get("include_offscreen")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let fallback = parsed
+                        .get("fallback")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     let out = run_host_future(
                         &handle_cb,
                         &cancelled_cb,
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
-                        client_cb.read(app_only, off, full, false, Some(1500)),
+                        client_cb.read_with_fallback(
+                            app_only,
+                            off,
+                            full,
+                            false,
+                            Some(1500),
+                            fallback.as_deref(),
+                        ),
                     );
                     if let Ok(ref val) = out {
                         collect_observed_refs(val, &mut refs_cb.lock().unwrap());
@@ -688,6 +699,8 @@ fn run_script_blocking(
                 swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
                 scroll(direction, opts) { return this.act(Object.assign({ action: "scroll", direction }, opts || {})); },
                 stroke(points, opts) { return this.act(Object.assign({ action: "stroke", points }, opts || {})); },
+                strokes(strokes, opts) { return this.act(Object.assign({ action: "strokes", strokes }, opts || {})); },
+                svgPath(svg_path, opts) { return this.act(Object.assign({ action: "svg_path", svg_path }, opts || {})); },
                 key(key, count) {
                     if (count && typeof count === "object") {
                         return this.act(Object.assign({ action: "press_key", key }, count));

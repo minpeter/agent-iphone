@@ -442,6 +442,7 @@ pub fn merge_discovered_wifi_service(
 }
 
 /// Parse local non-loopback IPv4 interface addresses from Linux `/proc/net/fib_trie` text.
+#[cfg(any(target_os = "linux", test))]
 fn parse_linux_fib_trie_local_ipv4s(fib_trie: &str) -> Vec<Ipv4Addr> {
     let mut addrs = Vec::new();
     let mut prev_ip: Option<Ipv4Addr> = None;

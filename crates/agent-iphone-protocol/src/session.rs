@@ -365,6 +365,107 @@ pub fn resample_stroke_path(points: &[(u16, u16)], target_samples: usize) -> Vec
     out
 }
 
+/// Resample a polyline with sharp-corner preservation and optional corner dwell frames.
+///
+/// Any interior vertex whose turning angle exceeds `40°` (`cos(θ) < 0.766`, such as polygon
+/// corners, star tips, and geometric letter vertices) is preserved at its exact `(u16, u16)`
+/// coordinate and optionally repeated `corner_dwell_frames` times so PencilKit's velocity
+/// smoother comes to a crisp stop before turning the corner. Smooth curves whose consecutive
+/// turning angles stay `<= 40°` (circles, sine waves, Lissajous curves, swooshes) take the
+/// pure [`resample_stroke_path`] fast path with zero speed bumps.
+pub fn resample_stroke_path_with_corners(
+    points: &[(u16, u16)],
+    target_samples: usize,
+    corner_dwell_frames: usize,
+) -> Vec<(u16, u16)> {
+    if points.len() <= 2 {
+        return resample_stroke_path(points, target_samples);
+    }
+    let n = target_samples.clamp(2, 2000);
+    if n == 2 {
+        return vec![points[0], *points.last().unwrap()];
+    }
+
+    // Collapse consecutive duplicate points so zero-length segments do not distort turn angles.
+    let mut clean: Vec<(u16, u16)> = Vec::with_capacity(points.len());
+    for &p in points {
+        if clean.last().copied() != Some(p) {
+            clean.push(p);
+        }
+    }
+    if clean.len() <= 2 {
+        return resample_stroke_path(points, n);
+    }
+
+    // Detect sharp interior corners (turning angle > 40° => dot / (|v1||v2|) < cos(40°) ≈ 0.766).
+    const SHARP_TURN_COS_THRESHOLD: f64 = 0.766;
+    let mut split_indices: Vec<usize> = vec![0];
+    for i in 1..(clean.len() - 1) {
+        let v1x = f64::from(clean[i].0) - f64::from(clean[i - 1].0);
+        let v1y = f64::from(clean[i].1) - f64::from(clean[i - 1].1);
+        let v2x = f64::from(clean[i + 1].0) - f64::from(clean[i].0);
+        let v2y = f64::from(clean[i + 1].1) - f64::from(clean[i].1);
+        let l1 = (v1x * v1x + v1y * v1y).sqrt();
+        let l2 = (v2x * v2x + v2y * v2y).sqrt();
+        if l1 > 1e-6 && l2 > 1e-6 {
+            let cos_theta = ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamp(-1.0, 1.0);
+            if cos_theta < SHARP_TURN_COS_THRESHOLD {
+                split_indices.push(i);
+            }
+        }
+    }
+    split_indices.push(clean.len() - 1);
+
+    if split_indices.len() == 2 {
+        // Pure smooth curve — zero sharp corners, use uniform arc-length resampling directly.
+        return resample_stroke_path(&clean, n);
+    }
+
+    let seg_count = split_indices.len() - 1;
+    let mut sub_lens: Vec<f64> = Vec::with_capacity(seg_count);
+    let mut total_len = 0.0f64;
+    for pair in split_indices.windows(2) {
+        let sub = &clean[pair[0]..=pair[1]];
+        let mut len = 0.0f64;
+        for edge in sub.windows(2) {
+            let dx = f64::from(edge[1].0) - f64::from(edge[0].0);
+            let dy = f64::from(edge[1].1) - f64::from(edge[0].1);
+            len += (dx * dx + dy * dy).sqrt();
+        }
+        sub_lens.push(len);
+        total_len += len;
+    }
+    if total_len <= 1e-6 {
+        return vec![points[0], *points.last().unwrap()];
+    }
+
+    let dwell = corner_dwell_frames.min(4);
+    let mut out: Vec<(u16, u16)> = Vec::with_capacity(n + (seg_count - 1) * dwell);
+    for (idx, pair) in split_indices.windows(2).enumerate() {
+        let sub = &clean[pair[0]..=pair[1]];
+        let share = ((n as f64) * (sub_lens[idx] / total_len)).round() as usize;
+        let sub_samples = share.max(2);
+        let resampled = resample_stroke_path(sub, sub_samples);
+        if idx == 0 {
+            out.extend_from_slice(&resampled);
+        } else {
+            // Repeat the exact corner vertex `dwell` times so PencilKit arrests velocity before turning.
+            if let Some(&corner) = resampled.first() {
+                for _ in 0..dwell {
+                    out.push(corner);
+                }
+            }
+            out.extend_from_slice(&resampled[1..]);
+        }
+    }
+    if out.len() > 2000 {
+        let last = *out.last().unwrap();
+        out.truncate(1999);
+        out.push(last);
+    }
+    out
+}
+
 /// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
 /// smoothstep easing, and [`PINCH_LIFT_SETTLE_FRAMES`] (4) stationary hold frames at the end.
 pub fn plan_pinch_contacts(
@@ -3077,6 +3178,7 @@ impl ProtocolSession {
             gate.mark_needs_reverify();
         }
         self.invalidate_ax_cache().await;
+        self.reset_transient_ax_cooldown();
         Ok(pid)
     }
 
@@ -3774,7 +3876,7 @@ impl ProtocolSession {
                     .clamp(8, 1200)
             })
             .clamp(2, 2000);
-        let trajectory = resample_stroke_path(points, target_samples);
+        let trajectory = resample_stroke_path_with_corners(points, target_samples, 2);
         let &(end_x, end_y) = trajectory.last().unwrap();
         let extra = Duration::from_secs_f64(clamped_duration);
         let timeout = self.io_timeout + extra;
@@ -4464,6 +4566,9 @@ impl ProtocolSession {
         }
         res?;
         self.invalidate_ax_cache().await;
+        if matches!(button, HardwareButton::Home) {
+            self.reset_transient_ax_cooldown();
+        }
         Ok(())
     }
 
@@ -4751,6 +4856,16 @@ impl ProtocolSession {
     fn clear_ax_unhealthy(&mut self) {
         self.ax_unhealthy_until = None;
         self.ax_consecutive_timeouts = 0;
+    }
+
+    /// Clear a single transient app-specific AX timeout cooldown (e.g. leaving an infinite
+    /// Metal/PencilKit canvas like Apple Freeform via `launch_app` or Home button) while
+    /// preserving exponential backoff (`>= 2` consecutive timeouts) on genuinely AX-broken builds.
+    fn reset_transient_ax_cooldown(&mut self) {
+        if self.ax_consecutive_timeouts == 1 {
+            self.ax_unhealthy_until = None;
+            self.ax_consecutive_timeouts = 0;
+        }
     }
 
     pub async fn read_ax_screen_probe(
@@ -9105,5 +9220,46 @@ mod tests {
         // Degenerate zero-length path returns clean 2-point endpoints without NaN/panic.
         let zero = resample_stroke_path(&[(500, 500), (500, 500)], 20);
         assert_eq!(zero, vec![(500, 500), (500, 500)]);
+    }
+
+    #[test]
+    fn resample_stroke_path_with_corners_dwells_on_sharp_vertices_and_keeps_smooth_curves_fluid() {
+        // Sharp 90-degree square: exact corners hit with 2 dwell repeats each (3 copies at interior corners).
+        let square = vec![
+            (10_000, 10_000),
+            (30_000, 10_000),
+            (30_000, 30_000),
+            (10_000, 30_000),
+            (10_000, 10_000),
+        ];
+        let sharp = resample_stroke_path_with_corners(&square, 20, 2);
+        assert_eq!(sharp.first().copied(), Some((10_000, 10_000)));
+        assert_eq!(sharp.last().copied(), Some((10_000, 10_000)));
+        // Every interior corner must appear consecutively 3 times (arrival + 2 dwell frames).
+        for corner in [(30_000, 10_000), (30_000, 30_000), (10_000, 30_000)] {
+            let max_run = sharp
+                .chunk_by(|a, b| a == b)
+                .filter(|run| run[0] == corner)
+                .map(|run| run.len())
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                max_run, 3,
+                "expected 3 consecutive frames at corner {corner:?}"
+            );
+        }
+
+        // Smooth 72-point circle (5° per turn << 40°): zero dwell frames added, exact target count.
+        let circle: Vec<(u16, u16)> = (0..=72)
+            .map(|i| {
+                let a = (2.0 * std::f64::consts::PI * i as f64) / 72.0;
+                (
+                    (32000.0 + 10000.0 * a.cos()).round() as u16,
+                    (32000.0 + 10000.0 * a.sin()).round() as u16,
+                )
+            })
+            .collect();
+        let fluid = resample_stroke_path_with_corners(&circle, 72, 2);
+        assert_eq!(fluid.len(), 72);
     }
 }

@@ -8093,6 +8093,17 @@ impl PhoneClient {
         }
     }
 
+    /// Map an interface orientation string to the ISO BMFF `tkhd` clockwise rotation angle
+    /// needed to display raw hardware-portrait HEVC frames upright.
+    pub fn recording_rotation_for_orientation(orientation: &str) -> u16 {
+        match orientation.trim().to_ascii_lowercase().as_str() {
+            "landscape_left" | "landscapeleft" => 270,
+            "landscape_right" | "landscaperight" => 90,
+            "portrait_upside_down" | "portraitupsidedown" => 180,
+            _ => 0,
+        }
+    }
+
     /// Screen recording start / stop / status facade (live HEVC RTP → ISO-BMFF MP4 without ffmpeg).
     pub async fn record(
         &self,
@@ -8111,12 +8122,30 @@ impl PhoneClient {
                     .and_then(|s| s.to_str())
                     .unwrap_or("recording.mp4");
                 let path = rec_dir.join(name);
+                let resolved_rotation = match rotation {
+                    Some(r) => r,
+                    None => {
+                        let cached_orient = {
+                            let guard = self.state.lock().await;
+                            guard.last_geometry.as_ref().map(|g| g.orientation.clone())
+                        };
+                        let orient = match cached_orient {
+                            Some(o) if !o.trim().is_empty() => o,
+                            _ => self
+                                .ensure_geometry()
+                                .await
+                                .map(|g| g.orientation)
+                                .unwrap_or_else(|_| "portrait".to_string()),
+                        };
+                        Self::recording_rotation_for_orientation(&orient)
+                    }
+                };
                 let st = self
                     .backend
                     .record_start(
                         path.clone(),
                         i64::from(display_id.unwrap_or(1)),
-                        rotation.unwrap_or(0),
+                        resolved_rotation,
                         max_seconds,
                     )
                     .await?;
@@ -8131,6 +8160,7 @@ impl PhoneClient {
                 let mut val = serde_json::to_value(&st)?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("ok".into(), Value::Bool(true));
+                    obj.insert("rotation".into(), Value::from(resolved_rotation));
                 }
                 Ok(val)
             }
@@ -22436,5 +22466,25 @@ mod wait_ready_tests {
             .await
             .expect_err("stroke with <2 points must fail");
         assert_eq!(err.code(), "INVALID_PARAMS");
+    }
+
+    #[test]
+    fn recording_rotation_maps_device_orientations_to_tkhd_angles() {
+        assert_eq!(
+            PhoneClient::recording_rotation_for_orientation("portrait"),
+            0
+        );
+        assert_eq!(
+            PhoneClient::recording_rotation_for_orientation("landscape_left"),
+            270
+        );
+        assert_eq!(
+            PhoneClient::recording_rotation_for_orientation("landscape_right"),
+            90
+        );
+        assert_eq!(
+            PhoneClient::recording_rotation_for_orientation("portrait_upside_down"),
+            180
+        );
     }
 }

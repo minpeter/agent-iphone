@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.11 - 2026-12-21
+
+### Improvements & Ergonomics
+
+- **Sharp-corner preservation for `hid_stroke` (`agent-iphone-protocol`)**:
+  - Added `resample_stroke_path_with_corners()` (wired into `ProtocolSession::hid_stroke()` with `2` corner dwell frames) so interior vertices with turning angles `> 40°` (polygons, stars, geometric handwriting) land on their exact `(u16, u16)` coordinates with a brief velocity arrest for crisp PencilKit corners while smooth curves (`<= 40°`, e.g. circles, sine waves, Lissajous, swooshes) retain pure fluid arc-length resampling.
+- **Auto-oriented landscape MP4 `tkhd` rotation (`agent-iphone-core`)**:
+  - Updated `PhoneClient::record("start", ...)` to automatically resolve ISO BMFF `tkhd` clockwise rotation (`landscape_left -> 270`, `landscape_right -> 90`, `portrait_upside_down -> 180`, `portrait -> 0`) from live device geometry whenever `--rotation` is omitted, and include `"rotation"` in the start payload so landscape iPad recordings play upright automatically.
+- **Transient AX cooldown reset on app switch (`agent-iphone-protocol`)**:
+  - Automatically clear a single-strike transient AX timeout cooldown (`ax_consecutive_timeouts == 1`, such as leaving an infinite Metal/PencilKit canvas like Apple Freeform) on successful `launch_app` or Home button press while preserving exponential backoff (`>= 2` consecutive timeouts) on genuinely AX-unresponsive builds.
+- **CLI `script -f / --file <PATH>` (`agent-iphone`)**:
+  - Added `-f` / `--file <PATH>` to `agent-iphone script` across both local and warm-daemon dispatch so multi-line QuickJS automation/drawing scripts can be executed directly from disk.
+
 ## 0.4.10 - 2026-12-21
 
 ### Features

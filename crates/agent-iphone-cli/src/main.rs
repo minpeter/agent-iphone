@@ -341,12 +341,15 @@ enum Commands {
     },
     /// List built-in and saved QuickJS scripts.
     Scripts,
-    /// Run an inline QuickJS script (`--code` / `-c` / `-e` / positional expression) or saved script (`--name`).
+    /// Run an inline QuickJS script (`--code` / `-c` / `-e` / positional expression), a file (`-f` / `--file`), or a saved script (`--name`).
     Script {
         /// Optional positional inline QuickJS expression (shorthand for `--code`).
         expr: Option<String>,
         #[arg(short = 'c', short_alias = 'e', long, alias = "eval")]
         code: Option<String>,
+        /// Read QuickJS source from a local `.js` file path.
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -3952,6 +3955,7 @@ async fn run_subcommand_inner(
         Commands::Script {
             expr,
             code,
+            file,
             name,
             show,
             args_json,
@@ -3963,7 +3967,16 @@ async fn run_subcommand_inner(
                 })?;
                 return Ok(serde_json::json!({ "ok": true, "script": s }));
             }
-            let src = match (code.or(expr), name) {
+            let file_src = match file {
+                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                    agent_iphone_core::CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("failed to read script file {}: {e}", path.display()),
+                    )
+                })?),
+                None => None,
+            };
+            let src = match (code.or(file_src).or(expr), name) {
                 (Some(c), _) => c,
                 (None, Some(n)) => {
                     find_script(&n)
@@ -3978,7 +3991,7 @@ async fn run_subcommand_inner(
                 _ => {
                     return Err(agent_iphone_core::CoreError::coded(
                         "INVALID_PARAMS",
-                        "Provide --code / -e / positional expression, --name, or --show",
+                        "Provide --code / -e / --file / positional expression, --name, or --show",
                     ));
                 }
             };
@@ -6826,6 +6839,7 @@ async fn try_dispatch_via_daemon_at(
         Commands::Script {
             expr,
             code,
+            file,
             name,
             show,
             args_json,
@@ -6838,7 +6852,19 @@ async fn try_dispatch_via_daemon_at(
             if show.is_some() || cli.require_human_approval {
                 return None;
             }
-            let effective_code = code.as_ref().or(expr.as_ref());
+            let file_src = match file {
+                Some(path) => match std::fs::read_to_string(path) {
+                    Ok(src) => Some(src),
+                    Err(e) => {
+                        return Some(Err(agent_iphone_core::CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("failed to read script file {}: {e}", path.display()),
+                        )));
+                    }
+                },
+                None => None,
+            };
+            let effective_code = code.clone().or(file_src).or_else(|| expr.clone());
             let args_map: Map<String, Value> = match args_json {
                 Some(raw) => match serde_json::from_str(raw) {
                     Ok(m) => m,
@@ -7422,9 +7448,25 @@ mod cli_tests {
         let cli_script_pos =
             Cli::try_parse_from(["agent-iphone", "script", "phone.status().ok"]).unwrap();
         match cli_script_pos.command {
-            Commands::Script { code, expr, .. } => {
+            Commands::Script {
+                code, expr, file, ..
+            } => {
                 assert!(code.is_none());
+                assert!(file.is_none());
                 assert_eq!(expr.as_deref(), Some("phone.status().ok"));
+            }
+            other => panic!("expected Script, got {other:?}"),
+        }
+
+        let cli_script_file =
+            Cli::try_parse_from(["agent-iphone", "script", "-f", "draw_bench.js"]).unwrap();
+        match cli_script_file.command {
+            Commands::Script {
+                code, expr, file, ..
+            } => {
+                assert!(code.is_none());
+                assert!(expr.is_none());
+                assert_eq!(file.as_deref(), Some(std::path::Path::new("draw_bench.js")));
             }
             other => panic!("expected Script, got {other:?}"),
         }

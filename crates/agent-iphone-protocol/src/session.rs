@@ -4637,20 +4637,38 @@ impl ProtocolSession {
         include_offscreen: bool,
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
+        self.sync_supervisor_invalidation();
+        if self
+            .ax_unhealthy_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Err(ProtocolError::AxTimeout(
+                "AX read skipped during recent AX-timeout cooldown".into(),
+            ));
+        }
         let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
         if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        let open_timeout = self.io_timeout.min(Duration::from_secs(8));
         if self
             .ax_conn
             .as_ref()
             .is_none_or(RemoteAxConnection::is_closed)
         {
-            self.open_ax_connection(open_timeout).await?;
+            if let Err(err) = self.open_ax_connection(open_timeout).await {
+                if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
+                    self.ax_unhealthy_until =
+                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    return Err(ProtocolError::AxTimeout(err.to_string()));
+                }
+                return Err(err);
+            }
         }
-        let read_timeout = self.io_timeout.max(Duration::from_secs(16));
+        let read_timeout = self
+            .io_timeout
+            .clamp(Duration::from_secs(6), Duration::from_secs(10));
         let first = {
             let conn = self.ax_conn.as_ref().unwrap();
             match tokio::time::timeout(
@@ -4681,8 +4699,13 @@ impl ProtocolSession {
                         tokio::time::timeout(Duration::from_millis(800), old_conn.unsubscribe())
                             .await;
                 }
-                self.open_ax_connection(open_timeout).await?;
-                let retry_timeout = self.io_timeout.min(Duration::from_secs(10));
+                if let Err(open_err) = self.open_ax_connection(open_timeout).await {
+                    self.ax_conn = None;
+                    self.ax_unhealthy_until =
+                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    return Err(ProtocolError::AxTimeout(open_err.to_string()));
+                }
+                let retry_timeout = self.io_timeout.min(Duration::from_secs(5));
                 let conn = self.ax_conn.as_ref().unwrap();
                 let retry = match tokio::time::timeout(
                     retry_timeout,
@@ -4722,22 +4745,37 @@ impl ProtocolSession {
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
+        if self
+            .ax_unhealthy_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Err(ProtocolError::AxTimeout(
+                "AX fast read skipped during recent AX-timeout cooldown".into(),
+            ));
+        }
         let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
         if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let open_timeout = self.io_timeout.min(Duration::from_secs(12));
+        let open_timeout = self.io_timeout.min(Duration::from_secs(8));
         if self
             .ax_conn
             .as_ref()
             .is_none_or(RemoteAxConnection::is_closed)
         {
-            self.open_ax_connection(open_timeout).await?;
+            if let Err(err) = self.open_ax_connection(open_timeout).await {
+                if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
+                    self.ax_unhealthy_until =
+                        Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                    return Err(ProtocolError::AxTimeout(err.to_string()));
+                }
+                return Err(err);
+            }
         }
-        let read_timeout = self.io_timeout.min(Duration::from_secs(10));
+        let read_timeout = self.io_timeout.min(Duration::from_secs(8));
         let conn = self.ax_conn.as_ref().unwrap();
-        let (seq, mut screen) = conn
+        let res = conn
             .read_screen_with_options(AxReadOptions {
                 max_age,
                 full: false,
@@ -4746,7 +4784,19 @@ impl ProtocolSession {
                 raw,
                 timeout: read_timeout,
             })
-            .await?;
+            .await;
+        let (seq, mut screen) = match res {
+            Ok(pair) => {
+                self.ax_unhealthy_until = None;
+                pair
+            }
+            Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_))) => {
+                self.ax_conn = None;
+                self.ax_unhealthy_until = Some(std::time::Instant::now() + AX_UNHEALTHY_COOLDOWN);
+                return Err(err);
+            }
+            Err(other) => return Err(other),
+        };
         self.enrich_ax_app_bundle_ids(&mut screen).await;
         Ok((seq, screen))
     }

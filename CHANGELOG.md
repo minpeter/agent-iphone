@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.6 - 2026-12-21
+
+### Features & Fixes
+
+- **AX-unresponsive fast-fail & automatic Vision/OCR fallback (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Made `ProtocolSession::read_ax_screen()` and `read_ax_screen_fast()` honor the `ax_unhealthy_until` cooldown (60 s) and tighten per-attempt timeouts instead of stalling ~25 s on iOS/iPadOS 27.2.1 builds where `remoteAXService` is unresponsive.
+  - Added automatic Vision/OCR fallback (`observe --elements-mode vision`) to `PhoneClient::find()` and `tap` / `double_tap` / `long_press` selector/label target resolution when `remoteAXService` times out or is in cooldown, rotating matched pixel centers through `to_oriented_hid_point` so landscape iPad text-label taps land accurately without manual `@eN` or coordinates.
+  - Upgraded `read()`, `ax_walk()`, and `doctor --device` (`probe_ax_fast` bounded to 3 s) to fail fast with an actionable `AX_UNAVAILABLE` hint instead of hanging 25 s.
+- **Expose configured/active Wi-Fi & Tailscale targets in `devices` and `doctor` (`agent-iphone-core`)**:
+  - Cached `PhysicalDeviceInfo` on `IosCoreDeviceBackend::status()` and surfaced configured/env `tailnet_ip` / `wifi_host` (enriched with saved Wi-Fi endpoints and live metadata, deduplicated against `tunneld`) in `list_devices()` and `list_devices_with_mdns()` so `agent-iphone devices` and `agent-iphone doctor` list active Wi-Fi/Tailscale targets alongside USB devices.
+- **Opt-in `--reuse-observation` for rapid consecutive `@eN` taps (`agent-iphone-core`, `agent-iphone`)**:
+  - Added `PhoneAction.reuse_observation` and `agent-iphone tap --reuse-observation` to preserve the cached observation across consecutive taps on static layouts (e.g. calculators, keypads) while keeping strict single-use `STALE_OBSERVATION` validation whenever `observation_id` is explicitly provided.
+- **Runtime & packaging hygiene (`agent-iphone-vision`, `Cargo.lock`)**:
+  - Disabled ONNX Runtime telemetry during `ort::init_from` initialization and updated yanked `owned_ttf_parser` in `Cargo.lock`.
+
 ## 0.4.5 - 2026-12-21
 
 ### Fixes & Performance

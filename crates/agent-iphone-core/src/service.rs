@@ -259,6 +259,12 @@ pub struct PhoneAction {
     /// screen a mistargeted tap lands on the passcode keypad.
     #[serde(default)]
     pub allow_while_locked: bool,
+    /// Opt-in: keep the cached observation alive across this action so consecutive
+    /// `@eN` taps on static screens (e.g. keypads, calculators) avoid re-running
+    /// `observe` between every tap. Ignored when `observation_id` is explicitly
+    /// provided (preserving strict single-use `STALE_OBSERVATION` semantics).
+    #[serde(default)]
+    pub reuse_observation: bool,
     pub direction: Option<String>,
     pub duration: Option<f64>,
     pub steps: Option<usize>,
@@ -3537,7 +3543,14 @@ impl PhoneClient {
         let (seq, mut screen) = self
             .backend
             .read_ax(max_age, full, include_offscreen, raw)
-            .await?;
+            .await
+            .map_err(|err| {
+                if is_ax_unavailable_error(&err) {
+                    ax_unavailable_hint_error("read", &err)
+                } else {
+                    err
+                }
+            })?;
         if app_only {
             if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
                 screen
@@ -3559,6 +3572,9 @@ impl PhoneClient {
     }
 
     /// Find accessibility-tree elements matching a selector string or object.
+    ///
+    /// Automatically falls back to Vision/OCR (`observe --elements-mode vision`) when
+    /// `remoteAXService` is unresponsive or in cooldown on the attached device/OS build.
     pub async fn find(
         &self,
         selector_val: &Value,
@@ -3567,7 +3583,7 @@ impl PhoneClient {
     ) -> CoreResult<Value> {
         let sel = parse_selector_value(selector_val)?;
         let need_full = sel.needs_identifier();
-        let (_, mut screen) = self
+        match self
             .backend
             .read_ax(
                 Some(Duration::from_millis(1500)),
@@ -3575,18 +3591,59 @@ impl PhoneClient {
                 include_offscreen,
                 false,
             )
-            .await?;
-        scrub_otp_in_ax_elements(&mut screen.elements);
-        let mut matches = sel.find_in_screen(&screen);
-        if let Some(lim) = limit {
-            matches.truncate(lim);
+            .await
+        {
+            Ok((_, mut screen)) => {
+                scrub_otp_in_ax_elements(&mut screen.elements);
+                let mut matches = sel.find_in_screen(&screen);
+                if let Some(lim) = limit {
+                    matches.truncate(lim);
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "source": "ax",
+                    "selector": sel.describe(),
+                    "count": matches.len(),
+                    "elements": matches,
+                }))
+            }
+            Err(err) if is_ax_unavailable_error(&err) => {
+                let obs = Box::pin(self.observe(&ObserveOptions {
+                    elements_mode: Some("vision".to_string()),
+                    include_image: false,
+                    ..ObserveOptions::default()
+                }))
+                .await?;
+                let vision_screen = vision_elements_to_ax_screen(&obs.elements, &obs.geometry);
+                let mut matches = sel.find_in_screen(&vision_screen);
+                if let Some(lim) = limit {
+                    matches.truncate(lim);
+                }
+                let elements: Vec<Value> = matches
+                    .iter()
+                    .map(|el| {
+                        serde_json::json!({
+                            "ref": el.id,
+                            "id": el.id,
+                            "role": el.role,
+                            "label": el.label,
+                            "value": el.value,
+                            "identifier": el.identifier,
+                            "frame": el.frame,
+                            "source": "vision_fallback",
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "source": "vision_fallback",
+                    "selector": sel.describe(),
+                    "count": elements.len(),
+                    "elements": elements,
+                }))
+            }
+            Err(err) => Err(err),
         }
-        Ok(serde_json::json!({
-            "ok": true,
-            "selector": sel.describe(),
-            "count": matches.len(),
-            "elements": matches,
-        }))
     }
 
     /// Walk focused accessibility elements (compat alias for `phone_ax`).
@@ -3594,7 +3651,14 @@ impl PhoneClient {
         let (_, mut screen) = self
             .backend
             .read_ax(Some(Duration::from_millis(1500)), true, false, false)
-            .await?;
+            .await
+            .map_err(|err| {
+                if is_ax_unavailable_error(&err) {
+                    ax_unavailable_hint_error("ax", &err)
+                } else {
+                    err
+                }
+            })?;
         scrub_otp_in_ax_elements(&mut screen.elements);
         let limit = max_elements.unwrap_or(200);
         let items: Vec<Value> = screen
@@ -5991,7 +6055,11 @@ impl PhoneClient {
                 self.touch_hid_stream_activity().await;
             }
             let action_succeeded = extra.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            if action_succeeded && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+            let keep_observation = req.reuse_observation && req.observation_id.is_none();
+            if action_succeeded
+                && !crate::policy::READ_ONLY_ACTIONS.contains(&action)
+                && !keep_observation
+            {
                 self.invalidate_cached_observation().await;
             }
         }
@@ -8192,7 +8260,11 @@ impl PhoneClient {
                 "tunnel_generation".to_string(),
                 serde_json::json!(self.backend.tunnel_generation()),
             );
-            match self.backend.read_ax(None, false, false, false).await {
+            match self
+                .backend
+                .probe_ax_fast(None, Duration::from_secs(3))
+                .await
+            {
                 Ok((seq, screen)) => {
                     checks.insert(
                         "remote_ax".to_string(),
@@ -8206,7 +8278,12 @@ impl PhoneClient {
                 }
                 Err(err) => {
                     failed_checks.push("remote_ax".to_string());
-                    checks.insert("remote_ax".to_string(), err.to_json_envelope());
+                    let reported = if is_ax_unavailable_error(&err) {
+                        ax_unavailable_hint_error("remote_ax", &err)
+                    } else {
+                        err
+                    };
+                    checks.insert("remote_ax".to_string(), reported.to_json_envelope());
                 }
             }
         }
@@ -8699,16 +8776,23 @@ impl PhoneClient {
         if let Some(ref sel_val) = req.selector {
             let sel = parse_selector_value(sel_val)?;
             let need_full = sel.needs_identifier();
-            let (el, _seq, screen, scrolled) = self
-                .resolve_ax_element_safely(&sel, None, need_full)
-                .await?;
-            let _frame = el
-                .frame
-                .ok_or_else(|| CoreError::coded("NO_FRAME", "matched AX element has no frame"))?;
-            let (cx, cy) = select_safe_tap_point(&el, &screen);
-            let geom = self.ensure_geometry().await?;
-            let (hx, hy) = to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
-            return Ok(Some((hx, hy, el.label.clone(), scrolled)));
+            match self.resolve_ax_element_safely(&sel, None, need_full).await {
+                Ok((el, _seq, screen, scrolled)) => {
+                    let _frame = el.frame.ok_or_else(|| {
+                        CoreError::coded("NO_FRAME", "matched AX element has no frame")
+                    })?;
+                    let (cx, cy) = select_safe_tap_point(&el, &screen);
+                    let geom = self.ensure_geometry().await?;
+                    let (hx, hy) =
+                        to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                    return Ok(Some((hx, hy, el.label.clone(), scrolled)));
+                }
+                Err(err) if is_ax_unavailable_error(&err) => {
+                    let (hx, hy, label) = self.resolve_selector_via_vision(&sel).await?;
+                    return Ok(Some((hx, hy, label, false)));
+                }
+                Err(err) => return Err(err),
+            }
         }
         if req.element_ref.is_some() || req.label.is_some() || req.identifier.is_some() {
             let (last_obs, cached_anchor) = {
@@ -8811,15 +8895,21 @@ impl PhoneClient {
             };
             if let Some(sel) = fallback_sel {
                 let need_full = sel.needs_identifier();
-                let (el, _seq, screen, scrolled) = self
-                    .resolve_ax_element_safely(&sel, None, need_full)
-                    .await?;
-                if el.frame.is_some() {
-                    let (cx, cy) = select_safe_tap_point(&el, &screen);
-                    let geom = self.ensure_geometry().await?;
-                    let (hx, hy) =
-                        to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
-                    return Ok(Some((hx, hy, el.label.clone(), scrolled)));
+                match self.resolve_ax_element_safely(&sel, None, need_full).await {
+                    Ok((el, _seq, screen, scrolled)) => {
+                        if el.frame.is_some() {
+                            let (cx, cy) = select_safe_tap_point(&el, &screen);
+                            let geom = self.ensure_geometry().await?;
+                            let (hx, hy) =
+                                to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                            return Ok(Some((hx, hy, el.label.clone(), scrolled)));
+                        }
+                    }
+                    Err(err) if is_ax_unavailable_error(&err) => {
+                        let (hx, hy, label) = self.resolve_selector_via_vision(&sel).await?;
+                        return Ok(Some((hx, hy, label, false)));
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             return Err(CoreError::coded(
@@ -8828,6 +8918,59 @@ impl PhoneClient {
             ));
         }
         Ok(None)
+    }
+
+    async fn resolve_selector_via_vision(
+        &self,
+        sel: &Selector,
+    ) -> CoreResult<(u16, u16, Option<String>)> {
+        let cached_obs = {
+            let st = self.state.lock().await;
+            st.last_observation.clone()
+        };
+        if let Some(ref obs) = cached_obs
+            && !obs.elements.is_empty()
+        {
+            let vision_screen = vision_elements_to_ax_screen(&obs.elements, &obs.geometry);
+            if let Ok(el) = resolve_one(sel, &vision_screen, true)
+                && let Some(frame) = el.frame
+            {
+                return Self::vision_frame_to_hid(frame, el.label.clone(), &obs.geometry);
+            }
+        }
+        let obs = Box::pin(self.observe(&ObserveOptions {
+            elements_mode: Some("vision".to_string()),
+            include_image: false,
+            ..ObserveOptions::default()
+        }))
+        .await?;
+        let vision_screen = vision_elements_to_ax_screen(&obs.elements, &obs.geometry);
+        let el = resolve_one(sel, &vision_screen, true)?;
+        let frame = el
+            .frame
+            .ok_or_else(|| CoreError::coded("NO_FRAME", "matched vision element has no frame"))?;
+        Self::vision_frame_to_hid(frame, el.label.clone(), &obs.geometry)
+    }
+
+    fn vision_frame_to_hid(
+        frame: agent_iphone_protocol::AxRect,
+        label: Option<String>,
+        geometry: &ObservationGeometry,
+    ) -> CoreResult<(u16, u16, Option<String>)> {
+        let (cx, cy) = frame.center();
+        let scale = if geometry.width.min(geometry.height) >= 1000 {
+            3.0
+        } else {
+            2.0
+        };
+        let geom = ScreenGeometry::new(
+            geometry.width,
+            geometry.height,
+            &geometry.orientation,
+            scale,
+        )?;
+        let (hx, hy) = to_oriented_hid_point(cx, cy, CoordinateSpace::Pixel, Some(&geom))?;
+        Ok((hx, hy, label))
     }
 
     async fn resolve_required_target_with_meta(
@@ -12601,6 +12744,60 @@ pub fn enrich_vision_elements_with_ax(
         for (i, el) in elements.iter_mut().enumerate() {
             el.ref_id = format!("@e{}", i + 1);
         }
+    }
+}
+
+fn is_ax_unavailable_error(err: &CoreError) -> bool {
+    matches!(err.code(), "AX_TIMEOUT" | "AX_UNAVAILABLE" | "TIMEOUT")
+}
+
+fn ax_unavailable_hint_error(op: &str, err: &CoreError) -> CoreError {
+    CoreError::with_hint(
+        "AX_UNAVAILABLE",
+        format!("{op} failed because remoteAXService did not respond ({err})"),
+        "remoteAXService is unresponsive on this device/OS build; use `agent-iphone observe --elements-mode vision` or `agent-iphone find <text>` (automatic Vision/OCR fallback).",
+    )
+}
+
+fn vision_elements_to_ax_screen(
+    elements: &[UiElement],
+    geometry: &ObservationGeometry,
+) -> AxScreen {
+    let ax_elements: Vec<AxElement> = elements
+        .iter()
+        .map(|el| AxElement {
+            id: el.ref_id.clone(),
+            role: el.role.clone(),
+            label: (!el.label.is_empty()).then(|| el.label.clone()),
+            value: el.value.clone(),
+            identifier: el.identifier.clone(),
+            hint: None,
+            frame: Some(agent_iphone_protocol::AxRect {
+                x: f64::from(el.bounds.x),
+                y: f64::from(el.bounds.y),
+                w: f64::from(el.bounds.width),
+                h: f64::from(el.bounds.height),
+            }),
+            traits: Vec::new(),
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 0,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        })
+        .collect();
+    let count = ax_elements.len();
+    AxScreen {
+        width: f64::from(geometry.width),
+        height: f64::from(geometry.height),
+        apps: Vec::new(),
+        elements: ax_elements,
+        element_count: count,
     }
 }
 
@@ -21635,5 +21832,298 @@ mod wait_ready_tests {
             Some("Calculator")
         );
         assert_eq!(*backend.seen_retired.lock().unwrap(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn ax_unavailable_falls_back_to_vision_and_reuse_observation_keeps_cache() {
+        use agent_iphone_vision::{Bounds, ObservationGeometry, ObservationRecord, UiElement};
+
+        struct AxTimeoutBackend {
+            inner: MockPhoneBackend,
+            taps: std::sync::Mutex<Vec<(u16, u16)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for AxTimeoutBackend {
+            fn platform(&self) -> &'static str {
+                self.inner.platform()
+            }
+            fn is_mock(&self) -> bool {
+                true
+            }
+            async fn list_devices(
+                &self,
+            ) -> CoreResult<Vec<agent_iphone_protocol::DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&std::collections::HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.taps.lock().unwrap().push((x, y));
+                self.inner.tap(x, y).await
+            }
+            async fn tap_with_hold(&self, x: u16, y: u16, hold_secs: f64) -> CoreResult<()> {
+                self.taps.lock().unwrap().push((x, y));
+                self.inner.tap_with_hold(x, y, hold_secs).await
+            }
+            async fn double_tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.inner.double_tap(x, y).await
+            }
+            async fn long_press(&self, x: u16, y: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(x, y, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(
+                &self,
+                b: agent_iphone_protocol::HardwareButton,
+                h: u64,
+            ) -> CoreResult<()> {
+                self.inner.press_button(b, h).await
+            }
+            async fn read_ax(
+                &self,
+                _max_age: Option<Duration>,
+                _full: bool,
+                _include_offscreen: bool,
+                _raw: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                Err(CoreError::Protocol(
+                    agent_iphone_protocol::ProtocolError::AxTimeout("AX cooldown".into()),
+                ))
+            }
+            async fn probe_ax_fast(
+                &self,
+                _max_age: Option<Duration>,
+                _timeout: Duration,
+            ) -> CoreResult<(u64, AxScreen)> {
+                Err(CoreError::Protocol(
+                    agent_iphone_protocol::ProtocolError::AxTimeout("AX cooldown".into()),
+                ))
+            }
+            async fn push_file(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &std::path::Path,
+                o: bool,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &agent_iphone_protocol::SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(AxTimeoutBackend {
+            inner: MockPhoneBackend::default(),
+            taps: std::sync::Mutex::new(Vec::new()),
+        });
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. read() and ax_walk() fail fast with AX_UNAVAILABLE + actionable hint.
+        let read_err = client
+            .read(false, false, false, false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(read_err.code(), "AX_UNAVAILABLE");
+        let ax_err = client.ax_walk(Some(10)).await.unwrap_err();
+        assert_eq!(ax_err.code(), "AX_UNAVAILABLE");
+
+        // 2. Seed a landscape_left cached observation with calculator buttons `@e1` ("7") and `@e2` ("8").
+        let seeded = ObservationRecord {
+            observation_id: "obs_calc_v046".to_string(),
+            image_sha256: "deadbeef".to_string(),
+            screenshot_path: String::new(),
+            geometry: ObservationGeometry {
+                width: 2360,
+                height: 1640,
+                source_width: 2360,
+                source_height: 1640,
+                orientation: "landscape_left".to_string(),
+            },
+            capture_method: "display".to_string(),
+            captured_at: "2026-12-21T00:00:00Z".to_string(),
+            elements: vec![
+                UiElement::new(
+                    "@e1",
+                    "7",
+                    Bounds {
+                        x: 500,
+                        y: 600,
+                        width: 120,
+                        height: 120,
+                    },
+                    "text",
+                    Some(0.99),
+                    "vision_ocr",
+                ),
+                UiElement::new(
+                    "@e2",
+                    "8",
+                    Bounds {
+                        x: 700,
+                        y: 600,
+                        width: 120,
+                        height: 120,
+                    },
+                    "text",
+                    Some(0.99),
+                    "vision_ocr",
+                ),
+            ],
+        };
+        {
+            let mut st = client.state.lock().await;
+            st.last_observation = Some(seeded);
+        }
+
+        // 3. tap by selector ("7") falls back to Vision/OCR when AX times out and rotates
+        //    landscape_left pixel center (560, 660) -> HID coordinates.
+        let res = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                selector: Some(serde_json::json!("7")),
+                reuse_observation: true,
+                ..Default::default()
+            })
+            .await
+            .expect("selector tap must succeed via vision fallback");
+        assert_eq!(res["ok"], true);
+        // Because reuse_observation=true (and observation_id is None), last_observation stays alive.
+        assert!(
+            client.state.lock().await.last_observation.is_some(),
+            "reuse_observation must preserve cached observation"
+        );
+
+        // 4. Subsequent @e2 tap hits cached observation directly, and without reuse_observation
+        //    it invalidates last_observation as before.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let res2 = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                element_ref: Some("@e2".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("@e2 tap must succeed from preserved observation");
+        assert_eq!(res2["ok"], true);
+        assert!(
+            client.state.lock().await.last_observation.is_none(),
+            "default tap without reuse_observation must invalidate cached observation"
+        );
+        assert_eq!(backend.taps.lock().unwrap().len(), 2);
     }
 }

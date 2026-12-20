@@ -208,9 +208,9 @@ pub use selector::{
 pub use service::{
     ACTIVE_DISPLAY_STREAM_FILENAME, BatchOptions, BottomChromeObstruction, FLOW_MAX_DEPTH,
     FillTargetMeta, FlowCondition, FlowConditionState, ObserveOptions, PhoneAction, PhoneClient,
-    PhoneObservation, RegionCrop, SAFE_BOTTOM_CHROME_MARGIN_PT, WaitAuthOptions, WaitOptions,
-    WaitReadyOptions, detect_bottom_chrome_obstruction, enrich_vision_elements_with_ax,
-    resolve_post_fill_value,
+    PhoneObservation, RegionCrop, SAFE_BOTTOM_CHROME_MARGIN_PT, StrokePoint, WaitAuthOptions,
+    WaitOptions, WaitReadyOptions, detect_bottom_chrome_obstruction,
+    enrich_vision_elements_with_ax, resolve_post_fill_value,
 };
 pub use steering::{
     DEFAULT_STEERING_CAPACITY, STEERING_QUEUE_FILENAME, SteeringMessage, SteeringQueue,

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.10 - 2026-12-21
+
+### Features
+
+- **Continuous multi-point freehand `stroke` gesture (`agent-iphone-protocol`, `agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`)**:
+  - Added arc-length-uniform polyline resampling (`resample_stroke_path`) and `ProtocolSession::hid_stroke()` transmitting a single continuous `TOUCHSCREEN_STATE_CONTACT` stream with deadline-anchored ~90 Hz pacing and zero mid-stroke lifts (ideal for Apple Freeform / PencilKit curves, circles, shapes, and handwriting).
+  - Wired `action="stroke"` (with `draw_path`/`polyline` aliases and `StrokePoint` accepting `[x, y]` or `{"x", "y"}`) into `PhoneBackend::stroke`, `IosCoreDeviceBackend` (with `ensure_hid_gate_ready()` preflight), `MockBackend`, `PhoneClient::act` (with full landscape/portrait `to_oriented_hid_point` rotation), MCP `phone_act` schemas (`ActParams`/`CompactActParams`), QuickJS `phone.stroke(points, opts)`, and the first-class CLI subcommand `agent-iphone stroke --points '...'` across both local and daemon dispatch.
+
 ## 0.4.9 - 2026-12-21
 
 ### Fixes & Ergonomics

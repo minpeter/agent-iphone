@@ -309,6 +309,62 @@ pub fn plan_drag_trajectory(x1: u16, y1: u16, x2: u16, y2: u16, steps: usize) ->
     pts
 }
 
+/// Resample a multi-point 16-bit HID polyline uniformly by cumulative arc length into
+/// `target_samples` touch points (preserving exact first and last endpoints).
+///
+/// Used by [`ProtocolSession::hid_stroke`] so continuous freehand drawing strokes (e.g. Apple
+/// Freeform / PencilKit curves, circles, handwriting) maintain uniform touch velocity across
+/// uneven waypoint spacing without mid-stroke finger lifts.
+pub fn resample_stroke_path(points: &[(u16, u16)], target_samples: usize) -> Vec<(u16, u16)> {
+    if points.len() <= 1 {
+        return points.to_vec();
+    }
+    let n = target_samples.clamp(2, 2000);
+    let first = points[0];
+    let last = *points.last().unwrap();
+    if n == 2 {
+        return vec![first, last];
+    }
+
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f64);
+    let mut total_len = 0.0f64;
+    for pair in points.windows(2) {
+        let dx = f64::from(pair[1].0) - f64::from(pair[0].0);
+        let dy = f64::from(pair[1].1) - f64::from(pair[0].1);
+        total_len += (dx * dx + dy * dy).sqrt();
+        cum.push(total_len);
+    }
+    if total_len <= 1e-6 {
+        return vec![first, last];
+    }
+
+    let mut out = Vec::with_capacity(n);
+    out.push(first);
+    let mut seg = 0usize;
+    let last_seg = points.len() - 2;
+    for i in 1..(n - 1) {
+        let target_d = total_len * (i as f64) / ((n - 1) as f64);
+        while seg < last_seg && cum[seg + 1] < target_d {
+            seg += 1;
+        }
+        let seg_start = cum[seg];
+        let seg_len = (cum[seg + 1] - seg_start).max(1e-9);
+        let t = ((target_d - seg_start) / seg_len).clamp(0.0, 1.0);
+        let p0 = points[seg];
+        let p1 = points[seg + 1];
+        let cx = (f64::from(p0.0) + (f64::from(p1.0) - f64::from(p0.0)) * t)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let cy = (f64::from(p0.1) + (f64::from(p1.1) - f64::from(p0.1)) * t)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        out.push((cx, cy));
+    }
+    out.push(last);
+    out
+}
+
 /// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
 /// smoothstep easing, and [`PINCH_LIFT_SETTLE_FRAMES`] (4) stationary hold frames at the end.
 pub fn plan_pinch_contacts(
@@ -3658,6 +3714,103 @@ impl ProtocolSession {
         }
         self.active_touch_contacts = None;
         tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
+    async fn send_stroke_frames(
+        hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+        trajectory: &[(u16, u16)],
+        duration_secs: f64,
+        sent_any: &mut bool,
+    ) -> ProtocolResult<()> {
+        let step_count = trajectory.len().saturating_sub(1).max(1) as f64;
+        let total_dur = Duration::from_secs_f64(duration_secs.max(0.04));
+        let started = tokio::time::Instant::now();
+        for (idx, &(cx, cy)) in trajectory.iter().enumerate() {
+            if idx > 0 {
+                let target_t = started + total_dur.mul_f64(idx as f64 / step_count);
+                let now = tokio::time::Instant::now();
+                if target_t > now {
+                    tokio::time::sleep(target_t - now).await;
+                }
+            }
+            hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, cx, cy, None)
+                .await?;
+            *sent_any = true;
+        }
+        // Brief tail settle so PencilKit / UIKit commits the final stroke tip before lift.
+        tokio::time::sleep(Duration::from_millis(16)).await;
+        let &(lx, ly) = trajectory.last().unwrap();
+        hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, lx, ly, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Trace a continuous multi-point polyline stroke in 16-bit HID coordinates without lifting
+    /// contact between waypoints (ideal for PencilKit / Apple Freeform drawing & smooth curves).
+    pub async fn hid_stroke(
+        &mut self,
+        points: &[(u16, u16)],
+        duration_secs: f64,
+        samples: Option<usize>,
+    ) -> ProtocolResult<()> {
+        if points.len() < 2 {
+            return Err(ProtocolError::InvalidArgument(
+                "hid_stroke requires at least 2 waypoints".into(),
+            ));
+        }
+        self.ensure_hid_gate().await;
+        self.auto_lift_stale_contacts().await;
+        let clamped_duration = if duration_secs.is_finite() {
+            duration_secs.clamp(0.04, 30.0)
+        } else {
+            0.4
+        };
+        let target_samples = samples
+            .unwrap_or_else(|| {
+                ((clamped_duration * 90.0).round() as usize)
+                    .max(points.len())
+                    .clamp(8, 1200)
+            })
+            .clamp(2, 2000);
+        let trajectory = resample_stroke_path(points, target_samples);
+        let &(end_x, end_y) = trajectory.last().unwrap();
+        let extra = Duration::from_secs_f64(clamped_duration);
+        let timeout = self.io_timeout + extra;
+        self.active_touch_contacts = Some(ActiveTouchContacts::Single(end_x, end_y));
+
+        let mut sent_any = false;
+        let first_attempt = with_io_timeout(timeout, "hid_stroke", async {
+            let hid = self.ensure_hid_client().await?;
+            Self::send_stroke_frames(hid, &trajectory, clamped_duration, &mut sent_any).await
+        })
+        .await;
+
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_hid_client();
+            if sent_any || matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!(
+                "persistent UniversalHID stroke failed before first contact ({err}); reconnecting once"
+            );
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(end_x, end_y));
+            let mut retry_sent = false;
+            let retry = with_io_timeout(timeout, "hid_stroke(retry)", async {
+                let hid = self.ensure_hid_client().await?;
+                Self::send_stroke_frames(hid, &trajectory, clamped_duration, &mut retry_sent).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         self.invalidate_ax_cache().await;
         Ok(())
     }
@@ -8935,5 +9088,22 @@ mod tests {
             serde_json::from_str::<DeviceClass>("\"i_phone\"").unwrap(),
             DeviceClass::IPhone
         );
+    }
+
+    #[test]
+    fn resample_stroke_path_preserves_endpoints_and_uniform_arc_spacing() {
+        // Right-angle L-path: (10000, 10000) -> (30000, 10000) -> (30000, 30000), total length 40000.
+        let pts = vec![(10_000, 10_000), (30_000, 10_000), (30_000, 30_000)];
+        let resampled = resample_stroke_path(&pts, 5);
+        assert_eq!(resampled.len(), 5);
+        assert_eq!(resampled[0], (10_000, 10_000));
+        assert_eq!(resampled[1], (20_000, 10_000));
+        assert_eq!(resampled[2], (30_000, 10_000));
+        assert_eq!(resampled[3], (30_000, 20_000));
+        assert_eq!(resampled[4], (30_000, 30_000));
+
+        // Degenerate zero-length path returns clean 2-point endpoints without NaN/panic.
+        let zero = resample_stroke_path(&[(500, 500), (500, 500)], 20);
+        assert_eq!(zero, vec![(500, 500), (500, 500)]);
     }
 }

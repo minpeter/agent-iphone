@@ -1526,14 +1526,15 @@ impl PhoneClient {
         process: Option<&str>,
         include_retired: bool,
     ) -> CoreResult<Value> {
-        let proc_filter = process.map(str::trim).filter(|s| !s.is_empty());
-        let needs_filter = proc_filter.is_some() || !include_retired;
-        let fetch_limit = if needs_filter {
-            limit.saturating_mul(10).clamp(200, 2000)
-        } else {
-            limit
+        let udid = {
+            let st = self.state.lock().await;
+            st.last_udid.clone()
         };
-        let mut resp = self.crashes(fetch_limit).await?;
+        let proc_filter = process.map(str::trim).filter(|s| !s.is_empty());
+        let mut resp = self
+            .backend
+            .crashes_filtered(udid.as_deref(), limit, proc_filter, include_retired)
+            .await?;
         let proc_lower = proc_filter.map(str::to_ascii_lowercase);
         if let Some(obj) = resp.as_object_mut() {
             let array_key = if obj.get("reports").is_some_and(Value::is_array) {
@@ -2210,8 +2211,12 @@ impl PhoneClient {
             let scale = info
                 .scale
                 .unwrap_or(if w.min(h) >= 1000 { 3.0 } else { 2.0 });
-            if let Ok(geom) = ScreenGeometry::new(w, h, info.orientation.as_legacy_str(), scale) {
-                self.state.lock().await.last_geometry = Some(geom);
+            if let Ok(geom) = ScreenGeometry::new(w, h, info.orientation.as_canonical_str(), scale)
+            {
+                let mut st = self.state.lock().await;
+                if st.last_geometry.is_none() {
+                    st.last_geometry = Some(geom);
+                }
             }
         }
         let st = self.state.lock().await;
@@ -8773,7 +8778,11 @@ impl PhoneClient {
             // caller just read out of `observe` has to be resolved against a new
             // frame instead of being reported as missing.
             if req.element_ref.is_some() {
-                let obs = Box::pin(self.observe(&ObserveOptions::default())).await?;
+                let obs = Box::pin(self.observe(&ObserveOptions {
+                    include_image: false,
+                    ..ObserveOptions::default()
+                }))
+                .await?;
                 if let Some((hx, hy, label)) =
                     Self::target_from_elements(&obs.elements, &obs.geometry, req)?
                 {
@@ -21390,5 +21399,241 @@ mod wait_ready_tests {
             crate::ipc::recommended_ipc_timeout("crashes", &serde_json::json!({}))
                 >= Duration::from_secs(75)
         );
+    }
+
+    #[tokio::test]
+    async fn status_preserves_landscape_geometry_and_crashes_filtered_forwards_limit() {
+        struct CrashCaptureBackend {
+            inner: MockPhoneBackend,
+            seen_limit: std::sync::Mutex<Option<usize>>,
+            seen_process: std::sync::Mutex<Option<String>>,
+            seen_retired: std::sync::Mutex<Option<bool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for CrashCaptureBackend {
+            fn platform(&self) -> &'static str {
+                self.inner.platform()
+            }
+            fn is_mock(&self) -> bool {
+                true
+            }
+            async fn list_devices(
+                &self,
+            ) -> CoreResult<Vec<agent_iphone_protocol::DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<agent_iphone_protocol::AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&std::collections::HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.inner.tap(x, y).await
+            }
+            async fn double_tap(&self, x: u16, y: u16) -> CoreResult<()> {
+                self.inner.double_tap(x, y).await
+            }
+            async fn long_press(&self, x: u16, y: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(x, y, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(
+                &self,
+                b: agent_iphone_protocol::HardwareButton,
+                h: u64,
+            ) -> CoreResult<()> {
+                self.inner.press_button(b, h).await
+            }
+            async fn read_ax(
+                &self,
+                m: Option<Duration>,
+                f: bool,
+                o: bool,
+                r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.inner.read_ax(m, f, o, r).await
+            }
+            async fn push_file(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &std::path::Path,
+                o: bool,
+                d: agent_iphone_protocol::FileDomain,
+                i: Option<&str>,
+                t: agent_iphone_protocol::FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &agent_iphone_protocol::SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+            async fn crashes_filtered(
+                &self,
+                _udid: Option<&str>,
+                limit: usize,
+                process: Option<&str>,
+                include_retired: bool,
+            ) -> CoreResult<Value> {
+                *self.seen_limit.lock().unwrap() = Some(limit);
+                *self.seen_process.lock().unwrap() = process.map(ToOwned::to_owned);
+                *self.seen_retired.lock().unwrap() = Some(include_retired);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "source": "capture_mock",
+                    "count": 0,
+                    "limit": limit,
+                    "reports": [],
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CrashCaptureBackend {
+            inner: MockPhoneBackend::default(),
+            seen_limit: std::sync::Mutex::new(None),
+            seen_process: std::sync::Mutex::new(None),
+            seen_retired: std::sync::Mutex::new(None),
+        });
+        let client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Seed landscape_left geometry (e.g. from observe()), then call status() whose
+        //    hardware panel dimensions are portrait; status() MUST NOT clobber last_geometry.
+        {
+            let mut st = client.state.lock().await;
+            st.last_geometry =
+                Some(ScreenGeometry::new(2360, 1640, "landscape_left", 2.0).unwrap());
+        }
+        let _ = client.status().await.expect("status should succeed");
+        let geom = client
+            .state
+            .lock()
+            .await
+            .last_geometry
+            .clone()
+            .expect("last_geometry must remain set");
+        assert_eq!(geom.width, 2360);
+        assert_eq!(geom.height, 1640);
+        assert_eq!(geom.orientation, "landscape_left");
+
+        // 2. crashes_filtered(limit=5, process=None, include_retired=false) must pass exact
+        //    limit=5 down to backend.crashes_filtered without inflating to 200.
+        let _ = client
+            .crashes_filtered(5, Some("Calculator"), false)
+            .await
+            .expect("crashes_filtered should succeed");
+        assert_eq!(*backend.seen_limit.lock().unwrap(), Some(5));
+        assert_eq!(
+            backend.seen_process.lock().unwrap().as_deref(),
+            Some("Calculator")
+        );
+        assert_eq!(*backend.seen_retired.lock().unwrap(), Some(false));
     }
 }

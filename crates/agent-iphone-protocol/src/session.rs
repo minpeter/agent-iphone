@@ -556,6 +556,32 @@ pub fn default_stroke_samples(points: &[(u16, u16)], duration_secs: f64) -> usiz
         .clamp(8, 1200)
 }
 
+/// Compute the effective stroke duration enforcing a 60 Hz iOS touch-digitizer Nyquist floor
+/// for multi-vertex curves and closed micro-loops (`clean.len() >= 4`, such as 10–20 px `'0'`,
+/// `'O'`, `'C'`, `'6'`, `'S'` glyphs) so UIKit / PencilKit never coalesces entire sides into a
+/// single 16.67 ms display frame, while keeping 2-point straight segments fast down to `40 ms`.
+pub fn effective_stroke_duration(points: &[(u16, u16)], requested_secs: f64) -> f64 {
+    let base = if requested_secs.is_finite() {
+        requested_secs.clamp(0.04, 30.0)
+    } else {
+        0.30
+    };
+    let mut distinct_vertices = 0usize;
+    let mut prev: Option<(u16, u16)> = None;
+    for &p in points {
+        if prev != Some(p) {
+            distinct_vertices += 1;
+            prev = Some(p);
+        }
+    }
+    let min_floor = match distinct_vertices {
+        0..=2 => 0.04,
+        3 => 0.06,
+        n => ((n.min(8) as f64) * 0.015).min(0.12),
+    };
+    base.max(min_floor).min(30.0)
+}
+
 /// Estimate the total UniversalHID touchscreen frames (contact frames + release frame per stroke)
 /// that [`ProtocolSession::hid_strokes`] will transmit for `strokes`.
 pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
@@ -565,11 +591,7 @@ pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
             if seg.points.len() < 2 {
                 return 0;
             }
-            let dur = if seg.duration_secs.is_finite() {
-                seg.duration_secs.clamp(0.04, 30.0)
-            } else {
-                0.30
-            };
+            let dur = effective_stroke_duration(&seg.points, seg.duration_secs);
             let target_samples = seg
                 .samples
                 .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
@@ -585,18 +607,12 @@ pub fn stroke_batch_timeout_extra(strokes: &[StrokeSegment], gap_ms: u64) -> Dur
     let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
     let total_dur: f64 = strokes
         .iter()
-        .map(|s| {
-            if s.duration_secs.is_finite() {
-                s.duration_secs.clamp(0.04, 30.0)
-            } else {
-                0.30
-            }
-        })
+        .map(|s| effective_stroke_duration(&s.points, s.duration_secs))
         .sum();
     let total_frames = estimate_stroke_batch_frames(strokes);
     let pacing_budget = Duration::from_secs_f64(total_dur)
         + gap * (strokes.len().saturating_sub(1) as u32)
-        + Duration::from_millis((strokes.len() as u64).saturating_mul(30));
+        + Duration::from_millis((strokes.len() as u64).saturating_mul(45));
     let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
     pacing_budget
         .max(frame_headroom)
@@ -3963,20 +3979,30 @@ impl ProtocolSession {
         duration_secs: f64,
         sent_any: &mut bool,
     ) -> ProtocolResult<()> {
-        let step_count = trajectory.len().saturating_sub(1).max(1) as f64;
-        let total_dur = Duration::from_secs_f64(duration_secs.max(0.04));
-        let started = tokio::time::Instant::now();
-        for (idx, &(cx, cy)) in trajectory.iter().enumerate() {
-            if idx > 0 {
-                let target_t = started + total_dur.mul_f64(idx as f64 / step_count);
+        let Some((&(x0, y0), rest)) = trajectory.split_first() else {
+            return Ok(());
+        };
+        // Land initial touch contact and anchor briefly (~1 iOS 60 Hz frame) before starting
+        // motion so UIKit / PencilKit latches touchesBegan at the exact start coordinate without
+        // swallowing the opening edge of tiny micro-typography loops ('0', 'O', 'C', '6').
+        hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x0, y0, None)
+            .await?;
+        *sent_any = true;
+        let anchor_ms = if trajectory.len() <= 4 { 10 } else { 16 };
+        tokio::time::sleep(Duration::from_millis(anchor_ms)).await;
+        if !rest.is_empty() {
+            let step_count = rest.len() as f64;
+            let total_dur = Duration::from_secs_f64(duration_secs.max(0.04));
+            let started = tokio::time::Instant::now();
+            for (idx, &(cx, cy)) in rest.iter().enumerate() {
+                let target_t = started + total_dur.mul_f64((idx + 1) as f64 / step_count);
                 let now = tokio::time::Instant::now();
                 if target_t > now {
                     tokio::time::sleep(target_t - now).await;
                 }
+                hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, cx, cy, None)
+                    .await?;
             }
-            hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, cx, cy, None)
-                .await?;
-            *sent_any = true;
         }
         // Brief tail settle so PencilKit / UIKit commits the final stroke tip before lift.
         let tail_settle_ms = if duration_secs <= 0.08 { 10 } else { 16 };
@@ -4002,11 +4028,14 @@ impl ProtocolSession {
         }
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
-        let clamped_duration = if duration_secs.is_finite() {
-            duration_secs.clamp(0.04, 30.0)
-        } else {
-            0.4
-        };
+        let clamped_duration = effective_stroke_duration(
+            points,
+            if duration_secs.is_finite() {
+                duration_secs
+            } else {
+                0.4
+            },
+        );
         let target_samples = samples
             .unwrap_or_else(|| default_stroke_samples(points, clamped_duration))
             .clamp(2, 2000);
@@ -4079,11 +4108,7 @@ impl ProtocolSession {
                     "hid_strokes[{i}] requires at least 2 waypoints"
                 )));
             }
-            let dur = if seg.duration_secs.is_finite() {
-                seg.duration_secs.clamp(0.04, 30.0)
-            } else {
-                0.30
-            };
+            let dur = effective_stroke_duration(&seg.points, seg.duration_secs);
             let target_samples = seg
                 .samples
                 .unwrap_or_else(|| default_stroke_samples(&seg.points, dur))
@@ -4101,7 +4126,7 @@ impl ProtocolSession {
         let last_pt = *trajectories.last().unwrap().0.last().unwrap();
         let pacing_budget = Duration::from_secs_f64(total_dur)
             + gap * (trajectories.len().saturating_sub(1) as u32)
-            + Duration::from_millis((trajectories.len() as u64).saturating_mul(30));
+            + Duration::from_millis((trajectories.len() as u64).saturating_mul(45));
         let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
         let extra = pacing_budget
             .max(frame_headroom)
@@ -9589,5 +9614,32 @@ mod tests {
             extra >= Duration::from_secs(36),
             "expected frame-aware timeout >= 36s, got {extra:?}"
         );
+    }
+
+    #[test]
+    fn effective_stroke_duration_enforces_60hz_floor_for_micro_loops_without_slowing_lines() {
+        // 2-point straight line keeps fast 40-50 ms timing.
+        let line = [(10_000, 10_000), (14_000, 10_000)];
+        assert!((effective_stroke_duration(&line, 0.05) - 0.05).abs() < 1e-9);
+        assert!((effective_stroke_duration(&line, 0.01) - 0.04).abs() < 1e-9);
+
+        // 9-point closed micro-'O' loop requested at 50 ms is raised to the 120 ms 60 Hz floor.
+        let micro_o = [
+            (10_015, 10_000),
+            (10_085, 10_000),
+            (10_100, 10_020),
+            (10_100, 10_080),
+            (10_085, 10_100),
+            (10_015, 10_100),
+            (10_000, 10_080),
+            (10_000, 10_020),
+            (10_015, 10_000),
+        ];
+        assert!(
+            effective_stroke_duration(&micro_o, 0.05) >= 0.119,
+            "expected >= 120 ms floor for 9-vertex closed micro-loop"
+        );
+        // Longer explicit durations pass through unchanged.
+        assert!((effective_stroke_duration(&micro_o, 0.45) - 0.45).abs() < 1e-9);
     }
 }

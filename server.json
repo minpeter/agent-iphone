@@ -3,7 +3,7 @@
   "name": "io.github.minpeter/agent-iphone",
   "title": "agent-iphone",
   "description": "Zero-Python Rust CLI & MCP server for controlling physical iOS 27+ iPhones on Linux, macOS, and Windows via CoreDevice AX tree, native Vision/OCR/SoM, and HID. No Xcode or WDA.",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "websiteUrl": "https://github.com/minpeter/agent-iphone",
   "repository": {
     "url": "https://github.com/minpeter/agent-iphone",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "agent-iphone",
-      "version": "0.4.3",
+      "version": "0.4.4",
       "runtimeHint": "agent-iphone-mcp",
       "transport": {
         "type": "stdio"

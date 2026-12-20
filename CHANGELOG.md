@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.4 - 2026-12-21
+
+### Fixes & Performance
+
+- **Multi-device read-only `script` daemon routing & monotonic `allow_control` clamping (`agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`)**:
+  - Routed read-only `script` / `phone_script` requests through the targeted daemon (`AGENT_IPHONE_SOCKET`) with monotonic `allow_control` clamping (`daemon_allow_control && req_allow_control`) instead of falling back to local USB auto-discovery (preventing multi-device setups from hitting a different local USB device).
+- **Landscape iPad / iPhone HID coordinate rotation (`agent-iphone-core`, `agent-iphone-protocol`)**:
+  - Preserved exact canonical orientations (`landscape_left`, `landscape_right`, `portrait_upside_down`, `portrait`) across `ensure_geometry()` and `observe()`.
+  - Switched all HID touch/gesture/slider/pilot coordinate conversions (`tap`, `double_tap`, `long_press`, `drag`, `scroll`, `swipe`, `pinch`, banner dismiss, `unlock`, and coordinate risky-label hit-testing) to `to_oriented_hid_point` / `hit_test_elements_at_hid_oriented` so landscape iPad taps and gestures land accurately on physical digitizer coordinates.
+- **Wi-Fi XPC client reuse & `observe` tunnel preservation (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Fixed `ProtocolSession::sync_supervisor_invalidation()` so a supervisor invalidation only runs once per generation bump instead of clearing all cached XPC clients on every subsequent RPC, and skipped USB-only `HeartbeatClient` over Wi-Fi RemotePairing where `heartbeat.shim.remote` immediately drops on iOS/iPadOS 27.2.1.
+  - Replaced external `tokio::time::timeout` cancellation of `read_ax` in `observe()` (`auto` mode) and `RowAnchorRef` resolution with bounded `probe_ax_fast` so AX-unresponsive builds never evict the healthy Wi-Fi CDTunnel.
+  - Raised daemon client IPC timeout for `observe`, `crashes`, and `qa` to `75 s` to stay above the `55 s` Wi-Fi screenshot backend timeout.
+- **iPad landscape Vision/OCR polish (`agent-iphone-vision`)**:
+  - Filtered the top `2.8%` iPadOS landscape status bar strip in `fuse_text_and_icons_with_roles` and expanded horizontal DBNet unclip margin on narrow single-glyph detections (improving single-digit recognition such as `'1'`).
+
 ## 0.4.3 - 2026-12-21
 
 ### Fixes & Performance

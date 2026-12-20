@@ -2525,18 +2525,30 @@ pub fn fuse_text_and_icons_with_roles(
     icon_source: &str,
 ) -> Vec<UiElement> {
     let is_tall = !is_cropped_region && image_height >= 1400 && image_height > image_width;
+    let is_landscape_tablet = !is_cropped_region
+        && image_width >= 1400
+        && image_height >= 1000
+        && image_width > image_height;
     let status_bar_y = if is_tall {
         (f64::from(image_height) * 0.052) as i32
+    } else if is_landscape_tablet {
+        (f64::from(image_height) * 0.030) as i32
     } else {
         0
     };
     let top_clock_y = if is_tall {
         (f64::from(image_height) * 0.033) as i32
+    } else if is_landscape_tablet {
+        // iPadOS landscape status bar sits in the top ~2.8% (e.g. y=19..45 on 2360x1640),
+        // well above app navigation/toolbars (y >= 75).
+        (f64::from(image_height) * 0.028) as i32
     } else {
         0
     };
     let home_bar_y = if is_tall {
         (f64::from(image_height) * 0.978) as i32
+    } else if is_landscape_tablet {
+        (f64::from(image_height) * 0.985) as i32
     } else {
         image_height
     };
@@ -2554,7 +2566,7 @@ pub fn fuse_text_and_icons_with_roles(
     let mut cleaned_texts: Vec<Item> = Vec::new();
     for (bounds, label, conf) in text_items {
         let (cx, cy) = bounds.center();
-        if is_tall && cy < top_clock_y {
+        if (is_tall || is_landscape_tablet) && cy < top_clock_y {
             continue;
         }
         // Drop Dynamic Island top-left status-bar clock (`9:30` / `11:10` at cy ~ 3.7..4.5%).
@@ -2651,7 +2663,7 @@ pub fn fuse_text_and_icons_with_roles(
         if ibounds.width > max_icon_w || ibounds.height > max_icon_h {
             continue;
         }
-        if is_tall && (icy < status_bar_y || icy > home_bar_y) {
+        if (is_tall || is_landscape_tablet) && (icy < status_bar_y || icy > home_bar_y) {
             continue;
         }
         if *icon_conf >= 10.0 && is_icon_sized(ibounds) {
@@ -2698,7 +2710,7 @@ pub fn fuse_text_and_icons_with_roles(
         if ibounds.width < 22 || ibounds.height < 20 {
             continue;
         }
-        if is_tall && (icy < status_bar_y || icy > home_bar_y) {
+        if (is_tall || is_landscape_tablet) && (icy < status_bar_y || icy > home_bar_y) {
             continue;
         }
         let in_chrome = !is_tall
@@ -3384,9 +3396,16 @@ fn extract_dbnet_boxes(
                     continue;
                 }
 
-                // Calibrated PP-OCR area/perimeter unclip prevents descender ballooning & icon bleed.
+                // Calibrated PP-OCR area/perimeter unclip prevents descender ballooning & icon bleed,
+                // while preserving horizontal margin on narrow single-glyph buttons (e.g. `'1'`) so
+                // SVTR edge padding doesn't distort them into `'7'`.
+                let seg_bw = (seg_max_x - seg_min_x + 1) as f32;
                 let pad_y = (seg_bh * 0.28).clamp(1.5, 6.0);
-                let pad_x = (seg_bh * 0.16).clamp(1.5, 4.5);
+                let pad_x = if seg_bw < seg_bh * 0.85 {
+                    (seg_bh * 0.30).clamp(2.5, 8.0)
+                } else {
+                    (seg_bh * 0.16).clamp(1.5, 4.5)
+                };
                 let x1 = ((seg_min_x as f32 - pad_x).max(0.0) * sx).round() as i32;
                 let y1 = ((seg_min_y as f32 - pad_y).max(0.0) * sy).round() as i32;
                 let x2 = (((seg_max_x as f32 + 1.0 + pad_x).min(map_w as f32)) * sx).round() as i32;
@@ -6701,5 +6720,51 @@ mod tests {
             assert_eq!(cands.last().map(String::as_str), Some("libonnxruntime.so"));
             assert!(!cands.iter().any(|c| c.contains("libother")));
         }
+    }
+
+    #[test]
+    fn filters_ipad_landscape_status_bar_while_keeping_app_content() {
+        let text_items = vec![
+            (
+                Bounds {
+                    x: 36,
+                    y: 19,
+                    width: 117,
+                    height: 26,
+                },
+                "오전2:35".to_string(),
+                99.5,
+            ),
+            (
+                Bounds {
+                    x: 2092,
+                    y: 19,
+                    width: 128,
+                    height: 24,
+                },
+                "QVPN".to_string(),
+                68.6,
+            ),
+            (
+                Bounds {
+                    x: 1673,
+                    y: 951,
+                    width: 127,
+                    height: 132,
+                },
+                "7".to_string(),
+                98.0,
+            ),
+        ];
+        let els = fuse_text_and_icons_with_roles(&text_items, &[], 2360, 1640, false, "aether");
+        let labels: Vec<&str> = els.iter().map(|e| e.label.as_str()).collect();
+        assert!(
+            !labels.contains(&"오전2:35") && !labels.contains(&"QVPN"),
+            "iPad landscape status bar should be filtered out: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"7"),
+            "app UI content must be preserved: {labels:?}"
+        );
     }
 }

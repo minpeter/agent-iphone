@@ -125,6 +125,9 @@ pub fn recommended_ipc_timeout(method: &str, params: &Value) -> Duration {
                 .map_or(1, Vec::len);
             Duration::from_secs(((steps_len as u64) * 15).clamp(60, 300))
         }
+        "observe" | "phone_observe" | "crashes" | "phone_crashes" | "qa" | "phone_qa" => {
+            Duration::from_secs(75)
+        }
         "push" | "push_file" | "phone_push" | "pull" | "pull_file" | "phone_pull" => {
             Duration::from_secs(120)
         }

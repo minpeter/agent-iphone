@@ -69,6 +69,15 @@ pub enum Orientation {
 }
 
 impl Orientation {
+    pub fn as_canonical_str(&self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::LandscapeRight => "landscape_right",
+            Self::PortraitUpsideDown => "portrait_upside_down",
+            Self::LandscapeLeft => "landscape_left",
+        }
+    }
+
     pub fn as_legacy_str(&self) -> &'static str {
         match self {
             Self::Portrait | Self::PortraitUpsideDown => "portrait",

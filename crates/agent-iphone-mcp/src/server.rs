@@ -2107,20 +2107,17 @@ impl McpServer {
             return None;
         }
 
-        // Purely local script listing/inspection, read-only scripts, or scripts subject to
-        // `--require-human-approval` run in-process so a stricter MCP server never escalates
-        // through a daemon started without `--allow-control` or `--require-human-approval`.
+        // Purely local script listing/inspection or scripts subject to `--require-human-approval`
+        // run in-process; read-only scripts (`allow_control = false`) route through the targeted
+        // daemon with monotonic `allow_control: false` clamping so multi-device daemon routing
+        // never falls back to a different local USB device.
         if name == "phone_script" {
             let list_only = args
                 .get("list_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let show = args.get("show").and_then(Value::as_str).is_some();
-            if list_only
-                || show
-                || !self.client.policy().allow_control
-                || self.client.policy().require_human_approval
-            {
+            if list_only || show || self.client.policy().require_human_approval {
                 return None;
             }
         }
@@ -2134,6 +2131,13 @@ impl McpServer {
         params.retain(|_, v| !v.is_null());
 
         let mut rpc_method = name;
+
+        if name == "phone_script" {
+            params.insert(
+                "allow_control".into(),
+                Value::Bool(self.client.policy().allow_control),
+            );
+        }
 
         // Route `phone_pull(list_only=true)` to daemon `phone_list_files`.
         if name == "phone_pull"

@@ -653,6 +653,44 @@ impl Default for ControlPolicy {
 }
 
 impl ControlPolicy {
+    /// Return a cloned policy whose `allow_control` is monotonically clamped to
+    /// `self.allow_control && requested_allow_control` (never escalating above `self`).
+    pub fn with_allow_control_clamped(&self, requested_allow_control: bool) -> Self {
+        let rt_snapshot = self.runtime.lock().ok().map(|rt| {
+            (
+                rt.paused,
+                rt.pause_reason.clone(),
+                rt.pause_state_path.clone(),
+            )
+        });
+        let (paused, pause_reason, pause_state_path) = rt_snapshot.unwrap_or((false, None, None));
+        Self {
+            allow_control: self.allow_control && requested_allow_control,
+            dry_run: self.dry_run,
+            require_approval_for_risky: self.require_approval_for_risky,
+            require_human_approval: self.require_human_approval,
+            guard_messenger_enter: self.guard_messenger_enter,
+            max_text_length: self.max_text_length,
+            min_action_interval_ms: self.min_action_interval_ms,
+            max_swipe_duration_s: self.max_swipe_duration_s,
+            safe_labels: self.safe_labels.clone(),
+            risky_label_keywords: self.risky_label_keywords.clone(),
+            messenger_bundle_prefixes: self.messenger_bundle_prefixes.clone(),
+            messenger_app_names: self.messenger_app_names.clone(),
+            rules: self.rules.clone(),
+            audit_log_path: self.audit_log_path.clone(),
+            runtime: Mutex::new(PolicyRuntime {
+                paused,
+                pause_reason,
+                pause_state_path,
+                last_action_at: None,
+                idempotency: IdempotencyRingCache::default(),
+            }),
+        }
+    }
+}
+
+impl ControlPolicy {
     pub fn new(allow_control: bool, dry_run: bool) -> Self {
         Self {
             allow_control: allow_control || env_control_enabled(),

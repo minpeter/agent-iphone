@@ -188,11 +188,12 @@ pub use session::{
     default_stroke_samples, discover_devices, discover_devices_with_options, ease_out_cubic,
     effective_stroke_duration, effective_transport_mode, estimate_stroke_batch_frames,
     extract_coredevice_error_code, is_coredevice_error_10004_message,
-    is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error,
+    is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error, is_micro_stroke,
     is_pair_verify_failed_error, is_screenshot_format_rejected_error,
-    is_transient_screenshot_error, pair_remote_over_usb, plan_drag_trajectory, plan_pinch_contacts,
-    resample_stroke_path, resample_stroke_path_with_corners, smoothstep,
-    stroke_batch_timeout_extra, verify_wifi_endpoint,
+    is_transient_screenshot_error, micro_loop_seam_extension, pair_remote_over_usb,
+    plan_drag_trajectory, plan_pinch_contacts, resample_stroke_path,
+    resample_stroke_path_with_corners, smoothstep, stroke_batch_timeout_extra,
+    verify_wifi_endpoint,
 };
 pub use slider::{
     DEFAULT_SLIDER_DAMPING, DEFAULT_SLIDER_KP, DEFAULT_SLIDER_MAX_ITERATIONS,

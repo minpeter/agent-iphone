@@ -189,7 +189,7 @@ pub use session::{
     is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error,
     is_pair_verify_failed_error, is_screenshot_format_rejected_error,
     is_transient_screenshot_error, pair_remote_over_usb, plan_drag_trajectory, plan_pinch_contacts,
-    resample_stroke_path, smoothstep, verify_wifi_endpoint,
+    resample_stroke_path, resample_stroke_path_with_corners, smoothstep, verify_wifi_endpoint,
 };
 pub use slider::{
     DEFAULT_SLIDER_DAMPING, DEFAULT_SLIDER_KP, DEFAULT_SLIDER_MAX_ITERATIONS,

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.5 - 2026-12-21
+
+### Fixes & Performance
+
+- **Eliminate ~830 ms CLI startup overhead on headless Linux (`agent-iphone-core`)**:
+  - Stopped synchronously spawning `secret-tool lookup` + `secret-tool store` (750 ms timeout) inside `ApprovalBroker::ensure_seal_key_for_parent()` when `<runtime_dir>/.approvals.hmac.key` already exists on disk (preserving OS Keychain recovery and initial mirroring on first creation).
+- **Fix Wi-Fi `crashes` 200-file fetch blowup & AFC timeout (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Pushed `process`, `limit`, and `include_retired` filtering directly into `PhoneBackend::crashes_filtered()` / `IosCoreDeviceBackend` so `crashes --limit 5` pulls only 5 `.ips` files over Wi-Fi `CrashReportCopyMobileClient` instead of inflating `fetch_limit` to 200 and timing out at 30 s.
+  - Added an internal deadline buffer and 6 s per-file pull timeout in `ProtocolSession::list_crashes_universal()` so slow `.ips` reads never cancel the outer call or evict a healthy Wi-Fi tunnel, and prevented explicit Wi-Fi targets from falling back to misleading USB-only `no USB device matching UDID` errors.
+- **Preserve landscape geometry across `status()` & trim tap latency (`agent-iphone-core`, `agent-iphone-protocol`)**:
+  - Stopped `PhoneClient::status()` from overwriting an already-known landscape `last_geometry` (learned from `observe()`) with hardware panel portrait dimensions from `device_info()`.
+  - Raised `AX_UNHEALTHY_COOLDOWN` from 20 s to 60 s on AX-unresponsive builds and set `include_image: false` on internal fallback re-observations for `@eN` target resolution.
+
 ## 0.4.4 - 2026-12-21
 
 ### Fixes & Performance

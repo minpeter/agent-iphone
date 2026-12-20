@@ -166,7 +166,7 @@ const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Negative-cache cooldown after an accessibility tree read/probe times out so best-effort
 /// preflight probes (`resolve_foreground_context`, `ensure_input_unlocked`, `probe_ax_lock_signal`)
 /// do not stall every subsequent `launch_app` / `act` call on AX-unresponsive iOS builds.
-const AX_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(20);
+const AX_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Short TTL for cached backlight probes so rapid `launch_app` / `act` sequences do not repeat
 /// `getdisplayinfo` every few hundred milliseconds when `getlockstate` is unimplemented.
@@ -6305,6 +6305,11 @@ impl ProtocolSession {
         include_summaries: bool,
     ) -> ProtocolResult<Vec<CrashReportContent>> {
         let timeout = self.io_timeout.max(Duration::from_secs(30));
+        // Reserve a small buffer below the outer backend timeout so bounded per-file
+        // pulls finish cleanly (returning metadata-only entries if needed) instead of
+        // cancelling the entire future and evicting a healthy Wi-Fi tunnel.
+        let overall_deadline =
+            std::time::Instant::now() + timeout.saturating_sub(Duration::from_secs(3));
 
         // 1. Try CrashReportCopyMobileClient (works over both USB lockdownd and Wi-Fi RSD shim)
         if let Ok(mut client) = self
@@ -6317,8 +6322,14 @@ impl ProtocolSession {
                 dirs.push("/Retired".to_owned());
             }
             for dir in dirs {
+                let ls_budget = overall_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_secs(10));
+                if ls_budget.is_zero() {
+                    break;
+                }
                 let Ok(Ok(names)) =
-                    tokio::time::timeout(timeout, client.ls(Some(dir.as_str()))).await
+                    tokio::time::timeout(ls_budget, client.ls(Some(dir.as_str()))).await
                 else {
                     continue;
                 };
@@ -6345,10 +6356,14 @@ impl ProtocolSession {
 
             let filtered = filter_crash_entries(entries, filter);
             let mut results = Vec::with_capacity(filtered.len());
+            let mut stream_healthy = true;
             for mut entry in filtered {
-                if include_summaries {
+                let remaining =
+                    overall_deadline.saturating_duration_since(std::time::Instant::now());
+                if include_summaries && stream_healthy && remaining >= Duration::from_millis(500) {
+                    let per_file_timeout = remaining.min(Duration::from_secs(6));
                     let pull_key = entry.path.trim_start_matches('/').to_owned();
-                    match tokio::time::timeout(timeout, client.pull(pull_key)).await {
+                    match tokio::time::timeout(per_file_timeout, client.pull(pull_key)).await {
                         Ok(Ok(bytes)) => {
                             let raw_text = String::from_utf8_lossy(&bytes).into_owned();
                             let summary = parse_crash_summary(&entry.name, &raw_text);
@@ -6372,6 +6387,9 @@ impl ProtocolSession {
                         }
                         Err(_) => {
                             debug!("CrashReportCopyMobile pull timed out for {}", entry.path);
+                            // Timed-out AFC pull may leave the underlying stream desynchronized;
+                            // stop reading further bodies and return metadata-only summaries.
+                            stream_healthy = false;
                         }
                     }
                 }

@@ -1769,17 +1769,10 @@ impl ApprovalBroker {
 
         let key_path = parent.join(APPROVAL_HMAC_KEY_FILENAME);
 
-        #[cfg(not(test))]
-        let account = {
-            let canonical_dir =
-                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            let digest = hex_encode(&Sha256::digest(canonical_dir.to_string_lossy().as_bytes()));
-            digest[..16].to_string()
-        };
-
         // N3: If `<parent>/.approvals.hmac.key` already exists on disk, ALWAYS read and use those
-        // exact 32 bytes (mirroring best-effort to OS Keychain if absent) so GUI terminals and
-        // headless SSH sessions sharing the same runtime_dir NEVER split-brain on HMAC keys!
+        // exact 32 bytes directly so GUI terminals and headless SSH sessions sharing the same
+        // runtime_dir NEVER split-brain on HMAC keys and never pay synchronous OS Keychain /
+        // `secret-tool` round-trip latency on every CLI process startup.
         if key_path.exists() {
             let bytes = std::fs::read(&key_path).map_err(|e| {
                 CoreError::coded(
@@ -1802,13 +1795,17 @@ impl ApprovalBroker {
             }
             let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&bytes);
-            #[cfg(not(test))]
-            if try_keychain_load_seal_key(&account).as_deref() != Some(&*key) {
-                let _ = try_keychain_store_seal_key(&account, &key);
-            }
             *guard = Some(key.clone());
             return Ok(key);
         }
+
+        #[cfg(not(test))]
+        let account = {
+            let canonical_dir =
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let digest = hex_encode(&Sha256::digest(canonical_dir.to_string_lossy().as_bytes()));
+            digest[..16].to_string()
+        };
 
         // Only consult OS Keychain when `.approvals.hmac.key` does not exist yet on disk,
         // recovering an existing Keychain key or generating a fresh CSPRNG key and persisting

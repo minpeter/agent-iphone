@@ -236,6 +236,24 @@ pub trait PhoneBackend: Send + Sync {
         ))
     }
 
+    /// Retrieve device crash reports with optional process/retired filtering pushed down to the
+    /// transport layer so backends do not over-fetch hundreds of files just to filter post-hoc.
+    async fn crashes_filtered(
+        &self,
+        udid: Option<&str>,
+        limit: usize,
+        process: Option<&str>,
+        include_retired: bool,
+    ) -> CoreResult<Value> {
+        let proc_filter = process.map(str::trim).filter(|s| !s.is_empty());
+        let fetch_limit = if proc_filter.is_some() || !include_retired {
+            limit.saturating_mul(10).clamp(200, 2000)
+        } else {
+            limit
+        };
+        self.crashes(udid, fetch_limit).await
+    }
+
     /// Monotonic tunnel generation counter (bumped whenever a fresh session is established).
     fn tunnel_generation(&self) -> u64 {
         0
@@ -1317,6 +1335,16 @@ impl PhoneBackend for IosCoreDeviceBackend {
     }
 
     async fn crashes(&self, udid: Option<&str>, limit: usize) -> CoreResult<Value> {
+        self.crashes_filtered(udid, limit, None, false).await
+    }
+
+    async fn crashes_filtered(
+        &self,
+        udid: Option<&str>,
+        limit: usize,
+        process: Option<&str>,
+        include_retired: bool,
+    ) -> CoreResult<Value> {
         let effective_limit = limit.max(1);
         let target_udid = udid.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
             self.config
@@ -1325,27 +1353,50 @@ impl PhoneBackend for IosCoreDeviceBackend {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+        let proc_filter = process
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let filter = CrashFilter {
-            process: None,
+            process: proc_filter,
             limit: Some(effective_limit),
-            include_retired: false,
+            include_retired,
         };
 
         // 1. Primary universal path via CoreDevice session (works over Wi-Fi RSD AND USB)
         //    with parsed `.ips` summaries (`exception_type`, `termination_indicator`, `bundle_id`, `os_version`).
         let universal_timeout = self.call_timeout().max(Duration::from_secs(30));
-        if let Ok(contents) = ios_call_timeout!(self, "crashes", universal_timeout, |s| s
-            .list_crashes_universal(&filter, true))
-        {
-            let reports: Vec<Value> = contents.iter().map(crash_content_to_json).collect();
-            return Ok(serde_json::json!({
-                "ok": true,
-                "udid": target_udid,
-                "source": "universal_coredevice",
-                "count": reports.len(),
-                "limit": effective_limit,
-                "reports": reports,
-            }));
+        let universal_res = ios_call_timeout!(self, "crashes", universal_timeout, |s| s
+            .list_crashes_universal(&filter, true));
+        match universal_res {
+            Ok(contents) => {
+                let reports: Vec<Value> = contents.iter().map(crash_content_to_json).collect();
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "udid": target_udid,
+                    "source": "universal_coredevice",
+                    "count": reports.len(),
+                    "limit": effective_limit,
+                    "reports": reports,
+                }));
+            }
+            Err(wifi_err)
+                if self
+                    .config
+                    .transport
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("wifi"))
+                    || self.config.wifi_host.is_some()
+                    || self.config.tailnet_ip.is_some() =>
+            {
+                return Err(CoreError::with_details(
+                    "CRASH_REPORTS_UNAVAILABLE",
+                    format!("Wi-Fi crash report retrieval failed: {wifi_err}"),
+                    Some("Verify the Wi-Fi RemotePairing tunnel is reachable and retry with a smaller --limit.".into()),
+                    serde_json::json!({ "stage": "universal_coredevice", "udid": target_udid }),
+                ));
+            }
+            Err(_) => {}
         }
 
         // 2. Fallback: direct USB usbmuxd AFC `/CrashReports` via `agent-iphone-protocol`

@@ -714,18 +714,30 @@ fn prepare_stroke_trajectory(
     duration_secs: f64,
     samples: Option<usize>,
 ) -> PreparedStroke {
-    let dur = effective_stroke_duration(points, duration_secs);
-    let target_samples = samples
-        .unwrap_or_else(|| default_stroke_samples(points, dur))
-        .clamp(2, 2000);
-    let mut trajectory = resample_stroke_path_with_corners(points, target_samples, 2);
+    let base_dur = effective_stroke_duration(points, duration_secs);
     let micro_latch = is_micro_stroke(points);
+    let target_samples = samples
+        .unwrap_or_else(|| default_stroke_samples(points, base_dur))
+        .clamp(2, 2000);
+    // Compact multi-corner micro-strokes (e.g. 'ω' mouths, tiny traced curls) use 1 corner-dwell
+    // frame instead of 2 so sharp-vertex anchoring stays crisp without bloating frame count and
+    // crushing real motion segments below iOS's 60 Hz touch digitizer cadence.
+    let corner_dwell = if micro_latch { 1 } else { 2 };
+    let mut trajectory = resample_stroke_path_with_corners(points, target_samples, corner_dwell);
     if let (Some(seam_ext), Some(&last)) = (micro_loop_seam_extension(points), trajectory.last()) {
         if seam_ext != last {
             let seam = resample_stroke_path(&[last, seam_ext], 3);
             trajectory.extend_from_slice(&seam[1..]);
         }
     }
+    let dur = if micro_latch {
+        // Post-resample 60 Hz pacing floor (~12 ms/step) so PencilKit never coalesces the final
+        // 1-2 segments of a multi-corner micro-stroke into a single VSync burst before lift.
+        let step_floor = (trajectory.len().saturating_sub(1) as f64) * 0.012;
+        base_dur.max(step_floor.min(0.60))
+    } else {
+        base_dur
+    };
     PreparedStroke {
         trajectory,
         duration_secs: dur,
@@ -784,7 +796,9 @@ pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
             _ => {
                 let prepared =
                     prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
-                prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 }
+                // micro_latch adds 4 active contact-latch frames at start + 2 active tail-anchor
+                // frames at the exact endpoint before release (= 6 extra frames).
+                prepared.trajectory.len() + 1 + if prepared.micro_latch { 6 } else { 0 }
             }
         })
         .sum()
@@ -817,9 +831,9 @@ pub fn stroke_batch_timeout_extra(strokes: &[StrokeSegment], gap_ms: u64) -> Dur
                 micro_latch,
                 after,
             } => {
-                total_frames += trajectory.len() + 1 + if micro_latch { 4 } else { 0 };
+                total_frames += trajectory.len() + 1 + if micro_latch { 6 } else { 0 };
                 pacing += Duration::from_secs_f64(duration_secs)
-                    + Duration::from_millis(if micro_latch { 105 } else { 45 });
+                    + Duration::from_millis(if micro_latch { 155 } else { 45 });
                 if let Some(a) = after {
                     pacing += a;
                 } else if !is_last {
@@ -4249,10 +4263,22 @@ impl ProtocolSession {
                     .await?;
             }
         }
-        // Brief tail settle so PencilKit / UIKit commits the final stroke tip before lift.
-        let tail_settle_ms = if duration_secs <= 0.08 { 10 } else { 16 };
-        tokio::time::sleep(Duration::from_millis(tail_settle_ms)).await;
         let &(lx, ly) = trajectory.last().unwrap();
+        if micro_latch {
+            // Emit a 2-frame (~32 ms) active stationary tail-anchor at the exact final coordinate
+            // so PencilKit's velocity/smoothing buffer flushes all the way to (lx, ly) before lift,
+            // eliminating right-end tail clipping on tiny open curves ('ω' mouths, fine line art).
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+                hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, lx, ly, None)
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        } else {
+            // Brief tail settle so PencilKit / UIKit commits the final stroke tip before lift.
+            let tail_settle_ms = if duration_secs <= 0.08 { 10 } else { 16 };
+            tokio::time::sleep(Duration::from_millis(tail_settle_ms)).await;
+        }
         hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, lx, ly, None)
             .await?;
         Ok(())
@@ -9986,6 +10012,43 @@ mod tests {
         assert!(
             extra >= Duration::from_millis(900),
             "expected inline timeline timeout budget >= 900ms, got {extra:?}"
+        );
+    }
+
+    #[test]
+    fn micro_stroke_tail_anchor_and_post_resample_pacing_prevent_omega_clipping() {
+        // 7-vertex sharp 'ω' mouth (~44x14 px on 2360x1640 iPad -> ~1222x559 HID units).
+        let omega = [
+            (20_000, 30_000),
+            (20_222, 30_559),
+            (20_472, 30_559),
+            (20_611, 30_140),
+            (20_750, 30_559),
+            (21_000, 30_559),
+            (21_222, 30_000),
+        ];
+        assert!(is_micro_stroke(&omega));
+        let prepared = prepare_stroke_trajectory(&omega, 0.16, None);
+        assert!(prepared.micro_latch);
+        // Must preserve exact final right-wing endpoint and pace >= 12ms per motion step.
+        assert_eq!(prepared.trajectory.last().copied(), Some((21_222, 30_000)));
+        let min_paced = (prepared.trajectory.len() - 1) as f64 * 0.012;
+        assert!(
+            prepared.duration_secs + 1e-9 >= min_paced.min(0.60),
+            "expected post-resample pacing >= {min_paced:.3}s for {} trajectory frames, got {:.3}s",
+            prepared.trajectory.len(),
+            prepared.duration_secs
+        );
+        // Frame estimate must account for trajectory + 1 release + 4 start latch + 2 tail anchor.
+        let seg = StrokeSegment {
+            points: omega.to_vec(),
+            duration_secs: 0.16,
+            samples: None,
+            after_ms: None,
+        };
+        assert_eq!(
+            estimate_stroke_batch_frames(&[seg]),
+            prepared.trajectory.len() + 7
         );
     }
 }

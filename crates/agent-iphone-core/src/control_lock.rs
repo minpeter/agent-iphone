@@ -665,11 +665,25 @@ impl ControlLock {
     }
 
     fn deny(lease: &StoredLease, caller_key: Option<&str>) -> CoreError {
+        let remaining_s = ((lease.expires_at - now_epoch_f64()).max(0.0) * 10.0).round() / 10.0;
+        let hint = format!(
+            "Wait for {} to finish (~{:.0}s remaining) or run `agent-iphone lock wait --auto-acquire`.",
+            lease.owner,
+            remaining_s.ceil()
+        );
         CoreError::with_details(
             "CONTROL_LOCKED",
-            format!("Control is held by {}: {}", lease.owner, lease.reason),
-            None,
-            serde_json::json!({ "control_lock": Self::to_public(Some(lease), caller_key) }),
+            format!(
+                "Control is held by {} (~{:.0}s remaining): {}",
+                lease.owner,
+                remaining_s.ceil(),
+                lease.reason
+            ),
+            Some(hint),
+            serde_json::json!({
+                "control_lock": Self::to_public(Some(lease), caller_key),
+                "remaining_s": remaining_s,
+            }),
         )
     }
 

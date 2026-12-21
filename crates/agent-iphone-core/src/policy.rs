@@ -59,6 +59,10 @@ pub const MUTATING_ACTIONS: &[&str] = &[
     "set_text_size",
     "push_file",
     "ax_press",
+    "ax_action",
+    "handle_alert",
+    "clipboard_set",
+    "set_clipboard",
     "pinch",
     "scroll",
     "dnd",
@@ -67,6 +71,9 @@ pub const MUTATING_ACTIONS: &[&str] = &[
 
 pub const READ_ONLY_ACTIONS: &[&str] = &[
     "observe",
+    "clipboard",
+    "clipboard_get",
+    "get_clipboard",
     "wait",
     "wait_auth",
     "wait_change",
@@ -193,6 +200,10 @@ pub fn normalize_action_name(action: &str) -> &str {
         "draw_path" | "polyline" => "stroke",
         "draw_paths" | "polylines" => "strokes",
         "draw_svg" => "svg_path",
+        "get_clipboard" | "pbpaste" => "clipboard_get",
+        "set_clipboard" | "pbcopy" => "clipboard_set",
+        "alert" | "dismiss_alert" => "handle_alert",
+        "ax_perform_action" | "ax" => "ax_action",
         other => other,
     }
 }

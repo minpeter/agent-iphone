@@ -306,6 +306,294 @@ fn is_paste_popup_context(el: &AxElement) -> bool {
     false
 }
 
+/// Semantic button classification inside a detected iOS modal alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertButtonKind {
+    Cancel,
+    Accept,
+    Destructive,
+    Other,
+}
+
+/// One actionable button inside a detected iOS alert dialog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertButtonInfo {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center_pt: Option<(f64, f64)>,
+    pub kind: AlertButtonKind,
+}
+
+/// Structured summary of an active iOS system modal alert or blocking notification banner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveAlertInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub buttons: Vec<AlertButtonInfo>,
+    pub is_system_alert: bool,
+    pub banner_present: bool,
+}
+
+fn classify_alert_button_kind(label: &str) -> AlertButtonKind {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cancel"
+            | "close"
+            | "dismiss"
+            | "not now"
+            | "later"
+            | "don't allow"
+            | "dont allow"
+            | "disallow"
+            | "no"
+            | "no thanks"
+            | "skip"
+            | "decline"
+    ) || matches!(
+        trimmed,
+        "취소"
+            | "닫기"
+            | "나중에"
+            | "허용 안 함"
+            | "허용하지 않음"
+            | "거부"
+            | "아니요"
+            | "건너뛰기"
+            | "キャンセル"
+            | "閉じる"
+            | "許可しない"
+            | "あとで"
+            | "取消"
+            | "不允许"
+            | "以后"
+    ) {
+        return AlertButtonKind::Cancel;
+    }
+    if matches!(
+        lower.as_str(),
+        "delete" | "erase" | "remove" | "reset" | "uninstall" | "pay" | "purchase" | "buy"
+    ) || lower.contains("delete ")
+        || lower.contains("erase ")
+        || matches!(
+            trimmed,
+            "삭제" | "지우기" | "제거" | "초기화" | "결제" | "구매"
+        )
+    {
+        return AlertButtonKind::Destructive;
+    }
+    if matches!(
+        lower.as_str(),
+        "ok" | "allow"
+            | "allow paste"
+            | "allow once"
+            | "allow while using app"
+            | "continue"
+            | "done"
+            | "got it"
+            | "yes"
+            | "confirm"
+            | "trust"
+            | "open"
+    ) || matches!(
+        trimmed,
+        "확인"
+            | "허용"
+            | "붙여넣기 허용"
+            | "한 번 허용"
+            | "앱을 사용하는 동안 허용"
+            | "계속"
+            | "완료"
+            | "예"
+            | "신뢰"
+            | "열기"
+            | "許可"
+            | "ペーストを許可"
+            | "好"
+            | "允许"
+            | "确定"
+    ) {
+        return AlertButtonKind::Accept;
+    }
+    AlertButtonKind::Other
+}
+
+fn is_springboard_app(app: &crate::ax_tree::AxAppInfo) -> bool {
+    app.bundle_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.springboard"))
+        || app
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("SpringBoard"))
+}
+
+/// Detect an active iOS modal alert (SpringBoard system dialog or foreground app alert)
+/// or an intrusive top notification banner in an [`AxScreen`].
+///
+/// Returns `None` on normal app screens to avoid false positives.
+pub fn detect_active_alert(screen: &AxScreen) -> Option<ActiveAlertInfo> {
+    let springboard_pids: std::collections::HashSet<i64> = screen
+        .apps
+        .iter()
+        .filter(|a| is_springboard_app(a))
+        .map(|a| a.pid)
+        .collect();
+    let has_foreground_non_sb_app = screen.apps.iter().any(|a| !is_springboard_app(a));
+
+    let banner_present = screen.elements.iter().any(|el| {
+        if !el.on_screen {
+            return false;
+        }
+        let id_is_banner = el.identifier.as_deref().is_some_and(|id| {
+            let l = id.to_ascii_lowercase();
+            l.contains("notificationshortlook")
+                || l.contains("notification_banner")
+                || l.contains("ncnotification")
+        });
+        let top_banner_frame = el
+            .frame
+            .is_some_and(|f| f.y < 140.0 && f.w > 220.0 && f.h > 44.0);
+        id_is_banner
+            || (has_foreground_non_sb_app
+                && springboard_pids.contains(&el.owner_pid())
+                && top_banner_frame
+                && el.role == "button"
+                && el.label.as_deref().is_some_and(|l| l.chars().count() >= 12))
+    });
+
+    // 1. Collect explicit `alert` container elements (and their descendants) if present.
+    let alert_container_ids: std::collections::HashSet<&str> = screen
+        .elements
+        .iter()
+        .filter(|el| {
+            el.on_screen
+                && (el.role.eq_ignore_ascii_case("alert")
+                    || el.identifier.as_deref().is_some_and(|id| {
+                        let l = id.to_ascii_lowercase();
+                        l.contains("uialertcontroller") || l.contains("sbcfusernotification")
+                    }))
+        })
+        .map(|el| el.id.as_str())
+        .collect();
+
+    let mut is_system_alert = false;
+    let mut alert_elements: Vec<&AxElement> = Vec::new();
+
+    if !alert_container_ids.is_empty() {
+        let mut by_id = std::collections::HashMap::new();
+        for el in &screen.elements {
+            by_id.insert(el.id.as_str(), el);
+        }
+        for el in &screen.elements {
+            if !el.on_screen {
+                continue;
+            }
+            let mut cur = Some(el);
+            let mut in_alert = false;
+            for _ in 0..16 {
+                let Some(node) = cur else { break };
+                if alert_container_ids.contains(node.id.as_str()) {
+                    in_alert = true;
+                    break;
+                }
+                cur = node
+                    .parent
+                    .as_deref()
+                    .and_then(|pid| by_id.get(pid).copied());
+            }
+            if in_alert {
+                if springboard_pids.contains(&el.owner_pid()) {
+                    is_system_alert = true;
+                }
+                alert_elements.push(el);
+            }
+        }
+    } else if has_foreground_non_sb_app && !springboard_pids.is_empty() {
+        // 2. SpringBoard overlay modal while another app is foreground (e.g. iMessage/Paste/TCC alert).
+        let sb_overlay: Vec<&AxElement> = screen
+            .elements
+            .iter()
+            .filter(|el| {
+                el.on_screen
+                    && springboard_pids.contains(&el.owner_pid())
+                    && el.role != "application"
+                    && el.frame.is_none_or(|f| f.y >= 90.0)
+            })
+            .collect();
+        let has_sb_alert_button = sb_overlay.iter().any(|el| {
+            el.enabled
+                && el.role == "button"
+                && el.label.as_deref().is_some_and(|lbl| {
+                    matches!(
+                        classify_alert_button_kind(lbl),
+                        AlertButtonKind::Cancel | AlertButtonKind::Accept
+                    )
+                })
+        });
+        let has_sb_text = sb_overlay.iter().any(|el| {
+            matches!(
+                el.role.as_str(),
+                "static_text" | "text" | "heading" | "other"
+            ) && el.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+        });
+        if has_sb_alert_button && has_sb_text {
+            is_system_alert = true;
+            alert_elements = sb_overlay;
+        }
+    }
+
+    let mut buttons: Vec<AlertButtonInfo> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    for el in &alert_elements {
+        let Some(lbl) = el.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if el.enabled && el.role == "button" {
+            if !buttons.iter().any(|b| b.label == lbl) {
+                buttons.push(AlertButtonInfo {
+                    id: el.id.clone(),
+                    label: lbl.to_owned(),
+                    role: el.role.clone(),
+                    center_pt: rect_center(el.frame),
+                    kind: classify_alert_button_kind(lbl),
+                });
+            }
+        } else if matches!(
+            el.role.as_str(),
+            "static_text" | "text" | "heading" | "alert" | "other"
+        ) && !texts.iter().any(|t| t == lbl)
+        {
+            texts.push(lbl.to_owned());
+        }
+    }
+
+    if buttons.is_empty() && !banner_present {
+        return None;
+    }
+
+    let title = texts.first().cloned();
+    let message = if texts.len() > 1 {
+        Some(texts[1..].join("\n"))
+    } else {
+        None
+    };
+
+    Some(ActiveAlertInfo {
+        title,
+        message,
+        buttons,
+        is_system_alert,
+        banner_present,
+    })
+}
+
 /// Detect an iOS 26/27 "Allow Paste" system permission popup in an [`AxScreen`].
 pub fn detect_allow_paste_popup(screen: &AxScreen) -> Option<PastePopupDetection> {
     let has_popup_context = screen.elements.iter().any(is_paste_popup_context);
@@ -965,5 +1253,99 @@ mod tests {
         assert_eq!(default_chunks.len(), 2);
         assert_eq!(default_chunks[0].encode_utf16().count(), 32);
         assert_eq!(default_chunks[1].encode_utf16().count(), 8);
+    }
+
+    #[test]
+    fn detect_active_alert_handles_korean_springboard_modal_and_ignores_normal_screens() {
+        use crate::ax_tree::{AxAppInfo, AxRect};
+
+        let make_el = |id: &str, role: &str, label: &str, pid: i64, y: f64| AxElement {
+            id: id.into(),
+            role: role.into(),
+            label: Some(label.into()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(AxRect {
+                x: 100.0,
+                y,
+                w: 180.0,
+                h: 44.0,
+            }),
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid,
+            app_pid: Some(pid),
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+
+        // 1. Korean iOS SpringBoard overlay modal over Freeform (real iPad scenario!)
+        let screen = AxScreen {
+            width: 1180.0,
+            height: 820.0,
+            apps: vec![
+                AxAppInfo {
+                    name: Some("Freeform".into()),
+                    pid: 531,
+                    bundle_id: Some("com.apple.freeform".into()),
+                },
+                AxAppInfo {
+                    name: Some("SpringBoard".into()),
+                    pid: 110,
+                    bundle_id: Some("com.apple.springboard".into()),
+                },
+            ],
+            elements: vec![
+                make_el(
+                    "sb1",
+                    "static_text",
+                    "iMessage 앱을 활성화할 수 없음",
+                    110,
+                    400.0,
+                ),
+                make_el(
+                    "sb2",
+                    "static_text",
+                    "Apple 계정으로 iMessage에 로그인하십시오.",
+                    110,
+                    440.0,
+                ),
+                make_el("sb3", "button", "세부사항 보기", 110, 520.0),
+                make_el("sb4", "button", "취소", 110, 520.0),
+            ],
+            element_count: 4,
+        };
+        let alert = detect_active_alert(&screen).expect("should detect Korean SpringBoard modal");
+        assert!(alert.is_system_alert);
+        assert_eq!(
+            alert.title.as_deref(),
+            Some("iMessage 앱을 활성화할 수 없음")
+        );
+        assert_eq!(alert.buttons.len(), 2);
+        assert_eq!(alert.buttons[1].label, "취소");
+        assert_eq!(alert.buttons[1].kind, AlertButtonKind::Cancel);
+
+        // 2. Normal foreground app screen (no alert container, no SpringBoard overlay) -> None!
+        let normal = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("Settings".into()),
+                pid: 42,
+                bundle_id: Some("com.apple.Preferences".into()),
+            }],
+            elements: vec![
+                make_el("e1", "heading", "Settings", 42, 80.0),
+                make_el("e2", "button", "General", 42, 200.0),
+            ],
+            element_count: 2,
+        };
+        assert!(detect_active_alert(&normal).is_none());
     }
 }

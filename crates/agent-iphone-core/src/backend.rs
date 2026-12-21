@@ -12,17 +12,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agent_iphone_protocol::{
-    AppInfoEntry, AxAppInfo, AxElement, AxRect, AxScreen, CdpEvalResult, ConnectionConfig,
-    CrashFilter, CrashReportContent, CrashReportEntry, DEFAULT_CRYPTEX_INSTALL_TIMEOUT,
-    DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass, DiscoveredDevice, DiscoveredWifiService,
-    FileDomain, FileTransport, HardwareButton, IconEntry, LiveActivityInfo, LiveAudioPacket,
-    LiveHevcFrame, Orientation, PhysicalDeviceInfo, PreflightReport, PreflightSnapshot,
-    ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD, RSD_FEAT_START_MEDIA_STREAM,
-    RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY, RSD_SVC_PASTEBOARD,
-    RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry, StreamHealth,
-    SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig, WdaHttpMethod,
-    WdaHttpRequest, WdaSourceFormat, WebInspectorApp, WebViewTarget, WifiServiceKind,
-    build_wda_create_session_request, build_wda_delete_session_request,
+    AppInfoEntry, AxAction, AxAppInfo, AxElement, AxRect, AxScreen, CdpEvalResult,
+    ClipboardContent, ConnectionConfig, CrashFilter, CrashReportContent, CrashReportEntry,
+    DEFAULT_CRYPTEX_INSTALL_TIMEOUT, DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass,
+    DiscoveredDevice, DiscoveredWifiService, FileDomain, FileTransport, HardwareButton, IconEntry,
+    LiveActivityInfo, LiveAudioPacket, LiveHevcFrame, ObjKey, Orientation, PhysicalDeviceInfo,
+    PreflightReport, PreflightSnapshot, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
+    RSD_FEAT_START_MEDIA_STREAM, RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY,
+    RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry,
+    StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig,
+    WdaHttpMethod, WdaHttpRequest, WdaSourceFormat, WebInspectorApp, WebViewTarget,
+    WifiServiceKind, build_wda_create_session_request, build_wda_delete_session_request,
     build_wda_screenshot_request, build_wda_source_request, build_wda_status_request,
     build_wda_tap_request, discover_devices, discover_devices_with_options, evaluate_preflight,
     extract_live_activities, fetch_usb_crash_reports_afc, resolve_url_target_app, validate_url,
@@ -590,6 +590,57 @@ pub trait PhoneBackend: Send + Sync {
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> {
         None
+    }
+
+    /// Read the device's general clipboard (text + UTI metadata + image presence).
+    async fn get_clipboard(&self) -> CoreResult<ClipboardContent> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "get_clipboard is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Write plain UTF-8 text to the device's general clipboard (`localOnly: true` on CoreDevice).
+    async fn set_clipboard_text(&self, _text: &str) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_clipboard_text is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Write an encoded image (`public.png` or `public.jpeg`) to the device's general clipboard.
+    async fn set_clipboard_image(&self, _bytes: &[u8], _uti: &str) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "set_clipboard_image is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Perform a native accessibility action directly on a resolved AX element (`activate`,
+    /// `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    async fn ax_perform_action(
+        &self,
+        _key: Option<ObjKey>,
+        _element_id: Option<&str>,
+        _label: Option<&str>,
+        _action: AxAction,
+    ) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "ax_perform_action is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
     }
 }
 
@@ -1888,6 +1939,59 @@ impl PhoneBackend for IosCoreDeviceBackend {
         let guard = self.session.lock().await;
         guard.as_ref().map(|s| s.subscribe_darwin_push())
     }
+
+    async fn get_clipboard(&self) -> CoreResult<ClipboardContent> {
+        ios_call!(self, "get_clipboard", |s| s.get_clipboard())
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> CoreResult<Value> {
+        let text_owned = text.to_string();
+        let receipt = ios_call!(self, "set_clipboard_text", |s| s
+            .set_clipboard_text(&text_owned))?;
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": receipt.matched,
+            "bytes": text.len(),
+            "uti": "public.utf8-plain-text",
+            "receipt": receipt,
+        }))
+    }
+
+    async fn set_clipboard_image(&self, bytes: &[u8], uti: &str) -> CoreResult<Value> {
+        let bytes_owned = bytes.to_vec();
+        let uti_owned = uti.to_string();
+        let receipt = ios_call!(self, "set_clipboard_image", |s| s
+            .set_clipboard_image(&bytes_owned, &uti_owned))?;
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": receipt.observed_utis.iter().any(|u| u == uti),
+            "bytes": bytes.len(),
+            "uti": uti,
+            "receipt": receipt,
+        }))
+    }
+
+    async fn ax_perform_action(
+        &self,
+        key: Option<ObjKey>,
+        _element_id: Option<&str>,
+        _label: Option<&str>,
+        action: AxAction,
+    ) -> CoreResult<Value> {
+        let key = key.ok_or_else(|| {
+            CoreError::coded(
+                "AX_KEY_UNAVAILABLE",
+                "Target AX element does not have a live RemoteAX ObjKey; re-read the screen or fall back to coordinate tap.",
+            )
+        })?;
+        let answer = ios_call!(self, "ax_perform_action", |s| s
+            .ax_perform_action(key, action, None))?;
+        Ok(serde_json::json!({
+            "method": "remote_ax",
+            "action": format!("{action:?}"),
+            "answer": answer.map(|v| format!("{v:?}")),
+        }))
+    }
 }
 
 /// Recorded mock action for deterministic verification in tests.
@@ -1928,6 +2032,7 @@ pub struct MockPhoneBackend {
     pub custom_url_schemes: Arc<Mutex<HashMap<String, String>>>,
     pub mock_push_tx: tokio::sync::broadcast::Sender<DarwinPushEvent>,
     pub clipboard_restore_warning: Arc<Mutex<Option<String>>>,
+    pub mock_clipboard: Arc<Mutex<ClipboardContent>>,
 }
 
 impl Default for MockPhoneBackend {
@@ -2061,6 +2166,7 @@ impl Default for MockPhoneBackend {
             custom_url_schemes: Arc::new(Mutex::new(HashMap::new())),
             mock_push_tx: tokio::sync::broadcast::channel(64).0,
             clipboard_restore_warning: Arc::new(Mutex::new(None)),
+            mock_clipboard: Arc::new(Mutex::new(ClipboardContent::default())),
         }
     }
 }
@@ -3097,6 +3203,73 @@ impl PhoneBackend for MockPhoneBackend {
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<DarwinPushEvent>> {
         Some(self.mock_push_tx.subscribe())
+    }
+
+    async fn get_clipboard(&self) -> CoreResult<ClipboardContent> {
+        self.record("get_clipboard", serde_json::json!({})).await;
+        Ok(self.mock_clipboard.lock().await.clone())
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> CoreResult<Value> {
+        self.record("set_clipboard_text", serde_json::json!({ "text": text }))
+            .await;
+        *self.mock_clipboard.lock().await = ClipboardContent::from_plain_text(Some(text.into()));
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": true,
+            "bytes": text.len(),
+            "uti": "public.utf8-plain-text",
+        }))
+    }
+
+    async fn set_clipboard_image(&self, bytes: &[u8], uti: &str) -> CoreResult<Value> {
+        self.record(
+            "set_clipboard_image",
+            serde_json::json!({ "bytes": bytes.len(), "uti": uti }),
+        )
+        .await;
+        *self.mock_clipboard.lock().await = ClipboardContent {
+            text: None,
+            types: vec![uti.to_string()],
+            item_count: 1,
+            total_bytes: bytes.len(),
+            change_count: Some(1),
+            has_image: true,
+            image_uti: Some(uti.to_string()),
+            image_bytes: Some(bytes.len()),
+            empty: false,
+        };
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": true,
+            "bytes": bytes.len(),
+            "uti": uti,
+        }))
+    }
+
+    async fn ax_perform_action(
+        &self,
+        key: Option<ObjKey>,
+        element_id: Option<&str>,
+        label: Option<&str>,
+        action: AxAction,
+    ) -> CoreResult<Value> {
+        self.record(
+            "ax_perform_action",
+            serde_json::json!({
+                "has_key": key.is_some(),
+                "element_id": element_id,
+                "label": label,
+                "action": format!("{action:?}"),
+            }),
+        )
+        .await;
+        Ok(serde_json::json!({
+            "method": "mock_ax",
+            "action": format!("{action:?}"),
+            "element_id": element_id,
+            "label": label,
+        }))
     }
 }
 

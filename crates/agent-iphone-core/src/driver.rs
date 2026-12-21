@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agent_iphone_protocol::{
-    AppInfoEntry, AxAppInfo, AxElement, AxRect, AxScreen, DeviceClass, DiscoveredDevice,
-    FileDomain, FileTransport, HardwareButton, IconEntry, Orientation, PhysicalDeviceInfo,
-    RecordingStatus, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind,
+    AppInfoEntry, AxAction, AxAppInfo, AxElement, AxRect, AxScreen, ClipboardContent, DeviceClass,
+    DiscoveredDevice, FileDomain, FileTransport, HardwareButton, IconEntry, ObjKey, Orientation,
+    PhysicalDeviceInfo, RecordingStatus, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -39,6 +39,7 @@ fn default_true() -> bool {
 pub enum TargetPlatform {
     PhysicalIos,
     IosSimulator,
+    X86Sim,
     AndroidAdb,
 }
 
@@ -47,6 +48,7 @@ impl TargetPlatform {
         match self {
             Self::PhysicalIos => "ios",
             Self::IosSimulator => "ios_simulator",
+            Self::X86Sim => "x86sim",
             Self::AndroidAdb => "android",
         }
     }
@@ -55,6 +57,7 @@ impl TargetPlatform {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ios" | "physical_ios" | "iphone" | "ipad" => Some(Self::PhysicalIos),
             "sim" | "simulator" | "ios_simulator" | "ios-simulator" => Some(Self::IosSimulator),
+            "x86sim" | "x86-sim" | "x86_sim" | "iosmux" => Some(Self::X86Sim),
             "android" | "adb" | "android_adb" | "android-adb" => Some(Self::AndroidAdb),
             _ => None,
         }
@@ -114,6 +117,19 @@ impl DeviceDriverCapabilities {
                 supports_pinch: false,
                 supports_syslog: true,
             },
+            TargetPlatform::X86Sim => Self {
+                platform,
+                host_available: cfg!(target_os = "linux"),
+                supports_ax_tree: true,
+                supports_hid_touch: true,
+                supports_hardware_keys: true,
+                supports_keyboard: true,
+                supports_file_transfer: false,
+                supports_screen_recording: true,
+                supports_video_recording: false,
+                supports_pinch: true,
+                supports_syslog: false,
+            },
             TargetPlatform::AndroidAdb => Self {
                 platform,
                 host_available: true,
@@ -162,6 +178,9 @@ impl DeviceDriverCapabilities {
                     caps.supports_video_recording = has_simctl;
                     caps.supports_pinch = false;
                 }
+            }
+            TargetPlatform::X86Sim => {
+                caps.host_available = probe_x86sim_available();
             }
             TargetPlatform::AndroidAdb => {
                 caps.host_available = probe_adb_available();
@@ -224,6 +243,30 @@ pub fn probe_xcrun_simctl() -> bool {
 /// Probe whether macOS `/usr/bin/osascript` is available for JXA AX/CGEvent automation.
 pub fn probe_osascript() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/osascript").is_file()
+}
+
+/// Locate the `x86sim` binary on `PATH` or `~/.local/bin/x86sim`.
+pub fn resolve_x86sim_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("x86sim");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/x86sim");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Probe whether `x86sim` is installed on the current host.
+pub fn probe_x86sim_available() -> bool {
+    resolve_x86sim_binary().is_some()
 }
 
 /// Output returned by a [`SubprocessRunner`] invocation.
@@ -2855,6 +2898,45 @@ impl PhoneBackend for IosSimulatorDriver {
     async fn clear_location(&self) -> CoreResult<()> {
         IosSimulatorDriver::clear_location(self).await
     }
+
+    async fn get_clipboard(&self) -> CoreResult<ClipboardContent> {
+        let out = self.simctl(&["pbpaste", &self.udid]).await?;
+        let text = out.stdout_string();
+        if text.is_empty() {
+            Ok(ClipboardContent::default())
+        } else {
+            Ok(ClipboardContent::from_plain_text(Some(text)))
+        }
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> CoreResult<Value> {
+        let args = vec![
+            "simctl".to_string(),
+            "pbcopy".to_string(),
+            self.udid.clone(),
+        ];
+        let out = self
+            .runner
+            .run_with_stdin("xcrun", &args, text.as_bytes())
+            .await?;
+        if !out.success() {
+            return Err(CoreError::coded(
+                "SIMCTL_FAILED",
+                format!(
+                    "xcrun simctl pbcopy failed (exit {}): {}",
+                    out.status_code,
+                    out.stderr_string().trim()
+                ),
+            ));
+        }
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": true,
+            "bytes": text.len(),
+            "uti": "public.utf8-plain-text",
+            "platform": "ios_simulator",
+        }))
+    }
 }
 
 #[async_trait]
@@ -5333,6 +5415,990 @@ impl DeviceDriver for AndroidAdbDriver {
     }
 }
 
+/// Native Linux virtual iOS device driver backed by `x86sim` (local iOS arm64 simulator runtime,
+/// e.g. `bench-ocr` / `iosmux` virtual devices).
+pub struct X86SimDriver {
+    phone: Option<String>,
+    bin: String,
+    runner: Arc<dyn SubprocessRunner>,
+    /// Cached physical pixel dimensions `(w, h)` for HID `0..65535` -> pixel coordinate mapping.
+    screen_pixels: Mutex<(u32, u32)>,
+    /// Cached logical point dimensions `(w, h)` from `snapshot --json`.
+    screen_points: Mutex<(f64, f64)>,
+    temp_seq: AtomicU64,
+}
+
+impl X86SimDriver {
+    /// Construct a new `X86SimDriver` targeting an optional device name (`--phone <name>`).
+    pub fn new(phone: Option<String>) -> Self {
+        let bin = resolve_x86sim_binary()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "x86sim".to_string());
+        Self::with_runner(phone, bin, Arc::new(TokioSubprocessRunner))
+    }
+
+    pub fn with_runner(
+        phone: Option<String>,
+        bin: String,
+        runner: Arc<dyn SubprocessRunner>,
+    ) -> Self {
+        let phone = phone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("booted"));
+        Self {
+            phone,
+            bin,
+            runner,
+            screen_pixels: Mutex::new((804, 1748)),
+            screen_points: Mutex::new((402.0, 874.0)),
+            temp_seq: AtomicU64::new(1),
+        }
+    }
+
+    fn build_args(&self, args: &[&str]) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len() + 2);
+        if let Some(ref phone) = self.phone {
+            out.push("--phone".to_string());
+            out.push(phone.clone());
+        }
+        out.extend(args.iter().map(|s| (*s).to_string()));
+        out
+    }
+
+    async fn run_cmd(&self, args: &[&str]) -> CoreResult<SubprocessOutput> {
+        let full_args = self.build_args(args);
+        let out = self.runner.run(&self.bin, &full_args).await?;
+        if !out.success() {
+            let stderr = out.stderr_string();
+            let stdout = out.stdout_string();
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(CoreError::coded(
+                "X86SIM_FAILED",
+                format!(
+                    "x86sim {} failed (exit {}): {detail}",
+                    args.join(" "),
+                    out.status_code
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn run_cmd_with_stdin(
+        &self,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> CoreResult<SubprocessOutput> {
+        let full_args = self.build_args(args);
+        let out = self
+            .runner
+            .run_with_stdin(&self.bin, &full_args, stdin)
+            .await?;
+        if !out.success() {
+            let stderr = out.stderr_string();
+            return Err(CoreError::coded(
+                "X86SIM_FAILED",
+                format!(
+                    "x86sim {} failed (exit {}): {}",
+                    args.join(" "),
+                    out.status_code,
+                    stderr.trim()
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn hid_to_pixels(&self, hx: u16, hy: u16) -> (u32, u32) {
+        let (w, h) = *self.screen_pixels.lock().await;
+        let w = w.max(1) as f64;
+        let h = h.max(1) as f64;
+        let px = ((hx as f64 / 65535.0) * (w - 1.0))
+            .round()
+            .clamp(0.0, w - 1.0) as u32;
+        let py = ((hy as f64 / 65535.0) * (h - 1.0))
+            .round()
+            .clamp(0.0, h - 1.0) as u32;
+        (px, py)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_device_list(
+        stdout: &str,
+    ) -> Vec<(String, String, Option<(u32, u32)>, Option<String>)> {
+        let mut devices = Vec::new();
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("NAME") || line.starts_with("DIR") {
+                continue;
+            }
+            // Typical line: "device-a64-bench-ocr  iPhone 17 Pro  804x1748  iOS 27.2  bench-ocr"
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 2 {
+                continue;
+            }
+            let name = tokens.last().copied().unwrap_or(tokens[0]).to_string();
+            let mut dims = None;
+            let mut ios_ver = None;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if let Some((w_s, h_s)) = tok.split_once('x')
+                    && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
+                    && w > 50
+                    && h > 50
+                {
+                    dims = Some((w, h));
+                }
+                if tok.eq_ignore_ascii_case("iOS")
+                    && let Some(next) = tokens.get(idx + 1)
+                {
+                    ios_ver = Some((*next).to_string());
+                }
+            }
+            let model = if tokens.len() >= 4 {
+                tokens[1..tokens.len().saturating_sub(1)].join(" ")
+            } else {
+                "iPhone".to_string()
+            };
+            devices.push((name, model, dims, ios_ver));
+        }
+        devices
+    }
+
+    fn parse_snapshot_json(raw: &str) -> CoreResult<AxScreen> {
+        let val: Value = serde_json::from_str(raw).map_err(|e| {
+            CoreError::coded(
+                "X86SIM_PARSE_ERROR",
+                format!("Failed to parse x86sim snapshot JSON: {e}"),
+            )
+        })?;
+        let (width, height) = val
+            .get("screen")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .map(|a| {
+                (
+                    a[0].as_f64().unwrap_or(402.0),
+                    a[1].as_f64().unwrap_or(874.0),
+                )
+            })
+            .unwrap_or((402.0, 874.0));
+
+        let mut app_map: HashMap<String, (i64, Option<String>)> = HashMap::new();
+        if let Some(front) = val.get("front").and_then(Value::as_array) {
+            for b in front.iter().filter_map(Value::as_str) {
+                app_map
+                    .entry(b.to_string())
+                    .or_insert((1, Some(b.to_string())));
+            }
+        }
+
+        let mut elements = Vec::new();
+        if let Some(arr) = val.get("elements").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let raw_ref = item
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("e{}", idx + 1));
+                let role = item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("element")
+                    .to_string();
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let value = item.get("value").and_then(|v| match v {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                });
+                let identifier = item
+                    .get("id")
+                    .or_else(|| item.get("identifier"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let hint = item
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let frame = item.get("frame").and_then(|f| {
+                    if let Some(a) = f.as_array()
+                        && a.len() >= 4
+                    {
+                        Some(AxRect {
+                            x: a[0].as_f64()?,
+                            y: a[1].as_f64()?,
+                            w: a[2].as_f64()?,
+                            h: a[3].as_f64()?,
+                        })
+                    } else if f.is_object() {
+                        Some(AxRect {
+                            x: f.get("x")?.as_f64()?,
+                            y: f.get("y")?.as_f64()?,
+                            w: f.get("w").or_else(|| f.get("width"))?.as_f64()?,
+                            h: f.get("h").or_else(|| f.get("height"))?.as_f64()?,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                let pid = item.get("pid").and_then(Value::as_i64).unwrap_or(1);
+                if let Some(app_bundle) = item.get("app").and_then(Value::as_str) {
+                    app_map.insert(app_bundle.to_string(), (pid, Some(app_bundle.to_string())));
+                }
+                let traits = item
+                    .get("traits")
+                    .and_then(Value::as_array)
+                    .map(|t| {
+                        t.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let selected = item
+                    .get("selected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let focused = item
+                    .get("focused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                elements.push(AxElement {
+                    id: raw_ref,
+                    role,
+                    label,
+                    value,
+                    identifier,
+                    hint,
+                    frame,
+                    traits,
+                    enabled,
+                    selected,
+                    focused,
+                    parent: None,
+                    depth: 1,
+                    pid,
+                    app_pid: Some(pid),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                });
+            }
+        }
+
+        let apps = app_map
+            .into_iter()
+            .map(|(bundle, (pid, _))| AxAppInfo {
+                name: bundle.rsplit('.').next().map(ToString::to_string),
+                pid,
+                bundle_id: Some(bundle),
+            })
+            .collect();
+        let element_count = elements.len();
+        Ok(AxScreen {
+            width,
+            height,
+            apps,
+            elements,
+            element_count,
+        })
+    }
+}
+
+#[async_trait]
+impl PhoneBackend for X86SimDriver {
+    fn platform(&self) -> &'static str {
+        "x86sim"
+    }
+
+    fn known_udid(&self) -> Option<String> {
+        self.phone.clone()
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+        let out = self
+            .runner
+            .run(&self.bin, &["device".into(), "list".into()])
+            .await?;
+        if !out.success() {
+            return Err(CoreError::coded(
+                "X86SIM_FAILED",
+                format!(
+                    "x86sim device list failed (exit {}): {}",
+                    out.status_code,
+                    out.stderr_string().trim()
+                ),
+            ));
+        }
+        let parsed = Self::parse_device_list(&out.stdout_string());
+        Ok(parsed
+            .into_iter()
+            .map(|(name, model, _dims, ios_ver)| DiscoveredDevice {
+                udid: name.clone(),
+                connection_type: "x86sim".to_string(),
+                transport: TransportKind::Usb,
+                name: Some(name),
+                product_type: Some(model),
+                ios_version: ios_ver,
+                address: None,
+                port: None,
+                paired: true,
+            })
+            .collect())
+    }
+
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
+        let out = self
+            .runner
+            .run(&self.bin, &["device".into(), "list".into()])
+            .await?;
+        let parsed = if out.success() {
+            Self::parse_device_list(&out.stdout_string())
+        } else {
+            Vec::new()
+        };
+        let picked = self
+            .phone
+            .as_deref()
+            .and_then(|target| parsed.iter().find(|(n, ..)| n == target))
+            .or_else(|| parsed.first())
+            .cloned();
+        let (udid, model, dims, ios_ver) = picked.unwrap_or_else(|| {
+            (
+                self.phone
+                    .clone()
+                    .unwrap_or_else(|| "x86sim-default".to_string()),
+                "iPhone".to_string(),
+                Some((804, 1748)),
+                None,
+            )
+        });
+        if let Some((w, h)) = dims {
+            *self.screen_pixels.lock().await = (w, h);
+        }
+        let (pw, ph) = *self.screen_pixels.lock().await;
+        let (pt_w, pt_h) = *self.screen_points.lock().await;
+        let is_ipad = model.to_ascii_lowercase().contains("ipad");
+        Ok(PhysicalDeviceInfo {
+            connected: true,
+            udid: udid.clone(),
+            device_name: Some(udid),
+            product_type: Some(model),
+            device_class: if is_ipad {
+                DeviceClass::IPad
+            } else {
+                DeviceClass::IPhone
+            },
+            ios_version: Some(ios_ver.unwrap_or_else(|| "27.0".to_string())),
+            build_version: None,
+            transport: TransportKind::Usb,
+            screen_width: Some(pw),
+            screen_height: Some(ph),
+            point_width: Some(pt_w.round() as u32),
+            point_height: Some(pt_h.round() as u32),
+            scale: Some(2.0),
+            orientation: if pw > ph {
+                Orientation::LandscapeLeft
+            } else {
+                Orientation::Portrait
+            },
+            locked: Some(false),
+            lock_state_source: Some("x86sim".to_string()),
+            warnings: vec![],
+            developer_mode_enabled: Some(true),
+            ddi_mounted: Some(true),
+            rsd_services: vec![],
+        })
+    }
+
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "agent-iphone-x86sim-{}-{seq}.png",
+            std::process::id()
+        ));
+        let path_str = tmp_path.to_string_lossy().into_owned();
+        let res = self.run_cmd(&["screenshot", &path_str]).await;
+        let png_bytes = match res {
+            Ok(_) => {
+                let bytes = std::fs::read(&tmp_path).map_err(|e| {
+                    CoreError::coded(
+                        "X86SIM_FAILED",
+                        format!(
+                            "Failed reading x86sim screenshot {}: {e}",
+                            tmp_path.display()
+                        ),
+                    )
+                });
+                let _ = std::fs::remove_file(&tmp_path);
+                bytes?
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        if let Ok(img) = image::load_from_memory(&png_bytes) {
+            *self.screen_pixels.lock().await = (img.width(), img.height());
+            if jpeg {
+                let mut cur = Cursor::new(Vec::new());
+                img.to_rgb8()
+                    .write_to(&mut cur, ImageFormat::Jpeg)
+                    .map_err(|e| {
+                        CoreError::coded("IMAGE_ENCODE", format!("JPEG encode failed: {e}"))
+                    })?;
+                return Ok(cur.into_inner());
+            }
+        }
+        Ok(png_bytes)
+    }
+
+    async fn list_apps(
+        &self,
+        _include_hidden: bool,
+        include_internal: bool,
+        query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>> {
+        let out = self.run_cmd(&["listapps", "--json"]).await?;
+        let val: Value = serde_json::from_str(&out.stdout_string()).map_err(|e| {
+            CoreError::coded(
+                "X86SIM_PARSE_ERROR",
+                format!("Failed to parse x86sim listapps JSON: {e}"),
+            )
+        })?;
+        let q = query.map(|s| s.trim().to_ascii_lowercase());
+        let mut apps = Vec::new();
+        if let Some(map) = val.get("apps").and_then(Value::as_object) {
+            for (bundle_id, meta) in map {
+                let app_type = meta
+                    .get("ApplicationType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("System");
+                let is_internal = app_type.eq_ignore_ascii_case("Internal")
+                    || app_type.eq_ignore_ascii_case("Hidden");
+                if is_internal && !include_internal {
+                    continue;
+                }
+                let name = meta
+                    .get("CFBundleDisplayName")
+                    .or_else(|| meta.get("CFBundleName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(bundle_id.as_str())
+                    .to_string();
+                let version = meta
+                    .get("CFBundleShortVersionString")
+                    .or_else(|| meta.get("CFBundleVersion"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if let Some(ref needle) = q
+                    && !needle.is_empty()
+                    && !bundle_id.to_ascii_lowercase().contains(needle)
+                    && !name.to_ascii_lowercase().contains(needle)
+                {
+                    continue;
+                }
+                apps.push(AppInfoEntry {
+                    bundle_id: bundle_id.clone(),
+                    name,
+                    version,
+                    bundle_version: None,
+                    is_removable: app_type.eq_ignore_ascii_case("User"),
+                    is_first_party: bundle_id.starts_with("com.apple."),
+                    is_developer_app: app_type.eq_ignore_ascii_case("User"),
+                    is_hidden: false,
+                    is_internal,
+                });
+            }
+        }
+        apps.sort_by_key(|a| a.name.to_lowercase());
+        Ok(apps)
+    }
+
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        _arguments: &[String],
+        kill_existing: bool,
+        _environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32> {
+        let out = if kill_existing {
+            self.run_cmd(&["launch", "--terminate-running-process", bundle_id])
+                .await?
+        } else {
+            self.run_cmd(&["launch", bundle_id]).await?
+        };
+        let pid = out
+            .stdout_string()
+            .split_whitespace()
+            .rev()
+            .find_map(|tok| tok.trim_end_matches(':').parse::<u32>().ok())
+            .unwrap_or(0);
+        Ok(pid)
+    }
+
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+        let _ = self.run_cmd(&["terminate", bundle_id]).await?;
+        Ok(vec![])
+    }
+
+    async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+        Ok(vec![])
+    }
+
+    async fn rotate(&self, direction: &str) -> CoreResult<String> {
+        let dir = match direction.trim().to_ascii_lowercase().as_str() {
+            "left" | "landscape_left" | "landscape-left" => "left",
+            "right" | "landscape_right" | "landscape-right" => "right",
+            _ => "portrait",
+        };
+        let _ = self.run_cmd(&["rotate", dir]).await?;
+        Ok(dir.to_string())
+    }
+
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        let (px, py) = self.hid_to_pixels(hx, hy).await;
+        let x_s = px.to_string();
+        let y_s = py.to_string();
+        let _ = self.run_cmd(&["tap", &x_s, &y_s]).await?;
+        Ok(())
+    }
+
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        PhoneBackend::tap(self, hx, hy).await?;
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        PhoneBackend::tap(self, hx, hy).await
+    }
+
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        let (px, py) = self.hid_to_pixels(hx, hy).await;
+        let ms = (hold_secs.clamp(0.1, 10.0) * 1000.0).round() as u64;
+        let x_s = px.to_string();
+        let y_s = py.to_string();
+        let ms_s = ms.to_string();
+        let _ = self
+            .run_cmd(&["swipe", &x_s, &y_s, &x_s, &y_s, &ms_s])
+            .await?;
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        _steps: usize,
+    ) -> CoreResult<()> {
+        let (px1, py1) = self.hid_to_pixels(x1, y1).await;
+        let (px2, py2) = self.hid_to_pixels(x2, y2).await;
+        let ms = (duration_secs.clamp(0.05, 10.0) * 1000.0).round() as u64;
+        let a = px1.to_string();
+        let b = py1.to_string();
+        let c = px2.to_string();
+        let d = py2.to_string();
+        let e = ms.to_string();
+        let _ = self.run_cmd(&["swipe", &a, &b, &c, &d, &e]).await?;
+        Ok(())
+    }
+
+    async fn pinch(
+        &self,
+        cx: u16,
+        cy: u16,
+        scale: f64,
+        _rotate_deg: f64,
+        duration_secs: f64,
+        _steps: usize,
+    ) -> CoreResult<()> {
+        let (pcx, pcy) = self.hid_to_pixels(cx, cy).await;
+        let (w, h) = *self.screen_pixels.lock().await;
+        let base_r = (w.min(h) as f64 * 0.18).max(40.0);
+        let target_r = (base_r * scale.clamp(0.1, 4.0)).clamp(12.0, w.min(h) as f64 * 0.45);
+        let ms = (duration_secs.clamp(0.1, 5.0) * 1000.0).round() as u64;
+        let cx_s = pcx.to_string();
+        let cy_s = pcy.to_string();
+        let r1_s = (base_r.round() as u32).to_string();
+        let r2_s = (target_r.round() as u32).to_string();
+        let ms_s = ms.to_string();
+        let _ = self
+            .run_cmd(&["pinch", &cx_s, &cy_s, &r1_s, &r2_s, &ms_s])
+            .await?;
+        Ok(())
+    }
+
+    async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+        let name = match button {
+            HardwareButton::Home => "home",
+            HardwareButton::Lock => "lock",
+            HardwareButton::VolumeUp => "volup",
+            HardwareButton::VolumeDown => "voldown",
+            HardwareButton::Siri => "siri",
+            HardwareButton::Action => "action",
+            _ => "home",
+        };
+        let ms = hold_ms.clamp(50, 5_000);
+        let ms_s = ms.to_string();
+        let _ = self.run_cmd(&["button", name, &ms_s]).await?;
+        Ok(())
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        _type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<String> {
+        let mut args: Vec<&str> = vec!["type", text];
+        if clear {
+            args.push("--clear");
+        }
+        if submit {
+            args.push("--submit");
+        }
+        let _ = self.run_cmd(&args).await?;
+        Ok("x86sim_type".to_string())
+    }
+
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        let lower = key_spec.trim().to_ascii_lowercase();
+        let mapped = match lower.as_str() {
+            "enter" | "return" => "return",
+            "backspace" | "delete" => "delete",
+            "esc" | "escape" => "escape",
+            "tab" => "tab",
+            "space" => "space",
+            "up" | "arrowup" => "up",
+            "down" | "arrowdown" => "down",
+            "left" | "arrowleft" => "left",
+            "right" | "arrowright" => "right",
+            other => other,
+        };
+        for _ in 0..count.max(1) {
+            let _ = self.run_cmd(&["key", mapped]).await?;
+        }
+        Ok(())
+    }
+
+    async fn keep_awake_pulse(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn display_status(&self) -> CoreResult<Value> {
+        let (pw, ph) = *self.screen_pixels.lock().await;
+        Ok(serde_json::json!({
+            "platform": "x86sim",
+            "width": pw,
+            "height": ph,
+            "active": true,
+        }))
+    }
+
+    async fn push_file(
+        &self,
+        _local_path: &Path,
+        _remote_path: &str,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "push_file is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn pull_file(
+        &self,
+        _remote_path: &str,
+        _local_path: &Path,
+        _overwrite: bool,
+        _domain: FileDomain,
+        _identifier: Option<&str>,
+        _transport: FileTransport,
+    ) -> CoreResult<u64> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "pull_file is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn syslog_start(&self, _pid: Option<u32>) -> CoreResult<SyslogStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "syslog is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn syslog_read(&self, _filter: &SyslogFilter) -> CoreResult<Vec<SyslogEntry>> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "syslog is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn syslog_stop(&self) -> CoreResult<SyslogStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "syslog is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn syslog_status(&self) -> CoreResult<SyslogStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "syslog is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn record_start(
+        &self,
+        _output_path: PathBuf,
+        _display_id: i64,
+        _rotation: u16,
+        _max_seconds: Option<f64>,
+    ) -> CoreResult<RecordingStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "record is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn record_stop(&self) -> CoreResult<RecordingStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "record is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn record_status(&self) -> CoreResult<RecordingStatus> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            "record is not supported on backend \"x86sim\".",
+        ))
+    }
+
+    async fn read_ax(
+        &self,
+        _max_age: Option<Duration>,
+        _full: bool,
+        include_offscreen: bool,
+        _raw: bool,
+    ) -> CoreResult<(u64, AxScreen)> {
+        let out = if include_offscreen {
+            self.run_cmd(&["snapshot", "--all", "--json"]).await?
+        } else {
+            self.run_cmd(&["snapshot", "--json"]).await?
+        };
+        let screen = Self::parse_snapshot_json(&out.stdout_string())?;
+        *self.screen_points.lock().await = (screen.width, screen.height);
+        Ok((0, screen))
+    }
+
+    async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
+        let _ = self.run_cmd(&["openurl", url]).await?;
+        Ok((bundle_id.unwrap_or("com.apple.mobilesafari").to_string(), 0))
+    }
+
+    async fn get_appearance(&self) -> CoreResult<String> {
+        let out = self.run_cmd(&["ui", "appearance"]).await?;
+        let s = out.stdout_string().trim().to_ascii_lowercase();
+        if s.contains("dark") {
+            Ok("dark".to_string())
+        } else {
+            Ok("light".to_string())
+        }
+    }
+
+    async fn set_appearance(&self, style: &str) -> CoreResult<String> {
+        let s = if style.trim().eq_ignore_ascii_case("dark") {
+            "dark"
+        } else {
+            "light"
+        };
+        let _ = self.run_cmd(&["ui", "appearance", s]).await?;
+        Ok(s.to_string())
+    }
+
+    async fn get_clipboard(&self) -> CoreResult<ClipboardContent> {
+        let out = self.run_cmd(&["pbpaste"]).await?;
+        let text = out.stdout_string();
+        if text.is_empty() {
+            Ok(ClipboardContent::default())
+        } else {
+            Ok(ClipboardContent::from_plain_text(Some(text)))
+        }
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> CoreResult<Value> {
+        let _ = self
+            .run_cmd_with_stdin(&["pbcopy"], text.as_bytes())
+            .await?;
+        Ok(serde_json::json!({
+            "localOnly": true,
+            "verified": true,
+            "bytes": text.len(),
+            "uti": "public.utf8-plain-text",
+            "platform": "x86sim",
+        }))
+    }
+
+    async fn ax_perform_action(
+        &self,
+        _key: Option<ObjKey>,
+        element_id: Option<&str>,
+        label: Option<&str>,
+        action: AxAction,
+    ) -> CoreResult<Value> {
+        let action_name = match action {
+            AxAction::Activate => "activate",
+            AxAction::Increment => "increment",
+            AxAction::Decrement => "decrement",
+            AxAction::ScrollToVisible => "scroll",
+            AxAction::ShowMenu => "activate",
+            AxAction::MagicTap => "magic_tap",
+            AxAction::Custom(_) => "activate",
+        };
+        let target = element_id
+            .map(|id| {
+                if id.starts_with('@') {
+                    id.to_string()
+                } else {
+                    format!("@{id}")
+                }
+            })
+            .or_else(|| label.map(ToString::to_string));
+        let out = if let Some(ref t) = target {
+            self.run_cmd(&["ax-action", action_name, t]).await?
+        } else {
+            self.run_cmd(&["ax-action", action_name]).await?
+        };
+        Ok(serde_json::json!({
+            "method": "x86sim_ax_action",
+            "action": action_name,
+            "target": target,
+            "output": out.stdout_string().trim(),
+        }))
+    }
+}
+
+#[async_trait]
+impl DeviceDriver for X86SimDriver {
+    fn target_platform(&self) -> TargetPlatform {
+        TargetPlatform::X86Sim
+    }
+
+    fn capabilities(&self) -> DeviceDriverCapabilities {
+        DeviceDriverCapabilities::probe_host(TargetPlatform::X86Sim)
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+        PhoneBackend::list_devices(self).await
+    }
+
+    async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
+        PhoneBackend::status(self).await
+    }
+
+    async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+        PhoneBackend::screenshot(self, jpeg).await
+    }
+
+    async fn read_ax(
+        &self,
+        max_age: Option<Duration>,
+        full: bool,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> CoreResult<(u64, AxScreen)> {
+        PhoneBackend::read_ax(self, max_age, full, include_offscreen, raw).await
+    }
+
+    async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        PhoneBackend::tap(self, hx, hy).await
+    }
+
+    async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+        PhoneBackend::double_tap(self, hx, hy).await
+    }
+
+    async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+        PhoneBackend::long_press(self, hx, hy, hold_secs).await
+    }
+
+    async fn drag(
+        &self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> CoreResult<()> {
+        PhoneBackend::drag(self, x1, y1, x2, y2, duration_secs, steps).await
+    }
+
+    async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+        PhoneBackend::press_button(self, button, hold_ms).await
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        type_method: &str,
+        clear: bool,
+        submit: bool,
+    ) -> CoreResult<String> {
+        PhoneBackend::type_text(self, text, type_method, clear, submit).await
+    }
+
+    async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+        PhoneBackend::press_key(self, key_spec, count).await
+    }
+
+    async fn list_apps(
+        &self,
+        include_hidden: bool,
+        include_internal: bool,
+        query: Option<&str>,
+    ) -> CoreResult<Vec<AppInfoEntry>> {
+        PhoneBackend::list_apps(self, include_hidden, include_internal, query).await
+    }
+
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        arguments: &[String],
+        kill_existing: bool,
+        environment: Option<&HashMap<String, String>>,
+    ) -> CoreResult<u32> {
+        PhoneBackend::launch_app(self, bundle_id, arguments, kill_existing, environment).await
+    }
+
+    async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+        PhoneBackend::terminate_app(self, bundle_id).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7214,5 +8280,66 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         .unwrap();
         assert_eq!(out.status_code, 0);
         assert_eq!(out.stdout.len(), payload.len());
+    }
+
+    #[tokio::test]
+    async fn x86sim_driver_parses_snapshot_apps_clipboard_and_ax_action() {
+        assert_eq!(
+            TargetPlatform::parse("x86sim"),
+            Some(TargetPlatform::X86Sim)
+        );
+        assert_eq!(
+            TargetPlatform::parse("iosmux"),
+            Some(TargetPlatform::X86Sim)
+        );
+        assert_eq!(TargetPlatform::X86Sim.as_str(), "x86sim");
+
+        let runner = Arc::new(MockSubprocessRunner::new(|_prog, args| {
+            if args.iter().any(|a| a == "snapshot") {
+                SubprocessOutput::ok(
+                    r#"{"schema":1,"phone":"bench-ocr","screen":[402.0,874.0],"front":["com.apple.Preferences"],"elements":[{"ref":"e1","role":"button","label":"General","frame":[16,120,370,44],"app":"com.apple.Preferences","pid":42}]}"#.as_bytes(),
+                )
+            } else if args.iter().any(|a| a == "listapps") {
+                SubprocessOutput::ok(
+                    r#"{"schema":1,"phone":"bench-ocr","apps":{"com.apple.Preferences":{"ApplicationType":"System","CFBundleDisplayName":"Settings","CFBundleShortVersionString":"1.0"}}}"#.as_bytes(),
+                )
+            } else if args.iter().any(|a| a == "pbpaste") {
+                SubprocessOutput::ok(b"hello-x86sim".to_vec())
+            } else if args.iter().any(|a| a == "pbcopy") {
+                SubprocessOutput::ok(Vec::new())
+            } else if args.iter().any(|a| a == "ax-action") {
+                SubprocessOutput::ok(b"activated @e1".to_vec())
+            } else {
+                SubprocessOutput::ok(Vec::new())
+            }
+        }));
+
+        let drv =
+            X86SimDriver::with_runner(Some("bench-ocr".into()), "x86sim".into(), runner.clone());
+        let (_, scr) = PhoneBackend::read_ax(&drv, None, false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(scr.width, 402.0);
+        assert_eq!(scr.elements.len(), 1);
+        assert_eq!(scr.elements[0].id, "e1");
+        assert_eq!(scr.elements[0].label.as_deref(), Some("General"));
+
+        let apps = PhoneBackend::list_apps(&drv, false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Settings");
+
+        let set_res = drv.set_clipboard_text("hello-x86sim").await.unwrap();
+        assert_eq!(set_res["platform"], "x86sim");
+        let clip = drv.get_clipboard().await.unwrap();
+        assert_eq!(clip.text.as_deref(), Some("hello-x86sim"));
+
+        let ax_res = drv
+            .ax_perform_action(None, Some("e1"), Some("General"), AxAction::Activate)
+            .await
+            .unwrap();
+        assert_eq!(ax_res["method"], "x86sim_ax_action");
+        assert_eq!(ax_res["target"], "@e1");
     }
 }

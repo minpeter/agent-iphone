@@ -263,6 +263,15 @@ pub struct ActParams {
     /// Optional BCP-47 locale override (e.g. `"ko_KR"`, `"en_US"`) for `action="launch_app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Native accessibility action for `action="ax_action"` (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_action: Option<String>,
+    /// Preferred alert button class for `action="handle_alert"` (`cancel` default, `accept`, or explicit `label`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<String>,
+    /// Local PNG/JPEG image file path for `action="clipboard_set"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
     /// Optional target device UDID/serial for multi-device concurrent fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udid: Option<String>,
@@ -719,7 +728,7 @@ impl ToolProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CompactDescribeParams {
-    /// Read-only inspection operation: `devices`, `capabilities`, `status`, `apps`, `icons`, `ax`, `read`, `find`, `crashes`, `doctor`, `diagnose`, `syslog`, `webview`, `files`, `ls`, `traffic`, `history`, `appearance`, `location_scenarios`, `live_activities`, `mitm` (read-only status/exchanges).
+    /// Read-only inspection operation: `devices`, `capabilities`, `status`, `apps`, `icons`, `ax`, `read`, `find`, `crashes`, `doctor`, `diagnose`, `syslog`, `webview`, `files`, `ls`, `traffic`, `history`, `appearance`, `location_scenarios`, `live_activities`, `clipboard`, `alert`, `mitm` (read-only status/exchanges).
     pub op: String,
     /// Optional operation-specific parameters object.
     pub params: Option<Map<String, Value>>,
@@ -850,6 +859,15 @@ pub struct CompactActParams {
     /// Optional BCP-47 locale override (e.g. `"ko_KR"`, `"en_US"`) for `action="launch_app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Native accessibility action for `action="ax_action"` (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_action: Option<String>,
+    /// Preferred alert button class for `action="handle_alert"` (`cancel` default, `accept`, or explicit `label`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<String>,
+    /// Local PNG/JPEG image file path for `action="clipboard_set"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
     /// Opaque secret handle URI (e.g. `env://MY_PIN`, `memory://APP_PIN`) for `action="fill_secret"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,

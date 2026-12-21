@@ -1802,7 +1802,8 @@ enum TrajectoryCommand {
     /// Attach bug-report notes, tags, user prompt, or final result to a trajectory session.
     Annotate {
         /// Session ID or direct path to the session directory (defaults to latest when omitted).
-        session: Option<String>,
+        #[arg(id = "trajectory_session", value_name = "SESSION")]
+        trajectory_session: Option<String>,
         #[arg(long)]
         dir: Option<PathBuf>,
         #[arg(long)]
@@ -1818,7 +1819,8 @@ enum TrajectoryCommand {
     /// to a recorded trajectory session with zero runtime LLM overhead.
     AttachTranscript {
         /// Session ID or direct path to the session directory (defaults to latest when omitted).
-        session: Option<String>,
+        #[arg(id = "trajectory_session", value_name = "SESSION")]
+        trajectory_session: Option<String>,
         /// Path to the host coding-agent JSONL transcript file.
         #[arg(long)]
         transcript: Option<PathBuf>,
@@ -2898,7 +2900,7 @@ async fn async_main() -> Result<()> {
                     }))
                 }
                 TrajectoryCommand::Annotate {
-                    session,
+                    trajectory_session: session,
                     dir,
                     prompt,
                     result,
@@ -2927,7 +2929,7 @@ async fn async_main() -> Result<()> {
                     }))
                 }
                 TrajectoryCommand::AttachTranscript {
-                    session,
+                    trajectory_session: session,
                     transcript,
                     agent,
                     dir,
@@ -11251,6 +11253,61 @@ mod cli_tests {
                 assert!(allow_while_locked);
             }
             other => panic!("expected Commands::Launch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trajectory_subcommands_do_not_collide_with_global_session_flag() {
+        let cli_ann = Cli::try_parse_from([
+            "agent-iphone",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "annotate",
+            "--dir",
+            "/tmp/traj-test",
+            "--note",
+            "hello",
+        ])
+        .expect("trajectory annotate with global --session should parse");
+        assert_eq!(cli_ann.session.as_deref(), Some("example-worker-lock-key"));
+        match cli_ann.command {
+            Commands::Trajectory(TrajectoryArgs {
+                action:
+                    TrajectoryCommand::Annotate {
+                        trajectory_session, ..
+                    },
+            }) => {
+                assert!(trajectory_session.is_none());
+            }
+            other => panic!("expected Trajectory::Annotate, got {other:?}"),
+        }
+
+        let cli_attach = Cli::try_parse_from([
+            "agent-iphone",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "attach-transcript",
+            "--dir",
+            "/tmp/traj-test",
+            "--from-claude-hook",
+        ])
+        .expect("trajectory attach-transcript with global --session should parse");
+        assert_eq!(
+            cli_attach.session.as_deref(),
+            Some("example-worker-lock-key")
+        );
+        match cli_attach.command {
+            Commands::Trajectory(TrajectoryArgs {
+                action:
+                    TrajectoryCommand::AttachTranscript {
+                        trajectory_session, ..
+                    },
+            }) => {
+                assert!(trajectory_session.is_none());
+            }
+            other => panic!("expected Trajectory::AttachTranscript, got {other:?}"),
         }
     }
 }

@@ -953,3 +953,115 @@ async fn round2_credential_ui_nodes_raw_xml_and_hook_fallback_precedence() {
         json!("Curated manual final result")
     );
 }
+
+#[tokio::test]
+async fn concurrent_multi_collector_writes_preserve_manifest_counters_and_annotations() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let cfg = TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()).unwrap();
+
+    // Process 1 opens lock-scoped trajectory session.
+    let c0 = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(Some(cfg.clone()), "cli");
+    c0.dispatch(
+        "control_lock",
+        json!({
+            "operation": "acquire",
+            "session_key": "example-concurrent-key",
+            "owner": "worker-conc",
+            "reason": "concurrency regression test",
+            "ttl": 60
+        }),
+    )
+    .await
+    .unwrap();
+
+    let sessions = list_trajectory_sessions(traj_root.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session_dir = traj_root.path().join(&sessions[0].session_id);
+
+    // Spawn 6 independent reattached clients (simulating 6 parallel `--no-daemon` processes)
+    // plus an out-of-band `annotate_trajectory_session` call concurrently.
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let rt_path = rt_dir.path().to_path_buf();
+        let cfg_clone = cfg.clone();
+        handles.push(tokio::spawn(async move {
+            let c = PhoneClient::mock(true, false)
+                .with_runtime_dir(rt_path)
+                .with_trajectory_config(Some(cfg_clone), "cli");
+            let res = c
+                .dispatch(
+                    "observe",
+                    json!({
+                        "include_image": true,
+                        "session_key": "example-concurrent-key"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res["ok"], json!(true));
+        }));
+    }
+    let ann_dir = session_dir.clone();
+    let ann_handle = tokio::task::spawn_blocking(move || {
+        annotate_trajectory_session(
+            &ann_dir,
+            TrajectoryAnnotationUpdate {
+                user_prompt: Some("Concurrent user task".into()),
+                final_result: None,
+                note: Some("Concurrent note".into()),
+                tags: vec!["concurrent".into()],
+            },
+        )
+        .unwrap();
+    });
+
+    for h in handles {
+        h.await.unwrap();
+    }
+    ann_handle.await.unwrap();
+
+    // Reattached release process finalizes the session.
+    let c_end = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(Some(cfg), "cli");
+    c_end
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "release",
+                "session_key": "example-concurrent-key",
+                "owner": "worker-conc"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let steps_raw = fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
+    let steps: Vec<Value> = steps_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let art_files = fs::read_dir(session_dir.join("artifacts"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+
+    assert_eq!(manifest["status"], json!("completed"));
+    assert_eq!(steps.len(), 8); // acquire + 6 observe + release
+    assert_eq!(manifest["summary"]["step_count"], json!(8));
+    assert_eq!(art_files, 12); // 6 screenshots + 6 ax_trees
+    assert_eq!(manifest["summary"]["artifact_count"], json!(12));
+    assert_eq!(manifest["summary"]["screenshot_count"], json!(6));
+    assert_eq!(manifest["summary"]["ax_snapshot_count"], json!(6));
+    assert_eq!(
+        manifest["annotations"]["user_prompt"],
+        json!("Concurrent user task")
+    );
+    assert_eq!(manifest["annotations"]["tags"], json!(["concurrent"]));
+}

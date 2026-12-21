@@ -24,8 +24,8 @@ use agent_iphone_core::{
     PasskeyAssertion, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
     PreflightReport, ScriptRunOptions, SecretHandle, SecretProvider, SyslogFilter, TargetPlatform,
     UnlockRequest, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, WdaHttpBackend,
-    call_ipc, default_ipc_endpoint, device_runtime_dir_for, find_script, has_controlling_tty,
-    is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
+    X86SimDriver, call_ipc, default_ipc_endpoint, device_runtime_dir_for, find_script,
+    has_controlling_tty, is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
     register_cli_agent_invocation_in_dir, run_script, serve_ipc,
     verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
     verify_interactive_operator_tty_with,
@@ -293,6 +293,7 @@ enum Commands {
     #[command(alias = "watch-ready")]
     WaitReady(Box<WaitReadyArgs>),
     /// Acquire, wait for, release, or inspect the exclusive control lock.
+    #[command(alias = "control-lock")]
     Lock(Box<LockArgs>),
     /// Manually stop AI control mutations and release virtual HID (run `agent-iphone resume` or `stop --clear` to resume).
     Stop {
@@ -592,6 +593,39 @@ enum Commands {
     Relay(Box<RelayArgs>),
     /// Read structured Dynamic Island and Lock Screen Live Activity cards (read-only).
     LiveActivities,
+    /// Read or write the device's general clipboard (`get` is read-only; `set` requires `--allow-control`).
+    Clipboard {
+        /// Sub-operation: `get` (default) or `set`.
+        #[arg(default_value = "get")]
+        action: String,
+        /// Plain UTF-8 text to write when `action=set`.
+        text: Option<String>,
+        /// Local PNG or JPEG file path to copy onto the device clipboard when `action=set`.
+        #[arg(long)]
+        image: Option<PathBuf>,
+    },
+    /// Inspect or safely dismiss/handle active iOS system alerts and permission dialogs (`status`, `dismiss`, `accept`, `tap`).
+    Alert {
+        /// Sub-operation: `status` (read-only), `dismiss` (safe cancel default), `accept`, or `tap`.
+        #[arg(default_value = "status")]
+        action: String,
+        /// Explicit button label when `action=tap` (or override for `dismiss`/`accept`).
+        label: Option<String>,
+        /// Explicitly confirm tapping a destructive or risky alert button.
+        #[arg(long)]
+        confirm_risky: bool,
+    },
+    /// Perform a native iOS accessibility action directly on a UI element (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    AxAction {
+        /// Element selector string (label, `role:label`, `id:...`, or `@eN` ref).
+        selector: String,
+        /// Accessibility action name (default: `activate`).
+        #[arg(default_value = "activate")]
+        action: String,
+        /// Explicitly confirm a risky target label.
+        #[arg(long)]
+        confirm_risky: bool,
+    },
     /// Run the autonomous goal-driven multimodal VLM sub-agent pilot loop.
     Pilot(Box<PilotArgs>),
     /// Open a web or custom-scheme deep link URL on the device.
@@ -1789,7 +1823,7 @@ fn build_platform_client(
 ) -> Result<(PhoneClient, TargetPlatform)> {
     let platform = TargetPlatform::parse(platform_raw).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unsupported --platform {platform_raw:?}; expected 'ios', 'simulator', or 'android'"
+            "Unsupported --platform {platform_raw:?}; expected 'ios', 'simulator', 'x86sim', or 'android'"
         )
     })?;
     if mock {
@@ -1811,6 +1845,10 @@ fn build_platform_client(
             }
             PhoneClient::new(Arc::new(drv), ControlPolicy::new(allow_control, dry_run))
         }
+        TargetPlatform::X86Sim => PhoneClient::new(
+            Arc::new(X86SimDriver::new(cfg.udid)),
+            ControlPolicy::new(allow_control, dry_run),
+        ),
         TargetPlatform::AndroidAdb => PhoneClient::new(
             Arc::new(AndroidAdbDriver::new(cfg.udid)),
             ControlPolicy::new(allow_control, dry_run),
@@ -2817,6 +2855,9 @@ async fn async_main() -> Result<()> {
                                             }
                                             Arc::new(sim)
                                         }
+                                        TargetPlatform::X86Sim => Arc::new(X86SimDriver::new(
+                                            Some(target_udid.to_string()),
+                                        )),
                                         TargetPlatform::AndroidAdb => Arc::new(
                                             AndroidAdbDriver::new(Some(target_udid.to_string())),
                                         ),
@@ -3068,7 +3109,7 @@ fn build_canvas_fleet(
 )> {
     let default_platform = match parsed_platform {
         TargetPlatform::PhysicalIos => CanvasPlatform::Ios,
-        TargetPlatform::IosSimulator => CanvasPlatform::IosSimulator,
+        TargetPlatform::IosSimulator | TargetPlatform::X86Sim => CanvasPlatform::IosSimulator,
         TargetPlatform::AndroidAdb => CanvasPlatform::Android,
     };
     let mut specs_input = raw_devices.to_vec();
@@ -3421,6 +3462,7 @@ async fn run_subcommand_inner(
                 let parsed_platform = match client.backend().platform() {
                     "android" => TargetPlatform::AndroidAdb,
                     "ios_simulator" => TargetPlatform::IosSimulator,
+                    "x86sim" => TargetPlatform::X86Sim,
                     _ => TargetPlatform::PhysicalIos,
                 };
                 let is_mock = client.backend().is_mock();
@@ -5004,6 +5046,99 @@ async fn run_subcommand_inner(
             RelayCommand::Serve { .. } => unreachable!(),
         },
         Commands::LiveActivities => client.live_activities().await,
+        Commands::Clipboard {
+            action,
+            text,
+            image,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "get" | "paste" | "read" => client.clipboard_get().await,
+            "set" | "copy" | "write" => {
+                client
+                    .clipboard_set(text.as_deref(), image.as_deref(), session.as_deref())
+                    .await
+            }
+            other => Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Unsupported clipboard subcommand {other:?}; expected 'get' or 'set'."),
+            )),
+        },
+        Commands::Alert {
+            action,
+            label,
+            confirm_risky,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "status" | "get" | "check" => client.alert_status().await,
+            "dismiss" | "cancel" => {
+                client
+                    .act(&PhoneAction {
+                        action: Some("handle_alert".into()),
+                        prefer: Some("cancel".into()),
+                        label,
+                        confirm_risky,
+                        session_key: session,
+                        ..PhoneAction::default()
+                    })
+                    .await
+            }
+            "accept" | "allow" | "ok" => {
+                client
+                    .act(&PhoneAction {
+                        action: Some("handle_alert".into()),
+                        prefer: Some("accept".into()),
+                        label,
+                        confirm_risky,
+                        session_key: session,
+                        ..PhoneAction::default()
+                    })
+                    .await
+            }
+            "tap" => {
+                let lbl = label.ok_or_else(|| {
+                    agent_iphone_core::CoreError::coded(
+                        "INVALID_PARAMS",
+                        "alert tap requires a button label (e.g. `agent-iphone alert tap \"Allow\"`).",
+                    )
+                })?;
+                client
+                    .act(&PhoneAction {
+                        action: Some("handle_alert".into()),
+                        label: Some(lbl),
+                        confirm_risky,
+                        session_key: session,
+                        ..PhoneAction::default()
+                    })
+                    .await
+            }
+            other => Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported alert subcommand {other:?}; expected 'status', 'dismiss', 'accept', or 'tap'."
+                ),
+            )),
+        },
+        Commands::AxAction {
+            selector,
+            action,
+            confirm_risky,
+        } => {
+            let trimmed = selector.trim();
+            let (element_ref, sel_val) = if trimmed.starts_with('@') {
+                (Some(trimmed.to_string()), None)
+            } else {
+                (None, Some(Value::String(trimmed.to_string())))
+            };
+            client
+                .act(&PhoneAction {
+                    action: Some("ax_action".into()),
+                    ax_action: Some(action),
+                    element_ref,
+                    selector: sel_val,
+                    confirm_risky,
+                    session_key: session,
+                    ..PhoneAction::default()
+                })
+                .await
+        }
         Commands::Pilot(pilot_args) => {
             let PilotArgs {
                 goal,
@@ -7148,6 +7283,83 @@ async fn try_dispatch_via_daemon_at(
             }
         }
         Commands::LiveActivities => ("phone_live_activities", serde_json::json!({})),
+        Commands::Clipboard {
+            action,
+            text,
+            image,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "get" | "paste" | "read" => ("phone_clipboard_get", serde_json::json!({})),
+            "set" | "copy" | "write" => {
+                if !cli.allow_control {
+                    return Some(Err(control_disabled_error(
+                        "Mutating device control (`clipboard set`) requires --allow-control.",
+                    )));
+                }
+                (
+                    "phone_clipboard_set",
+                    serde_json::json!({
+                        "text": text,
+                        "image_path": image.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "session_key": cli.session,
+                    }),
+                )
+            }
+            _ => return None,
+        },
+        Commands::Alert {
+            action,
+            label,
+            confirm_risky,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "status" | "get" | "check" => ("phone_alert_status", serde_json::json!({})),
+            "dismiss" | "cancel" | "accept" | "allow" | "ok" | "tap" => {
+                if !cli.allow_control {
+                    return Some(Err(control_disabled_error(
+                        "Mutating device control (`alert`) requires --allow-control.",
+                    )));
+                }
+                let prefer = match action.trim().to_ascii_lowercase().as_str() {
+                    "accept" | "allow" | "ok" => Some("accept"),
+                    "dismiss" | "cancel" => Some("cancel"),
+                    _ => None,
+                };
+                (
+                    "act",
+                    serde_json::json!({
+                        "action": "handle_alert",
+                        "prefer": prefer,
+                        "label": label,
+                        "confirm_risky": confirm_risky,
+                        "session_key": cli.session,
+                    }),
+                )
+            }
+            _ => return None,
+        },
+        Commands::AxAction {
+            selector,
+            action,
+            confirm_risky,
+        } => {
+            if !cli.allow_control {
+                return Some(Err(control_disabled_error(
+                    "Mutating device control (`ax-action`) requires --allow-control.",
+                )));
+            }
+            let trimmed = selector.trim();
+            let mut body = serde_json::json!({
+                "action": "ax_action",
+                "ax_action": action,
+                "confirm_risky": confirm_risky,
+                "session_key": cli.session,
+            });
+            if trimmed.starts_with('@') {
+                body["ref"] = Value::String(trimmed.to_string());
+            } else {
+                body["selector"] = Value::String(trimmed.to_string());
+            }
+            ("act", body)
+        }
         Commands::Pilot(pilot_args) => {
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(

@@ -152,7 +152,7 @@ pub use pairing::{
     save_wifi_endpoint, saved_wifi_devices_path, system_hostname_for_pairing,
 };
 pub use pasteboard_pool::{
-    AGENT_PASTEBOARD_SOURCE_NAME, DEFAULT_MAX_PASTEBOARD_BYTES,
+    AGENT_PASTEBOARD_SOURCE_NAME, ClipboardContent, DEFAULT_MAX_PASTEBOARD_BYTES,
     DEFAULT_PASTEBOARD_READBACK_TIMEOUT, DEFAULT_PASTEBOARD_RETRY_DELAY,
     DEFAULT_PASTEBOARD_VERIFY_ATTEMPTS, MAX_PASTEBOARD_BACKUP_BYTES, PasteboardBackup,
     PasteboardChannelKind, PasteboardChannelState, PasteboardOpKind, PasteboardPool,
@@ -226,17 +226,17 @@ pub use types::{
     parse_springboard_icon_state, plist_to_json, save_icon_cache, save_icon_cache_in_dir,
 };
 pub use verified_input::{
-    DEFAULT_DOUBLE_TAP_HOLD, DEFAULT_HID_FIRST_RTP_TIMEOUT, DEFAULT_HID_POST_RTP_SETTLE,
-    DEFAULT_INPUT_READBACK_TIMEOUT, DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS,
-    EDIT_MENU_PASTE_SF_SYMBOL, EditMenuPasteTarget, GestureGeometryFence, HidWarmupPolicy,
-    HidWarmupReceipt, HidWarmupSource, InputObservation, InputOutcome, InputWarning,
-    InputWarningCode, KEYBOARD_ATTACH_SETTLE_DELAY, MAIN_KEYBOARD_SURFACE_NAME,
-    MAX_HID_UTF16_CHUNK_UNITS, MAX_TAP_HOLD_SECS, MIN_TAP_HOLD_SECS, PastePopupDetection,
-    RECOMMENDED_PASTE_SETTLE_DELAY, SLOW_DEVICE_FALLBACK_SETTLE, TOUCH_GAP_DELAY,
-    TOUCH_POST_RELEASE_SETTLE, TOUCH_RELEASE_SETTLE_DELAY, VerifiedFillOptions,
-    detect_allow_paste_popup, evaluate_value_change, find_edit_menu_paste_target,
-    normalize_formatted_value, sanitize_tap_hold_secs, split_utf16_chunks,
-    verify_main_keyboard_attached, wait_for_hid_warmup,
+    ActiveAlertInfo, AlertButtonInfo, AlertButtonKind, DEFAULT_DOUBLE_TAP_HOLD,
+    DEFAULT_HID_FIRST_RTP_TIMEOUT, DEFAULT_HID_POST_RTP_SETTLE, DEFAULT_INPUT_READBACK_TIMEOUT,
+    DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS, EDIT_MENU_PASTE_SF_SYMBOL, EditMenuPasteTarget,
+    GestureGeometryFence, HidWarmupPolicy, HidWarmupReceipt, HidWarmupSource, InputObservation,
+    InputOutcome, InputWarning, InputWarningCode, KEYBOARD_ATTACH_SETTLE_DELAY,
+    MAIN_KEYBOARD_SURFACE_NAME, MAX_HID_UTF16_CHUNK_UNITS, MAX_TAP_HOLD_SECS, MIN_TAP_HOLD_SECS,
+    PastePopupDetection, RECOMMENDED_PASTE_SETTLE_DELAY, SLOW_DEVICE_FALLBACK_SETTLE,
+    TOUCH_GAP_DELAY, TOUCH_POST_RELEASE_SETTLE, TOUCH_RELEASE_SETTLE_DELAY, VerifiedFillOptions,
+    detect_active_alert, detect_allow_paste_popup, evaluate_value_change,
+    find_edit_menu_paste_target, normalize_formatted_value, sanitize_tap_hold_secs,
+    split_utf16_chunks, verify_main_keyboard_attached, wait_for_hid_warmup,
 };
 pub use wan_relay::{
     DEFAULT_MAX_RELAY_ROOMS, DEFAULT_RELAY_IDLE_TIMEOUT, LocalPortForwardHandle,

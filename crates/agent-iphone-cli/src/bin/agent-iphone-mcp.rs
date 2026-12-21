@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use agent_iphone_core::{
     AndroidAdbDriver, CompositeSecretProvider, ConnectionConfig, ControlPolicy, IosSimulatorDriver,
-    PhoneClient, SecretHandle, SecretProvider, TargetPlatform, default_ipc_endpoint,
+    PhoneClient, SecretHandle, SecretProvider, TargetPlatform, X86SimDriver, default_ipc_endpoint,
 };
 use agent_iphone_mcp::{
     HttpMcpConfig, McpServer, SchemaProfile, ToolProfile, serve_http, validate_catalog,
@@ -225,6 +225,10 @@ async fn async_main() -> Result<()> {
                     ControlPolicy::new(args.allow_control, args.dry_run),
                 )
             }
+            TargetPlatform::X86Sim => PhoneClient::new(
+                Arc::new(X86SimDriver::new(cfg.udid)),
+                ControlPolicy::new(args.allow_control, args.dry_run),
+            ),
             TargetPlatform::AndroidAdb => PhoneClient::new(
                 Arc::new(AndroidAdbDriver::new(cfg.udid)),
                 ControlPolicy::new(args.allow_control, args.dry_run),

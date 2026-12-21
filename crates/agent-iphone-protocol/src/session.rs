@@ -4759,6 +4759,136 @@ impl ProtocolSession {
         self.last_clipboard_restore_warning.take()
     }
 
+    /// Read the device's general pasteboard (text + UTI metadata + image presence) without mutating it.
+    pub async fn get_clipboard(
+        &mut self,
+    ) -> ProtocolResult<crate::pasteboard_pool::ClipboardContent> {
+        let timeout = self.io_timeout.min(Duration::from_secs(10));
+        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+            Ok(Ok(pool)) => pool,
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                return Err(err);
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                return Err(ProtocolError::Timeout(format!(
+                    "get_clipboard(connect) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )));
+            }
+        };
+        match tokio::time::timeout(
+            timeout,
+            pool.pull_snapshot(idevice::services::core_device::DataInclusionPolicy::AllResolved),
+        )
+        .await
+        {
+            Ok(Ok(snap)) => Ok(crate::pasteboard_pool::ClipboardContent::from_snapshot(
+                &snap,
+            )),
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                Err(ProtocolError::Timeout(format!(
+                    "get_clipboard(pull) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
+    }
+
+    /// Write plain UTF-8 text to the device's general pasteboard with `localOnly: true`
+    /// Universal Clipboard isolation and read-back verification.
+    pub async fn set_clipboard_text(
+        &mut self,
+        text: &str,
+    ) -> ProtocolResult<crate::pasteboard_pool::PasteboardWriteReceipt> {
+        let timeout = self.io_timeout.min(Duration::from_secs(10));
+        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+            Ok(Ok(pool)) => pool,
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                return Err(err);
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                return Err(ProtocolError::Timeout(format!(
+                    "set_clipboard_text(connect) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )));
+            }
+        };
+        match tokio::time::timeout(timeout, pool.set_and_verify(text)).await {
+            Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                Err(ProtocolError::Timeout(format!(
+                    "set_clipboard_text(write) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
+    }
+
+    /// Write a binary image (`public.png` or `public.jpeg`) to the device's general pasteboard
+    /// with `localOnly: true` Universal Clipboard isolation and read-back verification.
+    pub async fn set_clipboard_image(
+        &mut self,
+        bytes: &[u8],
+        uti: &str,
+    ) -> ProtocolResult<crate::pasteboard_pool::PasteboardRestoreReceipt> {
+        if bytes.is_empty() {
+            return Err(ProtocolError::InvalidArgument(
+                "clipboard image payload must not be empty".into(),
+            ));
+        }
+        if bytes.len() > crate::pasteboard_pool::MAX_PASTEBOARD_BACKUP_BYTES {
+            return Err(ProtocolError::InvalidArgument(format!(
+                "clipboard image payload ({} bytes) exceeds {} byte limit",
+                bytes.len(),
+                crate::pasteboard_pool::MAX_PASTEBOARD_BACKUP_BYTES
+            )));
+        }
+        let timeout = self.io_timeout.min(Duration::from_secs(15));
+        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+            Ok(Ok(pool)) => pool,
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                return Err(err);
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                return Err(ProtocolError::Timeout(format!(
+                    "set_clipboard_image(connect) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )));
+            }
+        };
+        let item = crate::pasteboard_pool::PasteboardWriteItem::from_image(bytes, uti);
+        match tokio::time::timeout(timeout, pool.set_items_and_verify(&[item])).await {
+            Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(err)) => {
+                self.pasteboard_pool = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.pasteboard_pool = None;
+                Err(ProtocolError::Timeout(format!(
+                    "set_clipboard_image(write) timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
+    }
+
     /// Type text using dual-connection [`PasteboardPool`] + `Cmd+V` (IME-safe for Korean & English,
     /// isolating `PULL_REPLY` from `SET_REPLY`, stamping `localOnly: true` metadata, and preserving
     /// binary images / rich-text clipboard items across paste) or direct ASCII HID over an

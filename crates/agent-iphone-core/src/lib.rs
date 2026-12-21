@@ -32,14 +32,15 @@ pub mod steering;
 pub mod unlock;
 
 pub use agent_iphone_protocol::{
-    AppInfoEntry, AppInstallSummary, AppPackageMetadata, AudioDecodeReport, AutoDdiBundle,
-    AxAppInfo, AxElement, AxRect, AxScreen, CdpConsoleEntry, CdpEvalResult, CdpNetworkEntry,
-    ConnectionConfig, ConnectionSupervisor, CrashFilter, CrashReportContent, CrashReportEntry,
-    CrashReportSummary, DEFAULT_DOUBLE_TAP_HOLD, DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS,
-    DarwinNotificationName, DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DdiBuildInfo,
-    DdiMountMechanism, DecodedPcmAudio, DerivedIosCapabilities, DeviceBasicsProbe, DeviceClass,
-    DiscoveredDevice, DiscoveredWifiService, DisplayAodState, DissectedPacket, EndpointCache,
-    FileDomain, FileTransport, GestureGeometryFence, HardwareButton, HeartbeatState,
+    ActiveAlertInfo, AlertButtonInfo, AlertButtonKind, AppInfoEntry, AppInstallSummary,
+    AppPackageMetadata, AudioDecodeReport, AutoDdiBundle, AxAction, AxAppInfo, AxElement, AxRect,
+    AxScreen, CdpConsoleEntry, CdpEvalResult, CdpNetworkEntry, ClipboardContent, ConnectionConfig,
+    ConnectionSupervisor, CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
+    DEFAULT_DOUBLE_TAP_HOLD, DEFAULT_TAP_HOLD, DEFAULT_TAP_HOLD_SECS, DarwinNotificationName,
+    DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DdiBuildInfo, DdiMountMechanism,
+    DecodedPcmAudio, DerivedIosCapabilities, DeviceBasicsProbe, DeviceClass, DiscoveredDevice,
+    DiscoveredWifiService, DisplayAodState, DissectedPacket, EndpointCache, FileDomain,
+    FileTransport, GestureGeometryFence, HardwareButton, HeartbeatState,
     HeartbeatTerminationReason, HidWarmupPolicy, HidWarmupReceipt, HidWarmupSource,
     HttpPacketSummary, IconEntry, InputObservation, InputOutcome, InputWarning, InputWarningCode,
     IosOsVersion, LiveActivityAction, LiveActivityInfo, LiveActivityPresentation, LiveAudioPacket,
@@ -58,7 +59,7 @@ pub use agent_iphone_protocol::{
     SyslogStatus, TAILNET_IP_ENV, TailnetTarget, TrafficCaptureReport, TransportKind,
     TransportStrategy, TunnelEndEvent, VerifiedFillOptions, WanRelayBridgeConfig,
     WanRelayMuxBridge, WanRelayMuxController, WanRelayServer, WdaClientConfig, WebInspectorApp,
-    WebViewTarget, decode_rtp_audio_packets, decode_x509_certs_pem_or_der,
+    WebViewTarget, decode_rtp_audio_packets, decode_x509_certs_pem_or_der, detect_active_alert,
     discover_local_ddi_dir_for_version, discover_local_xcode_ddi_dir, effective_transport_mode,
     ensure_auto_ddi_bundle, ensure_auto_ddi_bundle_blocking, evaluate_preflight,
     evaluate_value_change, extract_live_activities, find_mounted_ddi_cryptex,
@@ -124,11 +125,12 @@ pub use control_lock::{
 pub use driver::{
     AndroidAdbDriver, DeviceDriver, DeviceDriverCapabilities, IosSimulatorDriver,
     PhoneBackendDriverAdapter, SubprocessOutput, SubprocessRunner, TargetPlatform,
-    TokioSubprocessRunner, build_android_monkey_pinch_script, escape_adb_input_text,
+    TokioSubprocessRunner, X86SimDriver, build_android_monkey_pinch_script, escape_adb_input_text,
     map_key_to_android_keycode, map_key_to_macos_keycode, parse_adb_devices_output,
     parse_adb_logcat, parse_simctl_devices_json, parse_simulator_jxa_ax_json,
     parse_uiautomator_xml_to_ax_screen, parse_wm_size, probe_adb_available, probe_osascript,
-    probe_xcrun_simctl, resolve_adb_binary, shell_single_quote,
+    probe_x86sim_available, probe_xcrun_simctl, resolve_adb_binary, resolve_x86sim_binary,
+    shell_single_quote,
 };
 pub use error::{ActionOutcome, CoreError, CoreResult};
 pub use explorer::{

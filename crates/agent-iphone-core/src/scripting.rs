@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
-use crate::service::{ObserveOptions, PhoneAction, PhoneClient};
+use crate::service::{ObserveOptions, PhoneAction, PhoneClient, WaitOptions};
 
 /// Default QuickJS CPU time slice duration before yielding / checking sandbox invariants.
 pub const DEFAULT_CPU_SLICE_MS: u64 = 60;
@@ -582,6 +582,74 @@ fn run_script_blocking(
                     let valid = refs_cb.lock().unwrap().contains(r);
                     Ok(Value::Bool(valid))
                 }
+                "wait" => {
+                    let wait_opts: WaitOptions = serde_json::from_value(parsed).unwrap_or_default();
+                    run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        parent_traj_ctx,
+                        client_cb.wait(&wait_opts),
+                    )
+                }
+                "apps" => {
+                    let query = parsed.get("query").and_then(Value::as_str).map(str::to_string);
+                    let include_hidden = parsed
+                        .get("include_hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let include_internal = parsed
+                        .get("include_internal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    run_host_future(
+                        &handle_cb,
+                        &cancelled_cb,
+                        &cancel_notify_cb,
+                        deadline,
+                        force_require_passkey,
+                        parent_traj_ctx,
+                        async {
+                            let list = client_cb
+                                .apps(query.as_deref(), include_hidden, include_internal)
+                                .await?;
+                            Ok(serde_json::json!({
+                                "ok": true,
+                                "count": list.len(),
+                                "apps": list,
+                            }))
+                        },
+                    )
+                }
+                "clipboard_get" => run_host_future(
+                    &handle_cb,
+                    &cancelled_cb,
+                    &cancel_notify_cb,
+                    deadline,
+                    force_require_passkey,
+                    parent_traj_ctx,
+                    client_cb.clipboard_get(),
+                ),
+                "alert_status" => run_host_future(
+                    &handle_cb,
+                    &cancelled_cb,
+                    &cancel_notify_cb,
+                    deadline,
+                    force_require_passkey,
+                    parent_traj_ctx,
+                    client_cb.alert_status(),
+                ),
+                "live_activities" => run_host_future(
+                    &handle_cb,
+                    &cancelled_cb,
+                    &cancel_notify_cb,
+                    deadline,
+                    force_require_passkey,
+                    parent_traj_ctx,
+                    client_cb.live_activities(),
+                ),
                 "act" => {
                     let mut act: PhoneAction = match serde_json::from_value(parsed) {
                         Ok(a) => a,
@@ -706,9 +774,35 @@ fn run_script_blocking(
                     const req = typeof target === "string" ? { action: "tap", selector: target } : Object.assign({ action: "tap" }, target || {});
                     return this.act(req);
                 },
+                doubleTap(target, opts) {
+                    const base = typeof target === "string" ? { selector: target } : (target || {});
+                    return this.act(Object.assign({ action: "double_tap" }, base, opts || {}));
+                },
+                longPress(target, opts) {
+                    const base = typeof target === "string" ? { selector: target } : (target || {});
+                    return this.act(Object.assign({ action: "long_press" }, base, opts || {}));
+                },
+                fill(target, text, opts) {
+                    let base;
+                    if (target && typeof target === "object" && __validHandles.has(target)) {
+                        base = typeof target.ref === "string" && target.ref.trim() !== ""
+                            ? { ref: target.ref }
+                            : { selector: { id: target.id } };
+                    } else if (typeof target === "string") {
+                        base = { selector: target };
+                    } else {
+                        base = Object.assign({}, target || {});
+                    }
+                    return this.act(Object.assign({ action: "fill", text: String(text ?? "") }, base, opts || {}));
+                },
                 type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
                 swipe(direction, opts) { return this.act(Object.assign({ action: "swipe", direction }, opts || {})); },
                 scroll(direction, opts) { return this.act(Object.assign({ action: "scroll", direction }, opts || {})); },
+                scrollUntil(until, opts) {
+                    const cond = typeof until === "string" ? { label: until } : (until || {});
+                    return this.act(Object.assign({ action: "scroll_until", until: cond }, opts || {}));
+                },
+                pinch(opts) { return this.act(Object.assign({ action: "pinch" }, opts || {})); },
                 stroke(points, opts) { return this.act(Object.assign({ action: "stroke", points }, opts || {})); },
                 strokes(strokes, opts) { return this.act(Object.assign({ action: "strokes", strokes }, opts || {})); },
                 svgPath(svg_path, opts) { return this.act(Object.assign({ action: "svg_path", svg_path }, opts || {})); },
@@ -721,6 +815,45 @@ fn run_script_blocking(
                 button(button) { return this.act({ action: "press_button", button }); },
                 home(opts) { return this.act(Object.assign({ action: "home" }, opts || {})); },
                 launch(bundle_id, opts) { return this.act(Object.assign({ action: "launch_app", bundle_id }, opts || {})); },
+                open(app, opts) { return this.launch(app, opts); },
+                terminate(bundle_id, opts) { return this.act(Object.assign({ action: "terminate_app", bundle_id }, opts || {})); },
+                openUrl(uri, opts) { return this.act(Object.assign({ action: "open_url", uri }, opts || {})); },
+                apps(opts) {
+                    const payload = typeof opts === "string" ? { query: opts } : (opts || {});
+                    return __unwrap(__hostCall("apps", JSON.stringify(payload)));
+                },
+                wait(opts) {
+                    const payload = typeof opts === "string" ? { text: opts } : (opts || {});
+                    return __unwrap(__hostCall("wait", JSON.stringify(payload)));
+                },
+                clipboardGet() { return __unwrap(__hostCall("clipboard_get", "{}")); },
+                clipboardSet(textOrOpts, opts) {
+                    const req = typeof textOrOpts === "string"
+                        ? Object.assign({ action: "clipboard_set", text: textOrOpts }, opts || {})
+                        : Object.assign({ action: "clipboard_set" }, textOrOpts || {});
+                    return this.act(req);
+                },
+                alertStatus() { return __unwrap(__hostCall("alert_status", "{}")); },
+                handleAlert(opts) {
+                    const req = typeof opts === "string"
+                        ? { action: "handle_alert", prefer: opts }
+                        : Object.assign({ action: "handle_alert" }, opts || {});
+                    return this.act(req);
+                },
+                axAction(target, ax_action, opts) {
+                    let base;
+                    if (target && typeof target === "object" && __validHandles.has(target)) {
+                        base = typeof target.ref === "string" && target.ref.trim() !== ""
+                            ? { ref: target.ref }
+                            : { selector: { id: target.id } };
+                    } else if (typeof target === "string") {
+                        base = { selector: target };
+                    } else {
+                        base = Object.assign({}, target || {});
+                    }
+                    return this.act(Object.assign({ action: "ax_action", ax_action: ax_action || "activate" }, base, opts || {}));
+                },
+                liveActivities() { return __unwrap(__hostCall("live_activities", "{}")); },
                 sleep(ms) { return __unwrap(__hostCall("sleep", JSON.stringify(ms || 100))); },
                 log(...parts) { return __unwrap(__hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
             };
@@ -1110,5 +1243,55 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(job_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
+    }
+
+    #[tokio::test]
+    async fn script_practical_parity_apis_work_synchronously() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = crate::policy::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::new(crate::backend::MockPhoneBackend::default()),
+                policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+
+        let code = r#"
+            phone.clipboardSet("hello-quickjs");
+            const clip = phone.clipboardGet();
+            const appList = phone.apps({ query: "Settings" });
+            const opened = phone.open("Settings");
+            const alertSt = phone.alertStatus();
+            const axRes = phone.axAction("Wi-Fi", "activate");
+            const waited = phone.wait({ label: "Wi-Fi", timeout: 1.0 });
+            const live = phone.liveActivities();
+            ({
+                clipText: clip.text,
+                appCount: appList.count,
+                openedBundle: opened.bundle_id,
+                hasAlert: alertSt.has_alert,
+                axLabel: axRes.target_label,
+                waitOk: waited.ok,
+                liveOk: live.ok,
+            });
+        "#;
+        let res = run_script(client, code.to_string(), ScriptRunOptions::default())
+            .await
+            .expect("practical QuickJS APIs should succeed");
+        assert!(res.ok);
+        assert_eq!(res.value["clipText"], "hello-quickjs");
+        assert!(res.value["appCount"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(res.value["openedBundle"], "com.apple.Preferences");
+        assert_eq!(res.value["hasAlert"], false);
+        assert!(
+            res.value["axLabel"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Wi-Fi")
+        );
+        assert_eq!(res.value["waitOk"], true);
+        assert_eq!(res.value["liveOk"], true);
     }
 }

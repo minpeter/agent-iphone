@@ -418,12 +418,19 @@ pub fn classify_error_effect(err: &CoreError, dispatched_to_backend: bool) -> Ac
         | "NO_FRAME"
         | "UNSUPPORTED"
         | "RISKY_ACTION_CONFIRMATION_REQUIRED"
+        | "RISKY_ACTION_BLOCKED"
         | "HUMAN_APPROVAL_REQUIRED"
         | "UNSUPPORTED_ACTION"
         // Deterministic CoreDevice app launch failure (e.g., CoreDeviceError 10004 PID
         // lookup race / immediate app exit or invalid bundle ID): transport succeeded and
         // replied cleanly, so this must not lock the entire session behind SESSION_TAINTED.
         | "APP_LAUNCH_FAILED"
+        | "APP_NOT_FOUND"
+        | "AMBIGUOUS_APP_NAME"
+        | "ALERT_BUTTON_NOT_FOUND"
+        | "ALERT_BUTTON_NO_FRAME"
+        | "AX_KEY_UNAVAILABLE"
+        | "FILE_NOT_FOUND"
         // Lock refusals and deterministic pre-action refusals must never taint the
         // session or trip latches (unlocking the phone and retrying is safe).
         | "DEVICE_LOCKED"

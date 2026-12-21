@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.19 - 2026-12-21
+
+### Practical Everyday iPhone Automation
+
+- **Bidirectional iPhone Clipboard (`clipboard get` / `clipboard set` + PNG/JPEG image pasteboard)**:
+  - Exposed read-only clipboard inspection (`agent-iphone clipboard get`, MCP `phone_describe(op="clipboard")`, `phone_act(action="clipboard_get")`) and controlled clipboard writes (`agent-iphone clipboard set "text"` / `--image <png|jpg>`, `phone_act(action="clipboard_set")`) backed by CoreDevice `PasteboardPool` (`localOnly: true` Universal Clipboard isolation + read-back verification), `simctl pbcopy/pbpaste`, and `x86sim pbcopy/pbpaste`.
+- **Human-Friendly App Display-Name Resolution for `launch` & `terminate`**:
+  - `launch_app` and `terminate_app` now accept human display names (e.g., `"Settings"`, `"카카오톡"`, `"Freeform"`, `"Nocturne"`) in addition to reverse-DNS bundle IDs, resolving via `list_apps` (exact → prefix → substring match) with structured `AMBIGUOUS_APP_NAME` candidates and `APP_NOT_FOUND` errors (classified as pre-dispatch `NotSent` so lookups never taint the session).
+- **System Alert, Permission Dialog & Banner Detection + Safe Handling (`active_alert` / `handle_alert`)**:
+  - `read()` and `observe()` now surface `active_alert` whenever an iOS SpringBoard modal, permission prompt, or notification banner is present.
+  - Added `agent-iphone alert status|dismiss|accept|tap <label>`, MCP `phone_describe(op="alert")`, and `phone_act(action="handle_alert")` with a safe `cancel` default and `RISKY_ACTION_BLOCKED` protection on destructive buttons unless `--confirm-risky` is explicitly supplied.
+- **QuickJS Code Mode (`phone.*`) Automation Parity**:
+  - Added synchronous `phone.fill`, `phone.wait`, `phone.doubleTap`, `phone.longPress`, `phone.pinch`, `phone.scrollUntil`, `phone.openUrl`, `phone.open`, `phone.terminate`, `phone.apps`, `phone.clipboardGet`, `phone.clipboardSet`, `phone.alertStatus`, `phone.handleAlert`, `phone.axAction`, and `phone.liveActivities`.
+- **Native Accessibility Direct Actions (`ax-action`)**:
+  - Wired `ProtocolSession::ax_perform_action` end-to-end through `PhoneBackend`, `PhoneClient::act(action="ax_action")`, QuickJS `phone.axAction(...)`, MCP `phone_act`, and CLI `agent-iphone ax-action <selector> [activate|increment|decrement|scroll_to_visible|show_menu|magic_tap]` with target risk-label gating.
+- **Operational UX & Virtual iOS (`X86SimDriver`) Support**:
+  - Enriched `CONTROL_LOCKED` errors with `remaining_s` and an actionable `agent-iphone lock wait --auto-acquire` hint, added `control-lock` CLI alias for `lock`, and added cold-start live frame geometry/orientation auto-sync in `ensure_geometry()`.
+  - Added `TargetPlatform::X86Sim` / `X86SimDriver` (`--platform x86sim` / `iosmux`) for native Linux virtual iOS testing.
+
 ## 0.4.18 - 2026-12-21
 
 ### Drawing Precision

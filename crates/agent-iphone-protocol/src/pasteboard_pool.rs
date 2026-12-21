@@ -157,6 +157,20 @@ impl PasteboardWriteItem {
         Self { types, data }
     }
 
+    /// Build a binary image pasteboard item (`public.png` or `public.jpeg`).
+    pub fn from_image(bytes: &[u8], uti: &str) -> Self {
+        let normalized = uti.trim();
+        let uti_name = if normalized.is_empty() {
+            "public.png".to_owned()
+        } else {
+            normalized.to_owned()
+        };
+        Self {
+            types: vec![uti_name.clone()],
+            data: vec![(uti_name, bytes.to_vec())],
+        }
+    }
+
     /// Total inline bytes carried across all UTI representations of this item.
     pub fn total_bytes(&self) -> usize {
         self.data.iter().map(|(_, b)| b.len()).sum()
@@ -325,6 +339,102 @@ impl PasteboardBackup {
         }
         self.items == [PasteboardWriteItem::from_text(text)]
     }
+}
+
+/// Read-only summary of the device's general pasteboard returned by `clipboard get`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipboardContent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub types: Vec<String>,
+    pub item_count: usize,
+    pub total_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_count: Option<i64>,
+    pub has_image: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_uti: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_bytes: Option<usize>,
+    pub empty: bool,
+}
+
+impl ClipboardContent {
+    /// Summarize a [`PasteboardSnapshot`] into a compact JSON-friendly [`ClipboardContent`].
+    pub fn from_snapshot(snap: &PasteboardSnapshot) -> Self {
+        let text = snap.text();
+        let mut types = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut total_bytes = 0usize;
+        let mut image_uti: Option<String> = None;
+        let mut image_bytes: Option<usize> = None;
+
+        for item in &snap.items {
+            for uti in &item.types {
+                if seen.insert(uti.clone()) {
+                    types.push(uti.clone());
+                }
+            }
+            for entry in &item.data {
+                if seen.insert(entry.uti.clone()) {
+                    types.push(entry.uti.clone());
+                }
+                if let PasteboardPayload::Inline(bytes) = &entry.payload {
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    if image_uti.is_none() && is_image_uti(&entry.uti) {
+                        image_uti = Some(entry.uti.clone());
+                        image_bytes = Some(bytes.len());
+                    }
+                }
+            }
+        }
+        let has_image = image_uti.is_some() || types.iter().any(|u| is_image_uti(u));
+        let empty = snap.items.is_empty() && text.as_deref().is_none_or(str::is_empty);
+        Self {
+            text,
+            types,
+            item_count: snap.items.len(),
+            total_bytes,
+            change_count: snap.change_count,
+            has_image,
+            image_uti,
+            image_bytes,
+            empty,
+        }
+    }
+
+    /// Build a plain-text [`ClipboardContent`] (used by simulator/mock backends).
+    pub fn from_plain_text(text: Option<String>) -> Self {
+        let empty = text.as_deref().is_none_or(str::is_empty);
+        let total_bytes = text.as_deref().map_or(0, str::len);
+        Self {
+            text: if empty { None } else { text },
+            types: if empty {
+                Vec::new()
+            } else {
+                vec!["public.utf8-plain-text".to_owned()]
+            },
+            item_count: usize::from(!empty),
+            total_bytes,
+            change_count: None,
+            has_image: false,
+            image_uti: None,
+            image_bytes: None,
+            empty,
+        }
+    }
+}
+
+fn is_image_uti(uti: &str) -> bool {
+    let lower = uti.to_ascii_lowercase();
+    lower.contains("image")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".tiff")
 }
 
 /// Receipt returned by [`PasteboardPool::set_items_and_verify`] and

@@ -1479,6 +1479,26 @@ fn commit_step_locked(
         .filter(|a| a.kind == "ax_tree" || a.kind == "elements")
         .count() as u64;
 
+    let redacted_response = redacted_response.map(|mut resp| {
+        let base = normalize_tool_method(&input.method);
+        let is_clipboard_read = base == "clipboard_get"
+            || (base == "act"
+                && input
+                    .request
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("clipboard_get")));
+        if is_clipboard_read
+            && let Some(obj) = resp.as_object_mut()
+            && let Some(s) = obj.get("text").and_then(Value::as_str)
+        {
+            let len = s.chars().count();
+            obj.insert("text".into(), Value::String("<redacted:clipboard>".into()));
+            obj.insert("text_len".into(), Value::Number(len.into()));
+        }
+        resp
+    });
+
     let step = TrajectoryStep {
         seq,
         ts_ms: now_ms,
@@ -1746,7 +1766,7 @@ pub fn sanitize_request_for_trajectory(method: &str, request: &Value) -> Value {
     let mut cloned = request.clone();
     if matches!(
         base.as_str(),
-        "act" | "type" | "clipboard" | "batch" | "canvas" | "flow" | "run_flow"
+        "act" | "type" | "clipboard" | "clipboard_set" | "batch" | "canvas" | "flow" | "run_flow"
     ) {
         sanitize_action_object(&mut cloned);
     } else if base == "fill_secret" {

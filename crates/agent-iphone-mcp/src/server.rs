@@ -1233,6 +1233,28 @@ impl McpServer {
                             Box::pin(self.dispatch_live_activities(inner_udid.as_deref())).await?;
                         return Ok((res, None));
                     }
+                    "clipboard" | "clipboard_get" | "clipboard-get" => {
+                        if !self.workflows.is_tool_enabled("phone_read") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=clipboard)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let res =
+                            Box::pin(self.dispatch_clipboard_get(inner_udid.as_deref())).await?;
+                        return Ok((res, None));
+                    }
+                    "alert" | "alert_status" | "alert-status" => {
+                        if !self.workflows.is_tool_enabled("phone_read") {
+                            return Err(CoreError::coded(
+                                "UNKNOWN_TOOL",
+                                "Tool \"phone_describe(op=alert)\" is disabled by workflow group policy",
+                            ));
+                        }
+                        let res =
+                            Box::pin(self.dispatch_alert_status(inner_udid.as_deref())).await?;
+                        return Ok((res, None));
+                    }
                     "mitm" | "mitm_proxy" => {
                         if !self.workflows.is_tool_enabled("phone_diagnose") {
                             return Err(CoreError::coded(
@@ -1758,6 +1780,46 @@ impl McpServer {
         }
         let client = self.fleet.resolve(udid)?;
         Box::pin(client.live_activities()).await
+    }
+
+    async fn dispatch_clipboard_get(&self, udid: Option<&str>) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_clipboard_get",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Box::pin(client.clipboard_get()).await
+    }
+
+    async fn dispatch_alert_status(&self, udid: Option<&str>) -> CoreResult<Value> {
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let mut rpc_args = Map::new();
+            if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+                rpc_args.insert("udid".into(), Value::String(u.to_string()));
+            }
+            if let Some(res) = Box::pin(self.try_dispatch_via_daemon(
+                endpoint,
+                "phone_alert_status",
+                &Value::Object(rpc_args),
+            ))
+            .await
+            {
+                return res.map(|(v, _)| v);
+            }
+        }
+        let client = self.fleet.resolve(udid)?;
+        Box::pin(client.alert_status()).await
     }
 
     async fn dispatch_mitm_proxy(
@@ -3769,9 +3831,9 @@ pub(crate) fn tool_requires_control(tool_name: &str, args: &Value) -> bool {
             match op.as_str() {
                 "" | "devices" | "capabilities" | "status" | "apps" | "icons" | "ax" | "read"
                 | "find" | "crashes" | "syslog" | "files" | "ls" | "traffic" | "history"
-                | "appearance" | "location_scenarios" | "live_activities" | "live-activities" => {
-                    false
-                }
+                | "appearance" | "location_scenarios" | "live_activities" | "live-activities"
+                | "clipboard" | "clipboard_get" | "clipboard-get" | "alert" | "alert_status"
+                | "alert-status" => false,
                 "webview" => tool_requires_control("phone_webview", inner),
                 "doctor" => tool_requires_control("phone_doctor", inner),
                 "diagnose" => tool_requires_control("phone_diagnose", inner),
@@ -3798,8 +3860,17 @@ pub(crate) fn tool_requires_control(tool_name: &str, args: &Value) -> bool {
                 _ => true,
             }
         }
-        "phone_act" | "phone_batch" | "phone_pilot" | "phone_flow" | "phone_explore"
-        | "phone_push" | "phone_fill_secret" | "phone_pause" => true,
+        "phone_act" => {
+            let act = args
+                .get("action")
+                .or_else(|| args.get("kind"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            !matches!(act.as_str(), "clipboard_get" | "get_clipboard" | "pbpaste")
+        }
+        "phone_batch" | "phone_pilot" | "phone_flow" | "phone_explore" | "phone_push"
+        | "phone_fill_secret" | "phone_pause" => true,
         // Fail closed for any unknown or future tool.
         _ => true,
     }

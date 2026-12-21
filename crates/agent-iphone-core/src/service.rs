@@ -12,19 +12,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_iphone_protocol::{
-    AppInfoEntry, AxElement, AxScreen, ConnectionConfig, DEFAULT_INPUT_READBACK_TIMEOUT,
-    DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DdiMountMechanism, DiscoveredDevice, FileDomain,
-    FileTransport, HardwareButton, IconEntry, InputOutcome, InputWarning, InputWarningCode,
-    IosOsVersion, LiveActivityInfo, LoopbackVpnDescriptor, MAX_TAP_HOLD_SECS,
-    MAX_TRAFFIC_CAPTURE_PACKETS, MitmCertificateAuthority, MitmProxyConfig, MitmProxyHandle,
-    MitmTrafficProxy, RowAnchorRef, SavedWifiEndpoint, SignIpaOptions, SigningIdentity,
-    SliderConfig, SliderController, SliderOrientation, SliderStepAction, SyslogFilter,
-    TransportStrategy, classify_lock_from_ax,
+    ActiveAlertInfo, AlertButtonKind, AppInfoEntry, AxAction, AxElement, AxScreen,
+    ClipboardContent, ConnectionConfig, DEFAULT_INPUT_READBACK_TIMEOUT, DEFAULT_TAP_HOLD_SECS,
+    DarwinPushEvent, DdiMountMechanism, DeviceClass, DiscoveredDevice, FileDomain, FileTransport,
+    HardwareButton, IconEntry, InputOutcome, InputWarning, InputWarningCode, IosOsVersion,
+    LiveActivityInfo, LoopbackVpnDescriptor, MAX_TAP_HOLD_SECS, MAX_TRAFFIC_CAPTURE_PACKETS,
+    MitmCertificateAuthority, MitmProxyConfig, MitmProxyHandle, MitmTrafficProxy, RowAnchorRef,
+    SavedWifiEndpoint, SignIpaOptions, SigningIdentity, SliderConfig, SliderController,
+    SliderOrientation, SliderStepAction, SyslogFilter, TransportStrategy, classify_lock_from_ax,
     ddi::{
         discover_personalized_ddi_assets, ensure_auto_ddi_bundle_for_build,
         is_cryptex1_build_manifest,
     },
-    detect_allow_paste_popup, evaluate_value_change, find_mounted_ddi_cryptex,
+    detect_active_alert, detect_allow_paste_popup, evaluate_value_change, find_mounted_ddi_cryptex,
     inspect_remote_pairing_dirs, is_smart_insert_space_diff, list_saved_wifi_endpoints,
     normalize_formatted_value, pair_remote_over_usb, parse_ax_slider_ratio, primary_pairing_dir,
     remove_wifi_endpoint, resign_ipa_with_identity, resolve_row_anchor, resolve_url_target_app,
@@ -227,6 +227,8 @@ pub struct PhoneObservation {
     pub screen_moving: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_screenshot_skew_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_alert: Option<ActiveAlertInfo>,
 }
 
 /// Single step inside `action="strokes"` — supports continuous polylines (`[[x, y], ...]` or
@@ -404,6 +406,15 @@ pub struct PhoneAction {
     pub appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Native accessibility action name for `action="ax_action"` (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_action: Option<String>,
+    /// Preferred button class for `action="handle_alert"` (`cancel` default, `accept`, or explicit `label`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<String>,
+    /// Local PNG/JPEG image file path for `action="clipboard_set"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
 }
 
 /// Options for `PhoneClient::wait`.
@@ -3855,6 +3866,7 @@ impl PhoneClient {
                 });
             }
         };
+        let active_alert = detect_active_alert(&screen);
         if app_only {
             if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
                 screen
@@ -3864,7 +3876,7 @@ impl PhoneClient {
             }
         }
         scrub_otp_in_ax_elements(&mut screen.elements);
-        let resp = serde_json::json!({
+        let mut out = serde_json::json!({
             "ok": true,
             "source": "ax",
             "seq": seq,
@@ -3874,14 +3886,19 @@ impl PhoneClient {
             "elements": screen.elements,
             "element_count": screen.element_count,
         });
+        if let Some(alert) = active_alert
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("active_alert".into(), serde_json::to_value(alert)?);
+        }
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
             let halted = self.trajectory_halted_reason();
             self.trajectory.sync_with_lease(lease_snap.as_ref(), halted);
             self.trajectory
-                .stage_json_artifact("ax_tree", "read_ax", &resp);
+                .stage_json_artifact("ax_tree", "read_ax", &out);
         }
-        Ok(resp)
+        Ok(out)
     }
 
     /// Find accessibility-tree elements matching a selector string or object.
@@ -5280,6 +5297,8 @@ impl PhoneClient {
         self.takeover_guard.record_observe_success();
         self.taint.record_fresh_observe(&obs_id);
 
+        let active_alert = ax_screen_opt.as_ref().and_then(detect_active_alert);
+
         let obs = PhoneObservation {
             ok: true,
             observation_id: obs_id,
@@ -5296,6 +5315,7 @@ impl PhoneClient {
             warnings,
             screen_moving,
             ax_screenshot_skew_ms,
+            active_alert,
         };
         let fp = ScreenFingerprint::from_observation(&obs, fg_bundle_for_history);
         self.screen_history.record_screen(fp);
@@ -5376,6 +5396,11 @@ impl PhoneClient {
             .or(req.kind.as_deref())
             .ok_or_else(|| CoreError::coded("INVALID_PARAMS", "action (or kind) is required"))?;
         let action = normalize_action_name(raw_action);
+
+        // Read-only clipboard inspection short-circuits before takeover/pause/control-lock gates.
+        if action == "clipboard_get" {
+            return self.clipboard_get().await;
+        }
 
         // 1. Resolve target device UDID.
         let udid = self.resolve_device_udid().await;
@@ -5769,7 +5794,26 @@ impl PhoneClient {
                     extra.insert("orientation".into(), Value::String(orient));
                 }
                 "launch_app" => {
-                    let bid = req.bundle_id.as_deref().unwrap_or("");
+                    let raw_bid = req
+                        .bundle_id
+                        .as_deref()
+                        .or(req.text.as_deref())
+                        .or(req.label.as_deref())
+                        .unwrap_or("");
+                    let (resolved_bid, resolved_app_name) = if raw_bid.trim().is_empty() {
+                        (String::new(), None)
+                    } else {
+                        self.resolve_app_identifier(raw_bid).await?
+                    };
+                    let bid = resolved_bid.as_str();
+                    extra.insert("bundle_id".into(), Value::String(resolved_bid.clone()));
+                    if let Some(app_name) = resolved_app_name {
+                        extra.insert(
+                            "resolved_from_name".into(),
+                            Value::String(raw_bid.trim().to_string()),
+                        );
+                        extra.insert("resolved_app_name".into(), Value::String(app_name));
+                    }
                     let mut args = req.arguments.clone().unwrap_or_default();
                     if let Some(loc) = req
                         .locale
@@ -6009,8 +6053,26 @@ impl PhoneClient {
                     extra.insert("appearance".into(), Value::String(applied));
                 }
                 "terminate_app" => {
-                    let bid = req.bundle_id.as_deref().unwrap_or("");
-                    let killed = self.backend.terminate_app(bid).await?;
+                    let raw_bid = req
+                        .bundle_id
+                        .as_deref()
+                        .or(req.text.as_deref())
+                        .or(req.label.as_deref())
+                        .unwrap_or("");
+                    let (resolved_bid, resolved_app_name) = if raw_bid.trim().is_empty() {
+                        (String::new(), None)
+                    } else {
+                        self.resolve_app_identifier(raw_bid).await?
+                    };
+                    extra.insert("bundle_id".into(), Value::String(resolved_bid.clone()));
+                    if let Some(app_name) = resolved_app_name {
+                        extra.insert(
+                            "resolved_from_name".into(),
+                            Value::String(raw_bid.trim().to_string()),
+                        );
+                        extra.insert("resolved_app_name".into(), Value::String(app_name));
+                    }
+                    let killed = self.backend.terminate_app(&resolved_bid).await?;
                     extra.insert("killed_pids".into(), serde_json::json!(killed));
                 }
                 "type_text" => {
@@ -7081,6 +7143,221 @@ impl PhoneClient {
                         .webview_eval(app_id_opt.as_deref(), page_id_opt, expr, await_promise)
                         .await?;
                     extra.insert("webview_eval".into(), serde_json::to_value(eval_res)?);
+                }
+                "clipboard_set" => {
+                    if let Some(img_path_str) = req
+                        .image_path
+                        .as_deref()
+                        .or(req.local_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let path = Path::new(img_path_str);
+                        let bytes = std::fs::read(path).map_err(|e| {
+                            CoreError::coded(
+                                "FILE_NOT_FOUND",
+                                format!("Failed to read clipboard image {}: {e}", path.display()),
+                            )
+                        })?;
+                        let uti = detect_clipboard_image_uti(path, &bytes)?;
+                        let receipt = self.backend.set_clipboard_image(&bytes, uti).await?;
+                        extra.insert("clipboard".into(), receipt);
+                        extra.insert("kind".into(), Value::String("image".into()));
+                        extra.insert("image_path".into(), Value::String(img_path_str.to_string()));
+                    } else if let Some(text) = req.text.as_deref() {
+                        let receipt = self.backend.set_clipboard_text(text).await?;
+                        extra.insert("clipboard".into(), receipt);
+                        extra.insert("kind".into(), Value::String("text".into()));
+                    } else {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "clipboard_set requires either `text` or `image_path`.",
+                        ));
+                    }
+                }
+                "handle_alert" => {
+                    let (_, screen) = self
+                        .read_ax_normalized(Some(Duration::ZERO), false, false, false)
+                        .await?;
+                    let Some(alert) = detect_active_alert(&screen) else {
+                        extra.insert("alert_found".into(), Value::Bool(false));
+                        extra.insert("dismissed".into(), Value::Bool(false));
+                        return Ok(());
+                    };
+                    let prefer = req
+                        .prefer
+                        .as_deref()
+                        .unwrap_or("cancel")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let chosen = if let Some(wanted_label) = req
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let wanted_lc = wanted_label.to_ascii_lowercase();
+                        alert
+                            .buttons
+                            .iter()
+                            .find(|b| b.label.trim().to_ascii_lowercase() == wanted_lc)
+                            .or_else(|| {
+                                alert
+                                    .buttons
+                                    .iter()
+                                    .find(|b| b.label.to_ascii_lowercase().contains(&wanted_lc))
+                            })
+                            .cloned()
+                            .ok_or_else(|| {
+                                CoreError::with_details(
+                                    "ALERT_BUTTON_NOT_FOUND",
+                                    format!(
+                                        "Alert button matching {wanted_label:?} was not found in active alert."
+                                    ),
+                                    None,
+                                    serde_json::json!({
+                                        "active_alert": alert,
+                                    }),
+                                )
+                            })?
+                    } else {
+                        let pick_kind = |target: AlertButtonKind| {
+                            alert.buttons.iter().find(|b| b.kind == target).cloned()
+                        };
+                        let picked = match prefer.as_str() {
+                            "accept" | "allow" | "ok" => pick_kind(AlertButtonKind::Accept)
+                                .or_else(|| pick_kind(AlertButtonKind::Other)),
+                            "destructive" => pick_kind(AlertButtonKind::Destructive),
+                            _ => pick_kind(AlertButtonKind::Cancel)
+                                .or_else(|| pick_kind(AlertButtonKind::Other))
+                                .or_else(|| pick_kind(AlertButtonKind::Accept)),
+                        };
+                        picked.ok_or_else(|| {
+                            CoreError::with_details(
+                                "ALERT_BUTTON_NOT_FOUND",
+                                format!(
+                                    "No safe alert button matched prefer={prefer:?} (destructive buttons require explicit `label` + `confirm_risky: true`)."
+                                ),
+                                None,
+                                serde_json::json!({ "active_alert": alert }),
+                            )
+                        })?
+                    };
+                    if chosen.kind == AlertButtonKind::Destructive && !effective_confirm_risky {
+                        return Err(CoreError::with_details(
+                            "RISKY_ACTION_BLOCKED",
+                            format!(
+                                "Alert button {:?} is destructive and requires confirm_risky=true.",
+                                chosen.label
+                            ),
+                            Some("Pass --confirm-risky (or confirm_risky: true) to explicitly tap a destructive alert button.".into()),
+                            serde_json::json!({
+                                "button": chosen,
+                                "active_alert": alert,
+                            }),
+                        ));
+                    }
+                    self.policy
+                        .check_target_label_risk(Some(&chosen.label), effective_confirm_risky)?;
+                    let geom = self.ensure_geometry().await?;
+                    let (cx, cy) = chosen.center_pt.ok_or_else(|| {
+                        CoreError::with_details(
+                            "ALERT_BUTTON_NO_FRAME",
+                            format!("Alert button {:?} has no on-screen coordinates.", chosen.label),
+                            None,
+                            serde_json::json!({ "button": chosen, "active_alert": alert }),
+                        )
+                    })?;
+                    let (hx, hy) = to_oriented_hid_point(
+                        cx,
+                        cy,
+                        CoordinateSpace::Point,
+                        Some(&geom),
+                    )?;
+                    self.backend.tap(hx, hy).await?;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let remaining_alert = match tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        self.read_ax_normalized(Some(Duration::ZERO), false, false, false),
+                    )
+                    .await
+                    {
+                        Ok(Ok((_, after_screen))) => detect_active_alert(&after_screen),
+                        _ => None,
+                    };
+                    extra.insert("alert_found".into(), Value::Bool(true));
+                    extra.insert("dismissed".into(), Value::Bool(remaining_alert.is_none()));
+                    extra.insert("is_system_alert".into(), Value::Bool(alert.is_system_alert));
+                    extra.insert("banner_present".into(), Value::Bool(alert.banner_present));
+                    if let Some(title) = alert.title {
+                        extra.insert("alert_title".into(), Value::String(title));
+                    }
+                    extra.insert("tapped_button".into(), serde_json::to_value(&chosen)?);
+                    if let Some(rem) = remaining_alert {
+                        extra.insert("remaining_alert".into(), serde_json::to_value(rem)?);
+                    }
+                }
+                "ax_action" => {
+                    let ax_act = parse_ax_action_name(
+                        req.ax_action
+                            .as_deref()
+                            .or(req.direction.as_deref())
+                            .unwrap_or("activate"),
+                    )?;
+                    let (_, screen) = self
+                        .read_ax_normalized(Some(Duration::from_millis(1500)), true, false, false)
+                        .await?;
+                    let target_el: AxElement = if let Some(ref sel_val) = req.selector {
+                        let sel = parse_selector_value(sel_val)?;
+                        resolve_one(&sel, &screen, true)?.clone()
+                    } else if let Some(ref el_ref) = req.element_ref {
+                        let clean_ref = el_ref.trim().trim_start_matches('@');
+                        if let Some(found) = screen.elements.iter().find(|e| e.id == clean_ref) {
+                            found.clone()
+                        } else {
+                            let sel = parse_selector_value(&serde_json::json!({ "label": clean_ref }))?;
+                            resolve_one(&sel, &screen, true)?.clone()
+                        }
+                    } else {
+                        let mut sel_map = Map::new();
+                        if let Some(ref lbl) = req.label {
+                            if req.exact {
+                                sel_map.insert("label".into(), Value::String(lbl.clone()));
+                            } else {
+                                sel_map.insert("label_contains".into(), Value::String(lbl.clone()));
+                            }
+                        }
+                        if let Some(ref id) = req.identifier {
+                            sel_map.insert("id".into(), Value::String(id.clone()));
+                        }
+                        if let Some(ref role) = req.role {
+                            sel_map.insert("role".into(), Value::String(role.clone()));
+                        }
+                        if sel_map.is_empty() {
+                            return Err(CoreError::coded(
+                                "INVALID_PARAMS",
+                                "ax_action requires `selector`, `ref`, `label`, `identifier`, or `role`.",
+                            ));
+                        }
+                        let sel = parse_selector_value(&Value::Object(sel_map))?;
+                        resolve_one(&sel, &screen, true)?.clone()
+                    };
+                    self.policy
+                        .check_target_label_risk(target_el.label.as_deref(), effective_confirm_risky)?;
+                    let res = self
+                        .backend
+                        .ax_perform_action(
+                            target_el.key,
+                            Some(&target_el.id),
+                            target_el.label.as_deref(),
+                            ax_act,
+                        )
+                        .await?;
+                    extra.insert("ax_action".into(), res);
+                    extra.insert("target_id".into(), Value::String(target_el.id));
+                    if let Some(lbl) = target_el.label {
+                        extra.insert("target_label".into(), Value::String(lbl));
+                    }
                 }
                 other => {
                     return Err(CoreError::coded(
@@ -9551,6 +9828,41 @@ impl PhoneClient {
                         )
                     })?;
             }
+            "clipboard_get" => {}
+            "clipboard_set" => {
+                let has_text = req.text.is_some();
+                let has_img = req
+                    .image_path
+                    .as_deref()
+                    .or(req.local_path.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_text && !has_img {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "clipboard_set requires either `text` or `image_path`.",
+                    ));
+                }
+            }
+            "handle_alert" => {}
+            "ax_action" => {
+                let _ = parse_ax_action_name(
+                    req.ax_action
+                        .as_deref()
+                        .or(req.direction.as_deref())
+                        .unwrap_or("activate"),
+                )?;
+                if req.selector.is_none()
+                    && req.element_ref.is_none()
+                    && req.label.is_none()
+                    && req.identifier.is_none()
+                    && req.role.is_none()
+                {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "ax_action requires `selector`, `ref`, `label`, `identifier`, or `role`.",
+                    ));
+                }
+            }
             "tap" | "double_tap" | "long_press" => {
                 if req.x.is_some() && req.y.is_some() {
                     return Ok(());
@@ -9658,14 +9970,177 @@ impl PhoneClient {
             return Ok(g);
         }
         let info = self.backend.status().await?;
-        let w = info.screen_width.unwrap_or(1179);
-        let h = info.screen_height.unwrap_or(2556);
+        let mut w = info.screen_width.unwrap_or(1179);
+        let mut h = info.screen_height.unwrap_or(2556);
+        let mut orientation = info.orientation.as_canonical_str();
+        // On cold daemon starts (especially landscape iPads where lockdown static dimensions
+        // report portrait pixels), perform one fast screenshot dimension probe before the first
+        // HID touch so portrait/landscape orientation and pixel bounds are synced automatically.
+        if !self.backend.is_mock()
+            && (info.device_class == DeviceClass::IPad
+                || info.screen_width.is_none()
+                || info.screen_height.is_none())
+            && let Ok(Ok(bytes)) =
+                tokio::time::timeout(Duration::from_secs(3), self.backend.screenshot(true)).await
+            && let Ok(img) = image::load_from_memory(&bytes)
+        {
+            let (pw, ph) = (img.width(), img.height());
+            if pw > 0 && ph > 0 {
+                w = pw;
+                h = ph;
+                orientation = if pw > ph {
+                    if orientation == "landscape_right" {
+                        "landscape_right"
+                    } else {
+                        "landscape_left"
+                    }
+                } else if orientation == "portrait_upside_down" {
+                    "portrait_upside_down"
+                } else {
+                    "portrait"
+                };
+            }
+        }
         let scale = info
             .scale
             .unwrap_or(if w.min(h) >= 1000 { 3.0 } else { 2.0 });
-        let geom = ScreenGeometry::new(w, h, info.orientation.as_canonical_str(), scale)?;
+        let geom = ScreenGeometry::new(w, h, orientation, scale)?;
         self.state.lock().await.last_geometry = Some(geom.clone());
         Ok(geom)
+    }
+
+    /// Read the device's general clipboard (read-only: text + UTI metadata + image presence).
+    pub async fn clipboard_get(&self) -> CoreResult<Value> {
+        let content: ClipboardContent = self.backend.get_clipboard().await?;
+        let has_text = content.text.is_some();
+        Ok(serde_json::json!({
+            "ok": true,
+            "text": content.text,
+            "has_text": has_text,
+            "has_image": content.has_image,
+            "image_uti": content.image_uti,
+            "image_bytes": content.image_bytes,
+            "item_count": content.item_count,
+            "utis": content.types,
+            "types": content.types,
+            "total_bytes": content.total_bytes,
+            "change_count": content.change_count,
+            "empty": content.empty,
+        }))
+    }
+
+    /// Write plain UTF-8 text or a local PNG/JPEG image to the device's general clipboard.
+    /// Routed through [`Self::act`] so control policy, pause, taint, and control-lock gates apply.
+    pub async fn clipboard_set(
+        &self,
+        text: Option<&str>,
+        image_path: Option<&Path>,
+        session_key: Option<&str>,
+    ) -> CoreResult<Value> {
+        self.act(&PhoneAction {
+            action: Some("clipboard_set".to_string()),
+            text: text.map(ToString::to_string),
+            image_path: image_path.map(|p| p.to_string_lossy().into_owned()),
+            session_key: session_key.map(ToString::to_string),
+            ..PhoneAction::default()
+        })
+        .await
+    }
+
+    /// Inspect whether a system alert, permission dialog, or notification banner is currently active.
+    pub async fn alert_status(&self) -> CoreResult<Value> {
+        let (_, screen) = self
+            .read_ax_normalized(Some(Duration::ZERO), false, false, false)
+            .await?;
+        let alert = detect_active_alert(&screen);
+        Ok(serde_json::json!({
+            "ok": true,
+            "has_alert": alert.is_some(),
+            "active_alert": alert,
+        }))
+    }
+
+    /// Resolve a bundle ID OR human-friendly display name (e.g. `"Settings"`, `"카카오톡"`,
+    /// `"Freeform"`) to `(bundle_id, resolved_display_name_if_mapped)`.
+    pub(crate) async fn resolve_app_identifier(
+        &self,
+        input: &str,
+    ) -> CoreResult<(String, Option<String>)> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "bundle_id or app name must not be empty.",
+            ));
+        }
+        // Fast path: already looks like a reverse-DNS bundle identifier (e.g. com.apple.Preferences).
+        if looks_like_bundle_id(trimmed) {
+            return Ok((trimmed.to_string(), None));
+        }
+        let mut apps = self.backend.list_apps(true, false, None).await?;
+        if apps.is_empty() {
+            apps = self.backend.list_apps(true, true, None).await?;
+        }
+        let needle = trimmed.to_ascii_lowercase();
+
+        // 1. Exact bundle_id match (case-insensitive)
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.bundle_id.trim().to_ascii_lowercase() == needle)
+        {
+            return Ok((app.bundle_id.clone(), None));
+        }
+        // 2. Exact display-name match (case-insensitive)
+        let exact_names: Vec<&AppInfoEntry> = apps
+            .iter()
+            .filter(|a| a.name.trim().to_ascii_lowercase() == needle)
+            .collect();
+        if exact_names.len() == 1 {
+            return Ok((
+                exact_names[0].bundle_id.clone(),
+                Some(exact_names[0].name.clone()),
+            ));
+        }
+        if exact_names.len() > 1 {
+            return Err(ambiguous_app_error(trimmed, &exact_names));
+        }
+        // 3. Prefix display-name match
+        let prefix_names: Vec<&AppInfoEntry> = apps
+            .iter()
+            .filter(|a| a.name.trim().to_ascii_lowercase().starts_with(&needle))
+            .collect();
+        if prefix_names.len() == 1 {
+            return Ok((
+                prefix_names[0].bundle_id.clone(),
+                Some(prefix_names[0].name.clone()),
+            ));
+        }
+        if prefix_names.len() > 1 {
+            return Err(ambiguous_app_error(trimmed, &prefix_names));
+        }
+        // 4. Substring match on name or bundle_id
+        let contains_matches: Vec<&AppInfoEntry> = apps
+            .iter()
+            .filter(|a| {
+                a.name.to_ascii_lowercase().contains(&needle)
+                    || a.bundle_id.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+        if contains_matches.len() == 1 {
+            return Ok((
+                contains_matches[0].bundle_id.clone(),
+                Some(contains_matches[0].name.clone()),
+            ));
+        }
+        if contains_matches.len() > 1 {
+            return Err(ambiguous_app_error(trimmed, &contains_matches));
+        }
+        Err(CoreError::with_details(
+            "APP_NOT_FOUND",
+            format!("No installed app matched name or bundle ID {trimmed:?}."),
+            Some("Run `agent-iphone apps` to inspect installed app names and bundle IDs.".into()),
+            serde_json::json!({ "query": trimmed }),
+        ))
     }
 
     async fn read_post_fill_ax(
@@ -12843,6 +13318,18 @@ impl PhoneClient {
                 self.fill_secret(&req).await
             }
             "live_activities" | "phone_live_activities" => self.live_activities().await,
+            "clipboard_get" | "phone_clipboard_get" => self.clipboard_get().await,
+            "clipboard_set" | "phone_clipboard_set" => {
+                let text = params.get("text").and_then(Value::as_str);
+                let image_path = params
+                    .get("image_path")
+                    .or_else(|| params.get("local_path"))
+                    .and_then(Value::as_str)
+                    .map(Path::new);
+                let session_key = params.get("session_key").and_then(Value::as_str);
+                self.clipboard_set(text, image_path, session_key).await
+            }
+            "alert_status" | "phone_alert_status" => self.alert_status().await,
             "mitm_proxy" | "mitm" | "phone_mitm_proxy" => {
                 let action = params
                     .get("action")
@@ -14120,6 +14607,87 @@ fn vision_elements_to_ax_screen(
         apps: Vec::new(),
         elements: ax_elements,
         element_count: count,
+    }
+}
+
+fn looks_like_bundle_id(input: &str) -> bool {
+    let s = input.trim();
+    if !s.contains('.') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    !first.is_empty()
+        && !second.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn ambiguous_app_error(query: &str, matches: &[&AppInfoEntry]) -> CoreError {
+    let candidates: Vec<Value> = matches
+        .iter()
+        .take(10)
+        .map(|a| {
+            serde_json::json!({
+                "bundle_id": a.bundle_id,
+                "name": a.name,
+            })
+        })
+        .collect();
+    CoreError::with_details(
+        "AMBIGUOUS_APP_NAME",
+        format!(
+            "App name {query:?} matched {} installed apps; specify a more exact name or bundle ID.",
+            matches.len()
+        ),
+        Some("Use the exact `bundle_id` from `candidates`.".into()),
+        serde_json::json!({
+            "query": query,
+            "candidates": candidates,
+        }),
+    )
+}
+
+fn detect_clipboard_image_uti(path: &Path, bytes: &[u8]) -> CoreResult<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Ok("public.png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok("public.jpeg");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Ok("public.png"),
+        Some("jpg" | "jpeg") => Ok("public.jpeg"),
+        _ => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported clipboard image format for {}; only PNG and JPEG are supported.",
+                path.display()
+            ),
+        )),
+    }
+}
+
+fn parse_ax_action_name(raw: &str) -> CoreResult<AxAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "activate" | "press" | "tap" | "default" => Ok(AxAction::Activate),
+        "increment" | "inc" | "+" => Ok(AxAction::Increment),
+        "decrement" | "dec" | "-" => Ok(AxAction::Decrement),
+        "scroll" | "scroll_to_visible" | "scroll-to-visible" => Ok(AxAction::ScrollToVisible),
+        "show_menu" | "show-menu" | "menu" | "context_menu" => Ok(AxAction::ShowMenu),
+        "magic_tap" | "magic-tap" => Ok(AxAction::MagicTap),
+        other => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported ax_action {other:?}; expected activate, increment, decrement, scroll_to_visible, show_menu, or magic_tap."
+            ),
+        )),
     }
 }
 
@@ -23615,5 +24183,227 @@ mod wait_ready_tests {
         assert_eq!(svg["ok"], true);
         assert_eq!(svg["stroke_count"], 2);
         assert!(svg["total_points"].as_u64().unwrap_or(0) >= 12);
+    }
+
+    #[tokio::test]
+    async fn practical_v0419_clipboard_app_name_alert_ax_action_and_lock_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. Clipboard text & PNG image round-trip + read-only enforcement
+        let set_txt = client
+            .clipboard_set(Some("안녕 아이폰!"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(set_txt["ok"], true);
+        assert_eq!(set_txt["kind"], "text");
+
+        let ro_client = PhoneClient::new(
+            Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+            ControlPolicy::new(false, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf());
+        let got_txt = ro_client.clipboard_get().await.unwrap();
+        assert_eq!(got_txt["text"], "안녕 아이폰!");
+        assert_eq!(got_txt["has_text"], true);
+        let ro_err = ro_client
+            .clipboard_set(Some("blocked"), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(ro_err.code(), "CONTROL_DISABLED");
+
+        let img_file = tmp.path().join("sample.png");
+        std::fs::write(
+            &img_file,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+        )
+        .unwrap();
+        let set_img = client
+            .clipboard_set(None, Some(&img_file), None)
+            .await
+            .unwrap();
+        assert_eq!(set_img["ok"], true);
+        assert_eq!(set_img["kind"], "image");
+        let got_img = ro_client.clipboard_get().await.unwrap();
+        assert_eq!(got_img["has_image"], true);
+        assert_eq!(got_img["image_uti"], "public.png");
+
+        // 2. App launch & terminate by human display name ("Settings" -> com.apple.Preferences)
+        let launch_res = client
+            .act(&PhoneAction {
+                action: Some("launch_app".into()),
+                bundle_id: Some("Settings".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(launch_res["bundle_id"], "com.apple.Preferences");
+        assert_eq!(launch_res["resolved_from_name"], "Settings");
+        assert_eq!(launch_res["resolved_app_name"], "Settings");
+
+        let missing_err = client
+            .act(&PhoneAction {
+                action: Some("launch_app".into()),
+                bundle_id: Some("NoSuchAppNameAnywhere".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code(), "APP_NOT_FOUND");
+
+        // 3. Active alert surfacing in read_with_fallback + safe handle_alert & destructive block
+        {
+            let mut scr = backend.ax_screen.lock().await;
+            scr.apps.push(agent_iphone_protocol::AxAppInfo {
+                name: Some("SpringBoard".into()),
+                pid: 99,
+                bundle_id: Some("com.apple.springboard".into()),
+            });
+            scr.elements.push(AxElement {
+                id: "al-title".into(),
+                role: "static_text".into(),
+                label: Some("Delete Account?".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 40.0,
+                    y: 320.0,
+                    w: 313.0,
+                    h: 30.0,
+                }),
+                traits: vec!["header".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 99,
+                app_pid: Some(99),
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.elements.push(AxElement {
+                id: "al-cancel".into(),
+                role: "button".into(),
+                label: Some("취소".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 40.0,
+                    y: 420.0,
+                    w: 150.0,
+                    h: 44.0,
+                }),
+                traits: vec!["button".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 99,
+                app_pid: Some(99),
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.elements.push(AxElement {
+                id: "al-del".into(),
+                role: "button".into(),
+                label: Some("삭제".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: Some(agent_iphone_protocol::AxRect {
+                    x: 203.0,
+                    y: 420.0,
+                    w: 150.0,
+                    h: 44.0,
+                }),
+                traits: vec!["button".into()],
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 99,
+                app_pid: Some(99),
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.element_count = scr.elements.len();
+        }
+        let read_val = client
+            .read_with_fallback(false, false, false, false, Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(read_val["active_alert"]["is_system_alert"], true);
+
+        let dest_err = client
+            .act(&PhoneAction {
+                action: Some("handle_alert".into()),
+                label: Some("삭제".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dest_err.code(), "RISKY_ACTION_BLOCKED");
+
+        let dismiss_res = client
+            .act(&PhoneAction {
+                action: Some("handle_alert".into()),
+                prefer: Some("cancel".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(dismiss_res["ok"], true);
+        assert_eq!(dismiss_res["tapped_button"]["label"], "취소");
+
+        // 4. Native AX action end-to-end
+        let ax_res = client
+            .act(&PhoneAction {
+                action: Some("ax_action".into()),
+                selector: Some(serde_json::json!("Wi-Fi")),
+                ax_action: Some("activate".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ax_res["ok"], true);
+        assert!(
+            ax_res["target_label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Wi-Fi")
+        );
+
+        // 5. Enriched CONTROL_LOCKED error carries remaining_s + hint
+        let lock = ControlLock::in_dir(tmp.path().to_path_buf());
+        lock.change(
+            "acquire",
+            Some("other-session"),
+            Some("other-agent"),
+            Some("sidestore"),
+            Some(60),
+        )
+        .unwrap();
+        let locked_err = lock.check_admitted(Some("my-session")).unwrap_err();
+        assert_eq!(locked_err.code(), "CONTROL_LOCKED");
+        let env = locked_err.to_json_envelope();
+        assert!(env["details"]["remaining_s"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(
+            env["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("agent-iphone lock wait --auto-acquire")
+        );
     }
 }

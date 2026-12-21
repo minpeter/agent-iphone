@@ -1458,6 +1458,14 @@ async fn handle_connection(
                 "removed": removed,
                 "activeSessions": sessions.len(),
             });
+            if removed
+                && let Some(sid) = session_header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                server.release_http_session_lock(sid).await;
+            }
             let bytes = serde_json::to_vec(&payload).unwrap_or_default();
             write_http_response(
                 &mut stream,
@@ -1619,6 +1627,9 @@ async fn handle_connection(
                     SessionTouchResult::Touched { evicted } => {
                         if !evicted.is_empty() {
                             tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                            for ev_sid in &evicted {
+                                server.release_http_session_lock(ev_sid).await;
+                            }
                         }
                         sid.to_string()
                     }
@@ -1639,6 +1650,9 @@ async fn handle_connection(
                             let (new_id, evicted) = sessions.create_session(auth.client_id.clone());
                             if !evicted.is_empty() {
                                 tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                                for ev_sid in &evicted {
+                                    server.release_http_session_lock(ev_sid).await;
+                                }
                             }
                             new_id
                         } else {
@@ -1659,6 +1673,9 @@ async fn handle_connection(
                     let (new_id, evicted) = sessions.create_session(auth.client_id.clone());
                     if !evicted.is_empty() {
                         tracing::debug!(evicted = ?evicted, "Evicted idle/LRU HTTP MCP sessions");
+                        for ev_sid in &evicted {
+                            server.release_http_session_lock(ev_sid).await;
+                        }
                     }
                     new_id
                 }
@@ -1678,7 +1695,10 @@ async fn handle_connection(
                         continue;
                     }
                     let line = serde_json::to_string(&item).unwrap_or_default();
-                    if let Some(resp) = server.handle_json_line(&line).await {
+                    if let Some(resp) = server
+                        .handle_json_line_for_session(&line, Some(&session_id))
+                        .await
+                    {
                         responses.push(resp);
                     }
                 }
@@ -1707,7 +1727,10 @@ async fn handle_connection(
                 .await;
             }
 
-            match server.handle_json_line(body_str).await {
+            match server
+                .handle_json_line_for_session(body_str, Some(&session_id))
+                .await
+            {
                 Some(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     write_http_response(
@@ -2819,6 +2842,138 @@ mod tests {
         assert_eq!(
             init_json["result"]["capabilities"]["tools"]["listChanged"],
             false
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_mcp_sessions_isolate_control_lock_and_release_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_lock_policy(agent_iphone_core::LockPolicy::Auto),
+        );
+        let server = Arc::new(
+            McpServer::new(client, None).with_lock_policy(agent_iphone_core::LockPolicy::Auto),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = serve_http_on_listener(server, listener, None).await;
+        });
+
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+        let init_a = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                init_body.len(),
+                init_body
+            ),
+        )
+        .await;
+        assert!(init_a.starts_with("HTTP/1.1 200 OK"), "init A: {init_a}");
+        let sid_a = init_a
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Mcp-Session-Id: ")
+                    .or_else(|| l.strip_prefix("mcp-session-id: "))
+            })
+            .expect("Session A header")
+            .trim()
+            .to_string();
+
+        let init_b = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                init_body.len(),
+                init_body
+            ),
+        )
+        .await;
+        assert!(init_b.starts_with("HTTP/1.1 200 OK"), "init B: {init_b}");
+        let sid_b = init_b
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Mcp-Session-Id: ")
+                    .or_else(|| l.strip_prefix("mcp-session-id: "))
+            })
+            .expect("Session B header")
+            .trim()
+            .to_string();
+        assert_ne!(sid_a, sid_b);
+
+        // Session A runs phone_observe without explicit session_key -> auto-acquires under sid_a.
+        let obs_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_observe","arguments":{"include_image":false}}}"#;
+        let obs_a = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                obs_body.len(),
+                obs_body
+            ),
+        )
+        .await;
+        assert!(obs_a.starts_with("HTTP/1.1 200 OK"), "obs A: {obs_a}");
+        let obs_a_json = http_json_body(&obs_a);
+        assert_eq!(
+            obs_a_json["result"]["isError"],
+            Value::Bool(false),
+            "obs A body: {obs_a_json}"
+        );
+
+        // Session B attempts phone_observe -> MUST be rejected with CONTROL_LOCKED (distinct HTTP session).
+        let obs_b = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                obs_body.len(),
+                obs_body
+            ),
+        )
+        .await;
+        assert!(obs_b.starts_with("HTTP/1.1 200 OK"), "obs B: {obs_b}");
+        let obs_b_json = http_json_body(&obs_b);
+        assert_eq!(
+            obs_b_json["result"]["isError"],
+            Value::Bool(true),
+            "obs B must be locked: {obs_b_json}"
+        );
+        let obs_b_text = obs_b_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            obs_b_text.contains("CONTROL_LOCKED"),
+            "expected CONTROL_LOCKED, got: {obs_b_text}"
+        );
+
+        // DELETE /mcp for Session A releases Session A's lock cleanly.
+        let del_a = send_raw_http(
+            addr,
+            &format!("DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid_a}\r\n\r\n"),
+        )
+        .await;
+        assert!(del_a.starts_with("HTTP/1.1 200 OK"), "DELETE A: {del_a}");
+
+        // Session B can now observe cleanly!
+        let obs_b2 = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                obs_body.len(),
+                obs_body
+            ),
+        )
+        .await;
+        assert!(obs_b2.starts_with("HTTP/1.1 200 OK"), "obs B2: {obs_b2}");
+        let obs_b2_json = http_json_body(&obs_b2);
+        assert_eq!(
+            obs_b2_json["result"]["isError"],
+            Value::Bool(false),
+            "obs B2 body: {obs_b2_json}"
         );
 
         task.abort();

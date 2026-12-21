@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use agent_iphone_core::{
     AndroidAdbDriver, CompositeSecretProvider, ConnectionConfig, ControlPolicy, IosSimulatorDriver,
-    PhoneClient, SecretHandle, SecretProvider, TargetPlatform, X86SimDriver, default_ipc_endpoint,
+    LOCK_POLICY_ENV, LockPolicy, PhoneClient, SecretHandle, SecretProvider, TargetPlatform,
+    X86SimDriver, default_ipc_endpoint,
 };
 use agent_iphone_mcp::{
     HttpMcpConfig, McpServer, SchemaProfile, ToolProfile, serve_http, validate_catalog,
@@ -134,6 +135,10 @@ struct McpCli {
     /// Optional local TCP target (`ip:port`) allowlisted for multiplexed WAN relay forwarding.
     #[arg(long)]
     relay_forward_target: Option<SocketAddr>,
+
+    /// Unheld control-lock admission policy: `auto` (default sliding lease), `strict` (require explicit lock), or `advisory`.
+    #[arg(long, env = LOCK_POLICY_ENV)]
+    lock_policy: Option<String>,
 
     /// Strictly opt-in trajectory & diagnostic capture directory ("ultimate mode").
     /// Disabled by default; env-var alternative requires BOTH `AGENT_IPHONE_TRAJECTORY_CAPTURE=1`
@@ -269,8 +274,18 @@ async fn async_main() -> Result<()> {
             ),
         }
     };
+    let lock_policy = match args.lock_policy.as_deref() {
+        Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unsupported --lock-policy {:?}; expected 'auto', 'strict', or 'advisory'",
+                raw
+            )
+        })?,
+        None => LockPolicy::from_env_or(LockPolicy::Auto),
+    };
     let client = Arc::new(
         base_client
+            .with_lock_policy(lock_policy)
             .with_require_human_approval(args.require_human_approval)
             .with_always_require_passkey(args.require_passkey)
             .with_trajectory_config(trajectory_cfg, "mcp"),
@@ -284,6 +299,7 @@ async fn async_main() -> Result<()> {
     });
     let server = Arc::new(
         McpServer::with_profiles(client, filter.as_deref(), profile, tool_profile)
+            .with_lock_policy(lock_policy)
             .with_optional_daemon_endpoint(daemon_endpoint),
     );
     if args.print_tools {

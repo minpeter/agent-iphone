@@ -16,11 +16,11 @@ use agent_iphone_core::{
     CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, ConnectionConfig, CoreError,
     CoreResult, DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
     FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
-    MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction, PhoneBackend,
-    PhoneClient, PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions, SecretHandle,
-    SyslogFilter, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts,
-    parse_canvas_device_specs, run_script,
+    LockPolicy, MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction,
+    PhoneBackend, PhoneClient, PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions,
+    SecretHandle, SyslogFilter, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions,
+    call_ipc, current_process_identity, device_runtime_dir_for, find_script, is_daemon_unreachable,
+    list_scripts, parse_canvas_device_specs, run_script,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -52,6 +52,22 @@ use crate::workflows::{
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// MCP protocol versions negotiated during `initialize` (newest-first preference).
 pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+/// Concise operational guidance returned in MCP `initialize.instructions`.
+pub const MCP_INSTRUCTIONS: &str = "iPhone/iPad automation via agent-iphone (iOS CoreDevice/HID, WDA, Simulator, Android ADB).\n\
+- Multi-agent exclusive control lock: for multi-step flows, call `phone_control_lock(operation=\"acquire\", owner=..., reason=...)` up front and `phone_control_lock(operation=\"release\")` as soon as you finish.\n\
+- Adaptive auto-lock (default `AGENT_IPHONE_LOCK_POLICY=auto`): the first interactive read/action automatically acquires a short sliding per-session lease (blocking competing threads with `CONTROL_LOCKED`) and upgrades seamlessly if you later call explicit `acquire`; it releases automatically on idle or MCP exit (with instant dead-PID reclamation on Linux `/proc`, and EOF/signal teardown + short sliding TTL on macOS/Windows).\n\
+- `phone_fill_secret` never cold-auto-acquires a lock — hold an explicit or auto lease (e.g. from `phone_observe` or `phone_control_lock(acquire)`) before injecting credentials.\n\
+- If any call returns `CONTROL_LOCKED`, never busy-poll — wait in the event-driven FIFO queue with `phone_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...)` (or `phone_wait_ready(auto_acquire=true)`).\n\
+- Observe-act loop: `phone_observe` -> `phone_act` (prefer `ref`/`text`/`label` over raw coordinates) -> verify; use `phone_fill_secret` for credentials/OTP so secrets never enter tool logs.";
+
+tokio::task_local! {
+    /// Active Streamable HTTP `Mcp-Session-Id` scoped per HTTP request so concurrent HTTP clients
+    /// receive isolated derived session keys instead of colliding on `default_session_key`.
+    static CURRENT_HTTP_SESSION_ID: Option<String>;
+    /// Explicit caller `session_key` preserved across compact-profile wrapper helpers
+    /// (`phone_describe`, `phone_control`, `phone_eval`) and extended `phone_diagnose` sub-calls.
+    static CURRENT_EXPLICIT_SESSION_KEY: Option<String>;
+}
 /// Maximum stdio JSON-RPC line length (4 MiB, matching Streamable HTTP).
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent in-flight stdio JSON-RPC request tasks.
@@ -78,7 +94,9 @@ pub struct McpServer {
     tool_profile: ToolProfile,
     default_session_key: String,
     ephemeral_session_key: bool,
+    lock_policy: LockPolicy,
     daemon_endpoint: Option<PathBuf>,
+    touched_daemon_udids: std::sync::Mutex<HashSet<Option<String>>>,
     in_flight: std::sync::Mutex<HashMap<String, InFlightRequest>>,
     next_flight_token: AtomicU64,
     subscribed_resources: Arc<std::sync::Mutex<HashSet<String>>>,
@@ -162,6 +180,11 @@ impl McpServer {
                 .with_base_runtime_dir(base_runtime_dir)
                 .with_factory(factory),
         );
+        let lock_policy = if client.lock_policy() == LockPolicy::Strict {
+            LockPolicy::Strict
+        } else {
+            LockPolicy::from_env_or(LockPolicy::Auto)
+        };
         Self {
             client,
             fleet,
@@ -172,7 +195,9 @@ impl McpServer {
             tool_profile,
             default_session_key,
             ephemeral_session_key,
+            lock_policy,
             daemon_endpoint: None,
+            touched_daemon_udids: std::sync::Mutex::new(HashSet::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
             next_flight_token: AtomicU64::new(1),
             subscribed_resources: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -218,10 +243,91 @@ impl McpServer {
         self.daemon_endpoint.as_deref()
     }
 
+    /// Configure the unheld control-lock admission policy for this MCP server (`auto`, `strict`, `advisory`).
+    /// Monotonically clamps against the underlying `PhoneClient`'s lock policy (`Strict > Auto > Advisory`).
+    pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
+        self.lock_policy = self.client.lock_policy().max_strictness(policy);
+        self
+    }
+
+    pub fn lock_policy(&self) -> LockPolicy {
+        self.lock_policy
+    }
+
+    fn http_derived_session_key(&self, http_session_id: &str) -> String {
+        format!(
+            "{}:http:{}",
+            self.default_session_key,
+            http_session_id.trim()
+        )
+    }
+
     fn resolve_session_key(&self, explicit: Option<String>) -> Option<String> {
-        explicit
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(self.default_session_key.clone()))
+        if let Some(sk) = explicit.filter(|s| !s.trim().is_empty()) {
+            return Some(sk);
+        }
+        if let Ok(Some(sk)) = CURRENT_EXPLICIT_SESSION_KEY.try_with(Clone::clone)
+            && !sk.trim().is_empty()
+        {
+            return Some(sk);
+        }
+        if let Ok(Some(http_sid)) = CURRENT_HTTP_SESSION_ID.try_with(Clone::clone)
+            && !http_sid.trim().is_empty()
+        {
+            return Some(self.http_derived_session_key(&http_sid));
+        }
+        Some(self.default_session_key.clone())
+    }
+
+    /// Release any control lock held by an evicted or deleted Streamable HTTP MCP session.
+    pub async fn release_http_session_lock(&self, http_session_id: &str) {
+        if !self.client.policy().allow_control || http_session_id.trim().is_empty() {
+            return;
+        }
+        let derived_key = self.http_derived_session_key(http_session_id);
+        self.release_session_key_lock(&derived_key).await;
+    }
+
+    async fn release_session_key_lock(&self, session_key: &str) {
+        if !self.client.policy().allow_control || session_key.trim().is_empty() {
+            return;
+        }
+        if let Some(endpoint) = self.daemon_endpoint.as_ref() {
+            let mut udids: Vec<Option<String>> = self
+                .touched_daemon_udids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            if udids.is_empty() {
+                udids.push(None);
+            }
+            for udid in udids {
+                let mut rel = serde_json::json!({
+                    "operation": "release",
+                    "session_key": session_key,
+                    "end_keep_awake": true,
+                });
+                if let Some(u) = udid {
+                    rel.as_object_mut()
+                        .unwrap()
+                        .insert("udid".into(), Value::String(u));
+                }
+                let _ = agent_iphone_core::call_ipc_with_timeout(
+                    endpoint,
+                    "control_lock",
+                    rel,
+                    Duration::from_secs(2),
+                )
+                .await;
+            }
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.fleet.teardown_all_on_process_exit(Some(session_key)),
+        )
+        .await;
     }
 
     pub const fn schema_profile(&self) -> SchemaProfile {
@@ -316,21 +422,38 @@ impl McpServer {
     /// in-process `DisplayService` streams and keep-awake tasks to sleep.
     pub async fn teardown_on_shutdown(&self) {
         self.abort_all_in_flight();
-        let ephemeral_key = self
-            .ephemeral_session_key
+        let ephemeral_key = (self.ephemeral_session_key && self.client.policy().allow_control)
             .then_some(self.default_session_key.as_str());
         if let (Some(sk), Some(endpoint)) = (ephemeral_key, self.daemon_endpoint.as_ref()) {
-            let _ = agent_iphone_core::call_ipc_with_timeout(
-                endpoint,
-                "control_lock",
-                serde_json::json!({
+            let mut udids: Vec<Option<String>> = self
+                .touched_daemon_udids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            if udids.is_empty() {
+                udids.push(None);
+            }
+            for udid in udids {
+                let mut rel = serde_json::json!({
                     "operation": "release",
                     "session_key": sk,
                     "end_keep_awake": true,
-                }),
-                Duration::from_secs(2),
-            )
-            .await;
+                });
+                if let Some(u) = udid {
+                    rel.as_object_mut()
+                        .unwrap()
+                        .insert("udid".into(), Value::String(u));
+                }
+                let _ = agent_iphone_core::call_ipc_with_timeout(
+                    endpoint,
+                    "control_lock",
+                    rel,
+                    Duration::from_secs(2),
+                )
+                .await;
+            }
         }
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
@@ -692,6 +815,22 @@ impl McpServer {
     }
 
     /// Process a single JSON-RPC 2.0 request line (or batch). Returns `None` for notifications.
+    /// Handle a single JSON-RPC line scoped to a Streamable HTTP `Mcp-Session-Id` so each HTTP
+    /// client receives an isolated derived session key for control-lock enforcement.
+    pub async fn handle_json_line_for_session(
+        &self,
+        line: &str,
+        http_session_id: Option<&str>,
+    ) -> Option<Value> {
+        let sid = http_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        CURRENT_HTTP_SESSION_ID
+            .scope(sid, self.handle_json_line(line))
+            .await
+    }
+
     pub async fn handle_json_line(&self, line: &str) -> Option<Value> {
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -779,7 +918,8 @@ impl McpServer {
                     "serverInfo": {
                         "name": "agent-iphone",
                         "version": env!("CARGO_PKG_VERSION"),
-                    }
+                    },
+                    "instructions": MCP_INSTRUCTIONS,
                 }))
             }
             "ping" => Ok(serde_json::json!({})),
@@ -1022,6 +1162,56 @@ impl McpServer {
     }
 
     async fn dispatch_tool(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        let outer_sk = args
+            .get("session_key")
+            .or_else(|| args.get("params").and_then(|p| p.get("session_key")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(sk) = outer_sk {
+            return CURRENT_EXPLICIT_SESSION_KEY
+                .scope(Some(sk), Box::pin(self.dispatch_tool_scoped(name, args)))
+                .await;
+        }
+        Box::pin(self.dispatch_tool_scoped(name, args)).await
+    }
+
+    async fn admit_local_helper(
+        &self,
+        client: &PhoneClient,
+        method: &str,
+        params: &Value,
+    ) -> CoreResult<(agent_iphone_core::AdmitOutcome, Option<String>)> {
+        let explicit_sk = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let resolved_sk = self.resolve_session_key(explicit_sk);
+        let owner_hint = params
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let admit = client
+            .ensure_admitted_for_call(
+                method,
+                params,
+                Some(self.lock_policy),
+                self.client.policy().allow_control,
+                resolved_sk.as_deref(),
+                owner_hint.as_deref(),
+                Some(current_process_identity()),
+                "mcp",
+            )
+            .await?;
+        Ok((admit, resolved_sk))
+    }
+
+    async fn dispatch_tool_scoped(
         &self,
         name: &str,
         args: Value,
@@ -1663,11 +1853,21 @@ impl McpServer {
             }
         }
         let client = self.fleet.resolve(udid)?;
-        if matches!(action_str, "dom" | "console" | "network") {
+        let admit_params = serde_json::json!({ "action": action_str });
+        let (admit, resolved_sk) = self
+            .admit_local_helper(&client, "phone_webview", &admit_params)
+            .await?;
+        let res = if matches!(action_str, "dom" | "console" | "network") {
             Box::pin(client.webview_inspect_rich(action_str, bundle_id, arg, collect_ms)).await
         } else {
             Box::pin(client.webview("list", bundle_id, None, None, true, None)).await
+        };
+        if let Err(ref err) = res {
+            client
+                .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+                .await;
         }
+        res
     }
 
     async fn dispatch_list_files(
@@ -1738,8 +1938,23 @@ impl McpServer {
             }
         }
         let client = self.fleet.resolve(udid)?;
-        Box::pin(client.capture_traffic(duration_secs, max_packets, output_path, process_filter))
-            .await
+        let admit_params = serde_json::json!({ "duration_secs": duration_secs });
+        let (admit, resolved_sk) = self
+            .admit_local_helper(&client, "phone_traffic", &admit_params)
+            .await?;
+        let res = Box::pin(client.capture_traffic(
+            duration_secs,
+            max_packets,
+            output_path,
+            process_filter,
+        ))
+        .await;
+        if let Err(ref err) = res {
+            client
+                .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+                .await;
+        }
+        res
     }
 
     async fn dispatch_screen_history(&self, udid: Option<&str>) -> CoreResult<Value> {
@@ -1799,7 +2014,16 @@ impl McpServer {
             }
         }
         let client = self.fleet.resolve(udid)?;
-        Box::pin(client.clipboard_get()).await
+        let (admit, resolved_sk) = self
+            .admit_local_helper(&client, "phone_clipboard_get", &serde_json::json!({}))
+            .await?;
+        let res = Box::pin(client.clipboard_get()).await;
+        if let Err(ref err) = res {
+            client
+                .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+                .await;
+        }
+        res
     }
 
     async fn dispatch_alert_status(&self, udid: Option<&str>) -> CoreResult<Value> {
@@ -1862,7 +2086,17 @@ impl McpServer {
             }
         }
         let client = self.fleet.resolve(udid)?;
-        Box::pin(client.mitm_proxy(action, listen_addr, export_dir, clear)).await
+        let admit_params = serde_json::json!({ "action": action, "clear": clear });
+        let (admit, resolved_sk) = self
+            .admit_local_helper(&client, "phone_mitm_proxy", &admit_params)
+            .await?;
+        let res = Box::pin(client.mitm_proxy(action, listen_addr, export_dir, clear)).await;
+        if let Err(ref err) = res {
+            client
+                .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+                .await;
+        }
+        res
     }
 
     async fn dispatch_diagnose_extended(
@@ -2284,32 +2518,51 @@ impl McpServer {
             params.insert("require_passkey".into(), Value::Bool(true));
         }
 
-        // Ensure per-process session isolation across MCP processes talking to the shared daemon.
-        if matches!(
-            rpc_method,
-            "phone_control_lock"
-                | "phone_wait_ready"
-                | "phone_observe"
-                | "phone_act"
-                | "phone_batch"
-                | "phone_pilot"
-                | "phone_flow"
-                | "phone_explore"
-                | "phone_wait"
-                | "phone_wait_auth"
-                | "phone_push"
-                | "phone_fill_secret"
-                | "phone_dnd"
-                | "phone_script"
-        ) {
-            let explicit = params
-                .get("session_key")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            if let Some(sk) = self.resolve_session_key(explicit) {
-                params.insert("session_key".into(), Value::String(sk));
-            }
+        // Strip any untrusted internal transport keys smuggled in tool arguments before stamping
+        // verified MCP session, process-liveness, and lock-policy metadata.
+        for internal_key in [
+            "_process_bound",
+            "_owner_pid",
+            "_owner_start_ticks",
+            "_lock_policy",
+            "_allow_auto_acquire",
+        ] {
+            params.remove(internal_key);
         }
+
+        // Ensure per-process session isolation, process-bound PID liveness, and adaptive lock
+        // policy propagation across EVERY MCP call routed to the shared daemon.
+        let explicit_sk = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(sk) = self.resolve_session_key(explicit_sk) {
+            params.insert("session_key".into(), Value::String(sk));
+        }
+        let proc_id = current_process_identity();
+        params.insert("_process_bound".into(), Value::Bool(true));
+        params.insert("_owner_pid".into(), Value::from(proc_id.pid));
+        if let Some(ticks) = proc_id.start_ticks {
+            params.insert("_owner_start_ticks".into(), Value::from(ticks));
+        }
+        params.insert(
+            "_lock_policy".into(),
+            Value::String(self.lock_policy.as_str().to_string()),
+        );
+        params.insert(
+            "_allow_auto_acquire".into(),
+            Value::Bool(self.client.policy().allow_control),
+        );
+        let touched_udid = params
+            .get("udid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.touched_daemon_udids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(touched_udid);
 
         // Preserve MCP's default `include_image: true` across observation-producing tools.
         if matches!(
@@ -2414,6 +2667,35 @@ impl McpServer {
             self.fleet.resolve(requested_udid.as_deref())?
         };
 
+        // Enforce local read-only control policy, validate inputs, and run adaptive/strict/advisory
+        // control-lock admission BEFORE opening a trajectory step so malformed calls never touch
+        // the lock, denied competing callers never pollute another session's trajectory, and
+        // auto-acquired leases capture Step #1 natively.
+        self.enforce_local_control_policy(name, &args)?;
+        self.validate_mcp_tool_inputs(name, &args)?;
+        let explicit_sk = args
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let resolved_sk = self.resolve_session_key(explicit_sk);
+        let owner_hint = args
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let proc_id = current_process_identity();
+        let admit = client
+            .ensure_admitted_for_call(
+                name,
+                &args,
+                Some(self.lock_policy),
+                self.client.policy().allow_control,
+                resolved_sk.as_deref(),
+                owner_hint.as_deref(),
+                Some(proc_id),
+                "mcp",
+            )
+            .await?;
+
         let started_at = std::time::Instant::now();
         let should_record = client.trajectory().is_enabled()
             && !matches!(name, "phone_trajectory_status" | "phone_fleet_devices");
@@ -2473,7 +2755,16 @@ impl McpServer {
             )
             .await;
 
-        if should_record {
+        let rolled_back = match &result {
+            Err(err) => {
+                client
+                    .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+                    .await
+            }
+            Ok(_) => false,
+        };
+
+        if should_record && !rolled_back {
             let step_input = match &result {
                 Ok((val, _)) => agent_iphone_core::StepRecordInput {
                     method: name.to_string(),
@@ -2558,26 +2849,30 @@ impl McpServer {
                     .to_ascii_lowercase();
                 let sk = self.resolve_session_key(p.session_key);
                 if matches!(raw_op.as_str(), "wait" | "watch") {
-                    let resp = Box::pin(client.wait_control_lock(&WaitLockOptions {
-                        session_key: sk,
-                        owner: p.owner,
-                        reason: p.reason,
-                        ttl: p.ttl,
-                        auto_acquire: p.auto_acquire.unwrap_or(false),
-                        timeout: p.timeout,
-                        interval: p.interval,
-                    }))
+                    let resp = Box::pin(client.wait_control_lock_with_process(
+                        &WaitLockOptions {
+                            session_key: sk,
+                            owner: p.owner,
+                            reason: p.reason,
+                            ttl: p.ttl,
+                            auto_acquire: p.auto_acquire.unwrap_or(false),
+                            timeout: p.timeout,
+                            interval: p.interval,
+                        },
+                        Some(current_process_identity()),
+                    ))
                     .await?;
                     Ok((serde_json::to_value(resp)?, None))
                 } else {
                     let resp = client
-                        .control_lock(
+                        .control_lock_with_process(
                             &raw_op,
                             sk.as_deref(),
                             p.owner.as_deref(),
                             p.reason.as_deref(),
                             p.ttl,
                             p.end_keep_awake.unwrap_or(false),
+                            Some(current_process_identity()),
                         )
                         .await?;
                     Ok((serde_json::to_value(resp)?, None))
@@ -2965,7 +3260,13 @@ impl McpServer {
                     ttl: p.ttl,
                     session_key: self.resolve_session_key(p.session_key),
                 };
-                Ok((Box::pin(client.wait_ready(&opts)).await?, None))
+                Ok((
+                    Box::pin(
+                        client.wait_ready_with_process(&opts, Some(current_process_identity())),
+                    )
+                    .await?,
+                    None,
+                ))
             }
             "phone_doctor" => {
                 let p: DoctorParams = serde_json::from_value(args)?;
@@ -4344,6 +4645,27 @@ mod tests {
             serde_json::from_str(crashes["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(crashes_body["source"], "mock_afc");
         assert_eq!(crashes_body["count"], 2);
+        // `phone_fill_secret` never cold-auto-acquires: hold a lock before injecting credentials.
+        let cold_fill = full
+            .call_tool(
+                "phone_fill_secret",
+                serde_json::json!({ "handle": "memory://APP_PIN", "submit": true }),
+            )
+            .await;
+        assert_eq!(cold_fill["isError"], true);
+        assert!(
+            cold_fill["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("CONTROL_LOCK_NOT_HELD")
+        );
+        let acq = full
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "acquire", "owner": "secret-test", "reason": "pin" }),
+            )
+            .await;
+        assert_eq!(acq["isError"], false);
         let fill = full
             .call_tool(
                 "phone_fill_secret",
@@ -4388,6 +4710,10 @@ mod tests {
             .call_tool("phone_find", serde_json::json!({ "selector": "General" }))
             .await;
         assert_eq!(find["isError"], false);
+
+        // Release server's ephemeral auto-lock from observe/find before testing explicit
+        // multi-session lock contention with synthetic session keys `mcp-s1` / `mcp-s2`.
+        server.teardown_on_shutdown().await;
 
         // phone_control_lock wait + auto_acquire
         let wait_acq = server
@@ -5608,6 +5934,7 @@ mod tests {
 
         // 4. After out-of-band operator approval, retrying `phone_act` with `approval_card_id` succeeds
         //    (respecting the daemon's 50ms default min_action_interval_ms rate-limit window)!
+        agent_iphone_core::register_active_agent_pids_in_dir(tmp.path(), 999_992).unwrap();
         daemon_client.approval_broker().set_card_creator_for_test(
             &card_id,
             Some(999_992),
@@ -6334,6 +6661,9 @@ mod tests {
         assert_eq!(wv_eval_denied["isError"], true);
         assert_eq!(parse_tool_json(&wv_eval_denied)["error"], "INVALID_PARAMS");
 
+        // Release `full`'s auto-acquired lease before handing control to the separate `compact` server.
+        full.teardown_on_shutdown().await;
+
         // 2. Compact phone_describe reaches 100% of new read-only capabilities
         for (op, params, check_key) in [
             (
@@ -7050,6 +7380,7 @@ mod tests {
         assert_eq!(parse_tool_json(&stopped)["mitm_proxy"]["running"], false);
 
         // Compact phone_control(op="mitm") lifecycle
+        rw_full.teardown_on_shutdown().await;
         let c_start = rw_compact
             .call_tool(
                 "phone_control",
@@ -7076,6 +7407,7 @@ mod tests {
             "compact mitm stop failed: {c_stop}"
         );
         assert_eq!(parse_tool_json(&c_stop)["running"], false);
+        rw_compact.teardown_on_shutdown().await;
 
         // 3. VLM Pilot end-to-end against a local loopback mock OpenAI endpoint (both phone_batch & phone_control)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7121,6 +7453,7 @@ mod tests {
         assert_eq!(bp_body["ok"], true);
         assert_eq!(bp_body["outcome"]["kind"], "completed");
 
+        rw_full.teardown_on_shutdown().await;
         let compact_pilot = rw_compact
             .call_tool(
                 "phone_control",
@@ -7299,6 +7632,7 @@ mod tests {
         );
         assert_eq!(parse_tool_json(&pilot_full)["ok"], true);
 
+        server.teardown_on_shutdown().await;
         let compact = McpServer::with_profiles(
             Arc::new(
                 PhoneClient::mock(true, false).with_runtime_dir(tmp.path().join("mcp-compact")),
@@ -8409,6 +8743,16 @@ mod tests {
             ctrl_def.description
         );
 
+        let c_lock = compact
+            .call_tool(
+                "phone_control",
+                serde_json::json!({"op": "lock", "params": {"operation": "acquire", "owner": "compact-test", "reason": "pin"}}),
+            )
+            .await;
+        assert_eq!(
+            c_lock["isError"], false,
+            "compact lock acquire failed: {c_lock}"
+        );
         let c_secret = compact
             .call_tool(
                 "phone_act",
@@ -8449,6 +8793,9 @@ mod tests {
             c_pull["isError"], false,
             "compact pull list_only failed: {c_pull}"
         );
+
+        // Release `compact`'s active lease before switching to the separate `full` MCP server.
+        compact.teardown_on_shutdown().await;
 
         // 2. Audit #17: phone_syslog rejects unsupported fields; phone_crashes has local/daemon parity
         let full = McpServer::new(Arc::clone(&client), None);
@@ -8625,5 +8972,189 @@ mod tests {
         );
         let parsed_err: Value = serde_json::from_str(err_text).unwrap();
         assert_eq!(parsed_err["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_control_lock_instructions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+        let resp = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await
+            .unwrap();
+        let instructions = resp["result"]["instructions"]
+            .as_str()
+            .expect("initialize must include instructions");
+        assert!(instructions.contains("phone_control_lock"));
+        assert!(instructions.contains("CONTROL_LOCKED"));
+    }
+
+    #[tokio::test]
+    async fn adaptive_auto_lock_prevents_multi_agent_contention_and_captures_step_one_trajectory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("trajectories");
+        let traj_cfg = agent_iphone_core::TrajectoryConfig {
+            root_dir: traj_dir.clone(),
+            source: agent_iphone_core::TrajectoryEnableSource::CliFlag,
+        };
+        let shared_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_trajectory_config(Some(traj_cfg), "mcp"),
+        );
+
+        let agent_a = McpServer::new(Arc::clone(&shared_client), None)
+            .with_default_session_key("mcp-agent-a");
+        let agent_b = McpServer::new(Arc::clone(&shared_client), None)
+            .with_default_session_key("mcp-agent-b");
+
+        // 1. Agent A calls phone_observe WITHOUT prior explicit acquire -> auto-acquires
+        //    sliding Auto lease AND opens trajectory session before Step #1.
+        let obs_a = agent_a
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "include_image": true }),
+            )
+            .await;
+        assert_eq!(obs_a["isError"], false);
+        let lock_after_a = shared_client
+            .control_lock_ref()
+            .status(Some("mcp-agent-a"))
+            .unwrap()
+            .expect("auto lease must be active");
+        assert!(lock_after_a.mine);
+        assert_eq!(lock_after_a.mode, agent_iphone_core::LeaseMode::Auto);
+
+        // 2. Competing Agent B is immediately blocked with CONTROL_LOCKED (never interleaves,
+        //    never pollutes Agent A's trajectory session).
+        let obs_b = agent_b
+            .call_tool("phone_observe", serde_json::json!({}))
+            .await;
+        assert_eq!(obs_b["isError"], true);
+        let err_b = parse_tool_json(&obs_b);
+        assert_eq!(err_b["error"], "CONTROL_LOCKED");
+
+        // 3. Agent A seamlessly upgrades Auto -> Explicit lease without splitting trajectory.
+        let acq_a = agent_a
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "agent-a",
+                    "reason": "multi-step flow",
+                    "ttl": 120,
+                }),
+            )
+            .await;
+        assert_eq!(acq_a["isError"], false);
+        let lock_upgraded = shared_client
+            .control_lock_ref()
+            .status(Some("mcp-agent-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock_upgraded.mode, agent_iphone_core::LeaseMode::Explicit);
+
+        // 4. Agent A releases (via shutdown teardown) -> Agent B immediately acquires!
+        agent_a.teardown_on_shutdown().await;
+        assert!(
+            shared_client
+                .control_lock_ref()
+                .status(None)
+                .unwrap()
+                .is_none()
+        );
+        let obs_b_after = agent_b
+            .call_tool("phone_observe", serde_json::json!({}))
+            .await;
+        assert_eq!(obs_b_after["isError"], false);
+
+        // 5. Verify trajectory captured Agent A's Step #1 (`phone_observe`) natively with
+        //    zero pollution from Agent B's rejected call.
+        let sessions = agent_iphone_core::list_trajectory_sessions(&traj_dir).unwrap();
+        assert!(
+            !sessions.is_empty(),
+            "expected captured trajectory sessions"
+        );
+        let a_session = sessions
+            .iter()
+            .find(|s| s.owner.contains("mcp-pid") || s.owner == "agent-a")
+            .expect("Agent A trajectory session must exist");
+        let steps_raw =
+            std::fs::read_to_string(std::path::Path::new(&a_session.path).join("trajectory.jsonl"))
+                .unwrap();
+        let steps: Vec<Value> = steps_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s["method"] == "phone_observe" && s["ok"] == true),
+            "Step #1 phone_observe must be recorded inside Agent A's auto-locked session: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s["error_code"] == "CONTROL_LOCKED"),
+            "Denied competing Agent B call must NOT pollute Agent A's trajectory: {steps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_lock_policy_rejects_unheld_and_read_only_never_auto_acquires() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Strict policy rejects unheld phone_observe with CONTROL_LOCK_NOT_HELD,
+        //    while passive phone_status passes.
+        let strict_client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().join("strict"))
+                .with_lock_policy(LockPolicy::Strict),
+        );
+        let strict_mcp =
+            McpServer::new(Arc::clone(&strict_client), None).with_default_session_key("mcp-strict");
+        assert_eq!(strict_mcp.lock_policy(), LockPolicy::Strict);
+
+        let st = strict_mcp
+            .call_tool("phone_status", serde_json::json!({}))
+            .await;
+        assert_eq!(st["isError"], false);
+
+        let obs_denied = strict_mcp
+            .call_tool("phone_observe", serde_json::json!({}))
+            .await;
+        assert_eq!(obs_denied["isError"], true);
+        assert_eq!(
+            parse_tool_json(&obs_denied)["error"],
+            "CONTROL_LOCK_NOT_HELD"
+        );
+
+        // After explicit acquire, phone_observe succeeds.
+        let acq = strict_mcp
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({ "operation": "acquire", "owner": "strict-a", "reason": "work" }),
+            )
+            .await;
+        assert_eq!(acq["isError"], false);
+        let obs_ok = strict_mcp
+            .call_tool("phone_observe", serde_json::json!({}))
+            .await;
+        assert_eq!(obs_ok["isError"], false);
+
+        // 2. Read-only MCP (`allow_control = false`) NEVER auto-acquires a lease.
+        let ro_client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().join("ro")));
+        let ro_mcp =
+            McpServer::new(Arc::clone(&ro_client), None).with_default_session_key("mcp-ro");
+        let ro_obs = ro_mcp
+            .call_tool("phone_observe", serde_json::json!({}))
+            .await;
+        assert_eq!(ro_obs["isError"], false);
+        assert!(
+            ro_client.control_lock_ref().status(None).unwrap().is_none(),
+            "read-only MCP must never auto-acquire lease.json"
+        );
     }
 }

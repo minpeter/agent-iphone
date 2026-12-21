@@ -119,6 +119,10 @@ struct Cli {
     #[arg(long, global = true, env = "AGENT_IPHONE_LANG")]
     lang: Option<String>,
 
+    /// Unheld control-lock admission policy: `auto` (default for daemon/mcp), `strict` (require explicit lock), or `advisory` (default for CLI).
+    #[arg(long, global = true, env = agent_iphone_core::LOCK_POLICY_ENV)]
+    lock_policy: Option<String>,
+
     /// Strictly opt-in trajectory & diagnostic capture directory ("ultimate mode").
     /// Disabled by default; records every step, screenshot, and AX tree from control_lock
     /// acquire through release/expiry into a per-session folder inside this directory.
@@ -2223,8 +2227,22 @@ async fn async_main() -> Result<()> {
         Commands::Mcp(_) => "mcp",
         _ => "cli",
     };
+    let default_lock_policy = match &cli.command {
+        Commands::Daemon { .. } | Commands::Mcp(_) => agent_iphone_core::LockPolicy::Auto,
+        _ => agent_iphone_core::LockPolicy::Advisory,
+    };
+    let effective_lock_policy = match cli.lock_policy.as_deref() {
+        Some(raw) => agent_iphone_core::LockPolicy::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unsupported --lock-policy {:?}; expected 'auto', 'strict', or 'advisory'",
+                raw
+            )
+        })?,
+        None => agent_iphone_core::LockPolicy::from_env_or(default_lock_policy),
+    };
     let client = Arc::new(
         base_client
+            .with_lock_policy(effective_lock_policy)
             .with_require_human_approval(cli.require_human_approval)
             .with_always_require_passkey(cli.require_passkey)
             .with_trajectory_config(trajectory_cfg.clone(), trajectory_runtime_mode),
@@ -2302,6 +2320,7 @@ async fn async_main() -> Result<()> {
             };
             let server = Arc::new(
                 McpServer::with_profiles(client, filter.as_deref(), schema_prof, tool_profile)
+                    .with_lock_policy(effective_lock_policy)
                     .with_optional_daemon_endpoint(daemon_endpoint),
             );
             if print_tools {
@@ -3815,6 +3834,39 @@ fn command_trajectory_request_summary(cmd: &Commands) -> Value {
     }
 }
 
+fn command_lock_params(cmd: &Commands) -> Value {
+    match cmd {
+        Commands::Lock(lock_args) => serde_json::json!({
+            "operation": lock_args.operation,
+            "auto_acquire": lock_args.auto_acquire,
+        }),
+        Commands::WaitReady(args) => serde_json::json!({
+            "auto_acquire": args.auto_acquire,
+        }),
+        Commands::Dnd { action, .. }
+        | Commands::Syslog { action, .. }
+        | Commands::Record { action, .. }
+        | Commands::Connect { action, .. } => serde_json::json!({
+            "action": action,
+        }),
+        Commands::Doctor {
+            reset_stream,
+            install_ddi,
+            ..
+        } => serde_json::json!({
+            "reset_stream": reset_stream,
+            "install_ddi": install_ddi,
+        }),
+        Commands::Script { show, .. } => serde_json::json!({
+            "show": show,
+        }),
+        Commands::Scripts => serde_json::json!({
+            "list_only": true,
+        }),
+        _ => command_trajectory_request_summary(cmd),
+    }
+}
+
 async fn run_subcommand(
     client: Arc<PhoneClient>,
     session: Option<String>,
@@ -3822,18 +3874,44 @@ async fn run_subcommand(
     cli_tailnet_ip: Option<String>,
     cmd: Commands,
 ) -> agent_iphone_core::CoreResult<Value> {
+    let method = command_trajectory_method(&cmd);
+    let lock_params = command_lock_params(&cmd);
+    let admission = if client.lock_policy() != agent_iphone_core::LockPolicy::Advisory {
+        Some(
+            client
+                .ensure_admitted_for_call(
+                    method,
+                    &lock_params,
+                    None,
+                    client.policy().allow_control,
+                    session.as_deref(),
+                    Some("cli"),
+                    None,
+                    "cli",
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+
     if !client.trajectory().is_enabled() {
-        return Box::pin(run_subcommand_inner(
-            client,
-            session,
+        let result = Box::pin(run_subcommand_inner(
+            Arc::clone(&client),
+            session.clone(),
             udid,
             cli_tailnet_ip,
             cmd,
         ))
         .await;
+        if let (Some(adm), Err(err)) = (admission.as_ref(), result.as_ref()) {
+            let _ = client
+                .maybe_rollback_auto_acquire(adm, session.as_deref(), err)
+                .await;
+        }
+        return result;
     }
 
-    let method = command_trajectory_method(&cmd);
     let is_lock_cmd = matches!(cmd, Commands::Lock(_) | Commands::WaitReady(_));
     let req_summary = command_trajectory_request_summary(&cmd);
     let started_at = std::time::Instant::now();
@@ -3878,7 +3956,7 @@ async fn run_subcommand(
                 ctx,
                 Box::pin(run_subcommand_inner(
                     Arc::clone(&client),
-                    session,
+                    session.clone(),
                     udid,
                     cli_tailnet_ip,
                     cmd,
@@ -3886,6 +3964,17 @@ async fn run_subcommand(
             ),
         )
         .await;
+
+    let rolled_back = if let (Some(adm), Err(err)) = (admission.as_ref(), result.as_ref()) {
+        client
+            .maybe_rollback_auto_acquire(adm, session.as_deref(), err)
+            .await
+    } else {
+        false
+    };
+    if rolled_back {
+        return result;
+    }
 
     let step_input = match &result {
         Ok(val) => agent_iphone_core::StepRecordInput {
@@ -6342,6 +6431,7 @@ struct DaemonDispatchCtx {
     mock: bool,
     no_daemon: bool,
     has_direct_target: bool,
+    lock_policy: agent_iphone_core::LockPolicy,
     session: Option<String>,
     udid: Option<String>,
     tailnet_ip: Option<String>,
@@ -6354,6 +6444,13 @@ impl DaemonDispatchCtx {
         let trajectory_dir =
             agent_iphone_core::TrajectoryConfig::resolve(cli.trajectory_dir.as_deref())
                 .map(|c| c.root_dir);
+        let lock_policy = cli
+            .lock_policy
+            .as_deref()
+            .and_then(agent_iphone_core::LockPolicy::parse)
+            .unwrap_or_else(|| {
+                agent_iphone_core::LockPolicy::from_env_or(agent_iphone_core::LockPolicy::Advisory)
+            });
         Self {
             allow_control: effective_allow_control,
             require_human_approval: cli.require_human_approval,
@@ -6367,6 +6464,7 @@ impl DaemonDispatchCtx {
                 || cli.wda_url.is_some()
                 || cli.transport.is_some()
                 || cli.tunneld.is_some(),
+            lock_policy,
             session: cli.session.clone(),
             udid: cli.udid.clone(),
             tailnet_ip: cli.tailnet_ip.clone(),
@@ -6746,8 +6844,16 @@ async fn try_dispatch_via_daemon_at(
             "display_id": display_id,
             "rotation": rotation,
             "max_seconds": dur,
+            "session_key": session,
+            "_allow_auto_acquire": cli.allow_control,
+            "_lock_policy": cli.lock_policy.as_str(),
         });
-        let mut stop_params = serde_json::json!({ "action": "stop" });
+        let mut stop_params = serde_json::json!({
+            "action": "stop",
+            "session_key": session,
+            "_allow_auto_acquire": cli.allow_control,
+            "_lock_policy": cli.lock_policy.as_str(),
+        });
         if let Some(ref target_udid) = cli.udid {
             if let Some(obj) = start_params.as_object_mut() {
                 obj.insert("udid".into(), Value::String(target_udid.clone()));
@@ -8012,6 +8118,13 @@ async fn try_dispatch_via_daemon_at(
         }
     };
 
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("_allow_auto_acquire".into(), Value::Bool(cli.allow_control));
+        obj.insert(
+            "_lock_policy".into(),
+            Value::String(cli.lock_policy.as_str().to_string()),
+        );
+    }
     if cli.require_human_approval
         && matches!(method, "act" | "batch" | "webview" | "fill_secret")
         && let Some(obj) = params.as_object_mut()
@@ -8567,6 +8680,7 @@ mod cli_tests {
             mock: false,
             no_daemon: false,
             has_direct_target: false,
+            lock_policy: agent_iphone_core::LockPolicy::Advisory,
             session: Some("sess-ro".into()),
             udid: None,
             tailnet_ip: None,
@@ -10828,6 +10942,7 @@ mod cli_tests {
             mock: false,
             no_daemon: false,
             has_direct_target: false,
+            lock_policy: agent_iphone_core::LockPolicy::Advisory,
             session: None,
             udid: None,
             tailnet_ip: None,

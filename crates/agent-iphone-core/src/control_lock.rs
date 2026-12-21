@@ -24,11 +24,226 @@ use crate::lifecycle::now_epoch_ms;
 
 pub const SESSION_ENV: &str = "AGENT_IPHONE_SESSION";
 pub const RUNTIME_DIR_ENV: &str = "AGENT_IPHONE_RUNTIME_DIR";
+pub const LOCK_POLICY_ENV: &str = "AGENT_IPHONE_LOCK_POLICY";
+pub const AUTO_LOCK_TTL_ENV: &str = "AGENT_IPHONE_AUTO_LOCK_TTL";
 pub const DEFAULT_TTL: u64 = 300;
 pub const MAX_TTL: u64 = 3600;
+pub const DEFAULT_AUTO_READ_TTL: u64 = 25;
+pub const DEFAULT_AUTO_CONTROL_TTL: u64 = 60;
+pub const MIN_AUTO_LOCK_TTL: u64 = 5;
+pub const MAX_AUTO_LOCK_TTL: u64 = 300;
+pub const MAX_AUTO_LEASE_LIFETIME: u64 = 1800;
 pub const DEFAULT_WAIT_TIMEOUT: f64 = 300.0;
 pub const MAX_WAIT_TIMEOUT: f64 = 3600.0;
 pub const DEFAULT_WAIT_INTERVAL: f64 = 0.5;
+
+/// How a control-lock lease was acquired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseMode {
+    /// Acquired explicitly via `control_lock(acquire)` / `wait(auto_acquire=true)`.
+    #[default]
+    Explicit,
+    /// Implicitly acquired by `LockPolicy::Auto` on first session-keyed device access.
+    /// Uses a short sliding idle TTL capped by `MAX_AUTO_LEASE_LIFETIME` and upgrades
+    /// seamlessly in-place on explicit `control_lock(acquire)`.
+    Auto,
+}
+
+/// Admission policy when a session calls a device operation while no lock is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockPolicy {
+    /// Implicitly acquire a short sliding `LeaseMode::Auto` lease when free and
+    /// `session_key` is present (and `allow_control` is enabled). Blocks competing
+    /// sessions immediately with `CONTROL_LOCKED`. Default for MCP servers.
+    Auto,
+    /// Require an active owned lease (`CONTROL_LOCK_NOT_HELD`) before interactive
+    /// reads or mutations.
+    Strict,
+    /// Legacy cooperative mode: only block when another session holds an active lease.
+    #[default]
+    Advisory,
+}
+
+impl LockPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "adaptive" | "sliding" => Some(Self::Auto),
+            "strict" | "required" | "mandatory" => Some(Self::Strict),
+            "advisory" | "cooperative" | "legacy" | "off" => Some(Self::Advisory),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        std::env::var(LOCK_POLICY_ENV)
+            .ok()
+            .and_then(|v| Self::parse(&v))
+    }
+
+    pub fn from_env_or(default: Self) -> Self {
+        Self::from_env().unwrap_or(default)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Strict => "strict",
+            Self::Advisory => "advisory",
+        }
+    }
+
+    /// Strictness rank (`Advisory < Auto < Strict`) used for monotonic clamping.
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            Self::Advisory => 0,
+            Self::Auto => 1,
+            Self::Strict => 2,
+        }
+    }
+
+    /// Return the stricter of `self` and `other` so a client request can never downgrade
+    /// `Strict -> Auto/Advisory` or `Auto -> Advisory`.
+    pub fn max_strictness(self, other: Self) -> Self {
+        if other.strictness_rank() > self.strictness_rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Operation class used to determine admission and sliding auto-lease TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockOpClass {
+    /// Passive metadata/health queries (`status`, `devices`, `capabilities`, `doctor`, `lock status`).
+    PassiveRead,
+    /// Screen/AX/ref-updating reads (`observe`, `read`, `find`, `ax`, `icons`, `wait`, `screenshot`).
+    InteractiveRead,
+    /// Device mutations (`act`, `batch`, `script`, `flow`, `push`, `record`, `dnd`).
+    Mutating,
+    /// Sensitive secret injection (`fill_secret`) — NEVER cold-auto-acquires; requires an already-held lock.
+    Secret,
+    /// Explicit lock management (`control_lock`, `wait_ready`).
+    LockControl,
+}
+
+/// Process identity used for dead-process lease reclamation (Linux `/proc/<pid>/stat` start ticks
+/// guard against PID reuse; zero `unsafe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ticks: Option<u64>,
+}
+
+/// Read the kernel start-time ticks (field 22 of `/proc/<pid>/stat`) on Linux so PID reuse
+/// cannot fool liveness checks. Returns `None` on non-Linux or unreadable `/proc`.
+pub fn process_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close_paren = raw.rfind(')')?;
+        let rest = raw.get(close_paren + 1..)?.trim();
+        // After `)`, field 3 (`state`) is index 0; field 22 (`starttime`) is index 19.
+        rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Capture the current process's PID and (on Linux) boot-relative start ticks.
+pub fn current_process_identity() -> ProcessIdentity {
+    let pid = std::process::id();
+    ProcessIdentity {
+        pid,
+        start_ticks: process_start_ticks(pid),
+    }
+}
+
+/// Pure-Rust zero-`unsafe` check for whether a process-bound lease owner is provably dead.
+///
+/// Returns `true` ONLY when the process is provably gone, zombie (`Z`/`X`), or its PID was
+/// reused (`starttime != expected_start_ticks`). Fails safe (`false`) on permission errors or
+/// non-Linux platforms so live leases are never prematurely reclaimed.
+pub fn is_process_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(raw) => {
+                let Some(close_paren) = raw.rfind(')') else {
+                    return false;
+                };
+                let Some(rest) = raw.get(close_paren + 1..).map(str::trim) else {
+                    return false;
+                };
+                let mut fields = rest.split_whitespace();
+                let state = fields.next().unwrap_or("");
+                if matches!(state, "Z" | "X" | "x") {
+                    return true;
+                }
+                if let Some(expected) = expected_start_ticks {
+                    // Index 0 was `state`, so index 18 of remaining iterator is field 22 (`starttime`).
+                    if let Some(actual) = fields.nth(18).and_then(|s| s.parse::<u64>().ok()) {
+                        return actual != expected;
+                    }
+                }
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, expected_start_ticks);
+        false
+    }
+}
+
+fn resolved_auto_ttls() -> (u64, u64) {
+    let control_ttl = std::env::var(AUTO_LOCK_TTL_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_AUTO_LOCK_TTL, MAX_AUTO_LOCK_TTL))
+        .unwrap_or(DEFAULT_AUTO_CONTROL_TTL);
+    let read_ttl = DEFAULT_AUTO_READ_TTL.min(control_ttl);
+    (read_ttl, control_ttl)
+}
+
+/// Request parameters for atomic `ControlLock::admit_or_auto_acquire`.
+#[derive(Debug, Clone)]
+pub struct AutoAdmitRequest<'a> {
+    pub policy: LockPolicy,
+    pub op_class: LockOpClass,
+    pub allow_auto_acquire: bool,
+    pub session_key: Option<&'a str>,
+    pub owner_hint: Option<&'a str>,
+    pub reason_hint: &'a str,
+    pub owner_process: Option<ProcessIdentity>,
+    pub ttl_override: Option<u64>,
+}
+
+/// Result of `ControlLock::admit_or_auto_acquire`.
+#[derive(Debug, Clone)]
+pub enum AdmitOutcome {
+    /// Caller already owned an active lease (slid forward if `mode == LeaseMode::Auto`).
+    AlreadyHeld { mode: LeaseMode, renewed: bool },
+    /// Lock was free and `LockPolicy::Auto` atomically acquired a new short sliding lease.
+    AutoAcquired {
+        snapshot: crate::trajectory::TrajectoryLockSnapshot,
+        previous: Option<crate::trajectory::TrajectoryLockSnapshot>,
+    },
+    /// Lock was free and caller was admitted without acquiring a lease (advisory/read-only/anonymous).
+    UnheldAdmitted,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredLease {
@@ -42,6 +257,17 @@ struct StoredLease {
     /// wall-clock jumps cannot prematurely expire or extend an active in-process lease).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    mode: LeaseMode,
+    /// Optional PID of a long-lived process-bound owner (e.g. MCP server). Never set for
+    /// short-lived CLI `lock acquire` invocations so explicit shell leases persist across commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid_start_ticks: Option<u64>,
+    /// Hard wall-clock lifetime ceiling for sliding `LeaseMode::Auto` leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_expires_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +288,9 @@ struct MonotonicLockCache {
     /// Per-directory monotonic epoch floor preserved across replug/restart or temp disk
     /// resets so a stale command epoch can never be accepted after an in-process bump.
     epoch_floors: HashMap<PathBuf, u64>,
+    /// Per-directory count of in-process calls that have entered `(control_epoch, count)`
+    /// so `rollback_auto_lease` never tears down a lease shared with a concurrent same-session call.
+    epoch_uses: HashMap<PathBuf, (u64, usize)>,
 }
 
 fn monotonic_cache() -> &'static Mutex<MonotonicLockCache> {
@@ -90,6 +319,8 @@ pub struct PublicLease {
     pub reason: String,
     pub expires_at: f64,
     pub mine: bool,
+    #[serde(default)]
+    pub mode: LeaseMode,
 }
 
 /// Response from `control_lock` status/acquire/release operations.
@@ -515,8 +746,32 @@ impl ControlLock {
         rem
     }
 
+    fn is_lease_owner_dead(lease: &StoredLease) -> bool {
+        lease
+            .owner_pid
+            .is_some_and(|pid| is_process_dead(pid, lease.owner_pid_start_ticks))
+    }
+
     fn is_lease_expired(&self, lease: &StoredLease) -> bool {
-        self.lease_remaining_monotonic(lease).is_zero()
+        self.lease_remaining_monotonic(lease).is_zero() || Self::is_lease_owner_dead(lease)
+    }
+
+    fn stored_to_trajectory_snapshot(
+        lease: &StoredLease,
+    ) -> crate::trajectory::TrajectoryLockSnapshot {
+        let owner_hash: String = lease.owner_key.chars().take(16).collect();
+        let expires_at_ms = if lease.expires_at.is_finite() && lease.expires_at > 0.0 {
+            (lease.expires_at * 1000.0).round() as u64
+        } else {
+            0
+        };
+        crate::trajectory::TrajectoryLockSnapshot {
+            owner: lease.owner.clone(),
+            owner_hash,
+            reason: lease.reason.clone(),
+            control_epoch: lease.control_epoch,
+            expires_at_ms,
+        }
     }
 
     fn public_lease_remaining_monotonic(&self, lease: &PublicLease) -> Duration {
@@ -661,20 +916,26 @@ impl ControlLock {
             reason: l.reason.clone(),
             expires_at: l.expires_at,
             mine: caller_key.is_some_and(|k| k == l.owner_key),
+            mode: l.mode,
         })
     }
 
     fn deny(lease: &StoredLease, caller_key: Option<&str>) -> CoreError {
         let remaining_s = ((lease.expires_at - now_epoch_f64()).max(0.0) * 10.0).round() / 10.0;
+        let mode_note = if lease.mode == LeaseMode::Auto {
+            " (auto sliding lease)"
+        } else {
+            ""
+        };
         let hint = format!(
-            "Wait for {} to finish (~{:.0}s remaining) or run `agent-iphone lock wait --auto-acquire`.",
+            "Wait for {} to finish (~{:.0}s remaining{mode_note}) by calling `phone_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...)` or `agent-iphone lock wait --auto-acquire` (event-driven FIFO queue; never busy-poll).",
             lease.owner,
             remaining_s.ceil()
         );
         CoreError::with_details(
             "CONTROL_LOCKED",
             format!(
-                "Control is held by {} (~{:.0}s remaining): {}",
+                "Control is held by {} (~{:.0}s remaining{mode_note}): {}",
                 lease.owner,
                 remaining_s.ceil(),
                 lease.reason
@@ -683,7 +944,20 @@ impl ControlLock {
             serde_json::json!({
                 "control_lock": Self::to_public(Some(lease), caller_key),
                 "remaining_s": remaining_s,
+                "mode": lease.mode,
             }),
+        )
+    }
+
+    fn deny_not_held(method: &str) -> CoreError {
+        CoreError::with_details(
+            "CONTROL_LOCK_NOT_HELD",
+            format!("Active control lock required before executing '{method}'."),
+            Some(
+                "Acquire the lock first with `phone_control_lock(operation=\"acquire\", owner=..., reason=...)` (or `agent-iphone lock acquire --owner ... --reason ...`), then release when finished."
+                    .into(),
+            ),
+            serde_json::json!({ "method": method }),
         )
     }
 
@@ -703,6 +977,7 @@ impl ControlLock {
                         Ok(Some(_)) => {
                             let _ = std::fs::remove_file(&self.state_path);
                             self.clear_monotonic_deadline();
+                            let _ = self.bump_epoch_unlocked();
                             lease = None;
                             cleared = true;
                         }
@@ -814,6 +1089,21 @@ impl ControlLock {
         reason: Option<&str>,
         ttl: Option<u64>,
     ) -> CoreResult<ControlLockResponse> {
+        self.change_with_process(operation, session_key, owner, reason, ttl, None)
+    }
+
+    /// Like [`Self::change`], optionally binding an acquired lease to a long-lived owner process
+    /// (e.g. an MCP server) so crashed/killed processes are reclaimed immediately without waiting
+    /// for full TTL expiry.
+    pub fn change_with_process(
+        &self,
+        operation: &str,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
         if op == "status" || op.is_empty() {
             return Ok(ControlLockResponse {
@@ -867,6 +1157,7 @@ impl ControlLock {
             if lease.as_ref().is_some_and(|l| self.is_lease_expired(l)) {
                 let _ = std::fs::remove_file(&self.state_path);
                 self.clear_monotonic_deadline();
+                let _ = self.bump_epoch_unlocked();
                 lease = None;
                 released_or_expired = true;
             }
@@ -876,8 +1167,23 @@ impl ControlLock {
                 }
             }
             if op == "release" {
+                if lease.is_none() {
+                    // Idempotent release when no active lease is held: never bump `control_epoch`
+                    // or disturb unrelated sessions.
+                    return Ok(ControlLockResponse {
+                        ok: true,
+                        control_lock: None,
+                        keep_awake_active: None,
+                    });
+                }
                 let _ = std::fs::remove_file(&self.state_path);
                 self.clear_monotonic_deadline();
+                let key = canonical_lock_key(&self.directory);
+                monotonic_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .epoch_uses
+                    .remove(&key);
                 let _ = self.bump_epoch_unlocked();
                 released_or_expired = true;
                 return Ok(ControlLockResponse {
@@ -888,7 +1194,12 @@ impl ControlLock {
             }
 
             let (owner_str, reason_str, ttl_val) = acquire_meta.unwrap();
-            let epoch = self.bump_epoch_unlocked()?;
+            // Preserve `control_epoch` on same-owner renew / `Auto -> Explicit` upgrade so
+            // pending lease-bound `ApprovalBroker` cards remain valid across upgrades.
+            let epoch = match lease {
+                Some(ref existing) if existing.owner_key == caller_hash => existing.control_epoch,
+                _ => self.bump_epoch_unlocked()?,
+            };
             let new_lease = StoredLease {
                 owner_key: caller_hash.clone(),
                 owner: owner_str,
@@ -896,6 +1207,10 @@ impl ControlLock {
                 expires_at: now_epoch_f64() + ttl_val as f64,
                 control_epoch: epoch,
                 ttl_secs: Some(ttl_val),
+                mode: LeaseMode::Explicit,
+                owner_pid: owner_process.map(|p| p.pid),
+                owner_pid_start_ticks: owner_process.and_then(|p| p.start_ticks),
+                max_expires_at: None,
             };
             let payload = serde_json::to_vec(&new_lease)?;
             self.write_atomic_0600(&self.state_path, &payload)?;
@@ -908,7 +1223,7 @@ impl ControlLock {
         })();
 
         let _ = FileExt::unlock(&gate);
-        if released_or_expired && op == "release" && result.is_ok() {
+        if released_or_expired && (op == "release" || result.is_err()) {
             LockCoordinator::global().notify_next(&self.directory);
         }
         result
@@ -942,6 +1257,15 @@ impl ControlLock {
 
     /// Event-driven FIFO wait until the control lock is free (or already mine), with optional atomic acquire.
     pub async fn wait(&self, opts: &WaitLockOptions) -> CoreResult<ControlLockWaitResponse> {
+        self.wait_with_process(opts, None).await
+    }
+
+    /// Like [`Self::wait`], binding any auto-acquired lease to `owner_process` for dead-PID reclamation.
+    pub async fn wait_with_process(
+        &self,
+        opts: &WaitLockOptions,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockWaitResponse> {
         let timeout_s = opts.timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT);
         if !timeout_s.is_finite() || timeout_s <= 0.0 || timeout_s > MAX_WAIT_TIMEOUT {
             return Err(CoreError::coded(
@@ -977,22 +1301,32 @@ impl ControlLock {
         let start = Instant::now();
         let mut saw_other_lock = false;
         let mut was_expired = false;
+        let mut owner_exited = false;
         let mut previous_lock: Option<PublicLease> = None;
         let mut previous_deadline: Option<Instant> = None;
 
         loop {
+            if let Ok(Some(raw_lease)) = self.read_lease() {
+                if Self::is_lease_owner_dead(&raw_lease) {
+                    saw_other_lock = true;
+                    owner_exited = true;
+                    let caller_hash = Self::normalize_caller_hash(opts.session_key.as_deref());
+                    previous_lock = Self::to_public(Some(&raw_lease), caller_hash.as_deref());
+                }
+            }
             let mut lease = self.status(opts.session_key.as_deref())?;
             let elapsed = start.elapsed().as_secs_f64();
 
             if let Some(ref existing) = lease {
                 if existing.mine {
                     if opts.auto_acquire {
-                        let res = self.change(
+                        let res = self.change_with_process(
                             "acquire",
                             opts.session_key.as_deref(),
                             opts.owner.as_deref(),
                             opts.reason.as_deref(),
                             opts.ttl,
+                            owner_process,
                         )?;
                         guard.acquired = true;
                         return Ok(ControlLockWaitResponse {
@@ -1059,6 +1393,8 @@ impl ControlLock {
                     || previous_deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 let release_reason = if !saw_other_lock {
                     "already_free"
+                } else if owner_exited {
+                    "owner_exited"
                 } else if expired_now {
                     "expired"
                 } else {
@@ -1066,12 +1402,13 @@ impl ControlLock {
                 };
 
                 if opts.auto_acquire {
-                    match self.change(
+                    match self.change_with_process(
                         "acquire",
                         opts.session_key.as_deref(),
                         opts.owner.as_deref(),
                         opts.reason.as_deref(),
                         opts.ttl,
+                        owner_process,
                     ) {
                         Ok(res) => {
                             guard.acquired = true;
@@ -1091,6 +1428,8 @@ impl ControlLock {
                         }
                         Err(err) if matches!(err.code(), "CONTROL_LOCKED" | "CONTROL_BUSY") => {
                             saw_other_lock = true;
+                            owner_exited = false;
+                            was_expired = false;
                             lease = self.status(opts.session_key.as_deref())?;
                             if let Some(ref cur) = lease {
                                 previous_lock = Some(cur.clone());
@@ -1118,12 +1457,11 @@ impl ControlLock {
                 }
             } else if let Some(ref cur) = lease {
                 saw_other_lock = true;
+                owner_exited = false;
                 previous_lock = Some(cur.clone());
                 let rem = self.public_lease_remaining_monotonic(cur);
                 previous_deadline = Some(Instant::now() + rem);
-                if rem.is_zero() {
-                    was_expired = true;
-                }
+                was_expired = rem.is_zero();
             }
 
             let elapsed = start.elapsed().as_secs_f64();
@@ -1172,6 +1510,300 @@ impl ControlLock {
     /// Returns `true` if at least one in-process FIFO waiter is currently queued for this lock.
     pub fn has_waiters(&self) -> bool {
         LockCoordinator::global().has_waiters(&self.directory)
+    }
+
+    /// Assert that `session_key` currently holds an active, live control lease.
+    pub fn assert_owner(&self, session_key: Option<&str>, method: &str) -> CoreResult<PublicLease> {
+        let estop = self.estop_status()?;
+        if estop.active {
+            let reason = estop.reason.as_deref().unwrap_or("emergency stop active");
+            return Err(CoreError::with_details(
+                "DEVICE_ESTOPPED",
+                format!("Device control is halted by emergency stop (estop): {reason}"),
+                Some("Call clear_estop after verifying device safety.".into()),
+                serde_json::json!({ "estop": estop }),
+            ));
+        }
+        let raw_key = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "SESSION_REQUIRED",
+                    format!(
+                        "Provide session_key or set {SESSION_ENV} to a private per-session key."
+                    ),
+                )
+            })?;
+        let caller_hash = hash_session_key(raw_key);
+        let lease = self.status(Some(raw_key))?;
+        match lease {
+            Some(pub_lease) if pub_lease.mine => Ok(pub_lease),
+            Some(_) => {
+                if let Some(existing) = self.read_lease()? {
+                    Err(Self::deny(&existing, Some(&caller_hash)))
+                } else {
+                    Err(Self::deny_not_held(method))
+                }
+            }
+            None => Err(Self::deny_not_held(method)),
+        }
+    }
+
+    /// Atomically admit a device call under the configured [`LockPolicy`]:
+    /// - Rejects on active E-STOP or when another live session owns the lock (`CONTROL_LOCKED`).
+    /// - Reclaims expired or dead-PID leases immediately under the exclusive file gate.
+    /// - Under [`LockPolicy::Auto`] (when `allow_auto_acquire` and `session_key` are present),
+    ///   atomically acquires a short sliding `LeaseMode::Auto` lease when free or slides/promotes
+    ///   the caller's existing `Auto` lease (preserving `control_epoch`).
+    /// - Under [`LockPolicy::Strict`], rejects unheld interactive/mutating calls with
+    ///   `CONTROL_LOCK_NOT_HELD`.
+    pub fn admit_or_auto_acquire(&self, req: &AutoAdmitRequest<'_>) -> CoreResult<AdmitOutcome> {
+        let estop = self.estop_status()?;
+        if estop.active {
+            let reason = estop.reason.as_deref().unwrap_or("emergency stop active");
+            return Err(CoreError::with_details(
+                "DEVICE_ESTOPPED",
+                format!("Device control is halted by emergency stop (estop): {reason}"),
+                Some("Call clear_estop after verifying device safety.".into()),
+                serde_json::json!({ "estop": estop }),
+            ));
+        }
+        if matches!(
+            req.op_class,
+            LockOpClass::PassiveRead | LockOpClass::LockControl
+        ) {
+            return Ok(AdmitOutcome::UnheldAdmitted);
+        }
+
+        let caller_hash = Self::normalize_caller_hash(req.session_key);
+        let require_held = req.policy == LockPolicy::Strict
+            || (req.op_class == LockOpClass::Secret && req.policy != LockPolicy::Advisory);
+        // Fast path for Advisory mode, Strict mode, or read-only/anonymous callers that cannot mutate lease.json.
+        let can_mutate_lease =
+            req.policy == LockPolicy::Auto && req.allow_auto_acquire && caller_hash.is_some();
+        if !can_mutate_lease {
+            let lease = self.read_lease()?;
+            if let Some(ref existing) = lease {
+                if !self.is_lease_expired(existing) {
+                    if caller_hash.as_deref() != Some(existing.owner_key.as_str()) {
+                        return Err(Self::deny(existing, caller_hash.as_deref()));
+                    }
+                    self.record_epoch_use(existing.control_epoch, false);
+                    return Ok(AdmitOutcome::AlreadyHeld {
+                        mode: existing.mode,
+                        renewed: false,
+                    });
+                }
+                // Reclaim stale/dead lease cleanly and re-check the result to prevent TOCTOU
+                // admission over a freshly acquired competing lease.
+                if let Some(fresh) = self.status(req.session_key)? {
+                    if !fresh.mine {
+                        if let Some(reloaded) = self.read_lease()? {
+                            return Err(Self::deny(&reloaded, caller_hash.as_deref()));
+                        }
+                        return Err(CoreError::coded(
+                            "CONTROL_LOCKED",
+                            format!("Control is held by {}: {}", fresh.owner, fresh.reason),
+                        ));
+                    }
+                    if let Some(reloaded) = self.read_lease()? {
+                        self.record_epoch_use(reloaded.control_epoch, false);
+                    }
+                    return Ok(AdmitOutcome::AlreadyHeld {
+                        mode: fresh.mode,
+                        renewed: false,
+                    });
+                }
+            }
+            if require_held {
+                return Err(Self::deny_not_held(req.reason_hint));
+            }
+            return Ok(AdmitOutcome::UnheldAdmitted);
+        }
+
+        let caller_hash = caller_hash.expect("checked is_some above");
+        let (read_ttl, control_ttl) = resolved_auto_ttls();
+        let desired_ttl = match req.ttl_override {
+            Some(v) => v.clamp(MIN_AUTO_LOCK_TTL, MAX_AUTO_LOCK_TTL),
+            None => match req.op_class {
+                LockOpClass::InteractiveRead => read_ttl,
+                _ => control_ttl,
+            },
+        };
+
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+
+        let mut reclaimed_stale = false;
+        let result = (|| {
+            let mut lease = self.read_lease()?;
+            let mut previous_snap: Option<crate::trajectory::TrajectoryLockSnapshot> = None;
+            if lease.as_ref().is_some_and(|l| self.is_lease_expired(l)) {
+                previous_snap = lease.as_ref().map(Self::stored_to_trajectory_snapshot);
+                let _ = std::fs::remove_file(&self.state_path);
+                self.clear_monotonic_deadline();
+                let _ = self.bump_epoch_unlocked();
+                lease = None;
+                reclaimed_stale = true;
+            }
+
+            if let Some(existing) = lease {
+                if existing.owner_key != caller_hash {
+                    return Err(Self::deny(&existing, Some(&caller_hash)));
+                }
+                self.record_epoch_use(existing.control_epoch, false);
+                if existing.mode == LeaseMode::Auto {
+                    let now = now_epoch_f64();
+                    let cap = existing
+                        .max_expires_at
+                        .unwrap_or(now + MAX_AUTO_LEASE_LIFETIME as f64);
+                    let target_exp = (now + desired_ttl as f64).min(cap);
+                    if target_exp > existing.expires_at + 0.5
+                        || (req.owner_process.is_some() && existing.owner_pid.is_none())
+                    {
+                        let new_exp = existing.expires_at.max(target_exp);
+                        let new_ttl_secs = ((new_exp - now).ceil().max(1.0)) as u64;
+                        let updated = StoredLease {
+                            expires_at: new_exp,
+                            ttl_secs: Some(new_ttl_secs),
+                            owner_pid: req.owner_process.map(|p| p.pid).or(existing.owner_pid),
+                            owner_pid_start_ticks: req
+                                .owner_process
+                                .and_then(|p| p.start_ticks)
+                                .or(existing.owner_pid_start_ticks),
+                            max_expires_at: Some(cap),
+                            ..existing
+                        };
+                        let payload = serde_json::to_vec(&updated)?;
+                        self.write_atomic_0600(&self.state_path, &payload)?;
+                        self.record_monotonic_deadline(&updated, new_ttl_secs);
+                        return Ok(AdmitOutcome::AlreadyHeld {
+                            mode: LeaseMode::Auto,
+                            renewed: true,
+                        });
+                    }
+                }
+                return Ok(AdmitOutcome::AlreadyHeld {
+                    mode: existing.mode,
+                    renewed: false,
+                });
+            }
+
+            if req.op_class == LockOpClass::Secret {
+                return Err(Self::deny_not_held(req.reason_hint));
+            }
+
+            let now = now_epoch_f64();
+            let epoch = self.bump_epoch_unlocked()?;
+            let owner_str = req
+                .owner_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(128).collect::<String>())
+                .unwrap_or_else(|| match req.owner_process {
+                    Some(p) => format!("mcp-pid-{}", p.pid),
+                    None => format!("session-{}", &caller_hash[..10]),
+                });
+            let reason_str: String = format!("auto:{}", req.reason_hint.trim())
+                .chars()
+                .take(512)
+                .collect();
+            let new_lease = StoredLease {
+                owner_key: caller_hash.clone(),
+                owner: owner_str,
+                reason: reason_str,
+                expires_at: now + desired_ttl as f64,
+                control_epoch: epoch,
+                ttl_secs: Some(desired_ttl),
+                mode: LeaseMode::Auto,
+                owner_pid: req.owner_process.map(|p| p.pid),
+                owner_pid_start_ticks: req.owner_process.and_then(|p| p.start_ticks),
+                max_expires_at: Some(now + MAX_AUTO_LEASE_LIFETIME as f64),
+            };
+            let payload = serde_json::to_vec(&new_lease)?;
+            self.write_atomic_0600(&self.state_path, &payload)?;
+            self.record_monotonic_deadline(&new_lease, desired_ttl);
+            self.record_epoch_use(epoch, true);
+            let snapshot = Self::stored_to_trajectory_snapshot(&new_lease);
+            Ok(AdmitOutcome::AutoAcquired {
+                snapshot,
+                previous: previous_snap,
+            })
+        })();
+
+        let _ = FileExt::unlock(&gate);
+        if reclaimed_stale && result.is_err() {
+            LockCoordinator::global().notify_next(&self.directory);
+        }
+        result
+    }
+
+    fn record_epoch_use(&self, epoch: u64, reset: bool) {
+        let key = canonical_lock_key(&self.directory);
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if reset {
+            cache.epoch_uses.insert(key, (epoch, 1));
+        } else {
+            let entry = cache.epoch_uses.entry(key).or_insert((epoch, 0));
+            if entry.0 == epoch {
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                *entry = (epoch, 1);
+            }
+        }
+    }
+
+    /// Atomically roll back a freshly auto-acquired lease **only** if it is still held by
+    /// `session_key`, has `mode == LeaseMode::Auto`, matches `expected_epoch`, and no second
+    /// concurrent/follow-up call has entered `expected_epoch`.
+    ///
+    /// Used to avoid leaving an orphaned auto-lease behind when the very first call that
+    /// triggered auto-acquire fails pre-execution validation/policy/approval checks.
+    pub fn rollback_auto_lease(&self, session_key: &str, expected_epoch: u64) -> CoreResult<bool> {
+        let Some(caller_hash) = Self::normalize_caller_hash(Some(session_key)) else {
+            return Ok(false);
+        };
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+        let mut released = false;
+        let result = (|| -> CoreResult<bool> {
+            let key = canonical_lock_key(&self.directory);
+            let sole_caller = monotonic_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .epoch_uses
+                .get(&key)
+                .copied()
+                == Some((expected_epoch, 1));
+            if !sole_caller {
+                return Ok(false);
+            }
+            let Some(existing) = self.read_lease()? else {
+                return Ok(false);
+            };
+            if existing.owner_key == caller_hash
+                && existing.mode == LeaseMode::Auto
+                && existing.control_epoch == expected_epoch
+            {
+                let _ = std::fs::remove_file(&self.state_path);
+                self.clear_monotonic_deadline();
+                monotonic_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .epoch_uses
+                    .remove(&key);
+                let _ = self.bump_epoch_unlocked();
+                released = true;
+                return Ok(true);
+            }
+            Ok(false)
+        })();
+        let _ = FileExt::unlock(&gate);
+        if released {
+            LockCoordinator::global().notify_next(&self.directory);
+        }
+        result
     }
 
     /// Verify caller is permitted to execute a device operation right now.
@@ -1488,5 +2120,340 @@ mod tests {
             "STALE_CONTROL_EPOCH"
         );
         assert!(lock.check_epoch(10).is_ok());
+    }
+
+    #[test]
+    fn auto_lease_read_promotes_to_control_blocks_competitor_and_upgrades_to_explicit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-auto"));
+
+        // 1. First interactive read auto-acquires a short read lease.
+        let out1 = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "observe",
+                owner_process: Some(current_process_identity()),
+                ttl_override: None,
+            })
+            .unwrap();
+        let epoch1 = match out1 {
+            AdmitOutcome::AutoAcquired { snapshot, previous } => {
+                assert!(previous.is_none());
+                assert_eq!(snapshot.owner, "agent-A");
+                assert_eq!(snapshot.reason, "auto:observe");
+                snapshot.control_epoch
+            }
+            other => panic!("expected AutoAcquired, got {other:?}"),
+        };
+        let status_a = lock.status(Some("sess-A")).unwrap().unwrap();
+        assert!(status_a.mine);
+        assert_eq!(status_a.mode, LeaseMode::Auto);
+
+        // 2. Competing session B is immediately blocked with CONTROL_LOCKED.
+        let err_b = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-B"),
+                owner_hint: Some("agent-B"),
+                reason_hint: "observe",
+                owner_process: Some(current_process_identity()),
+                ttl_override: None,
+            })
+            .unwrap_err();
+        assert_eq!(err_b.code(), "CONTROL_LOCKED");
+        assert!(err_b.to_string().contains("auto sliding lease"));
+
+        // 3. Same owner mutating call promotes sliding TTL from read (25s) to control (60s)
+        //    while preserving control_epoch.
+        let out2 = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::Mutating,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "act",
+                owner_process: Some(current_process_identity()),
+                ttl_override: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            out2,
+            AdmitOutcome::AlreadyHeld {
+                mode: LeaseMode::Auto,
+                renewed: true
+            }
+        ));
+        assert_eq!(lock.control_epoch().unwrap(), epoch1);
+
+        // 4. Explicit acquire by same owner seamlessly upgrades Auto -> Explicit.
+        let explicit = lock
+            .change_with_process(
+                "acquire",
+                Some("sess-A"),
+                Some("agent-A-explicit"),
+                Some("long flow"),
+                Some(300),
+                Some(current_process_identity()),
+            )
+            .unwrap();
+        let pub_exp = explicit.control_lock.unwrap();
+        assert_eq!(pub_exp.mode, LeaseMode::Explicit);
+        assert_eq!(pub_exp.owner, "agent-A-explicit");
+        // Same-owner Auto -> Explicit upgrade preserves control_epoch so pending approval cards stay valid.
+        assert_eq!(lock.control_epoch().unwrap(), epoch1);
+    }
+
+    #[test]
+    fn strict_policy_rejects_unheld_and_read_only_never_auto_acquires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-strict"));
+
+        // Passive reads always pass even in Strict mode.
+        let passive = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Strict,
+                op_class: LockOpClass::PassiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: None,
+                reason_hint: "status",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .unwrap();
+        assert!(matches!(passive, AdmitOutcome::UnheldAdmitted));
+
+        // Interactive read in Strict mode fails with CONTROL_LOCK_NOT_HELD.
+        let strict_err = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Strict,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: None,
+                reason_hint: "observe",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .unwrap_err();
+        assert_eq!(strict_err.code(), "CONTROL_LOCK_NOT_HELD");
+        assert!(lock.status(Some("sess-A")).unwrap().is_none());
+
+        // Read-only (allow_auto_acquire = false) under Auto never mutates lease.json.
+        let ro = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: false,
+                session_key: Some("sess-A"),
+                owner_hint: None,
+                reason_hint: "observe",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .unwrap();
+        assert!(matches!(ro, AdmitOutcome::UnheldAdmitted));
+        assert!(lock.status(Some("sess-A")).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dead_owner_pid_is_reclaimed_immediately_with_owner_exited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-dead-pid"));
+
+        // Use current PID with a deliberately mismatched start_ticks to simulate PID reuse
+        // (and dead original owner) cleanly without spawning or killing real processes.
+        let cur = current_process_identity();
+        let stale_proc = ProcessIdentity {
+            pid: cur.pid,
+            start_ticks: Some(cur.start_ticks.unwrap_or(1).wrapping_add(99_999)),
+        };
+        assert!(is_process_dead(stale_proc.pid, stale_proc.start_ticks));
+
+        lock.change_with_process(
+            "acquire",
+            Some("sess-dead"),
+            Some("crashed-mcp"),
+            Some("abandoned"),
+            Some(600),
+            Some(stale_proc),
+        )
+        .unwrap();
+
+        // Wait immediately reclaims the dead-owner lease and reports owner_exited.
+        let waited = lock
+            .wait_with_process(
+                &WaitLockOptions {
+                    session_key: Some("sess-live".into()),
+                    owner: Some("live-mcp".into()),
+                    reason: Some("takeover".into()),
+                    ttl: Some(60),
+                    auto_acquire: true,
+                    timeout: Some(2.0),
+                    interval: Some(0.1),
+                },
+                Some(cur),
+            )
+            .await
+            .unwrap();
+        assert!(waited.ok && waited.acquired);
+        assert_eq!(waited.release_reason.as_deref(), Some("owner_exited"));
+        assert_eq!(waited.previous_lock.unwrap().owner, "crashed-mcp");
+        assert_eq!(waited.control_lock.unwrap().owner, "live-mcp");
+    }
+
+    #[test]
+    fn auto_lease_respects_max_lifetime_ceiling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-cap"));
+
+        let out = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::Mutating,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "act",
+                owner_process: None,
+                ttl_override: Some(30),
+            })
+            .unwrap();
+        assert!(matches!(out, AdmitOutcome::AutoAcquired { .. }));
+
+        // Clamp max_expires_at to current expires_at to verify sliding stops at the ceiling.
+        let mut raw = lock.read_lease().unwrap().unwrap();
+        raw.max_expires_at = Some(raw.expires_at);
+        let payload = serde_json::to_vec(&raw).unwrap();
+        lock.write_atomic_0600(&lock.state_path, &payload).unwrap();
+
+        let next = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::Mutating,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "act",
+                owner_process: None,
+                ttl_override: Some(120),
+            })
+            .unwrap();
+        assert!(matches!(
+            next,
+            AdmitOutcome::AlreadyHeld {
+                mode: LeaseMode::Auto,
+                renewed: false
+            }
+        ));
+    }
+
+    #[test]
+    fn review_regression_secret_epoch_preservation_strictness_and_rollback_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-review"));
+
+        // #7: Policy composition is monotonic (strictest wins).
+        assert_eq!(
+            LockPolicy::Auto.max_strictness(LockPolicy::Advisory),
+            LockPolicy::Auto
+        );
+        assert_eq!(
+            LockPolicy::Auto.max_strictness(LockPolicy::Strict),
+            LockPolicy::Strict
+        );
+        assert_eq!(
+            LockPolicy::Strict.max_strictness(LockPolicy::Auto),
+            LockPolicy::Strict
+        );
+
+        // #4: Secret operations never cold-auto-acquire even under Auto.
+        let secret_err = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::Secret,
+                allow_auto_acquire: true,
+                session_key: Some("sess-sec"),
+                owner_hint: Some("agent"),
+                reason_hint: "fill_secret",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .unwrap_err();
+        assert_eq!(secret_err.code(), "CONTROL_LOCK_NOT_HELD");
+        assert!(lock.status(None).unwrap().is_none());
+
+        // #8: Releasing an absent lock is an idempotent no-op (no epoch bump).
+        let epoch_before = lock.control_epoch().unwrap();
+        let rel = lock
+            .change_with_process("release", Some("sess-ro"), None, None, None, None)
+            .unwrap();
+        assert!(rel.ok);
+        assert!(rel.control_lock.is_none());
+        assert_eq!(lock.control_epoch().unwrap(), epoch_before);
+
+        // #6: Concurrent/follow-up call in the same auto-acquired epoch blocks rollback.
+        let first = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "observe",
+                owner_process: None,
+                ttl_override: Some(30),
+            })
+            .unwrap();
+        let snap = match first {
+            AdmitOutcome::AutoAcquired { snapshot, .. } => snapshot,
+            other => panic!("expected AutoAcquired, got {other:?}"),
+        };
+        let second = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("sess-A"),
+                owner_hint: Some("agent-A"),
+                reason_hint: "read",
+                owner_process: None,
+                ttl_override: Some(30),
+            })
+            .unwrap();
+        assert!(matches!(second, AdmitOutcome::AlreadyHeld { .. }));
+        assert!(
+            !lock
+                .rollback_auto_lease("sess-A", snap.control_epoch)
+                .unwrap(),
+            "rollback must refuse once a second call entered the epoch"
+        );
+        assert!(lock.status(None).unwrap().is_some());
+
+        // #13: Same-owner Auto -> Explicit upgrade preserves control_epoch (keeps approval bindings valid).
+        let upgraded = lock
+            .change_with_process(
+                "acquire",
+                Some("sess-A"),
+                Some("agent-A"),
+                Some("upgrade"),
+                Some(300),
+                None,
+            )
+            .unwrap();
+        let upgraded_lock = upgraded.control_lock.unwrap();
+        assert_eq!(upgraded_lock.mode, LeaseMode::Explicit);
+        assert_eq!(
+            lock.read_lease().unwrap().unwrap().control_epoch,
+            snap.control_epoch
+        );
     }
 }

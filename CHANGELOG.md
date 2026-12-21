@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.18 - 2026-12-21
+
+### Drawing Precision
+
+- **Micro-stroke active tail-anchor & post-resample 60 Hz frame pacing (`agent-iphone-protocol`)**:
+  - Updated `prepare_stroke_trajectory()` so compact multi-corner micro-strokes (`is_micro_stroke`) use 1 corner-dwell frame instead of 2 and enforce a post-resample `12 ms/step` (~83 Hz max) pacing floor, preventing PencilKit's 60 Hz touch digitizer from coalescing the final segments of sharp tiny open curves (such as `ω` mouths and traced fine line-art details) into a single VSync burst before finger lift.
+  - Updated `send_stroke_frames()` to emit a 2-frame (`~32 ms`) active stationary tail-anchor (`CONTACT(lx, ly)` × 2) at the exact final coordinate on `micro_latch` strokes before `TOUCHSCREEN_STATE_RELEASE`, letting PencilKit's smoothing/prediction window flush all the way to the exact endpoint with zero right-end tail clipping (`0 ms` impact on large strokes).
+  - Updated `estimate_stroke_batch_frames()` and `stroke_batch_timeout_extra()` to include the 2 tail-anchor frames and added unit test coverage (`micro_stroke_tail_anchor_and_post_resample_pacing_prevent_omega_clipping`).
+
 ## 0.4.17 - 2026-12-21
 
 ### Drawing & Pen-Swap Performance

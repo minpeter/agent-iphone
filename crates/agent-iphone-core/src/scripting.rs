@@ -239,6 +239,7 @@ pub async fn run_script_with_config(
     // QuickJS OS thread so `handle.block_on(...)` preserves strict passkey policy (`B2`/`M2`).
     let force_require_passkey =
         crate::approval::task_force_require_passkey() || client.always_require_passkey();
+    let parent_traj_ctx = crate::trajectory::current_call_context();
 
     std::thread::Builder::new()
         .name("quickjs-script".to_string())
@@ -254,6 +255,7 @@ pub async fn run_script_with_config(
                     cancelled_bg,
                     cancel_notify_bg,
                     force_require_passkey,
+                    parent_traj_ctx,
                 )
             }))
             .unwrap_or_else(|_| Err(CoreError::coded("SCRIPT_PANIC", "script thread panicked")));
@@ -274,6 +276,7 @@ fn run_host_future<F>(
     cancel_notify: &tokio::sync::Notify,
     deadline: Instant,
     force_require_passkey: bool,
+    parent_traj_ctx: crate::trajectory::TrajectoryCallContext,
     fut: F,
 ) -> CoreResult<Value>
 where
@@ -304,10 +307,11 @@ where
             },
         }
     };
+    let scoped = crate::trajectory::TRAJECTORY_CALL_CONTEXT.scope(parent_traj_ctx, run_inner);
     if force_require_passkey {
-        handle.block_on(crate::approval::FORCE_REQUIRE_PASSKEY.scope(true, run_inner))
+        handle.block_on(crate::approval::FORCE_REQUIRE_PASSKEY.scope(true, scoped))
     } else {
-        handle.block_on(run_inner)
+        handle.block_on(scoped)
     }
 }
 
@@ -322,6 +326,7 @@ fn run_script_blocking(
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
     force_require_passkey: bool,
+    parent_traj_ctx: crate::trajectory::TrajectoryCallContext,
 ) -> CoreResult<ScriptRunResult> {
     use rquickjs::{Context, Function, Object, Runtime};
     use std::sync::Mutex;
@@ -487,6 +492,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         async move {
                             tokio::time::sleep(Duration::from_millis(ms)).await;
                             Ok(Value::Bool(true))
@@ -499,6 +505,7 @@ fn run_script_blocking(
                     &cancel_notify_cb,
                     deadline,
                     force_require_passkey,
+                    parent_traj_ctx,
                     client_cb.status(),
                 ),
                 "observe" => {
@@ -511,6 +518,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         async {
                             let obs = Box::pin(client_cb.observe(&o)).await?;
                             Ok(serde_json::to_value(obs)?)
@@ -538,6 +546,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         client_cb.read_with_fallback(
                             app_only,
                             off,
@@ -560,6 +569,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         client_cb.find(sel, false, None),
                     );
                     if let Ok(ref val) = out {
@@ -580,6 +590,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         client_cb.wait(&wait_opts),
                     )
                 }
@@ -599,6 +610,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         async {
                             let list = client_cb
                                 .apps(query.as_deref(), include_hidden, include_internal)
@@ -617,6 +629,7 @@ fn run_script_blocking(
                     &cancel_notify_cb,
                     deadline,
                     force_require_passkey,
+                    parent_traj_ctx,
                     client_cb.clipboard_get(),
                 ),
                 "alert_status" => run_host_future(
@@ -625,6 +638,7 @@ fn run_script_blocking(
                     &cancel_notify_cb,
                     deadline,
                     force_require_passkey,
+                    parent_traj_ctx,
                     client_cb.alert_status(),
                 ),
                 "live_activities" => run_host_future(
@@ -633,6 +647,7 @@ fn run_script_blocking(
                     &cancel_notify_cb,
                     deadline,
                     force_require_passkey,
+                    parent_traj_ctx,
                     client_cb.live_activities(),
                 ),
                 "act" => {
@@ -660,6 +675,7 @@ fn run_script_blocking(
                         &cancel_notify_cb,
                         deadline,
                         force_require_passkey,
+                        parent_traj_ctx,
                         client_cb.act(&act),
                     );
                     if abort_on_taint && client_cb.is_tainted() {

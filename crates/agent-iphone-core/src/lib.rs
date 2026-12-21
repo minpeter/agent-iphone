@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod selector;
 pub mod service;
 pub mod steering;
+pub mod trajectory;
 pub mod unlock;
 
 pub use agent_iphone_protocol::{
@@ -217,5 +218,20 @@ pub use service::{
 pub use steering::{
     DEFAULT_STEERING_CAPACITY, STEERING_QUEUE_FILENAME, SteeringMessage, SteeringQueue,
     TakeoverObservationGuard, TakeoverObservationStatus,
+};
+pub use trajectory::{
+    AgentTranscriptTurn, AttachTranscriptReport, AttachedTranscriptRecord, ClaudeHookPayload,
+    MCP_META_PARAM_KEY, STITCHED_SCHEMA_VERSION, StepRecordInput, StepToken, StitchedTrajectory,
+    TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TRAJECTORY_CAPTURE_ENV, TRAJECTORY_DIR_ENV,
+    TRAJECTORY_SCHEMA_VERSION, TRAJECTORY_TRACE_ID_ENV, TrajectoryAnnotationUpdate,
+    TrajectoryAnnotations, TrajectoryArtifactRef, TrajectoryCallContext, TrajectoryCallMeta,
+    TrajectoryCollector, TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment,
+    TrajectoryLockInfo, TrajectoryLockSnapshot, TrajectoryManifest, TrajectorySessionSummary,
+    TrajectoryStatus, TrajectoryStep, TrajectorySummary, TranscriptToolCall,
+    annotate_trajectory_session, attach_agent_transcript, attach_agent_transcript_with_fallbacks,
+    current_call_context, image_dimensions_from_bytes, inspect_local_trajectory_status,
+    is_strict_true, list_trajectory_sessions, parse_claude_hook_stdin, redact_trajectory_text,
+    redact_trajectory_value, resolve_session_dir, resolve_session_dir_for_hook,
+    sanitize_request_for_trajectory, take_mcp_meta,
 };
 pub use unlock::UnlockRequest;

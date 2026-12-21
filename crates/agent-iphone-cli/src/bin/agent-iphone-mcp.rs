@@ -134,6 +134,12 @@ struct McpCli {
     /// Optional local TCP target (`ip:port`) allowlisted for multiplexed WAN relay forwarding.
     #[arg(long)]
     relay_forward_target: Option<SocketAddr>,
+
+    /// Strictly opt-in trajectory & diagnostic capture directory ("ultimate mode").
+    /// Disabled by default; env-var alternative requires BOTH `AGENT_IPHONE_TRAJECTORY_CAPTURE=1`
+    /// and `AGENT_IPHONE_TRAJECTORY_DIR=<DIR>`.
+    #[arg(long)]
+    trajectory_dir: Option<std::path::PathBuf>,
 }
 
 struct McpRelayAdapter(Arc<McpServer>);
@@ -181,6 +187,8 @@ async fn async_main() -> Result<()> {
         || args.tailnet_ip.is_some()
         || args.wda_url.is_some()
         || args.transport.is_some();
+    let trajectory_cfg =
+        agent_iphone_core::TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
     let daemon_endpoint = if args.mock
         || args.print_tools
         || args.no_daemon
@@ -189,7 +197,33 @@ async fn async_main() -> Result<()> {
     {
         None
     } else {
-        Some(default_ipc_endpoint())
+        let ep = default_ipc_endpoint();
+        if let Some(ref wanted_traj) = trajectory_cfg {
+            // Only forward to a running daemon if it is already capturing to the same root_dir.
+            let matches = match agent_iphone_core::call_ipc(
+                &ep,
+                "trajectory_status",
+                serde_json::Value::Object(serde_json::Map::new()),
+            )
+            .await
+            {
+                Ok(val) => {
+                    let enabled = val
+                        .pointer("/trajectory_capture/enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let root = val
+                        .pointer("/trajectory_capture/root_dir")
+                        .and_then(serde_json::Value::as_str)
+                        .map(std::path::Path::new);
+                    enabled && root == Some(wanted_traj.root_dir.as_path())
+                }
+                Err(_) => false,
+            };
+            if matches { Some(ep) } else { None }
+        } else {
+            Some(ep)
+        }
     };
 
     let cfg = ConnectionConfig {
@@ -238,7 +272,8 @@ async fn async_main() -> Result<()> {
     let client = Arc::new(
         base_client
             .with_require_human_approval(args.require_human_approval)
-            .with_always_require_passkey(args.require_passkey),
+            .with_always_require_passkey(args.require_passkey)
+            .with_trajectory_config(trajectory_cfg, "mcp"),
     );
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {

@@ -224,10 +224,31 @@ pub struct PhoneObservation {
     pub ax_screenshot_skew_ms: Option<u64>,
 }
 
-/// Single stroke definition inside `action="strokes"` (`[[x, y], ...]` or `{ points, duration?, steps? }`).
+/// Single step inside `action="strokes"` — supports continuous polylines (`[[x, y], ...]` or
+/// `{ points, duration?, steps?, after_ms? }`), inline fast taps (`{ tap: [x, y], hold_ms?, after_ms? }`),
+/// solid filled dots (`{ dot: [x, y], radius?, duration?, after_ms? }`), and inline sleeps (`{ sleep_ms }`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StrokeSpec {
+    Tap {
+        tap: StrokePoint,
+        #[serde(default)]
+        hold_ms: Option<u64>,
+        #[serde(default)]
+        after_ms: Option<u64>,
+    },
+    Dot {
+        dot: StrokePoint,
+        #[serde(default)]
+        radius: Option<f64>,
+        #[serde(default)]
+        duration: Option<f64>,
+        #[serde(default)]
+        after_ms: Option<u64>,
+    },
+    Sleep {
+        sleep_ms: u64,
+    },
     Points(Vec<StrokePoint>),
     Detailed {
         points: Vec<StrokePoint>,
@@ -235,6 +256,8 @@ pub enum StrokeSpec {
         duration: Option<f64>,
         #[serde(default)]
         steps: Option<usize>,
+        #[serde(default)]
+        after_ms: Option<u64>,
     },
 }
 
@@ -6075,14 +6098,14 @@ impl PhoneClient {
                     let raw_strokes = req.strokes.as_deref().ok_or_else(|| {
                         CoreError::coded(
                             "INVALID_PARAMS",
-                            "strokes requires 'strokes' with between 1 and 512 stroke entries",
+                            "strokes requires 'strokes' with between 1 and 1024 entries",
                         )
                     })?;
-                    if raw_strokes.is_empty() || raw_strokes.len() > 512 {
+                    if raw_strokes.is_empty() || raw_strokes.len() > 1024 {
                         return Err(CoreError::coded(
                             "INVALID_PARAMS",
                             format!(
-                                "strokes requires between 1 and 512 entries, got {}",
+                                "strokes requires between 1 and 1024 entries, got {}",
                                 raw_strokes.len()
                             ),
                         ));
@@ -6097,51 +6120,175 @@ impl PhoneClient {
                     let default_dur = req.duration.unwrap_or(0.30);
                     let mut segments = Vec::with_capacity(raw_strokes.len());
                     let mut total_pts = 0usize;
+                    let mut tap_count = 0usize;
+                    let mut dot_count = 0usize;
                     for (idx, spec) in raw_strokes.iter().enumerate() {
-                        let (pts, dur, steps) = match spec {
-                            StrokeSpec::Points(p) => (p.as_slice(), default_dur, req.steps),
+                        match spec {
+                            StrokeSpec::Tap {
+                                tap,
+                                hold_ms,
+                                after_ms,
+                            } => {
+                                let (x, y) = tap.xy();
+                                if !x.is_finite() || !y.is_finite() {
+                                    return Err(CoreError::coded(
+                                        "INVALID_PARAMS",
+                                        format!("strokes[{idx}].tap coordinates must be finite numbers"),
+                                    ));
+                                }
+                                let (hx, hy) =
+                                    to_oriented_hid_point(x, y, space, geom.as_ref())?;
+                                let hold_secs = (hold_ms.unwrap_or(40).clamp(20, 2000) as f64)
+                                    / 1000.0;
+                                total_pts += 1;
+                                tap_count += 1;
+                                segments.push(agent_iphone_protocol::StrokeSegment::tap(
+                                    hx,
+                                    hy,
+                                    hold_secs,
+                                    after_ms.map(|ms| ms.min(5000)),
+                                ));
+                            }
+                            StrokeSpec::Sleep { sleep_ms } => {
+                                segments.push(agent_iphone_protocol::StrokeSegment::sleep_ms(
+                                    (*sleep_ms).min(5000),
+                                ));
+                            }
+                            StrokeSpec::Dot {
+                                dot,
+                                radius,
+                                duration,
+                                after_ms,
+                            } => {
+                                let (cx, cy) = dot.xy();
+                                if !cx.is_finite() || !cy.is_finite() {
+                                    return Err(CoreError::coded(
+                                        "INVALID_PARAMS",
+                                        format!("strokes[{idx}].dot coordinates must be finite numbers"),
+                                    ));
+                                }
+                                let r = if matches!(space, CoordinateSpace::Hid) {
+                                    radius.unwrap_or(140.0).clamp(20.0, 1500.0)
+                                } else {
+                                    radius.unwrap_or(4.5).clamp(1.0, 40.0)
+                                };
+                                // Closed concentric spiral (outer ring -> inner ring -> center -> outer start)
+                                // so `first == last` triggers active contact-latch + seam seal and renders
+                                // a 100% solid filled dot rather than a hollow ring on PencilKit.
+                                let mut raw_dot_pts = Vec::with_capacity(19);
+                                for i in 0..=10 {
+                                    let a = (i as f64 / 10.0) * std::f64::consts::TAU;
+                                    raw_dot_pts.push((cx + r * a.cos(), cy + r * a.sin()));
+                                }
+                                let r_inner = r * 0.45;
+                                for i in 0..=6 {
+                                    let a = (i as f64 / 6.0) * std::f64::consts::TAU;
+                                    raw_dot_pts
+                                        .push((cx + r_inner * a.cos(), cy + r_inner * a.sin()));
+                                }
+                                raw_dot_pts.push((cx, cy));
+                                raw_dot_pts.push((cx + r, cy));
+
+                                let mut hid_pts = Vec::with_capacity(raw_dot_pts.len());
+                                for (px, py) in raw_dot_pts {
+                                    hid_pts.push(to_oriented_hid_point(
+                                        px,
+                                        py,
+                                        space,
+                                        geom.as_ref(),
+                                    )?);
+                                }
+                                total_pts += hid_pts.len();
+                                dot_count += 1;
+                                segments.push(agent_iphone_protocol::StrokeSegment {
+                                    points: hid_pts,
+                                    duration_secs: duration.unwrap_or(0.14),
+                                    samples: None,
+                                    after_ms: after_ms.map(|ms| ms.min(5000)),
+                                });
+                            }
+                            StrokeSpec::Points(pts) => {
+                                if pts.len() < 2 || pts.len() > 4096 {
+                                    return Err(CoreError::coded(
+                                        "INVALID_PARAMS",
+                                        format!(
+                                            "strokes[{idx}] requires between 2 and 4096 waypoints, got {}",
+                                            pts.len()
+                                        ),
+                                    ));
+                                }
+                                let mut hid_pts = Vec::with_capacity(pts.len());
+                                for pt in pts {
+                                    let (x, y) = pt.xy();
+                                    if !x.is_finite() || !y.is_finite() {
+                                        return Err(CoreError::coded(
+                                            "INVALID_PARAMS",
+                                            "strokes waypoint coordinates must be finite numbers",
+                                        ));
+                                    }
+                                    hid_pts.push(to_oriented_hid_point(
+                                        x,
+                                        y,
+                                        space,
+                                        geom.as_ref(),
+                                    )?);
+                                }
+                                total_pts += hid_pts.len();
+                                segments.push(agent_iphone_protocol::StrokeSegment {
+                                    points: hid_pts,
+                                    duration_secs: default_dur,
+                                    samples: req.steps,
+                                    after_ms: None,
+                                });
+                            }
                             StrokeSpec::Detailed {
                                 points,
                                 duration,
                                 steps,
-                            } => (
-                                points.as_slice(),
-                                duration.unwrap_or(default_dur),
-                                (*steps).or(req.steps),
-                            ),
-                        };
-                        if pts.len() < 2 || pts.len() > 4096 {
-                            return Err(CoreError::coded(
-                                "INVALID_PARAMS",
-                                format!(
-                                    "strokes[{idx}] requires between 2 and 4096 waypoints, got {}",
-                                    pts.len()
-                                ),
-                            ));
-                        }
-                        let mut hid_pts = Vec::with_capacity(pts.len());
-                        for pt in pts {
-                            let (x, y) = pt.xy();
-                            if !x.is_finite() || !y.is_finite() {
-                                return Err(CoreError::coded(
-                                    "INVALID_PARAMS",
-                                    "strokes waypoint coordinates must be finite numbers",
-                                ));
+                                after_ms,
+                            } => {
+                                if points.len() < 2 || points.len() > 4096 {
+                                    return Err(CoreError::coded(
+                                        "INVALID_PARAMS",
+                                        format!(
+                                            "strokes[{idx}] requires between 2 and 4096 waypoints, got {}",
+                                            points.len()
+                                        ),
+                                    ));
+                                }
+                                let mut hid_pts = Vec::with_capacity(points.len());
+                                for pt in points {
+                                    let (x, y) = pt.xy();
+                                    if !x.is_finite() || !y.is_finite() {
+                                        return Err(CoreError::coded(
+                                            "INVALID_PARAMS",
+                                            "strokes waypoint coordinates must be finite numbers",
+                                        ));
+                                    }
+                                    hid_pts.push(to_oriented_hid_point(
+                                        x,
+                                        y,
+                                        space,
+                                        geom.as_ref(),
+                                    )?);
+                                }
+                                total_pts += hid_pts.len();
+                                segments.push(agent_iphone_protocol::StrokeSegment {
+                                    points: hid_pts,
+                                    duration_secs: duration.unwrap_or(default_dur),
+                                    samples: (*steps).or(req.steps),
+                                    after_ms: after_ms.map(|ms| ms.min(5000)),
+                                });
                             }
-                            hid_pts.push(to_oriented_hid_point(x, y, space, geom.as_ref())?);
                         }
-                        total_pts += hid_pts.len();
-                        segments.push(agent_iphone_protocol::StrokeSegment {
-                            points: hid_pts,
-                            duration_secs: dur,
-                            samples: steps,
-                        });
                     }
                     let gap_ms = req.gap_ms.unwrap_or(18);
                     let total_frames =
                         agent_iphone_protocol::estimate_stroke_batch_frames(&segments);
                     let count = self.backend.strokes(&segments, gap_ms).await?;
                     extra.insert("stroke_count".into(), Value::from(count));
+                    extra.insert("tap_count".into(), Value::from(tap_count));
+                    extra.insert("dot_count".into(), Value::from(dot_count));
                     extra.insert("total_points".into(), Value::from(total_pts));
                     extra.insert("total_frames".into(), Value::from(total_frames));
                     extra.insert("gap_ms".into(), Value::from(gap_ms));
@@ -6223,6 +6370,7 @@ impl PhoneClient {
                             points: hid_pts,
                             duration_secs: seg_dur,
                             samples: None,
+                            after_ms: None,
                         });
                     }
                     let gap_ms = req.gap_ms.unwrap_or(18);
@@ -22882,6 +23030,18 @@ mod wait_ready_tests {
             .act(&PhoneAction {
                 action: Some("strokes".into()),
                 strokes: Some(vec![
+                    StrokeSpec::Tap {
+                        tap: StrokePoint::Pair([920.0, 1510.0]),
+                        hold_ms: Some(40),
+                        after_ms: Some(45),
+                    },
+                    StrokeSpec::Sleep { sleep_ms: 50 },
+                    StrokeSpec::Dot {
+                        dot: StrokePoint::Pair([150.0, 150.0]),
+                        radius: Some(5.0),
+                        duration: Some(0.14),
+                        after_ms: None,
+                    },
                     StrokeSpec::Points(vec![
                         StrokePoint::Pair([100.0, 100.0]),
                         StrokePoint::Pair([200.0, 100.0]),
@@ -22894,6 +23054,7 @@ mod wait_ready_tests {
                         ],
                         duration: Some(0.25),
                         steps: Some(24),
+                        after_ms: Some(30),
                     },
                 ]),
                 gap_ms: Some(15),
@@ -22902,9 +23063,11 @@ mod wait_ready_tests {
             .await
             .expect("strokes batch should succeed");
         assert_eq!(batch["ok"], true);
-        assert_eq!(batch["stroke_count"], 2);
-        assert_eq!(batch["total_points"], 5);
-        assert!(batch["total_frames"].as_u64().unwrap_or(0) >= 28);
+        assert_eq!(batch["stroke_count"], 5);
+        assert_eq!(batch["tap_count"], 1);
+        assert_eq!(batch["dot_count"], 1);
+        assert!(batch["total_points"].as_u64().unwrap_or(0) >= 25);
+        assert!(batch["total_frames"].as_u64().unwrap_or(0) >= 40);
         assert_eq!(batch["gap_ms"], 15);
 
         let svg = client

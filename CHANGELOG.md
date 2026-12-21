@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.17 - 2026-12-21
+
+### Drawing & Pen-Swap Performance
+
+- **Unified inline HID drawing timeline (`tap` + `dot` + `sleep_ms` + `points` inside `action="strokes"` / `hid_strokes`)**:
+  - Extended `StrokeSegment` (`agent-iphone-protocol`) and `StrokeSpec` (`agent-iphone-core`) so multi-tool / multi-color drawing workflows can interleave fast inline palette taps (`{ tap: [x, y], hold_ms?, after_ms? }`), explicit animation pauses (`{ sleep_ms }`), solid filled dots (`{ dot: [x, y], radius?, duration?, after_ms? }`), and polylines (`{ points, duration?, steps?, after_ms? }`) inside a single persistent UniversalHID session (up to `1024` steps per batch).
+  - Eliminates per-swap IPC, HID-gate, `TOUCH_POST_RELEASE_SETTLE`, and AX-invalidation overhead — slashing tool/preset swap latency by ~2.5x while allowing explicit `after_ms` modal-dismiss settle windows (e.g. `360 ms` for iPadOS Color Picker dismissal) so the opening stroke after a custom color pick is never swallowed.
+- **Native solid filled dot primitive (`StrokeSpec::Dot`) & near-closed micro-loop seam tolerance**:
+  - Added `{ dot: [x, y], radius? }` generating a sealed concentric micro-spiral (`first == last`) that triggers both the active `1 px` contact-latch pulse train and seam seal — rendering solid round dots (e.g. character eyes & punctuation) on PencilKit instead of hollow `c`-shaped arcs.
+  - Relaxed `micro_loop_seam_extension()` closure tolerance to `<= 80` HID units so rounded/rotated closed micro-loops seal cleanly.
+
 ## 0.4.16 - 2026-12-21
 
 ### Drawing Precision

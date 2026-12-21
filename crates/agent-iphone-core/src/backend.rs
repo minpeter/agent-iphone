@@ -1296,6 +1296,7 @@ impl PhoneBackend for IosCoreDeviceBackend {
             points: owned.clone(),
             duration_secs,
             samples,
+            after_ms: None,
         }];
         let extra = agent_iphone_protocol::stroke_batch_timeout_extra(&single_seg, 0)
             .max(safe_extra_duration(duration_secs, 30.0));

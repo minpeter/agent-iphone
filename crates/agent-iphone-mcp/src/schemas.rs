@@ -180,7 +180,7 @@ pub struct ActParams {
     /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
-    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.2, "steps": 24}, ...]`) for `action="strokes"` executed on a single persistent HID stream.
+    /// Batched HID drawing timeline for `action="strokes"` executed on a single persistent HID stream (up to 1024 steps): accepts polylines (`{"points": [[x,y],...], "duration": 0.2, "steps": 24, "after_ms": 20}`), inline fast taps (`{"tap": [x,y], "hold_ms": 40, "after_ms": 45}`), solid filled dots (`{"dot": [x,y], "radius": 5}`), and inline sleeps (`{"sleep_ms": 350}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strokes: Option<Vec<Value>>,
     /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.
@@ -766,7 +766,7 @@ pub struct CompactActParams {
     /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
-    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.2, "steps": 24}, ...]`) for `action="strokes"` executed on a single persistent HID stream.
+    /// Batched HID drawing timeline for `action="strokes"` executed on a single persistent HID stream (up to 1024 steps): accepts polylines (`{"points": [[x,y],...], "duration": 0.2, "steps": 24, "after_ms": 20}`), inline fast taps (`{"tap": [x,y], "hold_ms": 40, "after_ms": 45}`), solid filled dots (`{"dot": [x,y], "radius": 5}`), and inline sleeps (`{"sleep_ms": 350}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strokes: Option<Vec<Value>>,
     /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.

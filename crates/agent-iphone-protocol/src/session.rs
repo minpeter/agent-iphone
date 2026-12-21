@@ -469,12 +469,42 @@ pub fn resample_stroke_path_with_corners(
     out
 }
 
-/// A single continuous stroke inside a batched [`ProtocolSession::hid_strokes`] sequence.
+/// A single step inside a batched [`ProtocolSession::hid_strokes`] HID timeline:
+///
+/// - `points.len() >= 2`: continuous polyline stroke (resampled with corner preservation & micro-latch).
+/// - `points.len() == 1`: inline fast tap at `points[0]` held for `duration_secs` (clamped `20ms..=2s`),
+///   eliminating per-tap IPC/gate/AX overhead for rapid PencilKit tool & color swaps.
+/// - `points.is_empty()`: inline sleep pause (`after_ms` or `duration_secs`, clamped `0..=5s`) for
+///   modal popover transitions (e.g. iPadOS Color Picker dismiss animation).
 #[derive(Debug, Clone)]
 pub struct StrokeSegment {
     pub points: Vec<(u16, u16)>,
     pub duration_secs: f64,
     pub samples: Option<usize>,
+    /// Optional per-step post-release wait in milliseconds overriding the batch `gap_ms`.
+    pub after_ms: Option<u64>,
+}
+
+impl StrokeSegment {
+    /// Construct an inline fast tap step inside a batched HID timeline.
+    pub fn tap(hx: u16, hy: u16, hold_secs: f64, after_ms: Option<u64>) -> Self {
+        Self {
+            points: vec![(hx, hy)],
+            duration_secs: hold_secs,
+            samples: None,
+            after_ms,
+        }
+    }
+
+    /// Construct an inline sleep step inside a batched HID timeline.
+    pub fn sleep_ms(ms: u64) -> Self {
+        Self {
+            points: Vec::new(),
+            duration_secs: 0.0,
+            samples: None,
+            after_ms: Some(ms),
+        }
+    }
 }
 
 /// Choose a geometry-aware default HID contact sample count for a stroke polyline.
@@ -617,7 +647,10 @@ pub fn is_micro_stroke(points: &[(u16, u16)]) -> bool {
 /// For a closed micro-loop (`clean.len() >= 4`, `first == last`, and [`is_micro_stroke`]),
 /// returns a short seam-closing overlap waypoint along the opening edge `clean[0] -> clean[1]`
 /// (capped at `450` HID units) so tiny closed glyphs (`'0'`, `'O'`, small rings) seal their top
-/// seam reliably even under Wi-Fi / Tailscale HID jitter.
+/// For a closed (or near-closed within `80` HID units) micro-loop (`clean.len() >= 4` and
+/// [`is_micro_stroke`]), returns a short seam-closing overlap waypoint along the opening edge
+/// `clean[0] -> clean[1]` (capped at `450` HID units) so tiny closed glyphs (`'0'`, `'O'`,
+/// solid dots, small rings) seal their top seam reliably even under Wi-Fi / Tailscale HID jitter.
 pub fn micro_loop_seam_extension(points: &[(u16, u16)]) -> Option<(u16, u16)> {
     if !is_micro_stroke(points) {
         return None;
@@ -628,7 +661,14 @@ pub fn micro_loop_seam_extension(points: &[(u16, u16)]) -> Option<(u16, u16)> {
             clean.push(p);
         }
     }
-    if clean.len() < 4 || clean.first() != clean.last() {
+    if clean.len() < 4 {
+        return None;
+    }
+    let first = clean[0];
+    let last = *clean.last().unwrap();
+    let close_dx = f64::from(last.0) - f64::from(first.0);
+    let close_dy = f64::from(last.1) - f64::from(first.1);
+    if (close_dx * close_dx + close_dy * close_dy).sqrt() > 80.0 {
         return None;
     }
     let p0 = clean[0];
@@ -643,6 +683,24 @@ pub fn micro_loop_seam_extension(points: &[(u16, u16)]) -> Option<(u16, u16)> {
     let ex = (f64::from(p0.0) + dx * frac).round().clamp(0.0, 65535.0) as u16;
     let ey = (f64::from(p0.1) + dy * frac).round().clamp(0.0, 65535.0) as u16;
     Some((ex, ey))
+}
+
+enum PreparedTimelineStep {
+    Sleep {
+        wait: Duration,
+    },
+    Tap {
+        x: u16,
+        y: u16,
+        hold: Duration,
+        after: Option<Duration>,
+    },
+    Stroke {
+        trajectory: Vec<(u16, u16)>,
+        duration_secs: f64,
+        micro_latch: bool,
+        after: Option<Duration>,
+    },
 }
 
 struct PreparedStroke {
@@ -675,37 +733,103 @@ fn prepare_stroke_trajectory(
     }
 }
 
-/// Estimate the total UniversalHID touchscreen frames (contact frames + release frame per stroke)
+fn prepare_timeline_step(seg: &StrokeSegment) -> PreparedTimelineStep {
+    let after = seg.after_ms.map(|ms| Duration::from_millis(ms.min(5000)));
+    match seg.points.len() {
+        0 => {
+            let wait = after.unwrap_or_else(|| {
+                let secs = if seg.duration_secs.is_finite() {
+                    seg.duration_secs.clamp(0.0, 5.0)
+                } else {
+                    0.0
+                };
+                Duration::from_secs_f64(secs)
+            });
+            PreparedTimelineStep::Sleep { wait }
+        }
+        1 => {
+            let (x, y) = seg.points[0];
+            let hold_secs = if seg.duration_secs.is_finite() && seg.duration_secs > 0.0 {
+                seg.duration_secs.clamp(0.02, 2.0)
+            } else {
+                0.04
+            };
+            PreparedTimelineStep::Tap {
+                x,
+                y,
+                hold: Duration::from_secs_f64(hold_secs),
+                after,
+            }
+        }
+        _ => {
+            let prepared = prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
+            PreparedTimelineStep::Stroke {
+                trajectory: prepared.trajectory,
+                duration_secs: prepared.duration_secs,
+                micro_latch: prepared.micro_latch,
+                after,
+            }
+        }
+    }
+}
+
+/// Estimate the total UniversalHID touchscreen frames (contact frames + release frame per step)
 /// that [`ProtocolSession::hid_strokes`] will transmit for `strokes`.
 pub fn estimate_stroke_batch_frames(strokes: &[StrokeSegment]) -> usize {
     strokes
         .iter()
-        .map(|seg| {
-            if seg.points.len() < 2 {
-                return 0;
+        .map(|seg| match seg.points.len() {
+            0 => 0,
+            1 => 2,
+            _ => {
+                let prepared =
+                    prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
+                prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 }
             }
-            let prepared = prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
-            prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 }
         })
         .sum()
 }
 
-/// Compute frame-aware extra timeout headroom for a single or batched HID stroke call so high-RTT
-/// Wi-Fi / Tailscale transports never trip premature timeouts mid-batch.
+/// Compute frame-aware extra timeout headroom for a single or batched HID stroke timeline so
+/// high-RTT Wi-Fi / Tailscale transports never trip premature timeouts mid-batch.
 pub fn stroke_batch_timeout_extra(strokes: &[StrokeSegment], gap_ms: u64) -> Duration {
-    let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
-    let total_dur: f64 = strokes
-        .iter()
-        .map(|s| effective_stroke_duration(&s.points, s.duration_secs))
-        .sum();
-    let total_frames = estimate_stroke_batch_frames(strokes);
-    let pacing_budget = Duration::from_secs_f64(total_dur)
-        + gap * (strokes.len().saturating_sub(1) as u32)
-        + Duration::from_millis((strokes.len() as u64).saturating_mul(85));
+    let default_gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+    let mut pacing = Duration::ZERO;
+    let mut total_frames = 0usize;
+    for (idx, seg) in strokes.iter().enumerate() {
+        let is_last = idx + 1 == strokes.len();
+        match prepare_timeline_step(seg) {
+            PreparedTimelineStep::Sleep { wait } => {
+                pacing += wait;
+            }
+            PreparedTimelineStep::Tap { hold, after, .. } => {
+                total_frames += 2;
+                pacing += hold + Duration::from_millis(25);
+                if let Some(a) = after {
+                    pacing += a;
+                } else if !is_last {
+                    pacing += default_gap;
+                }
+            }
+            PreparedTimelineStep::Stroke {
+                trajectory,
+                duration_secs,
+                micro_latch,
+                after,
+            } => {
+                total_frames += trajectory.len() + 1 + if micro_latch { 4 } else { 0 };
+                pacing += Duration::from_secs_f64(duration_secs)
+                    + Duration::from_millis(if micro_latch { 105 } else { 45 });
+                if let Some(a) = after {
+                    pacing += a;
+                } else if !is_last {
+                    pacing += default_gap;
+                }
+            }
+        }
+    }
     let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
-    pacing_budget
-        .max(frame_headroom)
-        .min(Duration::from_secs(240))
+    pacing.max(frame_headroom).min(Duration::from_secs(300))
 }
 
 /// Plan two-finger pinch/zoom contact frames using iOS-canonical contact IDs `[0, 1]`,
@@ -4221,68 +4345,88 @@ impl ProtocolSession {
         Ok(())
     }
 
-    /// Execute a batch of continuous multi-point strokes over the persistent UniversalHID
-    /// touchscreen channel with a single HID gate preflight and a single post-batch AX cache
-    /// invalidation, eliminating per-stroke IPC/gate/AX overhead for multi-stroke sketches,
-    /// vector handwriting, and flattened SVG paths.
+    /// Execute a batched HID drawing timeline (interleaved continuous strokes, inline fast taps,
+    /// and inline sleeps) over the persistent UniversalHID touchscreen channel with a single HID
+    /// gate preflight and a single post-batch AX cache invalidation — eliminating per-swap
+    /// IPC/gate/AX overhead for multi-tool / multi-color illustrations, handwriting, and SVG paths.
     pub async fn hid_strokes(
         &mut self,
         strokes: &[StrokeSegment],
         gap_ms: u64,
     ) -> ProtocolResult<usize> {
-        if strokes.is_empty() || strokes.len() > 512 {
+        if strokes.is_empty() || strokes.len() > 1024 {
             return Err(ProtocolError::InvalidArgument(
-                "hid_strokes requires between 1 and 512 strokes".into(),
+                "hid_strokes requires between 1 and 1024 entries".into(),
             ));
         }
-        let mut trajectories: Vec<PreparedStroke> = Vec::with_capacity(strokes.len());
-        let mut total_dur = 0.0f64;
-        let mut total_frames = 0usize;
-        for (i, seg) in strokes.iter().enumerate() {
-            if seg.points.len() < 2 {
-                return Err(ProtocolError::InvalidArgument(format!(
-                    "hid_strokes[{i}] requires at least 2 waypoints"
-                )));
-            }
-            let prepared = prepare_stroke_trajectory(&seg.points, seg.duration_secs, seg.samples);
-            total_frames +=
-                prepared.trajectory.len() + 1 + if prepared.micro_latch { 4 } else { 0 };
-            total_dur += prepared.duration_secs;
-            trajectories.push(prepared);
-        }
-
-        let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+        let steps: Vec<PreparedTimelineStep> = strokes.iter().map(prepare_timeline_step).collect();
+        let default_gap = Duration::from_millis(gap_ms.clamp(10, 2000));
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
 
-        let last_pt = *trajectories.last().unwrap().trajectory.last().unwrap();
-        let pacing_budget = Duration::from_secs_f64(total_dur)
-            + gap * (trajectories.len().saturating_sub(1) as u32)
-            + Duration::from_millis((trajectories.len() as u64).saturating_mul(85));
-        let frame_headroom = Duration::from_millis((total_frames as u64).saturating_mul(35));
-        let extra = pacing_budget
-            .max(frame_headroom)
-            .min(Duration::from_secs(240));
+        let last_pt = steps.iter().rev().find_map(|s| match s {
+            PreparedTimelineStep::Tap { x, y, .. } => Some((*x, *y)),
+            PreparedTimelineStep::Stroke { trajectory, .. } => trajectory.last().copied(),
+            PreparedTimelineStep::Sleep { .. } => None,
+        });
+        let extra = stroke_batch_timeout_extra(strokes, gap_ms);
         let timeout = self.io_timeout + extra;
-        self.active_touch_contacts = Some(ActiveTouchContacts::Single(last_pt.0, last_pt.1));
+        if let Some((lx, ly)) = last_pt {
+            self.active_touch_contacts = Some(ActiveTouchContacts::Single(lx, ly));
+        }
+
+        async fn run_timeline(
+            hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
+            steps: &[PreparedTimelineStep],
+            default_gap: Duration,
+            sent_any: &mut bool,
+        ) -> ProtocolResult<()> {
+            for (idx, step) in steps.iter().enumerate() {
+                let is_last = idx + 1 == steps.len();
+                match step {
+                    PreparedTimelineStep::Sleep { wait } => {
+                        if !wait.is_zero() {
+                            tokio::time::sleep(*wait).await;
+                        }
+                    }
+                    PreparedTimelineStep::Tap { x, y, hold, after } => {
+                        ProtocolSession::send_tap_pulse(hid, *x, *y, *hold).await?;
+                        *sent_any = true;
+                        let wait =
+                            after.unwrap_or(if is_last { Duration::ZERO } else { default_gap });
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                    PreparedTimelineStep::Stroke {
+                        trajectory,
+                        duration_secs,
+                        micro_latch,
+                        after,
+                    } => {
+                        ProtocolSession::send_stroke_frames(
+                            hid,
+                            trajectory,
+                            *duration_secs,
+                            *micro_latch,
+                            sent_any,
+                        )
+                        .await?;
+                        let wait =
+                            after.unwrap_or(if is_last { Duration::ZERO } else { default_gap });
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
 
         let mut sent_any = false;
         let first_attempt = with_io_timeout(timeout, "hid_strokes", async {
             let hid = self.ensure_hid_client().await?;
-            for (idx, stroke) in trajectories.iter().enumerate() {
-                Self::send_stroke_frames(
-                    hid,
-                    &stroke.trajectory,
-                    stroke.duration_secs,
-                    stroke.micro_latch,
-                    &mut sent_any,
-                )
-                .await?;
-                if idx + 1 < trajectories.len() {
-                    tokio::time::sleep(gap).await;
-                }
-            }
-            Ok(())
+            run_timeline(hid, &steps, default_gap, &mut sent_any).await
         })
         .await;
 
@@ -4293,26 +4437,15 @@ impl ProtocolSession {
                 return Err(err);
             }
             debug!(
-                "persistent UniversalHID batch strokes failed before first contact ({err}); reconnecting once"
+                "persistent UniversalHID batch timeline failed before first contact ({err}); reconnecting once"
             );
-            self.active_touch_contacts = Some(ActiveTouchContacts::Single(last_pt.0, last_pt.1));
+            if let Some((lx, ly)) = last_pt {
+                self.active_touch_contacts = Some(ActiveTouchContacts::Single(lx, ly));
+            }
             let mut retry_sent = false;
             let retry = with_io_timeout(timeout, "hid_strokes(retry)", async {
                 let hid = self.ensure_hid_client().await?;
-                for (idx, stroke) in trajectories.iter().enumerate() {
-                    Self::send_stroke_frames(
-                        hid,
-                        &stroke.trajectory,
-                        stroke.duration_secs,
-                        stroke.micro_latch,
-                        &mut retry_sent,
-                    )
-                    .await?;
-                    if idx + 1 < trajectories.len() {
-                        tokio::time::sleep(gap).await;
-                    }
-                }
-                Ok(())
+                run_timeline(hid, &steps, default_gap, &mut retry_sent).await
             })
             .await;
             if let Err(retry_err) = retry {
@@ -4324,7 +4457,7 @@ impl ProtocolSession {
         self.active_touch_contacts = None;
         tokio::time::sleep(Duration::from_millis(25)).await;
         self.invalidate_ax_cache().await;
-        Ok(trajectories.len())
+        Ok(steps.len())
     }
 
     async fn send_pinch_frames(
@@ -9750,6 +9883,7 @@ mod tests {
                 points: vec![(10_000, 10_000), (20_000, 20_000)],
                 duration_secs: 0.05,
                 samples: Some(25),
+                after_ms: None,
             });
         }
         // 40 strokes * (25 contact + 1 release) = 1040 HID frames.
@@ -9828,6 +9962,30 @@ mod tests {
         assert_eq!(
             micro_loop_seam_extension(&micro_zero),
             Some((10_305, 10_000))
+        );
+    }
+
+    #[test]
+    fn inline_tap_and_sleep_timeline_steps_budget_frames_and_popover_delays() {
+        let timeline = vec![
+            StrokeSegment::tap(45_588, 4_278, 0.04, Some(180)), // open color wheel
+            StrokeSegment::tap(42_000, 20_000, 0.04, Some(60)), // pick swatch
+            StrokeSegment::tap(13_890, 61_217, 0.04, Some(360)), // dismiss popover
+            StrokeSegment::sleep_ms(100),
+            StrokeSegment {
+                points: vec![(10_000, 10_000), (20_000, 10_000)],
+                duration_secs: 0.10,
+                samples: Some(4),
+                after_ms: Some(20),
+            },
+        ];
+        // 3 inline taps (2 frames each = 6) + 0 sleep frames + 1 stroke (4 contact + 1 release = 5) = 11 frames.
+        assert_eq!(estimate_stroke_batch_frames(&timeline), 11);
+        let extra = stroke_batch_timeout_extra(&timeline, 12);
+        // Must include explicit popover waits (180 + 60 + 360 + 100 + 20 = 720ms) + holds + stroke >= 900ms.
+        assert!(
+            extra >= Duration::from_millis(900),
+            "expected inline timeline timeout budget >= 900ms, got {extra:?}"
         );
     }
 }

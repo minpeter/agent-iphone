@@ -366,6 +366,13 @@ impl DeviceFleetRouter {
         }
         while set.join_next().await.is_some() {}
     }
+
+    /// Finalize in-memory trajectory sessions owned by this long-lived server process on shutdown.
+    pub fn finalize_trajectories_on_shutdown(&self) {
+        for client in self.all_clients() {
+            client.finalize_trajectory_on_shutdown();
+        }
+    }
 }
 
 #[cfg(test)]

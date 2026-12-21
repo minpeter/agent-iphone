@@ -128,7 +128,7 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
         .unwrap();
     assert_eq!(obs["ok"], json!(true));
 
-    // 4. Perform a mutating action under lock.
+    // 4. Perform mutating actions under lock (including typed text, which must be redacted!).
     let act = client
         .dispatch(
             "act",
@@ -142,6 +142,33 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
         .await
         .unwrap();
     assert_eq!(act["ok"], json!(true));
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let type_act = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "type",
+                "text": "example-typed-input-value",
+                "session_key": "example-session-placeholder-ios"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(type_act["ok"], json!(true));
+
+    // 4b. Verify one-shot `teardown_on_process_exit` does NOT close an active trajectory session
+    //     (critical for `--no-daemon` multi-process CLI continuity!).
+    client.teardown_on_process_exit().await;
+    assert!(
+        client.trajectory_status().active,
+        "teardown_on_process_exit must not prematurely close an active session"
+    );
+
+    // 4c. Run diagnose under lock -> must stage redacted diagnose_report artifact.
+    let diag = client.dispatch("diagnose", json!({})).await.unwrap();
+    assert_eq!(diag["ok"], json!(true));
 
     // 5. Release lock -> finalizes session cleanly with status=completed.
     let rel = client
@@ -166,7 +193,7 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
     assert_eq!(manifest["status"], json!("completed"));
     assert_eq!(manifest["lock"]["end_reason"], json!("released"));
     assert_eq!(manifest["lock"]["owner"], json!("claude-code"));
-    assert!(manifest["summary"]["step_count"].as_u64().unwrap_or(0) >= 4);
+    assert!(manifest["summary"]["step_count"].as_u64().unwrap_or(0) >= 6);
     assert!(
         manifest["summary"]["screenshot_count"]
             .as_u64()
@@ -180,11 +207,19 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
             >= 1
     );
 
-    // 7. Verify trajectory.jsonl redaction, passive `_mcp_meta` capture, and artifact links.
+    // 7. Verify trajectory.jsonl redaction, typed-text redaction, passive `_mcp_meta` capture, and artifact links.
     let jsonl_raw = fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
     assert!(
         !jsonl_raw.contains("example-session-placeholder-ios"),
         "raw session_key must be scrubbed from trajectory.jsonl"
+    );
+    assert!(
+        !jsonl_raw.contains("example-typed-input-value"),
+        "raw typed text must be scrubbed from trajectory.jsonl"
+    );
+    assert!(
+        jsonl_raw.contains("<redacted:text>"),
+        "typed text placeholder should be present"
     );
     let steps: Vec<Value> = jsonl_raw
         .lines()
@@ -206,7 +241,18 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
         assert!(fs::metadata(&full).unwrap().len() > 0);
     }
 
-    // 8. Verify zero-overhead annotation & native agent transcript stitching.
+    let diag_step = steps
+        .iter()
+        .find(|s| s["method"] == "diagnose")
+        .expect("diagnose step recorded");
+    assert!(
+        diag_step["artifacts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["kind"] == "diagnose")),
+        "diagnose must stage redacted report artifact"
+    );
+
+    // 8. Verify zero-overhead annotation & native agent transcript stitching (preserving manual annotations!).
     let annotated = annotate_trajectory_session(
         &session_dir,
         TrajectoryAnnotationUpdate {
@@ -226,6 +272,8 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
     fs::write(
         &transcript_src,
         concat!(
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>ignore me</local-command-caveat>"}}"#,
+            "\n",
             r#"{"type":"user","timestamp":"2026-04-01T00:00:01Z","message":{"role":"user","content":"Open Settings and tap Wi-Fi"}}"#,
             "\n",
             r#"{"type":"assistant","timestamp":"2026-04-01T00:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"thinking","thinking":"First observe the screen before tapping."},{"type":"tool_use","id":"tu_1","name":"phone_observe","input":{"include_image":true}}]}}"#,
@@ -250,10 +298,658 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
         stitched["user_prompt"],
         json!("Open Settings and tap Wi-Fi")
     );
+    // Manual annotation MUST be preserved over auto-extracted transcript text!
     assert_eq!(
         stitched["final_response"],
-        json!("Wi-Fi settings tapped and verified.")
+        json!("Tapped Wi-Fi successfully")
     );
     assert!(!stitched["device_steps"].as_array().unwrap().is_empty());
     assert!(!stitched["agent_turns"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn round2_mcp_namespaced_and_raw_transcripts_canvas_and_nested_batch_redact_typed_text() {
+    use agent_iphone_core::sanitize_request_for_trajectory;
+
+    // 1. MCP-namespaced & nested action sanitization.
+    let mcp_act = sanitize_request_for_trajectory(
+        "mcp__agent-iphone__phone_act",
+        &json!({
+            "action": "type",
+            "text": "example-mcp-typed-val",
+            "clipboard": "example-mcp-clip-val"
+        }),
+    );
+    assert_eq!(mcp_act["text"], json!("<redacted:text>"));
+    assert_eq!(mcp_act["clipboard"], json!("<redacted:text>"));
+    assert_eq!(mcp_act["text_len"], json!(21));
+
+    let canvas_req = sanitize_request_for_trajectory(
+        "phone_canvas",
+        &json!({
+            "op": "act",
+            "actions": [
+                { "action": "type", "text": "example-canvas-typed-val" }
+            ]
+        }),
+    );
+    assert_eq!(canvas_req["actions"][0]["text"], json!("<redacted:text>"));
+
+    let nested_batch = sanitize_request_for_trajectory(
+        "default_api:phone_batch",
+        &json!({
+            "steps": [
+                {
+                    "action": "if",
+                    "when": {
+                        "then": [{ "action": "type", "text": "example-then-typed-val" }],
+                        "else": { "action": "type", "text": "example-else-typed-val" }
+                    }
+                },
+                { "action": "fill_secret", "value": "example-inline-fill-val" }
+            ]
+        }),
+    );
+    assert_eq!(
+        nested_batch["steps"][0]["when"]["then"][0]["text"],
+        json!("<redacted:text>")
+    );
+    assert_eq!(
+        nested_batch["steps"][0]["when"]["else"]["text"],
+        json!("<redacted:text>")
+    );
+    assert_eq!(
+        nested_batch["steps"][1]["value"],
+        json!("<redacted:secret>")
+    );
+
+    // 2. Raw stored transcripts/*.jsonl AND stitched_trajectory.json across Claude, Antigravity, and Codex.
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "acquire", "session_key": "example-key-r2-1", "owner": "agent-r2", "reason": "r2-transcript-test", "ttl": 60 }),
+        )
+        .await
+        .unwrap();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": "example-key-r2-1" }),
+        )
+        .await
+        .unwrap();
+
+    // Claude Code tool_use with MCP-namespaced name + object `input`
+    let claude_src = traj_root.path().join("claude_r2.jsonl");
+    fs::write(
+        &claude_src,
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-04-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"mcp__agent-iphone__phone_act","input":{"action":"type","text":"example-claude-typed-val"}},{"type":"tool_use","id":"tu_2","name":"mcp__agent-iphone__phone_canvas","input":{"op":"act","actions":[{"action":"type","text":"example-claude-canvas-val"}]}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let claude_rep =
+        attach_agent_transcript(&session_dir, &claude_src, Some("claude-code"), None, None)
+            .unwrap();
+    let claude_stored = fs::read_to_string(&claude_rep.stored_transcript_path).unwrap();
+    let claude_stitched = fs::read_to_string(&claude_rep.stitched_trajectory_path).unwrap();
+    assert!(!claude_stored.contains("example-claude-typed-val"));
+    assert!(!claude_stored.contains("example-claude-canvas-val"));
+    assert!(!claude_stitched.contains("example-claude-typed-val"));
+    assert!(!claude_stitched.contains("example-claude-canvas-val"));
+
+    // Antigravity functionCall with object `args`
+    let agy_src = traj_root.path().join("agy_r2.jsonl");
+    fs::write(
+        &agy_src,
+        concat!(
+            r#"{"role":"model","parts":[{"functionCall":{"name":"default_api:phone_act","args":{"action":"type","text":"example-agy-typed-val"}}}]}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let agy_rep =
+        attach_agent_transcript(&session_dir, &agy_src, Some("antigravity"), None, None).unwrap();
+    let agy_stored = fs::read_to_string(&agy_rep.stored_transcript_path).unwrap();
+    let agy_stitched = fs::read_to_string(&agy_rep.stitched_trajectory_path).unwrap();
+    assert!(!agy_stored.contains("example-agy-typed-val"));
+    assert!(!agy_stitched.contains("example-agy-typed-val"));
+
+    // Codex function_call with JSON-encoded `arguments` string for batch / fill_secret
+    let codex_src = traj_root.path().join("codex_r2.jsonl");
+    fs::write(
+        &codex_src,
+        concat!(
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"mcp__agent-iphone__phone_batch","call_id":"c1","arguments":"{\"steps\":[{\"action\":\"type\",\"text\":\"example-codex-batch-val\"}]}"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"mcp__agent-iphone__phone_fill_secret","call_id":"c2","arguments":"{\"value\":\"example-codex-fill-val\"}"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let codex_rep =
+        attach_agent_transcript(&session_dir, &codex_src, Some("codex"), None, None).unwrap();
+    let codex_stored = fs::read_to_string(&codex_rep.stored_transcript_path).unwrap();
+    let codex_stitched = fs::read_to_string(&codex_rep.stitched_trajectory_path).unwrap();
+    assert!(!codex_stored.contains("example-codex-batch-val"));
+    assert!(!codex_stored.contains("example-codex-fill-val"));
+    assert!(!codex_stitched.contains("example-codex-batch-val"));
+    assert!(!codex_stitched.contains("example-codex-fill-val"));
+}
+
+#[tokio::test]
+async fn round2_same_owner_lock_renewal_keeps_single_session_and_increments_renew_count() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "session_key": "example-renew-key",
+                "owner": "renew-agent",
+                "reason": "initial-lock",
+                "ttl": 60
+            }),
+        )
+        .await
+        .unwrap();
+    let session_id_1 = client.trajectory_status().active_session_id.unwrap();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+
+    client
+        .dispatch(
+            "observe",
+            json!({ "include_image": false, "session_key": "example-renew-key" }),
+        )
+        .await
+        .unwrap();
+
+    // Renew with same session_key (bumps control_epoch from N to N+1).
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "session_key": "example-renew-key",
+                "owner": "renew-agent",
+                "reason": "renewed-lock",
+                "ttl": 120
+            }),
+        )
+        .await
+        .unwrap();
+    let session_id_2 = client.trajectory_status().active_session_id.unwrap();
+    assert_eq!(
+        session_id_1, session_id_2,
+        "same-owner renewal must stay in the same trajectory session"
+    );
+
+    client
+        .dispatch(
+            "observe",
+            json!({ "include_image": false, "session_key": "example-renew-key" }),
+        )
+        .await
+        .unwrap();
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": "example-renew-key" }),
+        )
+        .await
+        .unwrap();
+
+    let sessions = list_trajectory_sessions(traj_root.path()).unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "renewal must not split into a second session"
+    );
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["status"], json!("completed"));
+    assert_eq!(manifest["lock"]["end_reason"], json!("released"));
+    assert_eq!(manifest["lock"]["renew_count"], json!(1));
+}
+
+#[tokio::test]
+async fn round2_wait_ready_alias_records_step_and_post_acquire_never_pollutes_other_session() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    // 1. IPC alias `wait-ready` with `auto_acquire=true` must record step 1.
+    let ready = client
+        .dispatch(
+            "wait-ready",
+            json!({
+                "auto_acquire": true,
+                "session_key": "example-alias-key",
+                "owner": "alias-agent",
+                "reason": "r2-wait-ready-alias",
+                "ttl": 60,
+                "timeout": 5.0
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready["acquired"], json!(true));
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+
+    // 2. A concurrent/competing acquire failure from another agent MUST NOT inject a post-acquire step.
+    let err = client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "session_key": "example-other-agent-key",
+                "owner": "other-agent",
+                "reason": "r2-competing-agent",
+                "ttl": 60
+            }),
+        )
+        .await;
+    assert!(err.is_err());
+
+    // 3. Direct call to `record_post_acquire_step` with a mismatched session_id must be ignored.
+    let injected = client.trajectory().record_post_acquire_step(
+        "ipc",
+        std::time::Instant::now(),
+        "stale-session-id-from-agent-a",
+        agent_iphone_core::StepRecordInput {
+            method: "control_lock".into(),
+            peer_pid: None,
+            peer_uid: None,
+            mcp_meta: None,
+            request: json!({ "operation": "release" }),
+            ok: true,
+            error_code: None,
+            error_message: None,
+            response: Some(json!({ "ok": true })),
+        },
+    );
+    assert!(
+        injected.is_none(),
+        "post-acquire step targeting another session must never pollute active session"
+    );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": "example-alias-key" }),
+        )
+        .await
+        .unwrap();
+
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(steps[0]["method"], json!("wait-ready"));
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s["method"] == "control_lock" && s["request"]["operation"] == "release"),
+        "stale release step must not appear in session"
+    );
+}
+
+#[tokio::test]
+async fn round2_external_estop_finalizes_on_disk_active_session_before_next_step() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+
+    // Process 1 acquires lock and exits without releasing (`--no-daemon` style).
+    let session_dir = {
+        let client1 = PhoneClient::mock(true, false)
+            .with_runtime_dir(rt_dir.path().to_path_buf())
+            .with_trajectory_config(
+                TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+                "cli",
+            );
+        client1
+            .dispatch(
+                "control_lock",
+                json!({
+                    "operation": "acquire",
+                    "session_key": "example-estop-key",
+                    "owner": "cli-agent",
+                    "reason": "r2-estop-test",
+                    "ttl": 120
+                }),
+            )
+            .await
+            .unwrap();
+        PathBuf::from(client1.trajectory_status().active_session_dir.unwrap())
+    };
+
+    // External operator triggers estop WITHOUT trajectory enabled (leaving lease file on disk).
+    let operator = PhoneClient::mock(true, false).with_runtime_dir(rt_dir.path().to_path_buf());
+    operator
+        .control_lock_ref()
+        .trigger_estop("operator halt test")
+        .unwrap();
+
+    // Process 2 starts fresh with `guard.active == None` and dispatches a command.
+    let client2 = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "cli",
+        );
+    let _ = client2
+        .dispatch(
+            "observe",
+            json!({ "include_image": false, "session_key": "example-estop-key" }),
+        )
+        .await;
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["status"], json!("halted"));
+    assert_eq!(manifest["lock"]["end_reason"], json!("estop"));
+    assert!(!client2.trajectory_status().active);
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !steps.iter().any(|s| s["method"] == "observe"),
+        "halted observe must not be recorded into the finalized session"
+    );
+}
+
+#[tokio::test]
+async fn round2_wait_polling_deduplicates_ax_artifacts_and_enforces_live_artifact_cap() {
+    use agent_iphone_core::{
+        StepRecordInput, TRAJECTORY_CALL_CONTEXT, TrajectoryCallContext, TrajectoryCollector,
+        TrajectoryLockSnapshot,
+    };
+
+    let traj_root = tempfile::tempdir().unwrap();
+    let collector = TrajectoryCollector::new(
+        TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+        "agent-iphone",
+        "0.0.0-test",
+        "ios",
+        Some("mock-dev".into()),
+        "daemon",
+        true,
+        false,
+        true,
+    );
+    let lease = TrajectoryLockSnapshot {
+        owner: "wait-agent".into(),
+        owner_hash: "hash-wait".into(),
+        reason: "dedup-test".into(),
+        control_epoch: 1,
+        expires_at_ms: u64::MAX / 2,
+    };
+    collector.on_lock_acquired(&lease, "ipc");
+    let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+
+    // 1. Identical AX snapshots under `suppress_unchanged_screenshots = true` must deduplicate.
+    let tok1 = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+    let ctx1 = TrajectoryCallContext {
+        in_outer_step: true,
+        source: "ipc",
+        parent_seq: None,
+        step_id: Some(tok1.step_id()),
+        suppress_unchanged_screenshots: true,
+    };
+    TRAJECTORY_CALL_CONTEXT
+        .scope(ctx1, async {
+            let ax = json!({ "elements": [{ "id": "btn_1", "label": "Continue" }] });
+            collector.stage_json_artifact("ax_tree", "observe_elements", &ax);
+            collector.stage_json_artifact("ax_tree", "observe_elements", &ax);
+            collector.stage_json_artifact("ax_tree", "observe_elements", &ax);
+        })
+        .await;
+    collector.finish_step(
+        Some(tok1),
+        StepRecordInput {
+            method: "wait".into(),
+            peer_pid: None,
+            peer_uid: None,
+            mcp_meta: None,
+            request: json!({ "text": "Continue" }),
+            ok: true,
+            error_code: None,
+            error_message: None,
+            response: Some(json!({ "ok": true })),
+        },
+    );
+
+    let manifest1: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest1["summary"]["artifact_count"], json!(1));
+    assert_eq!(manifest1["summary"]["deduplicated_ax_count"], json!(2));
+
+    // 2. Single step staging >2,000 distinct artifacts must hit the live cap at 2,000 BEFORE finish_step.
+    let tok2 = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+    for i in 0..2005u32 {
+        let payload = format!("item-{i}");
+        collector.stage_artifact_for_step(
+            tok2.step_id(),
+            false,
+            "ax_tree",
+            "poll",
+            "txt",
+            "text/plain",
+            payload.as_bytes(),
+            None,
+            None,
+        );
+    }
+    collector.finish_step(
+        Some(tok2),
+        StepRecordInput {
+            method: "batch".into(),
+            peer_pid: None,
+            peer_uid: None,
+            mcp_meta: None,
+            request: json!({}),
+            ok: true,
+            error_code: None,
+            error_message: None,
+            response: Some(json!({ "ok": true })),
+        },
+    );
+
+    let manifest2: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest2["summary"]["artifact_count"], json!(2000));
+    assert_eq!(manifest2["summary"]["budget_exceeded"], json!(true));
+}
+
+#[tokio::test]
+async fn round2_credential_ui_nodes_raw_xml_and_hook_fallback_precedence() {
+    use agent_iphone_core::{attach_agent_transcript_with_fallbacks, redact_trajectory_value};
+
+    let scrubbed = redact_trajectory_value(&json!({
+        "raw_xml": "<hierarchy><node password=\"true\" text=\"example-raw-xml-val\"/></hierarchy>",
+        "elements": [
+            {
+                "role": "input",
+                "identifier": "otp_field",
+                "label": "example-otp-field-val"
+            },
+            {
+                "class_name": "UITextField",
+                "labeled_by": "Verification Code",
+                "value": "example-verify-field-val"
+            },
+            {
+                "role": "secure_text_field",
+                "traits": ["secure_text"],
+                "value": "example-secure-ios-val"
+            },
+            {
+                "role": "text_field",
+                "class": null,
+                "label": "Verification Code",
+                "value": "example-label-verify-ios"
+            }
+        ]
+    }));
+    assert_eq!(scrubbed["raw_xml"], json!("<redacted:raw_xml>"));
+    assert_eq!(
+        scrubbed["elements"][0]["label"],
+        json!("<redacted:credential_field>")
+    );
+    assert_eq!(
+        scrubbed["elements"][1]["value"],
+        json!("<redacted:credential_field>")
+    );
+    assert_eq!(
+        scrubbed["elements"][2]["value"],
+        json!("<redacted:credential_field>")
+    );
+    assert_eq!(
+        scrubbed["elements"][3]["value"],
+        json!("<redacted:credential_field>")
+    );
+
+    // Direct `then`/`else`/`else_steps`, `run_flow` + `spec`, `macro_recording`, `kind: "fill_secret"`
+    let batch_sanitized = agent_iphone_core::sanitize_request_for_trajectory(
+        "phone_batch",
+        &json!({
+            "steps": [
+                {
+                    "action": "when",
+                    "label": "Sign In",
+                    "then": [{ "action": "type", "text": "example-then-typed-ios" }],
+                    "else_steps": [{ "kind": "fill_secret", "value": "example-else-ios-val" }]
+                }
+            ]
+        }),
+    );
+    let batch_str = serde_json::to_string(&batch_sanitized).unwrap();
+    assert!(!batch_str.contains("example-then-typed-ios"));
+    assert!(!batch_str.contains("example-else-ios-val"));
+    let flow_sanitized = agent_iphone_core::sanitize_request_for_trajectory(
+        "run_flow",
+        &json!({
+            "spec": { "steps": [{ "action": "type", "text": "example-flow-typed-ios" }] },
+            "macro_recording": {
+                "steps": [{ "action": { "kind": "type", "text": "example-macro-typed-ios" } }]
+            }
+        }),
+    );
+    let flow_str = serde_json::to_string(&flow_sanitized).unwrap();
+    assert!(!flow_str.contains("example-flow-typed-ios"));
+    assert!(!flow_str.contains("example-macro-typed-ios"));
+
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "session_key": "example-hook-fallback-ios",
+                "owner": "hook-agent",
+                "reason": "r2-hook-fallback",
+                "ttl": 60
+            }),
+        )
+        .await
+        .unwrap();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": "example-hook-fallback-ios" }),
+        )
+        .await
+        .unwrap();
+
+    let src = traj_root.path().join("hook_transcript.jsonl");
+    fs::write(
+        &src,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Check settings\"}}\n",
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"function_call\",\"name\":\"phone_act\",\"arguments\":\"{\\\"action\\\":\\\"type\\\",\\\"text\\\":\\\"example-string-block-arg\\\"}\"}]}\n",
+            "{\"role\":\"assistant\",\"tool_name\":\"phone_act\",\"arguments\":\"{\\\"action\\\":\\\"type\\\",\\\"text\\\":\\\"example-string-generic-arg\\\"}\"}\n"
+        ),
+    )
+    .unwrap();
+
+    let rep1 = attach_agent_transcript_with_fallbacks(
+        &session_dir,
+        &src,
+        Some("claude-code"),
+        None,
+        None,
+        Some("Hook fallback summary"),
+    )
+    .unwrap();
+    let stitched1_raw = fs::read_to_string(&rep1.stitched_trajectory_path).unwrap();
+    assert!(!stitched1_raw.contains("example-string-block-arg"));
+    assert!(!stitched1_raw.contains("example-string-generic-arg"));
+    let stitched1: Value = serde_json::from_str(&stitched1_raw).unwrap();
+    assert_eq!(stitched1["final_response"], json!("Hook fallback summary"));
+
+    annotate_trajectory_session(
+        &session_dir,
+        TrajectoryAnnotationUpdate {
+            user_prompt: None,
+            final_result: Some("Curated manual final result".into()),
+            note: None,
+            tags: Vec::new(),
+        },
+    )
+    .unwrap();
+    let rep2 = attach_agent_transcript_with_fallbacks(
+        &session_dir,
+        &src,
+        Some("claude-code"),
+        None,
+        None,
+        Some("Different hook message that must not clobber"),
+    )
+    .unwrap();
+    let stitched2: Value =
+        serde_json::from_str(&fs::read_to_string(&rep2.stitched_trajectory_path).unwrap()).unwrap();
+    assert_eq!(
+        stitched2["final_response"],
+        json!("Curated manual final result")
+    );
 }

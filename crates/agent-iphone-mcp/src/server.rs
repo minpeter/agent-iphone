@@ -337,6 +337,7 @@ impl McpServer {
             self.fleet.teardown_all_on_process_exit(ephemeral_key),
         )
         .await;
+        self.fleet.finalize_trajectories_on_shutdown();
     }
 
     /// Run the concurrent JSON-RPC 2.0 MCP server loop over stdin/stdout until EOF or a process
@@ -2136,8 +2137,9 @@ impl McpServer {
         // Strip explicit JSON `null` fields so serde `#[serde(default)]` on daemon RPC structs
         // behaves identically to local `Option<T>` MCP parameter structs.
         params.retain(|_, v| !v.is_null());
-        // Pass through MCP `_meta` (e.g., W3C traceparent / harness session metadata) to the
-        // daemon for zero-overhead trajectory correlation; stripped before command execution.
+        // Always strip any caller-supplied `_mcp_meta` before optionally injecting verified MCP `_meta`
+        // so tool callers cannot spoof `_mcp_meta` inside tool arguments.
+        params.remove(agent_iphone_core::MCP_META_PARAM_KEY);
         if let Some(meta) = CURRENT_MCP_META.try_with(Clone::clone).ok().flatten() {
             params.insert(agent_iphone_core::MCP_META_PARAM_KEY.into(), meta);
         }
@@ -2335,9 +2337,6 @@ impl McpServer {
         name: &str,
         args: Value,
     ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
-        self.enforce_local_control_policy(name, &args)?;
-        self.validate_mcp_tool_inputs(name, &args)?;
-
         let requested_udid: Option<String> = args
             .get("udid")
             .and_then(Value::as_str)
@@ -2352,6 +2351,125 @@ impl McpServer {
         } else {
             self.fleet.resolve(requested_udid.as_deref())?
         };
+
+        let started_at = std::time::Instant::now();
+        let should_record = client.trajectory().is_enabled()
+            && !matches!(name, "phone_trajectory_status" | "phone_fleet_devices");
+        let is_lock_tool = matches!(name, "phone_control_lock" | "phone_wait_ready");
+        let mcp_meta = CURRENT_MCP_META.try_with(Clone::clone).ok().flatten();
+        let req_snapshot = should_record.then(|| args.clone());
+        let step_token = if should_record {
+            let lease_snap = client
+                .control_lock_ref()
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
+            let halted = client.trajectory_halted_reason();
+            client
+                .trajectory()
+                .check_lease_expiry(lease_snap.as_ref(), halted);
+            if halted.is_none() {
+                client
+                    .trajectory()
+                    .begin_step("mcp", None, lease_snap.as_ref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let ctx = agent_iphone_core::TrajectoryCallContext {
+            in_outer_step: true,
+            source: "mcp",
+            parent_seq: client.trajectory().current_next_seq(),
+            step_id: step_token.as_ref().map(|t| t.step_id()),
+            suppress_unchanged_screenshots: false,
+        };
+        let call_meta = Arc::new(agent_iphone_core::TrajectoryCallMeta::new(
+            name.to_string(),
+            "mcp",
+            Some(std::process::id()),
+            None,
+            mcp_meta.clone(),
+            req_snapshot.clone().unwrap_or(Value::Null),
+            started_at,
+        ));
+
+        let result = agent_iphone_core::TRAJECTORY_CALL_META
+            .scope(
+                Arc::clone(&call_meta),
+                agent_iphone_core::TRAJECTORY_CALL_CONTEXT.scope(
+                    ctx,
+                    Box::pin(self.dispatch_tool_local_inner(
+                        name,
+                        args,
+                        Arc::clone(&client),
+                        requested_udid,
+                    )),
+                ),
+            )
+            .await;
+
+        if should_record {
+            let step_input = match &result {
+                Ok((val, _)) => agent_iphone_core::StepRecordInput {
+                    method: name.to_string(),
+                    peer_pid: Some(std::process::id()),
+                    peer_uid: None,
+                    mcp_meta,
+                    request: req_snapshot.unwrap_or(Value::Null),
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: Some(val.clone()),
+                },
+                Err(err) => agent_iphone_core::StepRecordInput {
+                    method: name.to_string(),
+                    peer_pid: Some(std::process::id()),
+                    peer_uid: None,
+                    mcp_meta,
+                    request: req_snapshot.unwrap_or(Value::Null),
+                    ok: false,
+                    error_code: Some(err.code().to_string()),
+                    error_message: Some(err.to_string()),
+                    response: None,
+                },
+            };
+            let opened_sid = if result.is_ok() && is_lock_tool {
+                call_meta.opened_session_id()
+            } else {
+                None
+            };
+            if let Some(tok) = step_token {
+                let recorded = client
+                    .trajectory()
+                    .finish_step(Some(tok), step_input.clone());
+                if recorded.is_none()
+                    && let Some(ref sid) = opened_sid
+                {
+                    client
+                        .trajectory()
+                        .record_post_acquire_step("mcp", started_at, sid, step_input);
+                }
+            } else if let Some(ref sid) = opened_sid {
+                client
+                    .trajectory()
+                    .record_post_acquire_step("mcp", started_at, sid, step_input);
+            }
+        }
+        result
+    }
+
+    async fn dispatch_tool_local_inner(
+        &self,
+        name: &str,
+        args: Value,
+        client: Arc<PhoneClient>,
+        requested_udid: Option<String>,
+    ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        self.enforce_local_control_policy(name, &args)?;
+        self.validate_mcp_tool_inputs(name, &args)?;
 
         match name {
             "phone_devices" => {

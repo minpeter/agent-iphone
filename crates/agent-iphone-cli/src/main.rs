@@ -2249,7 +2249,16 @@ async fn async_main() -> Result<()> {
             {
                 None
             } else {
-                Some(default_ipc_endpoint())
+                let ep = default_ipc_endpoint();
+                if let Some(ref wanted_traj) = trajectory_cfg {
+                    if daemon_matches_trajectory_root(&ep, &wanted_traj.root_dir).await {
+                        Some(ep)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(ep)
+                }
             };
             let server = Arc::new(
                 McpServer::with_profiles(client, filter.as_deref(), schema_prof, tool_profile)
@@ -2540,6 +2549,7 @@ async fn async_main() -> Result<()> {
                 _ = agent_iphone_core::wait_for_shutdown_signal() => Ok(()),
             };
             watchdog.abort();
+            client.finalize_trajectory_on_shutdown();
             client.teardown_on_process_exit().await;
             repl_res?;
             return Ok(());
@@ -2811,30 +2821,56 @@ async fn async_main() -> Result<()> {
             return Ok(());
         }
         Commands::Trajectory(traj_args) => {
+            let clean_path = |p: &PathBuf| -> Option<PathBuf> {
+                if p.as_os_str().is_empty() {
+                    return None;
+                }
+                if let Some(s) = p.to_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    }
+                } else {
+                    Some(p.clone())
+                }
+            };
             let resolve_root = |explicit: Option<&PathBuf>| -> Option<PathBuf> {
                 explicit
-                    .cloned()
-                    .or_else(|| cli.trajectory_dir.clone())
+                    .and_then(clean_path)
+                    .or_else(|| cli.trajectory_dir.as_ref().and_then(clean_path))
                     .or_else(|| trajectory_cfg.as_ref().map(|c| c.root_dir.clone()))
                     .or_else(|| {
-                        std::env::var(agent_iphone_core::TRAJECTORY_DIR_ENV)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
+                        std::env::var_os(agent_iphone_core::TRAJECTORY_DIR_ENV)
                             .map(PathBuf::from)
+                            .and_then(|p| clean_path(&p))
                     })
             };
             let out_res: agent_iphone_core::CoreResult<Value> = match traj_args.action {
                 TrajectoryCommand::Status { dir, socket } => {
                     let ep = socket.unwrap_or_else(default_ipc_endpoint);
+                    let mut ipc_params = Map::new();
+                    if let Some(ref u) = cli.udid {
+                        ipc_params.insert("udid".into(), Value::String(u.clone()));
+                    }
                     if !cli.no_daemon
                         && let Ok(val) =
-                            call_ipc(&ep, "trajectory_status", Value::Object(Map::new())).await
+                            call_ipc(&ep, "trajectory_status", Value::Object(ipc_params)).await
                     {
                         Ok(val)
                     } else {
-                        let local_status = client.trajectory_status();
-                        let sessions_count = resolve_root(dir.as_ref())
+                        let root_opt = resolve_root(dir.as_ref());
+                        let effective_cfg = trajectory_cfg.clone().or_else(|| {
+                            root_opt
+                                .clone()
+                                .and_then(agent_iphone_core::TrajectoryConfig::explicit_dir)
+                        });
+                        let local_status = agent_iphone_core::inspect_local_trajectory_status(
+                            effective_cfg.as_ref(),
+                            cli.udid.as_deref(),
+                        );
+                        let sessions_count = root_opt
                             .and_then(|d| agent_iphone_core::list_trajectory_sessions(&d).ok())
                             .map(|v| v.len());
                         Ok(serde_json::json!({
@@ -2846,9 +2882,12 @@ async fn async_main() -> Result<()> {
                 }
                 TrajectoryCommand::List { dir } => {
                     let Some(root) = resolve_root(dir.as_ref()) else {
-                        return Err(anyhow::anyhow!(
-                            "Specify --dir <TRAJECTORY_DIR> (or --trajectory-dir / AGENT_IPHONE_TRAJECTORY_DIR)."
-                        ));
+                        let err = agent_iphone_core::CoreError::coded(
+                            "INVALID_PARAMS",
+                            "Specify --dir <TRAJECTORY_DIR> (or --trajectory-dir / AGENT_IPHONE_TRAJECTORY_DIR).",
+                        );
+                        print_cli_error(&err, human_mode, effective_lang)?;
+                        std::process::exit(exit_code_for_error(&err));
                     };
                     let sessions = agent_iphone_core::list_trajectory_sessions(&root)?;
                     Ok(serde_json::json!({
@@ -2897,18 +2936,64 @@ async fn async_main() -> Result<()> {
                     from_claude_hook,
                 } => {
                     let root = resolve_root(dir.as_ref());
-                    let (effective_transcript, effective_agent) = if from_claude_hook {
+                    if from_claude_hook {
                         use std::io::Read as _;
                         let mut buf = String::new();
                         std::io::stdin().read_to_string(&mut buf)?;
                         let hook = agent_iphone_core::parse_claude_hook_stdin(&buf)?;
-                        let path_str = hook.transcript_path.ok_or_else(|| {
-                            agent_iphone_core::CoreError::coded(
-                                "INVALID_PARAMS",
-                                "Claude hook payload did not contain `transcript_path`.",
-                            )
-                        })?;
-                        (PathBuf::from(path_str), "claude-code".to_string())
+                        let Some(path_str) = hook
+                            .transcript_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return print_cli_output(
+                                cmd_tag,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "matched": false,
+                                    "reason": "missing_transcript_path",
+                                }),
+                                human_mode,
+                                effective_lang,
+                            );
+                        };
+                        let transcript_path = PathBuf::from(path_str);
+                        let session_dir_opt = if let Some(explicit_sess) = session.as_deref() {
+                            Some(agent_iphone_core::resolve_session_dir(
+                                root.as_deref(),
+                                Some(explicit_sess),
+                            )?)
+                        } else if let Some(ref root_dir) = root {
+                            agent_iphone_core::resolve_session_dir_for_hook(
+                                root_dir,
+                                &hook,
+                                Some(&transcript_path),
+                            )?
+                        } else {
+                            None
+                        };
+                        let Some(session_dir) = session_dir_opt else {
+                            return print_cli_output(
+                                cmd_tag,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "matched": false,
+                                    "reason": "no_matching_trajectory_session",
+                                }),
+                                human_mode,
+                                effective_lang,
+                            );
+                        };
+                        let report = agent_iphone_core::attach_agent_transcript_with_fallbacks(
+                            &session_dir,
+                            &transcript_path,
+                            Some("claude-code"),
+                            prompt.as_deref(),
+                            result.as_deref(),
+                            hook.last_assistant_message.as_deref(),
+                        )?;
+                        Ok(serde_json::to_value(report)?)
                     } else {
                         let path = transcript.ok_or_else(|| {
                             agent_iphone_core::CoreError::coded(
@@ -2916,20 +3001,19 @@ async fn async_main() -> Result<()> {
                                 "Provide --transcript <PATH> or --from-claude-hook.",
                             )
                         })?;
-                        (path, agent)
-                    };
-                    let session_dir = agent_iphone_core::resolve_session_dir(
-                        root.as_deref(),
-                        session.as_deref(),
-                    )?;
-                    let report = agent_iphone_core::attach_agent_transcript(
-                        &session_dir,
-                        &effective_transcript,
-                        Some(effective_agent.as_str()),
-                        prompt.as_deref(),
-                        result.as_deref(),
-                    )?;
-                    Ok(serde_json::to_value(report)?)
+                        let session_dir = agent_iphone_core::resolve_session_dir(
+                            root.as_deref(),
+                            session.as_deref(),
+                        )?;
+                        let report = agent_iphone_core::attach_agent_transcript(
+                            &session_dir,
+                            &path,
+                            Some(agent.as_str()),
+                            prompt.as_deref(),
+                            result.as_deref(),
+                        )?;
+                        Ok(serde_json::to_value(report)?)
+                    }
                 }
             };
             match out_res {
@@ -3067,6 +3151,7 @@ async fn async_main() -> Result<()> {
                     );
                     let res = serve_ipc(endpoint, fleet_router.clone()).await;
                     watchdog.abort();
+                    fleet_router.finalize_trajectories_on_shutdown();
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(3),
                         fleet_router.teardown_all_on_process_exit(None),
@@ -3595,6 +3680,98 @@ fn parse_aether_variant_selection(
     Ok(vec![single])
 }
 
+fn command_trajectory_method(cmd: &Commands) -> &'static str {
+    match cmd {
+        Commands::Devices { .. } => "devices",
+        Commands::Capabilities => "capabilities",
+        Commands::Status => "status",
+        Commands::Apps { .. } => "apps",
+        Commands::Icons => "icons",
+        Commands::Observe(_) | Commands::Screenshot { .. } => "observe",
+        Commands::Read { .. } => "read",
+        Commands::Find { .. } => "find",
+        Commands::Ax { .. } => "ax",
+        Commands::Tap(_)
+        | Commands::Swipe(_)
+        | Commands::Scroll(_)
+        | Commands::Stroke(_)
+        | Commands::Type { .. }
+        | Commands::Key { .. }
+        | Commands::Button { .. }
+        | Commands::Home { .. }
+        | Commands::Launch { .. }
+        | Commands::Terminate { .. }
+        | Commands::Rotate { .. }
+        | Commands::Act(_) => "act",
+        Commands::Batch { .. } => "batch",
+        Commands::Wait { .. } => "wait",
+        Commands::WaitAuth { .. } => "wait_auth",
+        Commands::WaitReady(_) => "wait_ready",
+        Commands::Lock(_) => "control_lock",
+        Commands::Stop { .. } | Commands::Pause { .. } => "pause",
+        Commands::Resume => "resume",
+        Commands::Push(_) => "push",
+        Commands::Pull(_) => "pull",
+        Commands::Dnd { .. } => "dnd",
+        Commands::Syslog { .. } => "syslog",
+        Commands::Record { .. } => "record",
+        Commands::Script { .. } => "script",
+        Commands::Connect { .. } => "connect",
+        Commands::Doctor { .. } => "doctor",
+        Commands::Diagnose { .. } => "diagnose",
+        Commands::Crashes { .. } => "crashes",
+        Commands::FillSecret { .. } => "fill_secret",
+        Commands::Unlock { .. } => "unlock",
+        Commands::Estop { .. } => "estop",
+        Commands::Webview { .. } => "webview",
+        Commands::Pilot(_) => "pilot",
+        Commands::OpenUrl { .. } => "open_url",
+        Commands::App { .. } => "app",
+        _ => command_human_tag(cmd),
+    }
+}
+
+fn command_trajectory_request_summary(cmd: &Commands) -> Value {
+    match cmd {
+        Commands::Lock(lock_args) => serde_json::json!({
+            "operation": lock_args.operation,
+            "owner": lock_args.owner,
+            "reason": lock_args.reason,
+            "ttl": lock_args.ttl,
+            "auto_acquire": lock_args.auto_acquire,
+            "end_keep_awake": lock_args.end_keep_awake,
+        }),
+        Commands::Type { text, .. } => serde_json::json!({
+            "action": "type",
+            "text": "<redacted:text>",
+            "text_len": text.chars().count(),
+        }),
+        Commands::Unlock { .. } => serde_json::json!({
+            "action": "unlock",
+            "passcode": "<redacted:passcode>",
+        }),
+        Commands::FillSecret { handle, .. } => serde_json::json!({
+            "action": "fill_secret",
+            "handle": handle,
+        }),
+        Commands::Act(args) => {
+            let trimmed = args.action_or_json.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .map(|v| agent_iphone_core::redact_trajectory_value(&v))
+                    .unwrap_or_else(|_| serde_json::json!({ "action": "<json>" }))
+            } else {
+                serde_json::json!({
+                    "action": trimmed,
+                    "text": args.text.as_ref().map(|_| "<redacted:text>"),
+                    "text_len": args.text.as_ref().map(|t| t.chars().count()),
+                })
+            }
+        }
+        _ => serde_json::json!({ "command": command_trajectory_method(cmd) }),
+    }
+}
+
 async fn run_subcommand(
     client: Arc<PhoneClient>,
     session: Option<String>,
@@ -3602,14 +3779,117 @@ async fn run_subcommand(
     cli_tailnet_ip: Option<String>,
     cmd: Commands,
 ) -> agent_iphone_core::CoreResult<Value> {
-    Box::pin(run_subcommand_inner(
-        client,
-        session,
-        udid,
-        cli_tailnet_ip,
-        cmd,
-    ))
-    .await
+    if !client.trajectory().is_enabled() {
+        return Box::pin(run_subcommand_inner(
+            client,
+            session,
+            udid,
+            cli_tailnet_ip,
+            cmd,
+        ))
+        .await;
+    }
+
+    let method = command_trajectory_method(&cmd);
+    let is_lock_cmd = matches!(cmd, Commands::Lock(_) | Commands::WaitReady(_));
+    let req_summary = command_trajectory_request_summary(&cmd);
+    let started_at = std::time::Instant::now();
+    let lease_snap = client
+        .control_lock_ref()
+        .active_lease_snapshot()
+        .ok()
+        .flatten();
+    let halted = client.trajectory_halted_reason();
+    client
+        .trajectory()
+        .check_lease_expiry(lease_snap.as_ref(), halted);
+    let step_token = if halted.is_none() {
+        client
+            .trajectory()
+            .begin_step("cli", None, lease_snap.as_ref())
+    } else {
+        None
+    };
+
+    let ctx = agent_iphone_core::TrajectoryCallContext {
+        in_outer_step: true,
+        source: "cli",
+        parent_seq: client.trajectory().current_next_seq(),
+        step_id: step_token.as_ref().map(|t| t.step_id()),
+        suppress_unchanged_screenshots: false,
+    };
+    let call_meta = Arc::new(agent_iphone_core::TrajectoryCallMeta::new(
+        method.to_string(),
+        "cli",
+        Some(std::process::id()),
+        None,
+        None,
+        req_summary.clone(),
+        started_at,
+    ));
+
+    let result = agent_iphone_core::TRAJECTORY_CALL_META
+        .scope(
+            Arc::clone(&call_meta),
+            agent_iphone_core::TRAJECTORY_CALL_CONTEXT.scope(
+                ctx,
+                Box::pin(run_subcommand_inner(
+                    Arc::clone(&client),
+                    session,
+                    udid,
+                    cli_tailnet_ip,
+                    cmd,
+                )),
+            ),
+        )
+        .await;
+
+    let step_input = match &result {
+        Ok(val) => agent_iphone_core::StepRecordInput {
+            method: method.to_string(),
+            peer_pid: Some(std::process::id()),
+            peer_uid: None,
+            mcp_meta: None,
+            request: req_summary,
+            ok: true,
+            error_code: None,
+            error_message: None,
+            response: Some(val.clone()),
+        },
+        Err(err) => agent_iphone_core::StepRecordInput {
+            method: method.to_string(),
+            peer_pid: Some(std::process::id()),
+            peer_uid: None,
+            mcp_meta: None,
+            request: req_summary,
+            ok: false,
+            error_code: Some(err.code().to_string()),
+            error_message: Some(err.to_string()),
+            response: None,
+        },
+    };
+    let opened_sid = if result.is_ok() && is_lock_cmd {
+        call_meta.opened_session_id()
+    } else {
+        None
+    };
+    if let Some(tok) = step_token {
+        let recorded = client
+            .trajectory()
+            .finish_step(Some(tok), step_input.clone());
+        if recorded.is_none()
+            && let Some(ref sid) = opened_sid
+        {
+            client
+                .trajectory()
+                .record_post_acquire_step("cli", started_at, sid, step_input);
+        }
+    } else if let Some(ref sid) = opened_sid {
+        client
+            .trajectory()
+            .record_post_acquire_step("cli", started_at, sid, step_input);
+    }
+    result
 }
 
 async fn run_subcommand_inner(
@@ -5929,10 +6209,14 @@ struct DaemonDispatchCtx {
     udid: Option<String>,
     tailnet_ip: Option<String>,
     runtime_dir: Option<PathBuf>,
+    trajectory_dir: Option<PathBuf>,
 }
 
 impl DaemonDispatchCtx {
     fn from_cli(cli: &Cli, effective_allow_control: bool, platform: TargetPlatform) -> Self {
+        let trajectory_dir =
+            agent_iphone_core::TrajectoryConfig::resolve(cli.trajectory_dir.as_deref())
+                .map(|c| c.root_dir);
         Self {
             allow_control: effective_allow_control,
             require_human_approval: cli.require_human_approval,
@@ -5950,6 +6234,7 @@ impl DaemonDispatchCtx {
             udid: cli.udid.clone(),
             tailnet_ip: cli.tailnet_ip.clone(),
             runtime_dir: None,
+            trajectory_dir,
         }
     }
 
@@ -6261,6 +6546,26 @@ fn explain_read_only_daemon(
     )
 }
 
+async fn daemon_matches_trajectory_root(
+    endpoint: &std::path::Path,
+    wanted_root: &std::path::Path,
+) -> bool {
+    match call_ipc(endpoint, "trajectory_status", Value::Object(Map::new())).await {
+        Ok(val) => {
+            let enabled = val
+                .pointer("/trajectory_capture/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let root = val
+                .pointer("/trajectory_capture/root_dir")
+                .and_then(Value::as_str)
+                .map(std::path::Path::new);
+            enabled && root == Some(wanted_root)
+        }
+        Err(_) => false,
+    }
+}
+
 async fn try_dispatch_via_daemon_at(
     cli: &DaemonDispatchCtx,
     cmd: &Commands,
@@ -6274,6 +6579,11 @@ async fn try_dispatch_via_daemon_at(
         .unwrap_or(false);
     // Respect explicit direct device targeting flags unless AGENT_IPHONE_SOCKET was explicitly set.
     if !has_socket_env && cli.has_direct_target {
+        return None;
+    }
+    if let Some(ref wanted_root) = cli.trajectory_dir
+        && !daemon_matches_trajectory_root(endpoint, wanted_root).await
+    {
         return None;
     }
 
@@ -8047,6 +8357,7 @@ mod cli_tests {
             udid: None,
             tailnet_ip: None,
             runtime_dir: None,
+            trajectory_dir: None,
         };
 
         // Read-only CLI must reject mutating commands immediately with CONTROL_DISABLED
@@ -10307,6 +10618,7 @@ mod cli_tests {
             udid: None,
             tailnet_ip: None,
             runtime_dir: Some(tmp.path().to_path_buf()),
+            trajectory_dir: None,
         };
 
         // 1. Without observe and without --force -> daemon enforces TAINT_REQUIRES_OBSERVE.

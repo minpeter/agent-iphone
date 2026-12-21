@@ -481,10 +481,10 @@ fn redaction_rules() -> &'static [RedactionRule] {
                 r"(?:\+82[-\s]?10|\b01[016789])[-\s]?\d{3,4}[-\s]?\d{4}\b|\+\d{1,3}[-\s]?\(?\d{2,4}\)?[-\s]?\d{3,4}[-\s]?\d{4}\b",
                 "<redacted:phone>",
             ),
-            // 14. Key-value secret assignments (password=..., token:..., api_key=..., pin=...)
+            // 14. Key-value secret assignments (password=..., token:..., api_key=..., pin=..., session_key=...)
             (
                 "kv_secret",
-                r#"(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|access_key|pin|passcode)\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?"#,
+                r#"(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|access_key|pin|passcode|session_key|approval_token|resume_token|pairing_code)\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?"#,
                 "$1=<redacted:secret>",
             ),
             // 15. OTP / verification codes in explicit auth context

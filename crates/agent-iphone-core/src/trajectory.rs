@@ -888,6 +888,41 @@ impl TrajectoryCollector {
         }
     }
 
+    /// Discard an empty (0-step) active trajectory session matching `(expected_owner_hash,
+    /// expected_epoch)` on preflight rollback so rejected cold calls leave zero junk session
+    /// folders on disk and never disturb another session or device.
+    pub fn discard_empty_or_end_for(
+        &self,
+        expected_owner_hash: &str,
+        expected_epoch: u64,
+        end_reason: &str,
+        status: &str,
+    ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = guard.active.as_ref().is_some_and(|a| {
+            a.manifest.lock.owner_hash == expected_owner_hash
+                && a.manifest.lock.control_epoch == expected_epoch
+        });
+        if !matches {
+            return;
+        }
+        let is_empty = guard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.manifest.summary.step_count == 0);
+        if is_empty {
+            if let Some(active) = guard.active.take() {
+                let _ = remove_active_pointer(&guard.config.root_dir, &guard.device_id);
+                let _ = fs::remove_dir_all(&active.session_dir);
+            }
+        } else {
+            finalize_active_session(&mut guard, end_reason, status, None);
+        }
+    }
+
     /// Finalize ONLY an in-memory active session owned by this long-lived process on shutdown.
     /// Never reattaches from `.active_sessions` on disk so short-lived CLI commands cannot kill
     /// a multi-process `--no-daemon` session or a live daemon's session.

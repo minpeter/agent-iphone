@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.20 - 2026-12-22
+
+### Adaptive Multi-Agent Control Lock & Lock-Scoped Trajectory Capture
+
+- **Adaptive Sliding `control_lock` Architecture (`LockPolicy::{Auto, Strict, Advisory}`, `LeaseMode::{Explicit, Auto}`)**:
+  - Added configurable `--lock-policy auto|strict|advisory` / `AGENT_IPHONE_LOCK_POLICY` (default `auto` for MCP servers and daemon, `advisory` for one-shot CLI) with monotonic strictness clamping (`Advisory < Auto < Strict`) so looser callers can never downgrade a stricter daemon/server.
+  - On a free device under `auto`, the first interactive read (`observe`, `read`, `ax`, `find`, `wait`, `webview`/`traffic` probes) or mutating action (`act`, `batch`, `script`, `canvas`, etc.) automatically acquires a short sliding per-session lease (`25s` read / `60s` control, `30m` max lifetime ceiling), blocking competing sessions immediately with `CONTROL_LOCKED` and an event-driven FIFO `wait(auto_acquire=true)` hint while capturing Step #1 natively in trajectory sessions.
+  - `fill_secret` / `phone_act(fill_secret)` uses `LockOpClass::Secret` and never cold-auto-acquires; explicit `acquire` upgrades `Auto -> Explicit` in-place while preserving `control_epoch` and `owner_hash:epoch-{control_epoch}` approval bindings.
+  - Added Linux `/proc/<pid>/stat` dead-process reclamation (`owner_exited`) backed strictly by kernel `SO_PEERCRED` peer PIDs, MCP stdin EOF/signal teardown, Streamable HTTP per-`Mcp-Session-Id` lock isolation with automatic release on `DELETE /mcp` and LRU/idle eviction, read-only client safety (`_allow_auto_acquire` fail-closed on IPC), and atomic preflight rollback (including discarding 0-step trajectory directories and stopping `keep_awake`).
+- **Strictly Opt-In Lock-Scoped Trajectory & Artifact Capture (`#28`)**:
+  - Added `--trajectory-dir` / `AGENT_IPHONE_TRAJECTORY_DIR` lock-scoped recording of steps, screenshots, AX snapshots, and agent transcript attachments with automatic sensitive-field redaction and HTML replay/inspection tooling (`agent-iphone trajectory status|list|annotate|attach-transcript`).
+
 ## 0.4.19 - 2026-12-21
 
 ### Practical Everyday iPhone Automation

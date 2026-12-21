@@ -69,8 +69,9 @@ use crate::approval::{
 };
 use crate::backend::{IosCoreDeviceBackend, MockPhoneBackend, PhoneBackend, WdaHttpBackend};
 use crate::control_lock::{
-    ControlLock, ControlLockResponse, ControlLockWaitResponse, DEFAULT_WAIT_INTERVAL,
-    DEFAULT_WAIT_TIMEOUT, LockEstopState, MAX_WAIT_TIMEOUT, WaitLockOptions, resolve_runtime_dir,
+    AdmitOutcome, AutoAdmitRequest, ControlLock, ControlLockResponse, ControlLockWaitResponse,
+    DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, LockEstopState, LockOpClass, LockPolicy,
+    MAX_WAIT_TIMEOUT, ProcessIdentity, WaitLockOptions, process_start_ticks, resolve_runtime_dir,
 };
 use crate::driver::{DeviceDriver, PhoneBackendDriverAdapter};
 use crate::error::{CoreError, CoreResult};
@@ -566,6 +567,7 @@ pub struct BatchOptions {
 pub struct PhoneClient {
     backend: Arc<dyn PhoneBackend>,
     policy: Arc<ControlPolicy>,
+    lock_policy: LockPolicy,
     control_lock: ControlLock,
     global_control_lock: Option<ControlLock>,
     runtime_dir: PathBuf,
@@ -619,6 +621,7 @@ impl PhoneClient {
         Self {
             backend,
             policy: Arc::new(policy),
+            lock_policy: LockPolicy::from_env_or(LockPolicy::Advisory),
             control_lock: ControlLock::new(is_mock),
             global_control_lock: None,
             base_runtime_dir: runtime_dir.clone(),
@@ -752,6 +755,465 @@ impl PhoneClient {
         &self.control_lock
     }
 
+    /// Configure the unheld control-lock admission policy (`auto`, `strict`, `advisory`).
+    pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
+        self.lock_policy = policy;
+        self
+    }
+
+    /// Active unheld control-lock admission policy for this client.
+    pub fn lock_policy(&self) -> LockPolicy {
+        self.lock_policy
+    }
+
+    /// Classify a device RPC/tool call for adaptive control-lock admission.
+    pub fn classify_lock_op(method: &str, params: &Value) -> LockOpClass {
+        let action_str = params
+            .get("action")
+            .or_else(|| params.get("operation"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let op_str = params
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let inner_action_str = params
+            .get("params")
+            .and_then(|p| p.get("action").or_else(|| p.get("operation")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match method {
+            "control_lock" | "phone_control_lock" | "wait_ready" | "wait-ready" | "watch_ready"
+            | "watch-ready" | "phone_wait_ready" => LockOpClass::LockControl,
+            "fill_secret" | "phone_fill_secret" => LockOpClass::Secret,
+            "act" | "phone_act" => {
+                if action_str == "fill_secret" {
+                    LockOpClass::Secret
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "ping"
+            | "daemon_status"
+            | "daemon_sleep"
+            | "trajectory_status"
+            | "phone_trajectory_status"
+            | "fleet_devices"
+            | "phone_fleet_devices"
+            | "devices"
+            | "phone_devices"
+            | "capabilities"
+            | "phone_capabilities"
+            | "status"
+            | "phone_status"
+            | "apps"
+            | "phone_apps"
+            | "crashes"
+            | "phone_crashes"
+            | "syslog"
+            | "phone_syslog"
+            | "history"
+            | "screen_history"
+            | "phone_history"
+            | "live_activities"
+            | "phone_live_activities"
+            | "alert_status"
+            | "phone_alert_status"
+            | "list_files"
+            | "phone_list_files"
+            | "pause"
+            | "phone_pause"
+            | "resume"
+            | "estop"
+            | "phone_estop"
+            | "kill_switch"
+            | "phone_kill_switch"
+            | "clear_taint"
+            | "phone_clear_taint"
+            | "phone_manage_workflows" => LockOpClass::PassiveRead,
+            "canvas" | "phone_canvas" => {
+                if matches!(action_str.as_str(), "act" | "batch")
+                    || matches!(op_str.as_str(), "act" | "batch")
+                {
+                    LockOpClass::Mutating
+                } else if matches!(action_str.as_str(), "observe")
+                    || matches!(op_str.as_str(), "observe")
+                {
+                    LockOpClass::InteractiveRead
+                } else {
+                    LockOpClass::PassiveRead
+                }
+            }
+            "doctor" | "phone_doctor" => {
+                if params
+                    .get("install_ddi")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    LockOpClass::Mutating
+                } else {
+                    LockOpClass::PassiveRead
+                }
+            }
+            "diagnose" | "phone_diagnose" => {
+                let mitm = params
+                    .get("mitm_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let clear = params
+                    .get("mitm_clear")
+                    .or_else(|| params.get("clear"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if matches!(mitm.as_str(), "start" | "stop" | "clear") || clear {
+                    LockOpClass::Mutating
+                } else if params
+                    .get("capture_traffic_secs")
+                    .is_some_and(|v| !v.is_null())
+                    || params
+                        .get("webview_mode")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    LockOpClass::InteractiveRead
+                } else {
+                    LockOpClass::PassiveRead
+                }
+            }
+            "script" | "phone_script" => {
+                if params
+                    .get("list_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || params
+                        .get("show")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "phone_control" => match op_str.as_str() {
+                "lock" | "control_lock" | "wait_ready" => LockOpClass::LockControl,
+                "pause" | "estop" => LockOpClass::PassiveRead,
+                "mitm" | "mitm_proxy" => {
+                    let clear = params
+                        .get("params")
+                        .and_then(|p| p.get("clear"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !clear && (inner_action_str.is_empty() || inner_action_str == "status") {
+                        LockOpClass::PassiveRead
+                    } else {
+                        LockOpClass::Mutating
+                    }
+                }
+                "dnd" | "record" | "connect" | "ddi" => {
+                    if inner_action_str.is_empty() || inner_action_str == "status" {
+                        LockOpClass::PassiveRead
+                    } else {
+                        LockOpClass::Mutating
+                    }
+                }
+                _ => LockOpClass::Mutating,
+            },
+            "phone_describe" => match op_str.as_str() {
+                "webview" | "traffic" | "clipboard" | "clipboard_get" | "observe" | "read"
+                | "find" | "ax" | "icons" | "audio" => LockOpClass::InteractiveRead,
+                "mitm" | "mitm_proxy" => {
+                    let clear = params
+                        .get("params")
+                        .and_then(|p| p.get("clear"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !clear && (inner_action_str.is_empty() || inner_action_str == "status") {
+                        LockOpClass::PassiveRead
+                    } else {
+                        LockOpClass::Mutating
+                    }
+                }
+                _ => LockOpClass::PassiveRead,
+            },
+            "phone_eval" => {
+                if params
+                    .get("execute")
+                    .or_else(|| params.get("params").and_then(|p| p.get("execute")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    LockOpClass::Mutating
+                } else {
+                    LockOpClass::InteractiveRead
+                }
+            }
+            "dnd" | "phone_dnd" | "record" | "phone_record" | "mitm_proxy" | "mitm"
+            | "phone_mitm_proxy" | "ddi" | "auto_mount_ddi" | "phone_ddi" | "connect"
+            | "phone_connect" => {
+                let clear = params
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !clear && (action_str.is_empty() || action_str == "status") {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "appearance" | "phone_appearance" => {
+                if action_str.is_empty() || matches!(action_str.as_str(), "get" | "status") {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "location" | "phone_location" => {
+                if matches!(action_str.as_str(), "scenarios" | "list") {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "webview" | "phone_webview" => {
+                if matches!(
+                    action_str.as_str(),
+                    "" | "list" | "targets" | "dom" | "console" | "network" | "status"
+                ) {
+                    LockOpClass::InteractiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "audio" | "phone_audio" => {
+                if action_str == "status" {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::InteractiveRead
+                }
+            }
+            "observe"
+            | "phone_observe"
+            | "read"
+            | "phone_read"
+            | "find"
+            | "phone_find"
+            | "ax"
+            | "phone_ax"
+            | "icons"
+            | "phone_icons"
+            | "wait"
+            | "phone_wait"
+            | "wait_auth"
+            | "phone_wait_auth"
+            | "clipboard_get"
+            | "phone_clipboard_get"
+            | "pull"
+            | "pull_file"
+            | "phone_pull"
+            | "audio_capture"
+            | "phone_audio_capture"
+            | "traffic"
+            | "capture_traffic"
+            | "phone_traffic" => LockOpClass::InteractiveRead,
+            _ => LockOpClass::Mutating,
+        }
+    }
+
+    /// Resolve effective lock policy with monotonic clamping (`Strict > Auto > Advisory`) so a
+    /// client request can never downgrade a stricter server (`Strict -> Auto/Advisory` or
+    /// `Auto -> Advisory`).
+    pub fn effective_lock_policy(&self, requested: Option<LockPolicy>) -> LockPolicy {
+        match requested {
+            Some(req) => self.lock_policy.max_strictness(req),
+            None => self.lock_policy,
+        }
+    }
+
+    /// Enforce E-STOP + adaptive/strict/advisory control-lock admission **before** opening a
+    /// trajectory step or dispatching an interactive/mutating device call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_admitted_for_call(
+        &self,
+        method: &str,
+        params: &Value,
+        policy_override: Option<LockPolicy>,
+        client_allow_auto_acquire: bool,
+        session_key: Option<&str>,
+        owner_hint: Option<&str>,
+        owner_process: Option<ProcessIdentity>,
+        trajectory_source: &'static str,
+    ) -> CoreResult<AdmitOutcome> {
+        let op_class = Self::classify_lock_op(method, params);
+        if matches!(
+            op_class,
+            LockOpClass::PassiveRead | LockOpClass::LockControl
+        ) {
+            return Ok(AdmitOutcome::UnheldAdmitted);
+        }
+        // Reconcile on-disk active trajectory session against external E-STOP/pause/expiry
+        // BEFORE early-returning on admission errors so halted sessions always finalize cleanly.
+        if self.trajectory.is_enabled() {
+            let halted = self.trajectory_halted_reason();
+            if halted.is_some() {
+                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                self.trajectory.check_lease_expiry(snap.as_ref(), halted);
+            }
+        }
+        // Check global and per-device E-STOP before mutating/acquiring any lease.
+        if self.global_control_lock.is_none()
+            && self
+                .primary_udid
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            && self.backend.known_udid().is_none()
+            && self.base_runtime_dir.join("devices").exists()
+        {
+            let _ = self.resolve_device_udid().await;
+        }
+        if let Some(ref global_lock) = self.global_control_lock {
+            let global_estop = global_lock.estop_status()?;
+            if global_estop.active {
+                let reason = global_estop
+                    .reason
+                    .as_deref()
+                    .unwrap_or("global emergency stop active");
+                return Err(CoreError::with_details(
+                    "DEVICE_ESTOPPED",
+                    format!("Device control is halted by global emergency stop (estop): {reason}"),
+                    Some("Call clear_estop after verifying fleet safety.".into()),
+                    serde_json::json!({ "estop": global_estop, "scope": "global" }),
+                ));
+            }
+        }
+        if let Some((udid, device_estop)) = self.primary_per_device_estop_status()? {
+            let reason = device_estop
+                .reason
+                .as_deref()
+                .unwrap_or("per-device emergency stop active");
+            return Err(CoreError::with_details(
+                "DEVICE_ESTOPPED",
+                format!(
+                    "Device {udid} control is halted by per-device emergency stop (estop): {reason}"
+                ),
+                Some(format!(
+                    "Call `agent-iphone estop --device {udid} --clear` after verifying device safety."
+                )),
+                serde_json::json!({
+                    "estop": device_estop,
+                    "scope": "device",
+                    "device": udid,
+                }),
+            ));
+        }
+
+        let effective_policy = self.effective_lock_policy(policy_override);
+        let allow_auto_acquire = self.policy.allow_control
+            && client_allow_auto_acquire
+            && !self.policy.is_paused().0
+            && !self.kill_switch.is_tripped();
+
+        let outcome = self.control_lock.admit_or_auto_acquire(&AutoAdmitRequest {
+            policy: effective_policy,
+            op_class,
+            allow_auto_acquire,
+            session_key,
+            owner_hint,
+            reason_hint: method,
+            owner_process,
+            ttl_override: None,
+        })?;
+
+        if let AdmitOutcome::AutoAcquired {
+            ref snapshot,
+            ref previous,
+        } = outcome
+        {
+            self.ensure_keep_awake_running().await;
+            if self.trajectory.is_enabled() {
+                self.trajectory.on_lock_acquired_with_prev(
+                    snapshot,
+                    previous.as_ref(),
+                    trajectory_source,
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Returns `true` when `code` represents a pre-execution validation, policy, or approval
+    /// rejection (no action was sent to the device).
+    pub fn is_preflight_rejection_code(code: &str) -> bool {
+        matches!(
+            code,
+            "INVALID_PARAMS"
+                | "UNSAFE_OUTPUT_PATH"
+                | "UNSUPPORTED"
+                | "UNKNOWN_TOOL"
+                | "CONTROL_DISABLED"
+                | "READ_ONLY"
+                | "PAUSED_BY_HUMAN"
+                | "DEVICE_ESTOPPED"
+                | "APPROVAL_BINDING_MISMATCH"
+                | "APPROVAL_ALREADY_CONSUMED"
+                | "APPROVAL_EXPIRED"
+                | "BANKING_APP_BLOCKED"
+                | "SENSITIVE_APP_BLOCKED"
+                | "PIN_ENTRY_BLOCKED"
+                | "SCRIPT_ASYNC_UNSUPPORTED"
+                | "SCRIPT_READ_ONLY"
+        )
+    }
+
+    /// Roll back a freshly `AutoAcquired` lease when the very call that created it fails with a
+    /// pre-execution validation/policy/approval rejection before touching the device.
+    ///
+    /// Returns `true` when the freshly auto-acquired lease was actually rolled back (allowing
+    /// callers to skip recording a bogus failed trajectory step).
+    pub async fn maybe_rollback_auto_acquire(
+        &self,
+        admit: &AdmitOutcome,
+        session_key: Option<&str>,
+        err: &CoreError,
+    ) -> bool {
+        if !Self::is_preflight_rejection_code(err.code()) {
+            return false;
+        }
+        let AdmitOutcome::AutoAcquired { snapshot, .. } = admit else {
+            return false;
+        };
+        let Some(sk) = session_key else {
+            return false;
+        };
+        if let Ok(true) = self
+            .control_lock
+            .rollback_auto_lease(sk, snapshot.control_epoch)
+        {
+            if self.trajectory.is_enabled() {
+                self.trajectory.discard_empty_or_end_for(
+                    &snapshot.owner_hash,
+                    snapshot.control_epoch,
+                    "preflight_rollback",
+                    "completed",
+                );
+            }
+            self.stop_keep_awake().await;
+            return true;
+        }
+        false
+    }
+
     /// Return a halt reason (`"estop"` or `"paused"`) when human control halt is active.
     pub fn trajectory_halted_reason(&self) -> Option<&'static str> {
         if self.estop_status().ok().is_some_and(|e| e.active) {
@@ -836,6 +1298,7 @@ impl PhoneClient {
         Self {
             backend: new_backend,
             policy: Arc::new(self.policy.clone_for_fleet_device()),
+            lock_policy: self.lock_policy,
             control_lock: device_control_lock,
             global_control_lock,
             taint: Arc::new(
@@ -1566,12 +2029,12 @@ impl PhoneClient {
         Ok(())
     }
 
-    fn current_lease_binding_id(&self, session_key: Option<&str>) -> String {
+    fn current_lease_binding_id(&self, _session_key: Option<&str>) -> String {
         self.control_lock
-            .status(session_key)
+            .active_lease_snapshot()
             .ok()
             .flatten()
-            .map(|l| format!("{}:{}", l.owner, l.expires_at))
+            .map(|l| format!("{}:epoch-{}", l.owner_hash, l.control_epoch))
             .unwrap_or_else(|| "unlocked".to_string())
     }
 
@@ -2452,6 +2915,31 @@ impl PhoneClient {
         ttl: Option<u64>,
         end_keep_awake: bool,
     ) -> CoreResult<ControlLockResponse> {
+        self.control_lock_with_process(
+            operation,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            end_keep_awake,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::control_lock`], optionally stamping a long-lived `owner_process` on `acquire`
+    /// so dead MCP servers have their locks reclaimed immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn control_lock_with_process(
+        &self,
+        operation: &str,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        end_keep_awake: bool,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
         if op == "acquire" && !self.policy.allow_control {
             return Err(CoreError::coded(
@@ -2460,15 +2948,27 @@ impl PhoneClient {
             ));
         }
         let had_waiters = op == "release" && self.control_lock.has_waiters();
+        let pre_op_owned_release = op == "release"
+            && self
+                .control_lock
+                .status(session_key)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.mine);
         let pre_op_snap =
             if matches!(op.as_str(), "acquire" | "release") && self.trajectory.is_enabled() {
                 self.control_lock.active_lease_snapshot().ok().flatten()
             } else {
                 None
             };
-        let mut resp = self
-            .control_lock
-            .change(&op, session_key, owner, reason, ttl)?;
+        let mut resp = self.control_lock.change_with_process(
+            &op,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            owner_process,
+        )?;
         if op == "acquire" {
             self.ensure_keep_awake_running().await;
             resp.keep_awake_active = Some(true);
@@ -2480,7 +2980,9 @@ impl PhoneClient {
                     .on_lock_acquired_with_prev(&snap, pre_op_snap.as_ref(), ctx.source);
             }
         } else if op == "release" {
-            if let Some(ref snap) = pre_op_snap {
+            if let Some(ref snap) = pre_op_snap
+                && pre_op_owned_release
+            {
                 self.trajectory.on_lock_ended_for(
                     &snap.owner_hash,
                     snap.control_epoch,
@@ -2492,19 +2994,26 @@ impl PhoneClient {
                 let halted = self.trajectory_halted_reason();
                 self.trajectory.check_lease_expiry(snap.as_ref(), halted);
             }
-            // Skip tearing down DisplayService/HID when a FIFO waiter is immediately taking over
-            // (or has already acquired the lease) so release never blocks or disrupts handoff.
-            let handoff_active =
-                had_waiters || self.control_lock.status(None).ok().flatten().is_some();
-            if !handoff_active {
-                self.sleep_hid_and_display_and_mark().await;
-            }
-            if end_keep_awake {
-                self.stop_keep_awake().await;
-                resp.keep_awake_active = Some(false);
-            } else {
+            if !pre_op_owned_release {
+                // Idempotent release when caller did not own an active lease: never tear down
+                // DisplayService/HID or `keep_awake`.
                 let active = self.state.lock().await.keep_awake_task.is_some();
                 resp.keep_awake_active = Some(active);
+            } else {
+                // Skip tearing down DisplayService/HID when a FIFO waiter is immediately taking over
+                // (or has already acquired the lease) so release never blocks or disrupts handoff.
+                let handoff_active =
+                    had_waiters || self.control_lock.status(None).ok().flatten().is_some();
+                if !handoff_active {
+                    self.sleep_hid_and_display_and_mark().await;
+                }
+                if end_keep_awake {
+                    self.stop_keep_awake().await;
+                    resp.keep_awake_active = Some(false);
+                } else {
+                    let active = self.state.lock().await.keep_awake_task.is_some();
+                    resp.keep_awake_active = Some(active);
+                }
             }
         } else {
             if self.trajectory.is_enabled() {
@@ -2579,6 +3088,15 @@ impl PhoneClient {
         &self,
         opts: &WaitLockOptions,
     ) -> CoreResult<ControlLockWaitResponse> {
+        self.wait_control_lock_with_process(opts, None).await
+    }
+
+    /// Like [`Self::wait_control_lock`], binding any auto-acquired lease to `owner_process`.
+    pub async fn wait_control_lock_with_process(
+        &self,
+        opts: &WaitLockOptions,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockWaitResponse> {
         if opts.auto_acquire && !self.policy.allow_control {
             return Err(CoreError::coded(
                 "CONTROL_DISABLED",
@@ -2601,7 +3119,10 @@ impl PhoneClient {
         } else {
             None
         };
-        let mut resp = self.control_lock.wait(opts).await?;
+        let mut resp = self
+            .control_lock
+            .wait_with_process(opts, owner_process)
+            .await?;
         if resp.ok && resp.acquired {
             self.ensure_keep_awake_running().await;
             resp.keep_awake_active = Some(true);
@@ -2967,6 +3488,14 @@ impl PhoneClient {
 
     /// Wait without taking screenshots until the device is ready for control, optionally acquiring the lock.
     pub async fn wait_ready(&self, opts: &WaitReadyOptions) -> CoreResult<Value> {
+        self.wait_ready_with_process(opts, None).await
+    }
+
+    pub async fn wait_ready_with_process(
+        &self,
+        opts: &WaitReadyOptions,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<Value> {
         let timeout_s = opts.timeout.unwrap_or(600.0);
         if !timeout_s.is_finite() || timeout_s <= 0.0 || timeout_s > MAX_WAIT_TIMEOUT {
             return Err(CoreError::coded(
@@ -3213,12 +3742,13 @@ impl PhoneClient {
                         } else {
                             None
                         };
-                        match self.control_lock.change(
+                        match self.control_lock.change_with_process(
                             "acquire",
                             opts.session_key.as_deref(),
                             opts.owner.as_deref(),
                             opts.reason.as_deref(),
                             opts.ttl,
+                            owner_process,
                         ) {
                             Ok(acq) => {
                                 self.ensure_keep_awake_running().await;
@@ -12273,9 +12803,73 @@ impl PhoneClient {
             .and_then(|o| o.remove("require_passkey"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let process_bound = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_process_bound"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let claimed_owner_pid = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_pid"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let claimed_start_ticks = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_start_ticks"))
+            .and_then(|v| v.as_u64());
+        let requested_lock_policy = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_lock_policy"))
+            .and_then(|v| v.as_str().and_then(LockPolicy::parse));
+        // Fail closed over real IPC (`peer.is_some()`): require callers to assert control capability
+        // via `_allow_auto_acquire: true` so read-only CLI/IPC clients never auto-acquire a lock.
+        let client_allow_auto_acquire = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_allow_auto_acquire"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| peer.is_none() && self.policy.allow_control);
+        // Over real IPC (`peer.is_some()`), derive process identity strictly from kernel-verified
+        // `peer.pid` + daemon-side `/proc/<pid>/stat` start ticks; never trust caller-supplied PIDs.
+        let owner_process = if peer.is_some() {
+            peer.and_then(|p| p.pid).map(|peer_pid| ProcessIdentity {
+                pid: peer_pid,
+                start_ticks: process_start_ticks(peer_pid),
+            })
+        } else if process_bound {
+            claimed_owner_pid.map(|pid| ProcessIdentity {
+                pid,
+                start_ticks: claimed_start_ticks.or_else(|| process_start_ticks(pid)),
+            })
+        } else {
+            None
+        };
         let force_passkey = param_require_passkey
             || self.approval_broker.always_require_passkey()
             || crate::approval::task_force_require_passkey();
+
+        // Enforce E-STOP and adaptive/strict/advisory control-lock admission BEFORE opening a
+        // trajectory step so competing denied callers never pollute an active session and
+        // auto-acquired sessions capture Step #1 natively (including screenshots & AX trees).
+        let session_key = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let owner_hint = params
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let admit = self
+            .ensure_admitted_for_call(
+                method,
+                &params,
+                requested_lock_policy,
+                client_allow_auto_acquire,
+                session_key.as_deref(),
+                owner_hint.as_deref(),
+                owner_process,
+                "ipc",
+            )
+            .await?;
 
         let started_at = Instant::now();
         let should_record = self.trajectory.is_enabled()
@@ -12339,11 +12933,11 @@ impl PhoneClient {
                 crate::approval::FORCE_REQUIRE_PASSKEY
                     .scope(
                         true,
-                        Box::pin(self.dispatch_ipc_method_inner(method, params)),
+                        Box::pin(self.dispatch_ipc_method_inner(method, params, owner_process)),
                     )
                     .await
             } else {
-                Box::pin(self.dispatch_ipc_method_inner(method, params)).await
+                Box::pin(self.dispatch_ipc_method_inner(method, params, owner_process)).await
             }
         };
         let result = TRAJECTORY_CALL_META
@@ -12353,7 +12947,15 @@ impl PhoneClient {
             )
             .await;
 
-        if should_record {
+        let rolled_back = match &result {
+            Err(err) => {
+                self.maybe_rollback_auto_acquire(&admit, session_key.as_deref(), err)
+                    .await
+            }
+            Ok(_) => false,
+        };
+
+        if should_record && !rolled_back {
             let step_input = match &result {
                 Ok(val) => StepRecordInput {
                     method: method.to_string(),
@@ -12399,7 +13001,12 @@ impl PhoneClient {
         result
     }
 
-    async fn dispatch_ipc_method_inner(&self, method: &str, params: Value) -> CoreResult<Value> {
+    async fn dispatch_ipc_method_inner(
+        &self,
+        method: &str,
+        params: Value,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<Value> {
         if !matches!(
             method,
             "ping"
@@ -12443,11 +13050,11 @@ impl PhoneClient {
                 if matches!(raw_op.as_str(), "wait" | "watch") {
                     let opts: WaitLockOptions = serde_json::from_value(strip_null_fields(params))?;
                     Ok(serde_json::to_value(
-                        Box::pin(self.wait_control_lock(&opts)).await?,
+                        Box::pin(self.wait_control_lock_with_process(&opts, owner_process)).await?,
                     )?)
                 } else {
                     let resp = Box::pin(
-                        self.control_lock(
+                        self.control_lock_with_process(
                             &raw_op,
                             params.get("session_key").and_then(Value::as_str),
                             params.get("owner").and_then(Value::as_str),
@@ -12457,6 +13064,7 @@ impl PhoneClient {
                                 .get("end_keep_awake")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            owner_process,
                         ),
                     )
                     .await?;
@@ -12465,7 +13073,7 @@ impl PhoneClient {
             }
             "wait_ready" | "wait-ready" | "watch_ready" | "watch-ready" | "phone_wait_ready" => {
                 let opts: WaitReadyOptions = serde_json::from_value(strip_null_fields(params))?;
-                Box::pin(self.wait_ready(&opts)).await
+                Box::pin(self.wait_ready_with_process(&opts, owner_process)).await
             }
             "apps" | "phone_apps" => {
                 let q = params.get("query").and_then(Value::as_str);

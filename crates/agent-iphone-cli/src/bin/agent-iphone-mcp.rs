@@ -134,6 +134,12 @@ struct McpCli {
     /// Optional local TCP target (`ip:port`) allowlisted for multiplexed WAN relay forwarding.
     #[arg(long)]
     relay_forward_target: Option<SocketAddr>,
+
+    /// Strictly opt-in trajectory & diagnostic capture directory ("ultimate mode").
+    /// Disabled by default; env-var alternative requires BOTH `AGENT_IPHONE_TRAJECTORY_CAPTURE=1`
+    /// and `AGENT_IPHONE_TRAJECTORY_DIR=<DIR>`.
+    #[arg(long)]
+    trajectory_dir: Option<std::path::PathBuf>,
 }
 
 struct McpRelayAdapter(Arc<McpServer>);
@@ -231,10 +237,13 @@ async fn async_main() -> Result<()> {
             ),
         }
     };
+    let trajectory_cfg =
+        agent_iphone_core::TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
     let client = Arc::new(
         base_client
             .with_require_human_approval(args.require_human_approval)
-            .with_always_require_passkey(args.require_passkey),
+            .with_always_require_passkey(args.require_passkey)
+            .with_trajectory_config(trajectory_cfg, "mcp"),
     );
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {

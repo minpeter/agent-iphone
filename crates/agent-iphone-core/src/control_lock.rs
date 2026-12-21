@@ -711,6 +711,32 @@ impl ControlLock {
         Ok(Self::to_public(lease.as_ref(), caller_hash.as_deref()))
     }
 
+    /// Return a redacted snapshot of the currently active (unexpired) control lock for trajectory
+    /// session binding (never exposes raw `session_key`; uses 16-char SHA-256 prefix of `owner_key`).
+    pub fn active_lease_snapshot(
+        &self,
+    ) -> CoreResult<Option<crate::trajectory::TrajectoryLockSnapshot>> {
+        let Some(lease) = self.read_lease()? else {
+            return Ok(None);
+        };
+        if self.is_lease_expired(&lease) {
+            return Ok(None);
+        }
+        let owner_hash: String = lease.owner_key.chars().take(16).collect();
+        let expires_at_ms = if lease.expires_at.is_finite() && lease.expires_at > 0.0 {
+            (lease.expires_at * 1000.0).round() as u64
+        } else {
+            0
+        };
+        Ok(Some(crate::trajectory::TrajectoryLockSnapshot {
+            owner: lease.owner,
+            owner_hash,
+            reason: lease.reason,
+            control_epoch: lease.control_epoch,
+            expires_at_ms,
+        }))
+    }
+
     pub(crate) fn validate_acquire_params(
         session_key: Option<&str>,
         owner: Option<&str>,

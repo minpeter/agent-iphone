@@ -7,6 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+tokio::task_local! {
+    static CURRENT_MCP_META: Option<Value>;
+}
+
 use agent_iphone_core::{
     AndroidAdbDriver, BatchOptions, CanvasActRequest, CanvasActionItem, CanvasLayoutMode,
     CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, ConnectionConfig, CoreError,
@@ -928,7 +932,10 @@ impl McpServer {
                         });
                     }
                 };
-                Ok(self.call_tool(name, args).await)
+                let mcp_meta = params_obj.get("_meta").cloned().filter(|v| !v.is_null());
+                Ok(CURRENT_MCP_META
+                    .scope(mcp_meta, self.call_tool(name, args))
+                    .await)
             }
             other => Err(serde_json::json!({
                 "code": -32601,
@@ -2129,6 +2136,11 @@ impl McpServer {
         // Strip explicit JSON `null` fields so serde `#[serde(default)]` on daemon RPC structs
         // behaves identically to local `Option<T>` MCP parameter structs.
         params.retain(|_, v| !v.is_null());
+        // Pass through MCP `_meta` (e.g., W3C traceparent / harness session metadata) to the
+        // daemon for zero-overhead trajectory correlation; stripped before command execution.
+        if let Some(meta) = CURRENT_MCP_META.try_with(Clone::clone).ok().flatten() {
+            params.insert(agent_iphone_core::MCP_META_PARAM_KEY.into(), meta);
+        }
 
         let mut rpc_method = name;
 

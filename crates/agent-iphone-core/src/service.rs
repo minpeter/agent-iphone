@@ -96,6 +96,10 @@ use crate::quarantine::HIDInputQuarantine;
 use crate::secrets::{CompositeSecretProvider, FillSecretRequest, SecretProvider};
 use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value, resolve_one};
 use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
+use crate::trajectory::{
+    StepRecordInput, TRAJECTORY_CALL_CONTEXT, TrajectoryCallContext, TrajectoryCollector,
+    TrajectoryConfig, TrajectoryStatus, current_call_context, take_mcp_meta,
+};
 use crate::unlock::{
     CONFIRM_TIMEOUT, DIGIT_INTERVAL, POLL_INTERVAL, PROMPT_TIMEOUT, UnlockRequest, WAKE_PRESS_MS,
     WAKE_SETTLE, frame_centre, passcode_digits, passcode_keypad, shows_lock_ui,
@@ -567,6 +571,7 @@ pub struct PhoneClient {
     screen_history: Arc<ScreenHistory>,
     operator_uid: Option<u32>,
     primary_udid: Arc<std::sync::RwLock<Option<String>>>,
+    trajectory: TrajectoryCollector,
 }
 
 impl PhoneClient {
@@ -621,6 +626,7 @@ impl PhoneClient {
             screen_history: Arc::new(ScreenHistory::default()),
             operator_uid,
             primary_udid: Arc::new(std::sync::RwLock::new(initial_udid)),
+            trajectory: TrajectoryCollector::disabled(),
         }
     }
 
@@ -689,6 +695,44 @@ impl PhoneClient {
     pub fn with_always_require_passkey(self, enabled: bool) -> Self {
         self.approval_broker.set_always_require_passkey(enabled);
         self
+    }
+
+    /// Explicitly configure opt-in trajectory & diagnostic collection ("ultimate mode").
+    ///
+    /// Strictly disabled when `config` is `None`.
+    pub fn with_trajectory_config(
+        mut self,
+        config: Option<TrajectoryConfig>,
+        runtime_mode: &'static str,
+    ) -> Self {
+        let device_id = self
+            .primary_udid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.backend.known_udid());
+        self.trajectory = TrajectoryCollector::new(
+            config,
+            "agent-iphone",
+            env!("CARGO_PKG_VERSION"),
+            "ios",
+            device_id,
+            runtime_mode,
+            self.policy.allow_control,
+            self.policy.dry_run,
+            self.backend.is_mock(),
+        );
+        self
+    }
+
+    /// Return current opt-in trajectory capture status (safe public snapshot).
+    pub fn trajectory_status(&self) -> TrajectoryStatus {
+        self.trajectory.status()
+    }
+
+    /// Access the underlying trajectory collector (no-op when disabled).
+    pub fn trajectory(&self) -> &TrajectoryCollector {
+        &self.trajectory
     }
 
     /// Subscribe to live Darwin push notifications from the underlying backend when available.
@@ -765,7 +809,8 @@ impl PhoneClient {
             quarantine: Arc::clone(&self.quarantine),
             screen_history: Arc::new(ScreenHistory::default()),
             operator_uid: self.operator_uid,
-            primary_udid: Arc::new(std::sync::RwLock::new(child_udid)),
+            primary_udid: Arc::new(std::sync::RwLock::new(child_udid.clone())),
+            trajectory: self.trajectory.for_device(child_udid),
         }
     }
 
@@ -1346,7 +1391,9 @@ impl PhoneClient {
     }
 
     pub fn trigger_estop(&self, reason: impl Into<String>) -> CoreResult<LockEstopState> {
-        self.control_lock.trigger_estop(reason)
+        let state = self.control_lock.trigger_estop(reason)?;
+        self.trajectory.on_lock_ended("estop", "halted");
+        Ok(state)
     }
 
     pub fn clear_estop(&self) -> CoreResult<LockEstopState> {
@@ -2286,6 +2333,8 @@ impl PhoneClient {
             if primary.is_none() {
                 *primary = Some(info.udid.trim().to_string());
             }
+            self.trajectory
+                .set_device_id(Some(info.udid.trim().to_string()));
         }
         if let (Some(w), Some(h)) = (info.screen_width, info.screen_height) {
             let scale = info
@@ -2315,6 +2364,14 @@ impl PhoneClient {
                 Value::Bool(self.policy.allow_control),
             );
             obj.insert("keep_awake_active".into(), Value::Bool(keep_awake_active));
+            let traj = self.trajectory.status();
+            obj.insert(
+                "trajectory_capture_enabled".into(),
+                Value::Bool(traj.enabled),
+            );
+            if let Some(sid) = traj.active_session_id {
+                obj.insert("trajectory_session_id".into(), Value::String(sid));
+            }
             if let Some(id) = last_obs_id {
                 obj.insert("last_observation_id".into(), Value::String(id));
             }
@@ -2361,7 +2418,14 @@ impl PhoneClient {
         if op == "acquire" {
             self.ensure_keep_awake_running().await;
             resp.keep_awake_active = Some(true);
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = current_call_context();
+                self.trajectory.on_lock_acquired(&snap, ctx.source);
+            }
         } else if op == "release" {
+            self.trajectory.on_lock_ended("released", "completed");
             // Skip tearing down DisplayService/HID when a FIFO waiter is immediately taking over
             // (or has already acquired the lease) so release never blocks or disrupts handoff.
             let handoff_active =
@@ -2377,6 +2441,10 @@ impl PhoneClient {
                 resp.keep_awake_active = Some(active);
             }
         } else {
+            if self.trajectory.is_enabled() {
+                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                self.trajectory.check_lease_expiry(snap.as_ref());
+            }
             let active = self.state.lock().await.keep_awake_task.is_some();
             resp.keep_awake_active = Some(active);
         }
@@ -2407,6 +2475,7 @@ impl PhoneClient {
     ) -> CoreResult<ControlLockResponse> {
         let had_waiters = self.control_lock.has_waiters();
         let mut resp = self.control_lock.force_release()?;
+        self.trajectory.on_lock_ended("force_released", "completed");
         let handoff_active = had_waiters || self.control_lock.status(None).ok().flatten().is_some();
         if !handoff_active {
             let _ = self.reset_display_stream().await;
@@ -2448,6 +2517,12 @@ impl PhoneClient {
         if resp.ok && resp.acquired {
             self.ensure_keep_awake_running().await;
             resp.keep_awake_active = Some(true);
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = current_call_context();
+                self.trajectory.on_lock_acquired(&snap, ctx.source);
+            }
         }
         Ok(resp)
     }
@@ -3049,6 +3124,13 @@ impl PhoneClient {
                         ) {
                             Ok(acq) => {
                                 self.ensure_keep_awake_running().await;
+                                if self.trajectory.is_enabled()
+                                    && let Ok(Some(snap)) =
+                                        self.control_lock.active_lease_snapshot()
+                                {
+                                    let ctx = current_call_context();
+                                    self.trajectory.on_lock_acquired(&snap, ctx.source);
+                                }
                                 return Ok(serde_json::json!({
                                     "ok": true,
                                     "ready": true,
@@ -3252,6 +3334,7 @@ impl PhoneClient {
         if !self.backend.is_mock() {
             self.clear_display_stream_marker(false);
         }
+        self.trajectory.on_lock_ended("shutdown", "interrupted");
     }
 
     /// Lightweight daemon health payload for `agent-iphone daemon status`.
@@ -3265,6 +3348,7 @@ impl PhoneClient {
             .unwrap_or(0.0);
         drop(st);
         let (paused, pause_reason) = self.policy.is_paused();
+        let trajectory_capture = self.trajectory.status();
         serde_json::json!({
             "ok": true,
             "running": true,
@@ -3277,6 +3361,7 @@ impl PhoneClient {
             "paused": paused,
             "pause_reason": pause_reason,
             "pid": std::process::id(),
+            "trajectory_capture": trajectory_capture,
         })
     }
 
@@ -3343,6 +3428,10 @@ impl PhoneClient {
     /// `last_activity_at` and never reset `last_hid_stream_activity_at`.
     pub(crate) async fn run_idle_watchdog_tick(&self, cfg: IdleLifecycleConfig) -> IdleAction {
         self.heal_orphaned_display_stream_if_needed().await;
+        if self.trajectory.is_enabled() {
+            let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.check_lease_expiry(snap.as_ref());
+        }
         let (
             general_elapsed_ms,
             hid_elapsed_ms,
@@ -3683,7 +3772,7 @@ impl PhoneClient {
             }
         }
         scrub_otp_in_ax_elements(&mut screen.elements);
-        Ok(serde_json::json!({
+        let resp = serde_json::json!({
             "ok": true,
             "source": "ax",
             "seq": seq,
@@ -3692,7 +3781,14 @@ impl PhoneClient {
             "apps": screen.apps,
             "elements": screen.elements,
             "element_count": screen.element_count,
-        }))
+        });
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            self.trajectory
+                .stage_json_artifact("ax_tree", "read_ax", &resp);
+        }
+        Ok(resp)
     }
 
     /// Find accessibility-tree elements matching a selector string or object.
@@ -3722,13 +3818,20 @@ impl PhoneClient {
                 if let Some(lim) = limit {
                     matches.truncate(lim);
                 }
-                Ok(serde_json::json!({
+                let resp = serde_json::json!({
                     "ok": true,
                     "source": "ax",
                     "selector": sel.describe(),
                     "count": matches.len(),
                     "elements": matches,
-                }))
+                });
+                if self.trajectory.is_enabled() {
+                    let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                    self.trajectory.sync_with_lease(lease_snap.as_ref());
+                    self.trajectory
+                        .stage_json_artifact("ax_tree", "find_ax", &resp);
+                }
+                Ok(resp)
             }
             Err(err) if is_ax_unavailable_error(&err) => {
                 let fallback_mode = if sel.role.is_none() { "ocr" } else { "vision" };
@@ -3800,11 +3903,18 @@ impl PhoneClient {
                 })
             })
             .collect();
-        Ok(serde_json::json!({
+        let resp = serde_json::json!({
             "ok": true,
             "count": items.len(),
             "elements": items,
-        }))
+        });
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            self.trajectory
+                .stage_json_artifact("ax_tree", "ax_walk", &resp);
+        }
+        Ok(resp)
     }
 
     async fn capture_fast_screenshot(&self, prefer_jpeg: bool) -> CoreResult<Vec<u8>> {
@@ -4155,6 +4265,14 @@ impl PhoneClient {
 
     /// Capture screenshot + OCR/Apple Vision/ONNX elements + Cobalt SoM + coordinate grid.
     pub async fn observe(&self, opts: &ObserveOptions) -> CoreResult<PhoneObservation> {
+        let direct_step_token =
+            if self.trajectory.is_enabled() && !current_call_context().in_outer_step {
+                let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                self.trajectory
+                    .begin_step("direct", None, lease_snap.as_ref())
+            } else {
+                None
+            };
         self.check_admitted_async(opts.session_key.as_deref())
             .await?;
         self.heal_orphaned_display_stream_if_needed().await;
@@ -4852,6 +4970,34 @@ impl PhoneClient {
             warnings.push(warn_msg);
         }
         write_0600_bytes(&screenshot_path, &rendered_png)?;
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            let mime = if fallback_ext == "jpg" {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            self.trajectory.stage_artifact(
+                "screenshot",
+                "observe",
+                fallback_ext,
+                mime,
+                &rendered_png,
+                Some(full_w),
+                Some(full_h),
+            );
+            let ax_payload = serde_json::json!({
+                "width": full_w,
+                "height": full_h,
+                "elements_engine": engine_name,
+                "elements": elements,
+                "ax_screen": ax_screen_opt,
+                "warnings": warnings,
+            });
+            self.trajectory
+                .stage_json_artifact("ax_tree", "observe_elements", &ax_payload);
+        }
 
         let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
             f64::from(full_w) / ax_scr.width
@@ -4997,12 +5143,73 @@ impl PhoneClient {
         };
         let fp = ScreenFingerprint::from_observation(&obs, fg_bundle_for_history);
         self.screen_history.record_screen(fp);
+        if let Some(tok) = direct_step_token {
+            let req_val = serde_json::to_value(opts).unwrap_or(Value::Null);
+            let resp_val = serde_json::to_value(&obs).ok();
+            self.trajectory.finish_step(
+                Some(tok),
+                StepRecordInput {
+                    method: "observe".to_string(),
+                    peer_pid: None,
+                    peer_uid: None,
+                    mcp_meta: None,
+                    request: req_val,
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: resp_val,
+                },
+            );
+        }
         Ok(obs)
     }
 
     /// Execute a single input or lifecycle action with full policy, stale-screen,
     /// banner/call guards, target resolution, and optional `observe_after`.
     pub async fn act(&self, req: &PhoneAction) -> CoreResult<Value> {
+        if self.trajectory.is_enabled() && !current_call_context().in_outer_step {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let tok = self
+                .trajectory
+                .begin_step("direct", None, lease_snap.as_ref());
+            let req_val = serde_json::to_value(req).unwrap_or(Value::Null);
+            let res = self.act_inner(req, false).await;
+            match &res {
+                Ok(val) => {
+                    self.trajectory.finish_step(
+                        tok,
+                        StepRecordInput {
+                            method: "act".to_string(),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            response: Some(val.clone()),
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.trajectory.finish_step(
+                        tok,
+                        StepRecordInput {
+                            method: "act".to_string(),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: false,
+                            error_code: Some(err.code().to_string()),
+                            error_message: Some(err.to_string()),
+                            response: None,
+                        },
+                    );
+                }
+            }
+            return res;
+        }
         self.act_inner(req, false).await
     }
 
@@ -8700,6 +8907,17 @@ impl PhoneClient {
                     guard.recording_path = None;
                 }
                 self.mark_hid_stream_slept(gen_before).await;
+                if self.trajectory.is_enabled()
+                    && let Some(ref rec_path) = st.output_path
+                {
+                    self.trajectory.stage_file_copy_artifact(
+                        "recording",
+                        "screenrecord",
+                        rec_path,
+                        "mp4",
+                        "video/mp4",
+                    );
+                }
                 let mut val = serde_json::to_value(&st)?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("ok".into(), Value::Bool(st.error.is_none()));
@@ -9065,6 +9283,12 @@ impl PhoneClient {
         }
         let serialized = serde_json::to_string_pretty(&report)?;
         write_0600_bytes(&path, serialized.as_bytes())?;
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            self.trajectory
+                .stage_json_artifact("diagnose", "diagnose_report", &report);
+        }
         Ok(serde_json::json!({
             "ok": true,
             "report_path": path,
@@ -11392,7 +11616,18 @@ fn interpolate_templates(val: &Value, args: &Map<String, Value>) -> Value {
 
 impl PhoneClient {
     /// Dispatch a JSON-RPC daemon method directly on this `PhoneClient`.
-    pub async fn dispatch_ipc_method(&self, method: &str, mut params: Value) -> CoreResult<Value> {
+    pub async fn dispatch_ipc_method(&self, method: &str, params: Value) -> CoreResult<Value> {
+        self.dispatch_ipc_method_with_peer(method, params, None)
+            .await
+    }
+
+    async fn dispatch_ipc_method_with_peer(
+        &self,
+        method: &str,
+        mut params: Value,
+        peer: Option<PeerCredentials>,
+    ) -> CoreResult<Value> {
+        let mcp_meta = take_mcp_meta(&mut params);
         let param_require_passkey = params
             .as_object_mut()
             .and_then(|o| o.remove("require_passkey"))
@@ -11401,20 +11636,104 @@ impl PhoneClient {
         let force_passkey = param_require_passkey
             || self.approval_broker.always_require_passkey()
             || crate::approval::task_force_require_passkey();
-        if force_passkey {
-            return crate::approval::FORCE_REQUIRE_PASSKEY
-                .scope(true, self.dispatch_ipc_method_inner(method, params))
-                .await;
+
+        let should_record = self.trajectory.is_enabled()
+            && !matches!(
+                method,
+                "ping"
+                    | "daemon_status"
+                    | "trajectory_status"
+                    | "phone_trajectory_status"
+                    | "fleet_devices"
+                    | "phone_fleet_devices"
+            );
+        let (step_token, req_snapshot) = if should_record {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.check_lease_expiry(lease_snap.as_ref());
+            let tok = self.trajectory.begin_step("ipc", None, lease_snap.as_ref());
+            let snap = if tok.is_some() {
+                Some(params.clone())
+            } else {
+                None
+            };
+            (tok, snap)
+        } else {
+            (None, None)
+        };
+
+        let ctx = TrajectoryCallContext {
+            in_outer_step: true,
+            source: "ipc",
+            parent_seq: self.trajectory.current_next_seq(),
+        };
+
+        let fut = async {
+            if force_passkey {
+                crate::approval::FORCE_REQUIRE_PASSKEY
+                    .scope(true, self.dispatch_ipc_method_inner(method, params))
+                    .await
+            } else {
+                self.dispatch_ipc_method_inner(method, params).await
+            }
+        };
+        let result = TRAJECTORY_CALL_CONTEXT.scope(ctx, fut).await;
+
+        if let Some(tok) = step_token {
+            match &result {
+                Ok(val) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        StepRecordInput {
+                            method: method.to_string(),
+                            peer_pid: peer.and_then(|p| p.pid),
+                            peer_uid: peer.and_then(|p| p.uid),
+                            mcp_meta,
+                            request: req_snapshot.unwrap_or(Value::Null),
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            response: Some(val.clone()),
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        StepRecordInput {
+                            method: method.to_string(),
+                            peer_pid: peer.and_then(|p| p.pid),
+                            peer_uid: peer.and_then(|p| p.uid),
+                            mcp_meta,
+                            request: req_snapshot.unwrap_or(Value::Null),
+                            ok: false,
+                            error_code: Some(err.code().to_string()),
+                            error_message: Some(err.to_string()),
+                            response: None,
+                        },
+                    );
+                }
+            }
         }
-        self.dispatch_ipc_method_inner(method, params).await
+        result
     }
 
     async fn dispatch_ipc_method_inner(&self, method: &str, params: Value) -> CoreResult<Value> {
-        if !matches!(method, "ping" | "daemon_status" | "daemon_sleep") {
+        if !matches!(
+            method,
+            "ping"
+                | "daemon_status"
+                | "daemon_sleep"
+                | "trajectory_status"
+                | "phone_trajectory_status"
+        ) {
             self.touch_activity().await;
         }
         match method {
             "ping" | "daemon_status" => Ok(self.daemon_health().await),
+            "trajectory_status" | "phone_trajectory_status" => Ok(serde_json::json!({
+                "ok": true,
+                "trajectory_capture": self.trajectory.status(),
+            })),
             "daemon_sleep" => {
                 let end_ka = params
                     .get("end_keep_awake")
@@ -12518,7 +12837,8 @@ impl RpcDispatcher for PhoneClient {
                 "taint": state,
             }));
         }
-        self.dispatch_ipc_method(method, params).await
+        self.dispatch_ipc_method_with_peer(method, params, peer)
+            .await
     }
 
     async fn dispatch(&self, method: &str, params: Value) -> CoreResult<Value> {

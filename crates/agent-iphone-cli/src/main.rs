@@ -119,6 +119,14 @@ struct Cli {
     #[arg(long, global = true, env = "AGENT_IPHONE_LANG")]
     lang: Option<String>,
 
+    /// Strictly opt-in trajectory & diagnostic capture directory ("ultimate mode").
+    /// Disabled by default; records every step, screenshot, and AX tree from control_lock
+    /// acquire through release/expiry into a per-session folder inside this directory.
+    /// (Env-var alternative requires BOTH `AGENT_IPHONE_TRAJECTORY_CAPTURE=1` and
+    /// `AGENT_IPHONE_TRAJECTORY_DIR=<DIR>`.)
+    #[arg(long, global = true)]
+    trajectory_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -704,6 +712,8 @@ enum Commands {
     },
     /// Run the MCP stdio or Streamable HTTP server (same as `agent-iphone-mcp`).
     Mcp(Box<McpArgs>),
+    /// Inspect, annotate, or attach host coding-agent transcripts to opt-in trajectory captures (`status`, `list`, `annotate`, `attach-transcript`).
+    Trajectory(TrajectoryArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1769,6 +1779,66 @@ struct CanvasArgs {
     emit_events: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+struct TrajectoryArgs {
+    #[command(subcommand)]
+    action: TrajectoryCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum TrajectoryCommand {
+    /// Inspect whether opt-in trajectory capture is active (queries daemon if reachable).
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// List recorded lock-scoped trajectory session folders.
+    List {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Attach bug-report notes, tags, user prompt, or final result to a trajectory session.
+    Annotate {
+        /// Session ID or direct path to the session directory (defaults to latest when omitted).
+        session: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        result: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Attach an external coding-agent transcript (Claude Code / Codex / Antigravity / generic JSONL)
+    /// to a recorded trajectory session with zero runtime LLM overhead.
+    AttachTranscript {
+        /// Session ID or direct path to the session directory (defaults to latest when omitted).
+        session: Option<String>,
+        /// Path to the host coding-agent JSONL transcript file.
+        #[arg(long)]
+        transcript: Option<PathBuf>,
+        /// Transcript format hint (`auto`, `claude-code`, `codex`, `antigravity`, `generic`).
+        #[arg(long, default_value = "auto")]
+        agent: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional explicit user prompt override.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Optional explicit final result override.
+        #[arg(long)]
+        result: Option<String>,
+        /// Read Claude Code `Stop`/`SessionEnd` hook JSON (`{"session_id","transcript_path"}`) from stdin.
+        #[arg(long)]
+        from_claude_hook: bool,
+    },
+}
+
 const TOKIO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> Result<()> {
@@ -1857,6 +1927,7 @@ fn command_human_tag(cmd: &Commands) -> &'static str {
         Commands::Setup { .. } => "setup",
         Commands::Config { .. } => "config",
         Commands::Audio(_) => "audio",
+        Commands::Trajectory(_) => "trajectory",
         Commands::Daemon { .. } => "daemon",
         _ => "command",
     }
@@ -2105,10 +2176,18 @@ async fn async_main() -> Result<()> {
         cli.allow_control,
         cli.dry_run,
     )?;
+    let trajectory_cfg =
+        agent_iphone_core::TrajectoryConfig::resolve(cli.trajectory_dir.as_deref());
+    let trajectory_runtime_mode = match &cli.command {
+        Commands::Daemon { .. } => "daemon",
+        Commands::Mcp(_) => "mcp",
+        _ => "cli",
+    };
     let client = Arc::new(
         base_client
             .with_require_human_approval(cli.require_human_approval)
-            .with_always_require_passkey(cli.require_passkey),
+            .with_always_require_passkey(cli.require_passkey)
+            .with_trajectory_config(trajectory_cfg.clone(), trajectory_runtime_mode),
     );
 
     // Record parent AI agent harness PIDs in `0600` `<runtime_dir>/active_agent_pids.json`
@@ -2731,6 +2810,143 @@ async fn async_main() -> Result<()> {
             }
             return Ok(());
         }
+        Commands::Trajectory(traj_args) => {
+            let resolve_root = |explicit: Option<&PathBuf>| -> Option<PathBuf> {
+                explicit
+                    .cloned()
+                    .or_else(|| cli.trajectory_dir.clone())
+                    .or_else(|| trajectory_cfg.as_ref().map(|c| c.root_dir.clone()))
+                    .or_else(|| {
+                        std::env::var(agent_iphone_core::TRAJECTORY_DIR_ENV)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    })
+            };
+            let out_res: agent_iphone_core::CoreResult<Value> = match traj_args.action {
+                TrajectoryCommand::Status { dir, socket } => {
+                    let ep = socket.unwrap_or_else(default_ipc_endpoint);
+                    if !cli.no_daemon
+                        && let Ok(val) =
+                            call_ipc(&ep, "trajectory_status", Value::Object(Map::new())).await
+                    {
+                        Ok(val)
+                    } else {
+                        let local_status = client.trajectory_status();
+                        let sessions_count = resolve_root(dir.as_ref())
+                            .and_then(|d| agent_iphone_core::list_trajectory_sessions(&d).ok())
+                            .map(|v| v.len());
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "trajectory_capture": local_status,
+                            "sessions_found": sessions_count,
+                        }))
+                    }
+                }
+                TrajectoryCommand::List { dir } => {
+                    let Some(root) = resolve_root(dir.as_ref()) else {
+                        return Err(anyhow::anyhow!(
+                            "Specify --dir <TRAJECTORY_DIR> (or --trajectory-dir / AGENT_IPHONE_TRAJECTORY_DIR)."
+                        ));
+                    };
+                    let sessions = agent_iphone_core::list_trajectory_sessions(&root)?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "root_dir": root.display().to_string(),
+                        "count": sessions.len(),
+                        "sessions": sessions,
+                    }))
+                }
+                TrajectoryCommand::Annotate {
+                    session,
+                    dir,
+                    prompt,
+                    result,
+                    note,
+                    tags,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let session_dir = agent_iphone_core::resolve_session_dir(
+                        root.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let manifest = agent_iphone_core::annotate_trajectory_session(
+                        &session_dir,
+                        agent_iphone_core::TrajectoryAnnotationUpdate {
+                            user_prompt: prompt,
+                            final_result: result,
+                            note,
+                            tags,
+                        },
+                    )?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "session_id": manifest.session_id,
+                        "session_dir": session_dir.display().to_string(),
+                        "annotations": manifest.annotations,
+                    }))
+                }
+                TrajectoryCommand::AttachTranscript {
+                    session,
+                    transcript,
+                    agent,
+                    dir,
+                    prompt,
+                    result,
+                    from_claude_hook,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let (effective_transcript, effective_agent) = if from_claude_hook {
+                        use std::io::Read as _;
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        let hook = agent_iphone_core::parse_claude_hook_stdin(&buf)?;
+                        let path_str = hook.transcript_path.ok_or_else(|| {
+                            agent_iphone_core::CoreError::coded(
+                                "INVALID_PARAMS",
+                                "Claude hook payload did not contain `transcript_path`.",
+                            )
+                        })?;
+                        (PathBuf::from(path_str), "claude-code".to_string())
+                    } else {
+                        let path = transcript.ok_or_else(|| {
+                            agent_iphone_core::CoreError::coded(
+                                "INVALID_PARAMS",
+                                "Provide --transcript <PATH> or --from-claude-hook.",
+                            )
+                        })?;
+                        (path, agent)
+                    };
+                    let session_dir = agent_iphone_core::resolve_session_dir(
+                        root.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let report = agent_iphone_core::attach_agent_transcript(
+                        &session_dir,
+                        &effective_transcript,
+                        Some(effective_agent.as_str()),
+                        prompt.as_deref(),
+                        result.as_deref(),
+                    )?;
+                    Ok(serde_json::to_value(report)?)
+                }
+            };
+            match out_res {
+                Ok(val) => {
+                    print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
+                    let code = exit_code_for_payload(&val);
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    print_cli_error(&err, human_mode, effective_lang)?;
+                    std::process::exit(exit_code_for_error(&err));
+                }
+            }
+        }
         Commands::Daemon {
             action,
             socket,
@@ -2834,17 +3050,28 @@ async fn async_main() -> Result<()> {
                         daemon_cfg.idle_stream_timeout_s,
                         daemon_cfg.idle_keep_awake_timeout_s,
                     );
+                    let traj_st = daemon_client.trajectory_status();
                     eprintln!(
-                        "agent-iphone rust multi-device daemon listening at {} (platform={}, idle_stream={}s, idle_keep_awake={}s, keep_awake={}, operator_uid={:?})",
+                        "agent-iphone rust multi-device daemon listening at {} (platform={}, idle_stream={}s, idle_keep_awake={}s, keep_awake={}, operator_uid={:?}, trajectory_capture={})",
                         endpoint.display(),
                         parsed_platform.as_str(),
                         daemon_cfg.idle_stream_timeout_s,
                         daemon_cfg.idle_keep_awake_timeout_s,
                         effective_allow_control,
                         effective_op_uid,
+                        if traj_st.enabled {
+                            format!("enabled({})", traj_st.root_dir.as_deref().unwrap_or(""))
+                        } else {
+                            "disabled".to_string()
+                        },
                     );
                     let res = serve_ipc(endpoint, fleet_router.clone()).await;
                     watchdog.abort();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        fleet_router.teardown_all_on_process_exit(None),
+                    )
+                    .await;
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(3),
                         fleet_router.sleep_all(true),
@@ -5207,6 +5434,7 @@ async fn run_subcommand_inner(
         | Commands::Audio(_)
         | Commands::Canvas(_)
         | Commands::Setup { .. }
+        | Commands::Trajectory(_)
         | Commands::Config { .. } => unreachable!(),
     }
 }
@@ -5884,6 +6112,7 @@ struct DetachedDaemonFlags {
     wda_url: Option<String>,
     tunneld: Option<String>,
     session: Option<String>,
+    trajectory_dir: Option<PathBuf>,
 }
 
 impl DetachedDaemonFlags {
@@ -5902,6 +6131,7 @@ impl DetachedDaemonFlags {
             wda_url: cli.wda_url.clone(),
             tunneld: cli.tunneld.clone(),
             session: cli.session.clone(),
+            trajectory_dir: cli.trajectory_dir.clone(),
         }
     }
 }
@@ -5964,6 +6194,10 @@ fn build_detached_daemon_args(
     if let Some(ref session) = flags.session {
         args.push("--session".into());
         args.push(session.clone().into());
+    }
+    if let Some(ref traj_dir) = flags.trajectory_dir {
+        args.push("--trajectory-dir".into());
+        args.push(traj_dir.as_os_str().to_os_string());
     }
     args.push("daemon".into());
     args.push("start".into());
@@ -7238,6 +7472,7 @@ async fn try_dispatch_via_daemon_at(
         | Commands::Relay(_)
         | Commands::QuarantineClear { .. }
         | Commands::Mcp(_)
+        | Commands::Trajectory(_)
         | Commands::Daemon { .. }
         | Commands::AddMcp { .. }
         | Commands::Setup { .. }
@@ -10140,6 +10375,20 @@ mod cli_tests {
             stop_parsed.command,
             Commands::Daemon { ref action, .. } if action == "stop"
         ));
+
+        let traj_parsed = Cli::try_parse_from([
+            "agent-iphone",
+            "--trajectory-dir",
+            "/tmp/traj-test",
+            "trajectory",
+            "list",
+        ])
+        .expect("trajectory list should parse");
+        assert_eq!(
+            traj_parsed.trajectory_dir,
+            Some(PathBuf::from("/tmp/traj-test"))
+        );
+        assert!(matches!(traj_parsed.command, Commands::Trajectory(_)));
     }
 
     #[test]

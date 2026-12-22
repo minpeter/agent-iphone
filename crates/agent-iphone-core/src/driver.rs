@@ -245,23 +245,129 @@ pub fn probe_osascript() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/osascript").is_file()
 }
 
-/// Locate the `x86sim` binary on `PATH` or `~/.local/bin/x86sim`.
-pub fn resolve_x86sim_binary() -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("x86sim");
-            if candidate.is_file() {
-                return Some(candidate);
+const X86SIM_BIN_ENV: &str = "AGENT_IPHONE_X86SIM_BIN";
+
+/// Resolved `x86sim` executable path plus any required environment overrides
+/// (e.g. `X86SIM_ROOT`, `X86SIM_SCRATCH`, and `<app>/bin` on `PATH` when invoking the
+/// unpacked native Rust launcher directly instead of the AppImage wrapper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedX86Sim {
+    pub bin: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+fn resolve_x86sim_launcher_from(
+    explicit_bin: Option<std::ffi::OsString>,
+    env_root: Option<std::ffi::OsString>,
+    env_scratch: Option<std::ffi::OsString>,
+    env_path: Option<std::ffi::OsString>,
+    home_dir: Option<PathBuf>,
+) -> Option<ResolvedX86Sim> {
+    // 1. Explicit binary override always wins verbatim.
+    if let Some(raw_bin) = explicit_bin {
+        let trimmed = raw_bin.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(&trimmed);
+            if p.is_file() {
+                return Some(ResolvedX86Sim {
+                    bin: p,
+                    env: Vec::new(),
+                });
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = PathBuf::from(home).join(".local/bin/x86sim");
+
+    // 2. Prefer the unpacked native Rust launcher under `$X86SIM_ROOT` (default
+    //    `~/.local/share/x86sim`) over the AppImage wrapper to avoid ~450-1200ms per-call
+    //    FUSE/extract startup overhead. The raw launcher requires `X86SIM_ROOT`,
+    //    `X86SIM_SCRATCH`, and `<app>/bin` on `PATH` to locate devices and helper tools.
+    let root_dir = env_root
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".local/share/x86sim")));
+    if let Some(root) = root_dir {
+        let raw_candidates = [
+            root.join("cli/x86sim"),
+            root.join("tools/launcher/target/release/x86sim"),
+        ];
+        if let Some(raw_bin) = raw_candidates.into_iter().find(|p| p.is_file()) {
+            let mut env = vec![(
+                "X86SIM_ROOT".to_string(),
+                root.to_string_lossy().into_owned(),
+            )];
+            let scratch_dir = env_scratch
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home_dir.as_ref().map(|h| h.join(".cache/x86sim")));
+            if let Some(scratch) = scratch_dir {
+                env.push((
+                    "X86SIM_SCRATCH".to_string(),
+                    scratch.to_string_lossy().into_owned(),
+                ));
+            }
+            let app_bin_dir = std::fs::canonicalize(root.join("cli"))
+                .ok()
+                .and_then(|cli_dir| cli_dir.parent().map(|app_dir| app_dir.join("bin")))
+                .filter(|d| d.is_dir())
+                .or_else(|| {
+                    let fallback = root.join("bin");
+                    fallback.is_dir().then_some(fallback)
+                });
+            if let Some(bin_dir) = app_bin_dir {
+                let mut entries: Vec<PathBuf> = env_path
+                    .as_deref()
+                    .map(|p| std::env::split_paths(p).collect())
+                    .unwrap_or_default();
+                if !entries.iter().any(|e| e == &bin_dir) {
+                    entries.insert(0, bin_dir);
+                    if let Ok(joined) = std::env::join_paths(entries) {
+                        env.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            return Some(ResolvedX86Sim { bin: raw_bin, env });
+        }
+    }
+
+    // 3. Fallback to `x86sim` on PATH or `~/.local/bin/x86sim` (AppImage / symlink).
+    if let Some(path_var) = env_path {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("x86sim");
+            if candidate.is_file() {
+                return Some(ResolvedX86Sim {
+                    bin: candidate,
+                    env: Vec::new(),
+                });
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        let candidate = home.join(".local/bin/x86sim");
         if candidate.is_file() {
-            return Some(candidate);
+            return Some(ResolvedX86Sim {
+                bin: candidate,
+                env: Vec::new(),
+            });
         }
     }
     None
+}
+
+/// Resolve the preferred `x86sim` launcher (native raw launcher with required env overrides
+/// when installed, falling back to `PATH` / `~/.local/bin/x86sim`).
+pub fn resolve_x86sim_launcher() -> Option<ResolvedX86Sim> {
+    resolve_x86sim_launcher_from(
+        std::env::var_os(X86SIM_BIN_ENV),
+        std::env::var_os("X86SIM_ROOT"),
+        std::env::var_os("X86SIM_SCRATCH"),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// Locate the `x86sim` binary (preferring the unpacked native launcher over the AppImage wrapper).
+pub fn resolve_x86sim_binary() -> Option<PathBuf> {
+    resolve_x86sim_launcher().map(|r| r.bin)
 }
 
 /// Probe whether `x86sim` is installed on the current host.
@@ -315,6 +421,17 @@ impl SubprocessOutput {
 pub trait SubprocessRunner: Send + Sync {
     async fn run(&self, program: &str, args: &[String]) -> CoreResult<SubprocessOutput>;
 
+    /// Run `program` with `args` and optional environment variable overrides.
+    /// Defaults to `self.run(program, args)` for backwards compatibility with existing mocks.
+    async fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        _env: &[(String, String)],
+    ) -> CoreResult<SubprocessOutput> {
+        self.run(program, args).await
+    }
+
     /// Run `program` with `args` and pipe `stdin_bytes` to its standard input.
     /// Defaults to `self.run(program, args)` for backwards compatibility with existing mocks.
     async fn run_with_stdin(
@@ -325,6 +442,18 @@ pub trait SubprocessRunner: Send + Sync {
     ) -> CoreResult<SubprocessOutput> {
         self.run(program, args).await
     }
+
+    /// Run `program` with `args`, piped `stdin_bytes`, and optional environment overrides.
+    /// Defaults to `self.run_with_stdin(program, args, stdin_bytes)` for backwards compatibility.
+    async fn run_with_stdin_and_env(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_bytes: &[u8],
+        _env: &[(String, String)],
+    ) -> CoreResult<SubprocessOutput> {
+        self.run_with_stdin(program, args, stdin_bytes).await
+    }
 }
 
 /// Production [`SubprocessRunner`] backed by `tokio::process::Command`.
@@ -334,22 +463,31 @@ pub struct TokioSubprocessRunner;
 #[async_trait]
 impl SubprocessRunner for TokioSubprocessRunner {
     async fn run(&self, program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
-        let out = tokio::process::Command::new(program)
-            .kill_on_drop(true)
-            .args(args)
-            .output()
-            .await
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    CoreError::with_hint(
-                        "BINARY_NOT_FOUND",
-                        format!("Required host executable {program:?} was not found on PATH."),
-                        format!("Install {program} and ensure it is available on PATH."),
-                    )
-                } else {
-                    CoreError::Io(err)
-                }
-            })?;
+        self.run_with_env(program, args, &[]).await
+    }
+
+    async fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> CoreResult<SubprocessOutput> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.kill_on_drop(true).args(args);
+        if !env.is_empty() {
+            cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        let out = cmd.output().await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::with_hint(
+                    "BINARY_NOT_FOUND",
+                    format!("Required host executable {program:?} was not found on PATH."),
+                    format!("Install {program} and ensure it is available on PATH."),
+                )
+            } else {
+                CoreError::Io(err)
+            }
+        })?;
         Ok(SubprocessOutput {
             status_code: out.status.code().unwrap_or(-1),
             stdout: out.stdout,
@@ -363,27 +501,40 @@ impl SubprocessRunner for TokioSubprocessRunner {
         args: &[String],
         stdin_bytes: &[u8],
     ) -> CoreResult<SubprocessOutput> {
+        self.run_with_stdin_and_env(program, args, stdin_bytes, &[])
+            .await
+    }
+
+    async fn run_with_stdin_and_env(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_bytes: &[u8],
+        env: &[(String, String)],
+    ) -> CoreResult<SubprocessOutput> {
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt;
 
-        let mut child = tokio::process::Command::new(program)
-            .kill_on_drop(true)
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.kill_on_drop(true)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    CoreError::with_hint(
-                        "BINARY_NOT_FOUND",
-                        format!("Required host executable {program:?} was not found on PATH."),
-                        format!("Install {program} and ensure it is available on PATH."),
-                    )
-                } else {
-                    CoreError::Io(err)
-                }
-            })?;
+            .stderr(Stdio::piped());
+        if !env.is_empty() {
+            cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::with_hint(
+                    "BINARY_NOT_FOUND",
+                    format!("Required host executable {program:?} was not found on PATH."),
+                    format!("Install {program} and ensure it is available on PATH."),
+                )
+            } else {
+                CoreError::Io(err)
+            }
+        })?;
         let stdin_opt = child.stdin.take();
         let write_fut = async move {
             if let Some(mut stdin) = stdin_opt {
@@ -1990,6 +2141,13 @@ impl PhoneBackend for IosSimulatorDriver {
         let out = self
             .simctl(&["io", &self.udid, "screenshot", "--type=png", "-"])
             .await?;
+        if !jpeg {
+            if let Some((w, h)) = parse_png_dimensions(&out.stdout) {
+                let scale = if w.min(h) >= 1000 { 3.0 } else { 2.0 };
+                *self.screen_dims.lock().await = (w, h, scale);
+                return Ok(out.stdout);
+            }
+        }
         if let Ok(img) = image::load_from_memory(&out.stdout) {
             let w = img.width();
             let h = img.height();
@@ -4257,6 +4415,12 @@ impl PhoneBackend for AndroidAdbDriver {
 
     async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
         let out = self.adb(&["exec-out", "screencap", "-p"]).await?;
+        if !jpeg {
+            if let Some((w, h)) = parse_png_dimensions(&out.stdout) {
+                *self.screen_dims.lock().await = (w, h);
+                return Ok(out.stdout);
+            }
+        }
         if let Ok(img) = image::load_from_memory(&out.stdout) {
             *self.screen_dims.lock().await = (img.width(), img.height());
             if jpeg {
@@ -5417,6 +5581,9 @@ impl DeviceDriver for AndroidAdbDriver {
 
 const DEFAULT_X86SIM_LAUNCH_TIMEOUT_SECS: u64 = 30;
 const X86SIM_LAUNCH_TIMEOUT_ENV: &str = "AGENT_IPHONE_X86SIM_LAUNCH_TIMEOUT_SECS";
+const DEFAULT_X86SIM_CMD_TIMEOUT_SECS: u64 = 20;
+const X86SIM_CMD_TIMEOUT_ENV: &str = "AGENT_IPHONE_X86SIM_CMD_TIMEOUT_SECS";
+const X86SIM_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 fn x86sim_launch_timeout() -> Duration {
     let secs = std::env::var(X86SIM_LAUNCH_TIMEOUT_ENV)
@@ -5424,6 +5591,15 @@ fn x86sim_launch_timeout() -> Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| s.clamp(1, 300))
         .unwrap_or(DEFAULT_X86SIM_LAUNCH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn x86sim_cmd_timeout() -> Duration {
+    let secs = std::env::var(X86SIM_CMD_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+        .unwrap_or(DEFAULT_X86SIM_CMD_TIMEOUT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -5446,27 +5622,40 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 pub struct X86SimDriver {
     phone: Option<String>,
     bin: String,
+    env: Vec<(String, String)>,
     runner: Arc<dyn SubprocessRunner>,
     /// Cached physical pixel dimensions `(w, h)` for HID `0..65535` -> pixel coordinate mapping.
     screen_pixels: Mutex<(u32, u32)>,
     /// Cached logical point dimensions `(w, h)` from `snapshot --json`.
     screen_points: Mutex<(f64, f64)>,
+    cached_status: Mutex<Option<(std::time::Instant, PhysicalDeviceInfo)>>,
     temp_seq: AtomicU64,
     launch_timeout: Option<Duration>,
+    cmd_timeout: Option<Duration>,
 }
 
 impl X86SimDriver {
     /// Construct a new `X86SimDriver` targeting an optional device name (`--phone <name>`).
     pub fn new(phone: Option<String>) -> Self {
-        let bin = resolve_x86sim_binary()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "x86sim".to_string());
-        Self::with_runner(phone, bin, Arc::new(TokioSubprocessRunner))
+        let (bin, env) = match resolve_x86sim_launcher() {
+            Some(resolved) => (resolved.bin.to_string_lossy().into_owned(), resolved.env),
+            None => ("x86sim".to_string(), Vec::new()),
+        };
+        Self::with_runner_and_env(phone, bin, env, Arc::new(TokioSubprocessRunner))
     }
 
     pub fn with_runner(
         phone: Option<String>,
         bin: String,
+        runner: Arc<dyn SubprocessRunner>,
+    ) -> Self {
+        Self::with_runner_and_env(phone, bin, Vec::new(), runner)
+    }
+
+    pub fn with_runner_and_env(
+        phone: Option<String>,
+        bin: String,
+        env: Vec<(String, String)>,
         runner: Arc<dyn SubprocessRunner>,
     ) -> Self {
         let phone = phone
@@ -5475,11 +5664,14 @@ impl X86SimDriver {
         Self {
             phone,
             bin,
+            env,
             runner,
             screen_pixels: Mutex::new((804, 1748)),
             screen_points: Mutex::new((402.0, 874.0)),
+            cached_status: Mutex::new(None),
             temp_seq: AtomicU64::new(1),
             launch_timeout: None,
+            cmd_timeout: None,
         }
     }
 
@@ -5487,6 +5679,16 @@ impl X86SimDriver {
     pub fn with_launch_timeout(mut self, timeout: Duration) -> Self {
         self.launch_timeout = Some(timeout);
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_cmd_timeout(mut self, timeout: Duration) -> Self {
+        self.cmd_timeout = Some(timeout);
+        self
+    }
+
+    fn effective_cmd_timeout(&self) -> Duration {
+        self.cmd_timeout.unwrap_or_else(x86sim_cmd_timeout)
     }
 
     fn build_args(&self, args: &[&str]) -> Vec<String> {
@@ -5499,9 +5701,31 @@ impl X86SimDriver {
         out
     }
 
-    async fn run_cmd(&self, args: &[&str]) -> CoreResult<SubprocessOutput> {
+    async fn run_cmd_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        hint_env: &str,
+    ) -> CoreResult<SubprocessOutput> {
         let full_args = self.build_args(args);
-        let out = self.runner.run(&self.bin, &full_args).await?;
+        let out = tokio::time::timeout(
+            timeout,
+            self.runner.run_with_env(&self.bin, &full_args, &self.env),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::with_hint(
+                "TIMEOUT",
+                format!(
+                    "x86sim {} timed out after {:.1}s",
+                    args.join(" "),
+                    timeout.as_secs_f64()
+                ),
+                format!(
+                    "Retry or increase {hint_env} if the simulator requires longer to respond."
+                ),
+            )
+        })??;
         if !out.success() {
             let stderr = out.stderr_string();
             let stdout = out.stdout_string();
@@ -5522,16 +5746,37 @@ impl X86SimDriver {
         Ok(out)
     }
 
+    async fn run_cmd(&self, args: &[&str]) -> CoreResult<SubprocessOutput> {
+        self.run_cmd_with_timeout(args, self.effective_cmd_timeout(), X86SIM_CMD_TIMEOUT_ENV)
+            .await
+    }
+
     async fn run_cmd_with_stdin(
         &self,
         args: &[&str],
         stdin: &[u8],
     ) -> CoreResult<SubprocessOutput> {
         let full_args = self.build_args(args);
-        let out = self
-            .runner
-            .run_with_stdin(&self.bin, &full_args, stdin)
-            .await?;
+        let timeout = self.effective_cmd_timeout();
+        let out = tokio::time::timeout(
+            timeout,
+            self.runner
+                .run_with_stdin_and_env(&self.bin, &full_args, stdin, &self.env),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::with_hint(
+                "TIMEOUT",
+                format!(
+                    "x86sim {} timed out after {:.1}s",
+                    args.join(" "),
+                    timeout.as_secs_f64()
+                ),
+                format!(
+                    "Retry or increase {X86SIM_CMD_TIMEOUT_ENV} if the simulator requires longer to respond."
+                ),
+            )
+        })??;
         if !out.success() {
             let stderr = out.stderr_string();
             return Err(CoreError::coded(
@@ -5764,10 +6009,25 @@ impl PhoneBackend for X86SimDriver {
     }
 
     async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
-        let out = self
-            .runner
-            .run(&self.bin, &["device".into(), "list".into()])
-            .await?;
+        let timeout = self.effective_cmd_timeout();
+        let out = tokio::time::timeout(
+            timeout,
+            self.runner
+                .run_with_env(&self.bin, &["device".into(), "list".into()], &self.env),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::with_hint(
+                "TIMEOUT",
+                format!(
+                    "x86sim device list timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                ),
+                format!(
+                    "Retry or increase {X86SIM_CMD_TIMEOUT_ENV} if the simulator requires longer to respond."
+                ),
+            )
+        })??;
         if !out.success() {
             return Err(CoreError::coded(
                 "X86SIM_FAILED",
@@ -5796,10 +6056,41 @@ impl PhoneBackend for X86SimDriver {
     }
 
     async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
-        let out = self
-            .runner
-            .run(&self.bin, &["device".into(), "list".into()])
-            .await?;
+        if let Some((cached_at, mut info)) = self.cached_status.lock().await.clone()
+            && cached_at.elapsed() < X86SIM_STATUS_CACHE_TTL
+        {
+            let (pw, ph) = *self.screen_pixels.lock().await;
+            let (pt_w, pt_h) = *self.screen_points.lock().await;
+            info.screen_width = Some(pw);
+            info.screen_height = Some(ph);
+            info.point_width = Some(pt_w.round() as u32);
+            info.point_height = Some(pt_h.round() as u32);
+            info.orientation = if pw > ph {
+                Orientation::LandscapeLeft
+            } else {
+                Orientation::Portrait
+            };
+            return Ok(info);
+        }
+        let timeout = self.effective_cmd_timeout();
+        let out = tokio::time::timeout(
+            timeout,
+            self.runner
+                .run_with_env(&self.bin, &["device".into(), "list".into()], &self.env),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::with_hint(
+                "TIMEOUT",
+                format!(
+                    "x86sim device list timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                ),
+                format!(
+                    "Retry or increase {X86SIM_CMD_TIMEOUT_ENV} if the simulator requires longer to respond."
+                ),
+            )
+        })??;
         let parsed = if out.success() {
             Self::parse_device_list(&out.stdout_string())
         } else {
@@ -5827,7 +6118,7 @@ impl PhoneBackend for X86SimDriver {
         let (pw, ph) = *self.screen_pixels.lock().await;
         let (pt_w, pt_h) = *self.screen_points.lock().await;
         let is_ipad = model.to_ascii_lowercase().contains("ipad");
-        Ok(PhysicalDeviceInfo {
+        let info = PhysicalDeviceInfo {
             connected: true,
             udid: udid.clone(),
             device_name: Some(udid),
@@ -5856,7 +6147,9 @@ impl PhoneBackend for X86SimDriver {
             developer_mode_enabled: Some(true),
             ddi_mounted: Some(true),
             rsd_services: vec![],
-        })
+        };
+        *self.cached_status.lock().await = Some((std::time::Instant::now(), info.clone()));
+        Ok(info)
     }
 
     async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
@@ -5978,28 +6271,14 @@ impl PhoneBackend for X86SimDriver {
         _environment: Option<&HashMap<String, String>>,
     ) -> CoreResult<u32> {
         let timeout = self.launch_timeout.unwrap_or_else(x86sim_launch_timeout);
-        let launch_fut = async {
-            if kill_existing {
-                self.run_cmd(&["launch", "--terminate-running-process", bundle_id])
-                    .await
-            } else {
-                self.run_cmd(&["launch", bundle_id]).await
-            }
+        let args: &[&str] = if kill_existing {
+            &["launch", "--terminate-running-process", bundle_id]
+        } else {
+            &["launch", bundle_id]
         };
-        let out = tokio::time::timeout(timeout, launch_fut)
-            .await
-            .map_err(|_| {
-                CoreError::with_hint(
-                    "TIMEOUT",
-                    format!(
-                        "x86sim launch {bundle_id:?} timed out after {:.1}s",
-                        timeout.as_secs_f64()
-                    ),
-                    format!(
-                        "Retry or increase {X86SIM_LAUNCH_TIMEOUT_ENV} if the simulator app requires longer cold startup."
-                    ),
-                )
-            })??;
+        let out = self
+            .run_cmd_with_timeout(args, timeout, X86SIM_LAUNCH_TIMEOUT_ENV)
+            .await?;
         let pid = out
             .stdout_string()
             .split_whitespace()
@@ -8481,5 +8760,123 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             .await
             .unwrap_err();
         assert_eq!(launch_err.code(), "TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn x86sim_raw_launcher_resolution_env_injection_cmd_timeout_and_status_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let app_dir = home.join(".local/share/x86sim/app/0.18.0");
+        let app_cli = app_dir.join("cli");
+        let app_bin = app_dir.join("bin");
+        let raw_bin = app_cli.join("x86sim");
+        let wrapper_bin = home.join(".local/bin/x86sim");
+        std::fs::create_dir_all(&app_cli).unwrap();
+        std::fs::create_dir_all(&app_bin).unwrap();
+        std::fs::create_dir_all(wrapper_bin.parent().unwrap()).unwrap();
+        std::fs::write(&raw_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&wrapper_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
+
+        // 1. Raw launcher is preferred over `~/.local/bin/x86sim` AppImage wrapper and injects
+        //    `X86SIM_ROOT`, `X86SIM_SCRATCH`, and `<app>/bin` on `PATH`.
+        let resolved = resolve_x86sim_launcher_from(
+            None,
+            None,
+            None,
+            Some(std::ffi::OsString::from("/usr/bin:/bin")),
+            Some(home.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(resolved.bin, home.join(".local/share/x86sim/cli/x86sim"));
+        let env_map: HashMap<String, String> = resolved.env.into_iter().collect();
+        assert_eq!(
+            env_map.get("X86SIM_ROOT").map(String::as_str),
+            Some(home.join(".local/share/x86sim").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("X86SIM_SCRATCH").map(String::as_str),
+            Some(home.join(".cache/x86sim").to_string_lossy().as_ref())
+        );
+        assert!(
+            env_map
+                .get("PATH")
+                .is_some_and(|p| p.contains(&app_bin.to_string_lossy().into_owned())),
+            "resolved PATH should prepend <app>/bin: {env_map:?}"
+        );
+
+        // 2. Explicit `AGENT_IPHONE_X86SIM_BIN` override bypasses raw launcher detection.
+        let explicit = resolve_x86sim_launcher_from(
+            Some(wrapper_bin.as_os_str().to_os_string()),
+            None,
+            None,
+            None,
+            Some(home.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(explicit.bin, wrapper_bin);
+        assert!(explicit.env.is_empty());
+
+        // 3. `X86SimDriver` forwards env overrides, caches `status()` within TTL, and enforces
+        //    bounded `cmd_timeout` on regular commands.
+        type RecordedEnvCall = (Vec<String>, Vec<(String, String)>);
+        struct EnvCountingRunner {
+            calls: Mutex<Vec<RecordedEnvCall>>,
+            delay: Duration,
+        }
+        #[async_trait]
+        impl SubprocessRunner for EnvCountingRunner {
+            async fn run(&self, _program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
+                self.run_with_env(_program, args, &[]).await
+            }
+            async fn run_with_env(
+                &self,
+                _program: &str,
+                args: &[String],
+                env: &[(String, String)],
+            ) -> CoreResult<SubprocessOutput> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                self.calls.lock().await.push((args.to_vec(), env.to_vec()));
+                Ok(SubprocessOutput::ok(
+                    b"device-a64-bench-1  iPhone 17 Pro  804x1748  iOS 27.2  bench-1\n".to_vec(),
+                ))
+            }
+        }
+
+        let runner = Arc::new(EnvCountingRunner {
+            calls: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+        });
+        let drv = X86SimDriver::with_runner_and_env(
+            Some("bench-1".into()),
+            "/raw/x86sim".into(),
+            vec![("X86SIM_ROOT".into(), "/custom/root".into())],
+            runner.clone(),
+        );
+        let s1 = PhoneBackend::status(&drv).await.unwrap();
+        let s2 = PhoneBackend::status(&drv).await.unwrap();
+        assert_eq!(s1.udid, "bench-1");
+        assert_eq!(s2.udid, "bench-1");
+        let calls = runner.calls.lock().await;
+        assert_eq!(calls.len(), 1, "second status() within TTL must hit cache");
+        assert_eq!(
+            calls[0].1,
+            vec![("X86SIM_ROOT".to_string(), "/custom/root".to_string())]
+        );
+
+        let slow_runner = Arc::new(EnvCountingRunner {
+            calls: Mutex::new(Vec::new()),
+            delay: Duration::from_secs(5),
+        });
+        let timeout_drv =
+            X86SimDriver::with_runner(Some("bench-1".into()), "/raw/x86sim".into(), slow_runner)
+                .with_cmd_timeout(Duration::from_millis(50));
+        let tap_err = PhoneBackend::tap(&timeout_drv, 1000, 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(tap_err.code(), "TIMEOUT");
     }
 }

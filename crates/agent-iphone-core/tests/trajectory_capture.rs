@@ -4,8 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use agent_iphone_core::{
-    MCP_META_PARAM_KEY, PhoneClient, RpcDispatcher, TrajectoryAnnotationUpdate, TrajectoryConfig,
-    annotate_trajectory_session, attach_agent_transcript, list_trajectory_sessions,
+    LockPolicy, MCP_META_PARAM_KEY, PhoneClient, RpcDispatcher, TrajectoryAnnotationUpdate,
+    TrajectoryConfig, annotate_trajectory_session, attach_agent_transcript,
+    list_trajectory_sessions, redact_trajectory_step,
 };
 use serde_json::{Value, json};
 
@@ -260,6 +261,7 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
             final_result: Some("Tapped Wi-Fi successfully".into()),
             note: Some("Verified in mock".into()),
             tags: vec!["ios".into(), "e2e".into()],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -934,6 +936,7 @@ async fn round2_credential_ui_nodes_raw_xml_and_hook_fallback_precedence() {
             final_result: Some("Curated manual final result".into()),
             note: None,
             tags: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1013,6 +1016,7 @@ async fn concurrent_multi_collector_writes_preserve_manifest_counters_and_annota
                 final_result: None,
                 note: Some("Concurrent note".into()),
                 tags: vec!["concurrent".into()],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1064,4 +1068,231 @@ async fn concurrent_multi_collector_writes_preserve_manifest_counters_and_annota
         json!("Concurrent user task")
     );
     assert_eq!(manifest["annotations"]["tags"], json!(["concurrent"]));
+}
+
+#[tokio::test]
+async fn v2_diagnostics_auto_lease_renewal_dedup_timing_meta_hoisting_and_step_redaction() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_lock_policy(LockPolicy::Auto)
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    // 1. First observe under LockPolicy::Auto atomically auto-acquires a short read Auto lease (25s)
+    //    and records initial static MCP metadata + per-call progressToken.
+    let obs1 = client
+        .dispatch(
+            "observe",
+            json!({
+                "include_image": true,
+                "session_key": "example-v2-diag-ios",
+                MCP_META_PARAM_KEY: {
+                    "progressToken": "tok-1",
+                    "client_host": "workstation-a",
+                    "trace_id": "trace-static-1"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs1["ok"], json!(true));
+    let obs1_id = obs1["observation_id"].as_str().unwrap().to_string();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+    let initial_manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let initial_expires_at_ms = initial_manifest["lock"]["expires_at_ms"].as_u64().unwrap();
+
+    // 2. Second observe with identical static MCP metadata and new progressToken -> delta-only mcp_meta.
+    let obs2 = client
+        .dispatch(
+            "observe",
+            json!({
+                "include_image": true,
+                "session_key": "example-v2-diag-ios",
+                MCP_META_PARAM_KEY: {
+                    "progressToken": "tok-2",
+                    "client_host": "workstation-a",
+                    "trace_id": "trace-static-1"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs2["ok"], json!(true));
+
+    // 3. Mutating tap promotes/slides the Auto lease from 25s -> 60s (`renewed == true`), syncing
+    //    `expires_at_ms` & `renew_count` on the trajectory collector while recording telemetry.
+    let tap = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "tap",
+                "x": 120.0,
+                "y": 240.0,
+                "observe_after": true,
+                "session_key": "example-v2-diag-ios",
+                MCP_META_PARAM_KEY: {
+                    "progressToken": "tok-3",
+                    "client_host": "workstation-a",
+                    "trace_id": "trace-static-1"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tap["ok"], json!(true));
+
+    // 4. Release lock cleanly.
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "release",
+                "session_key": "example-v2-diag-ios"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["status"], json!("completed"));
+    assert_eq!(
+        manifest["lock"]["end_reason"],
+        json!("released"),
+        "sliding Auto renewal must prevent spurious lease_expired"
+    );
+    assert!(
+        manifest["lock"]["renew_count"].as_u64().unwrap_or(0) >= 1,
+        "Auto lease renewal must increment renew_count: {manifest}"
+    );
+    assert!(
+        manifest["lock"]["expires_at_ms"].as_u64().unwrap() > initial_expires_at_ms,
+        "Auto lease renewal must advance expires_at_ms on manifest: before={initial_expires_at_ms}, after={manifest}"
+    );
+    assert_eq!(
+        manifest["environment"]["session_mcp_meta"]["client_host"],
+        json!("workstation-a")
+    );
+    assert_eq!(
+        manifest["environment"]["session_mcp_meta"]["trace_id"],
+        json!("trace-static-1")
+    );
+
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // First observe keeps first-seen mcp_meta keys AND strips duplicate inline `elements` into `elements_artifact`.
+    let obs_steps: Vec<&Value> = steps.iter().filter(|s| s["method"] == "observe").collect();
+    assert_eq!(obs_steps.len(), 2);
+    assert_eq!(
+        obs_steps[0]["mcp_meta"]["client_host"],
+        json!("workstation-a")
+    );
+    assert_eq!(obs_steps[0]["mcp_meta"]["progressToken"], json!("tok-1"));
+    // Second observe omits unchanged static keys, keeping only changed `progressToken`.
+    assert!(obs_steps[1]["mcp_meta"].get("client_host").is_none());
+    assert!(obs_steps[1]["mcp_meta"].get("trace_id").is_none());
+    assert_eq!(obs_steps[1]["mcp_meta"]["progressToken"], json!("tok-2"));
+
+    // Duplicate `elements` array was stripped because ax_tree artifact exists.
+    assert!(
+        obs_steps[0]["response"].get("elements").is_none(),
+        "duplicate inline elements should be stripped when ax_tree artifact is staged"
+    );
+    assert!(
+        obs_steps[0]["response"]["elements_artifact"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("artifacts/")),
+        "elements_artifact pointer must be recorded: {}",
+        obs_steps[0]["response"]
+    );
+    assert!(
+        obs_steps[0]["timing_ms"].is_object(),
+        "observe step should include timing_ms breakdown: {}",
+        obs_steps[0]
+    );
+    assert!(
+        obs_steps[1]["screen_changed"].is_boolean(),
+        "second observe step should compute dHash screen_changed vs first observe: {}",
+        obs_steps[1]
+    );
+
+    // Tap step carries pre_observation_id, resolved_target, timing_ms, and dHash screen diff.
+    let tap_step = steps
+        .iter()
+        .find(|s| s["method"] == "act")
+        .expect("act step recorded");
+    assert!(
+        tap_step["pre_observation_id"].as_str().is_some(),
+        "tap step must record pre_observation_id (obs1 was {obs1_id}): {tap_step}"
+    );
+    assert_eq!(tap_step["resolved_target"]["kind"], json!("coordinates"));
+    assert_eq!(tap_step["resolved_target"]["x"], json!(120.0));
+    assert_eq!(tap_step["resolved_target"]["y"], json!(240.0));
+    assert!(tap_step["timing_ms"].get("hid").is_some());
+    assert!(tap_step["screen_dhash_distance"].is_u64());
+    assert!(tap_step["screen_changed"].is_boolean());
+
+    // 6. Test taint annotation & retroactive step redaction.
+    let tainted = annotate_trajectory_session(
+        &session_dir,
+        TrajectoryAnnotationUpdate {
+            tainted: Some(true),
+            taint_reason: Some("contains test notice".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(tainted.annotations.tainted);
+    assert_eq!(
+        tainted.annotations.taint_reason.as_deref(),
+        Some("contains test notice")
+    );
+
+    let obs1_seq = obs_steps[0]["seq"].as_u64().unwrap();
+    let obs1_art_paths: Vec<String> = obs_steps[0]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["path"].as_str().map(String::from))
+        .collect();
+    assert!(!obs1_art_paths.is_empty());
+
+    let after_redact =
+        redact_trajectory_step(&session_dir, obs1_seq, Some("pii_screen_visible")).unwrap();
+    assert!(after_redact.annotations.redacted_steps.contains(&obs1_seq));
+    for rel in &obs1_art_paths {
+        assert!(
+            !session_dir.join(rel).exists(),
+            "redacted artifact must be deleted from disk: {rel}"
+        );
+    }
+    let redacted_steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let rstep = redacted_steps
+        .iter()
+        .find(|s| s["seq"] == json!(obs1_seq))
+        .unwrap();
+    assert_eq!(rstep["response"]["redacted"], json!(true));
+    assert_eq!(
+        rstep["response"]["redaction_reason"],
+        json!("pii_screen_visible")
+    );
+    assert!(
+        rstep["artifacts"].as_array().is_none_or(Vec::is_empty),
+        "redacted step must have no artifacts: {rstep}"
+    );
 }

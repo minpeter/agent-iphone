@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.21 - 2026-12-22
+
+### Trajectory Diagnostics v2, Sliding Lease Sync & Vision Role Accuracy
+
+- **Sliding `LeaseMode::Auto` Renewal Sync with Trajectory Collector**:
+  - `ControlLock::admit_or_auto_acquire` now returns the renewed `TrajectoryLockSnapshot` on `AdmitOutcome::AlreadyHeld { renewed: true, .. }`, calling `TrajectoryCollector::on_lock_renewed` (plus forward expiry sync in `sync_state_locked`) so long sliding `Auto` sessions never terminate with a spurious mid-session `lease_expired`.
+- **Self-Contained Offline Trajectory Telemetry (`trajectory.jsonl` & `manifest.json`)**:
+  - Added per-step `timing_ms` phase breakdowns (`screencapture`, `decode_and_ax`, `vision_ocr`, `render`, `hid`, `launch_activation`, `observe_delay`, `observe_after`).
+  - Added inline `resolved_target` (`kind`, `ref`, `label`, `role`, `x`/`y`, `bounds`, `hid`), `pre_observation_id`, continuous `foreground_app` propagation across `observe`/`act`, and automatic 64-bit perceptual dHash `screen_changed` + `screen_dhash_distance` so offline audits can detect no-op taps and semantic failures without PNG decoding or chat transcripts.
+  - Eliminated duplicate inline `elements` arrays in `trajectory.jsonl` whenever an `ax_tree`/`elements` artifact is staged (replaced with an `elements_artifact` pointer).
+  - Hoisted repeated static MCP `_meta` entries into `manifest.environment.session_mcp_meta`, emitting only first-seen, changed, or per-call keys (`progressToken`, `request_id`, `traceparent`) on each step.
+- **Retroactive PII Step Redaction & Session Taint Annotations**:
+  - Added `TrajectoryAnnotations.{tainted, taint_reason, redacted_steps}`, `agent-iphone trajectory annotate --taint <bool> --taint-reason <reason>`, and `agent-iphone trajectory redact-step --seq <N> --reason <reason>` (`redact_trajectory_step`) to permanently delete step artifact files and scrub the JSONL response while keeping manifest summary counters accurate.
+- **Vision & Lock-Screen Diagnostic Improvements**:
+  - Added geometric cluster filtering for `aether-ui-omega` `keyboard_key` detections (`>= 4` key-sized peers in the lower keyboard band), reclassifying isolated false-positive headers, account-switcher rows, and icons to `list_row`, `icon_button`, or `button` while preserving real soft keyboards and spacebars.
+  - Added actionable `blank_screen` / locked-device hints on `observe` and slow `launch_app` (`>= 5s` + `blank_screen` -> `possible_lock_screen: true`).
+
 ## 0.4.20 - 2026-12-22
 
 ### Adaptive Multi-Agent Control Lock & Lock-Scoped Trajectory Capture

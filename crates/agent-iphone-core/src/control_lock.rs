@@ -235,7 +235,11 @@ pub struct AutoAdmitRequest<'a> {
 #[derive(Debug, Clone)]
 pub enum AdmitOutcome {
     /// Caller already owned an active lease (slid forward if `mode == LeaseMode::Auto`).
-    AlreadyHeld { mode: LeaseMode, renewed: bool },
+    AlreadyHeld {
+        mode: LeaseMode,
+        renewed: bool,
+        snapshot: Option<crate::trajectory::TrajectoryLockSnapshot>,
+    },
     /// Lock was free and `LockPolicy::Auto` atomically acquired a new short sliding lease.
     AutoAcquired {
         snapshot: crate::trajectory::TrajectoryLockSnapshot,
@@ -1593,6 +1597,7 @@ impl ControlLock {
                     return Ok(AdmitOutcome::AlreadyHeld {
                         mode: existing.mode,
                         renewed: false,
+                        snapshot: None,
                     });
                 }
                 // Reclaim stale/dead lease cleanly and re-check the result to prevent TOCTOU
@@ -1613,6 +1618,7 @@ impl ControlLock {
                     return Ok(AdmitOutcome::AlreadyHeld {
                         mode: fresh.mode,
                         renewed: false,
+                        snapshot: None,
                     });
                 }
             }
@@ -1678,15 +1684,18 @@ impl ControlLock {
                         let payload = serde_json::to_vec(&updated)?;
                         self.write_atomic_0600(&self.state_path, &payload)?;
                         self.record_monotonic_deadline(&updated, new_ttl_secs);
+                        let renewed_snap = Self::stored_to_trajectory_snapshot(&updated);
                         return Ok(AdmitOutcome::AlreadyHeld {
                             mode: LeaseMode::Auto,
                             renewed: true,
+                            snapshot: Some(renewed_snap),
                         });
                     }
                 }
                 return Ok(AdmitOutcome::AlreadyHeld {
                     mode: existing.mode,
                     renewed: false,
+                    snapshot: None,
                 });
             }
 
@@ -2187,7 +2196,8 @@ mod tests {
             out2,
             AdmitOutcome::AlreadyHeld {
                 mode: LeaseMode::Auto,
-                renewed: true
+                renewed: true,
+                snapshot: Some(_),
             }
         ));
         assert_eq!(lock.control_epoch().unwrap(), epoch1);
@@ -2351,7 +2361,8 @@ mod tests {
             next,
             AdmitOutcome::AlreadyHeld {
                 mode: LeaseMode::Auto,
-                renewed: false
+                renewed: false,
+                ..
             }
         ));
     }

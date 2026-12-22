@@ -5701,6 +5701,34 @@ impl X86SimDriver {
         out
     }
 
+    fn format_args_for_error(args: &[&str]) -> String {
+        if args.first().copied() == Some("type") {
+            let mut safe = vec!["type", "<redacted>"];
+            for &arg in args.iter().skip(2) {
+                if arg.starts_with('-') {
+                    safe.push(arg);
+                } else {
+                    safe.push("<redacted>");
+                }
+            }
+            return safe.join(" ");
+        }
+        args.join(" ")
+    }
+
+    fn scrub_detail_for_args(args: &[&str], detail: &str) -> String {
+        if args.first().copied() != Some("type") {
+            return detail.to_string();
+        }
+        let mut scrubbed = detail.to_string();
+        for &arg in args.iter().skip(1) {
+            if !arg.is_empty() && !arg.starts_with('-') {
+                scrubbed = scrubbed.replace(arg, "<redacted>");
+            }
+        }
+        scrubbed
+    }
+
     async fn run_cmd_with_timeout(
         &self,
         args: &[&str],
@@ -5708,6 +5736,7 @@ impl X86SimDriver {
         hint_env: &str,
     ) -> CoreResult<SubprocessOutput> {
         let full_args = self.build_args(args);
+        let safe_cmd = Self::format_args_for_error(args);
         let out = tokio::time::timeout(
             timeout,
             self.runner.run_with_env(&self.bin, &full_args, &self.env),
@@ -5717,8 +5746,7 @@ impl X86SimDriver {
             CoreError::with_hint(
                 "TIMEOUT",
                 format!(
-                    "x86sim {} timed out after {:.1}s",
-                    args.join(" "),
+                    "x86sim {safe_cmd} timed out after {:.1}s",
                     timeout.as_secs_f64()
                 ),
                 format!(
@@ -5729,16 +5757,16 @@ impl X86SimDriver {
         if !out.success() {
             let stderr = out.stderr_string();
             let stdout = out.stdout_string();
-            let detail = if !stderr.trim().is_empty() {
+            let raw_detail = if !stderr.trim().is_empty() {
                 stderr.trim().to_string()
             } else {
                 stdout.trim().to_string()
             };
+            let detail = Self::scrub_detail_for_args(args, &raw_detail);
             return Err(CoreError::coded(
                 "X86SIM_FAILED",
                 format!(
-                    "x86sim {} failed (exit {}): {detail}",
-                    args.join(" "),
+                    "x86sim {safe_cmd} failed (exit {}): {detail}",
                     out.status_code
                 ),
             ));
@@ -5757,6 +5785,7 @@ impl X86SimDriver {
         stdin: &[u8],
     ) -> CoreResult<SubprocessOutput> {
         let full_args = self.build_args(args);
+        let safe_cmd = Self::format_args_for_error(args);
         let timeout = self.effective_cmd_timeout();
         let out = tokio::time::timeout(
             timeout,
@@ -5768,8 +5797,7 @@ impl X86SimDriver {
             CoreError::with_hint(
                 "TIMEOUT",
                 format!(
-                    "x86sim {} timed out after {:.1}s",
-                    args.join(" "),
+                    "x86sim {safe_cmd} timed out after {:.1}s",
                     timeout.as_secs_f64()
                 ),
                 format!(
@@ -5779,13 +5807,12 @@ impl X86SimDriver {
         })??;
         if !out.success() {
             let stderr = out.stderr_string();
+            let detail = Self::scrub_detail_for_args(args, stderr.trim());
             return Err(CoreError::coded(
                 "X86SIM_FAILED",
                 format!(
-                    "x86sim {} failed (exit {}): {}",
-                    args.join(" "),
-                    out.status_code,
-                    stderr.trim()
+                    "x86sim {safe_cmd} failed (exit {}): {detail}",
+                    out.status_code
                 ),
             ));
         }
@@ -6061,10 +6088,18 @@ impl PhoneBackend for X86SimDriver {
         {
             let (pw, ph) = *self.screen_pixels.lock().await;
             let (pt_w, pt_h) = *self.screen_points.lock().await;
+            let computed_scale = if pt_w >= 1.0 {
+                ((f64::from(pw) / pt_w) * 10.0).round() / 10.0
+            } else if pw.min(ph) >= 1000 {
+                3.0
+            } else {
+                2.0
+            };
             info.screen_width = Some(pw);
             info.screen_height = Some(ph);
             info.point_width = Some(pt_w.round() as u32);
             info.point_height = Some(pt_h.round() as u32);
+            info.scale = Some(computed_scale);
             info.orientation = if pw > ph {
                 Orientation::LandscapeLeft
             } else {
@@ -6117,6 +6152,13 @@ impl PhoneBackend for X86SimDriver {
         }
         let (pw, ph) = *self.screen_pixels.lock().await;
         let (pt_w, pt_h) = *self.screen_points.lock().await;
+        let computed_scale = if pt_w >= 1.0 {
+            ((f64::from(pw) / pt_w) * 10.0).round() / 10.0
+        } else if pw.min(ph) >= 1000 {
+            3.0
+        } else {
+            2.0
+        };
         let is_ipad = model.to_ascii_lowercase().contains("ipad");
         let info = PhysicalDeviceInfo {
             connected: true,
@@ -6135,7 +6177,7 @@ impl PhoneBackend for X86SimDriver {
             screen_height: Some(ph),
             point_width: Some(pt_w.round() as u32),
             point_height: Some(pt_h.round() as u32),
-            scale: Some(2.0),
+            scale: Some(computed_scale),
             orientation: if pw > ph {
                 Orientation::LandscapeLeft
             } else {
@@ -8878,5 +8920,70 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             .await
             .unwrap_err();
         assert_eq!(tap_err.code(), "TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn x86sim_type_text_redacts_input_on_error_and_status_scale_is_accurate() {
+        struct FailTypeAndScaleRunner;
+        #[async_trait]
+        impl SubprocessRunner for FailTypeAndScaleRunner {
+            async fn run(&self, _program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
+                self.run_with_env(_program, args, &[]).await
+            }
+            async fn run_with_env(
+                &self,
+                _program: &str,
+                args: &[String],
+                _env: &[(String, String)],
+            ) -> CoreResult<SubprocessOutput> {
+                if args.iter().any(|a| a == "type") {
+                    return Ok(SubprocessOutput {
+                        status_code: 1,
+                        stdout: Vec::new(),
+                        stderr: b"x86sim type failed for example-test-placeholder".to_vec(),
+                    });
+                }
+                if args.iter().any(|a| a == "list") {
+                    return Ok(SubprocessOutput::ok(
+                        b"device-a64-scale-1  iPhone 17 Pro  1206x2622  iOS 27.2  scale-1\n"
+                            .to_vec(),
+                    ));
+                }
+                Ok(SubprocessOutput::ok(Vec::new()))
+            }
+        }
+
+        let drv = X86SimDriver::with_runner(
+            Some("scale-1".into()),
+            "/raw/x86sim".into(),
+            Arc::new(FailTypeAndScaleRunner),
+        );
+        // 1. Scale for 1206x2622 / 402x874 must be 3.0 (not truncated/hardcoded 2.0).
+        let st = PhoneBackend::status(&drv).await.unwrap();
+        assert_eq!(st.screen_width, Some(1206));
+        assert_eq!(st.screen_height, Some(2622));
+        assert_eq!(st.point_width, Some(402));
+        assert_eq!(st.point_height, Some(874));
+        assert!((st.scale.unwrap_or(0.0) - 3.0).abs() < 1e-6);
+
+        // 2. Failing `type_text` must never echo the typed value in command error text.
+        let err = PhoneBackend::type_text(&drv, "example-test-placeholder", "auto", false, false)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("example-test-placeholder"),
+            "type_text error leaked typed value: {msg}"
+        );
+        assert!(
+            msg.contains("<redacted>"),
+            "expected <redacted> placeholder in error: {msg}"
+        );
+
+        // 3. `CanvasPlatform::parse("x86sim")` resolves to `CanvasPlatform::X86Sim`.
+        assert_eq!(
+            crate::canvas::CanvasPlatform::parse("x86sim"),
+            Some(crate::canvas::CanvasPlatform::X86Sim)
+        );
     }
 }

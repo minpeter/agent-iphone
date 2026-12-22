@@ -215,6 +215,9 @@ impl McpServer {
                     "ios_simulator" => {
                         Arc::new(IosSimulatorDriver::new(requested_udid.to_string()))
                     }
+                    "x86sim" => Arc::new(agent_iphone_core::X86SimDriver::new(Some(
+                        requested_udid.to_string(),
+                    ))),
                     _ => Arc::new(IosCoreDeviceBackend::new(ConnectionConfig {
                         udid: Some(requested_udid.to_string()),
                         ..Default::default()
@@ -2395,6 +2398,12 @@ impl McpServer {
         if self.client.policy().allow_control {
             return Ok(());
         }
+        // `phone_script` / `phone_eval` execute inside QuickJS with monotonic `allow_control`
+        // clamping (each mutating `phone.*` host call checks `self.policy.allow_control` and
+        // fails closed with `CONTROL_DISABLED`, while pure read-only scripts succeed).
+        if matches!(name, "phone_script" | "phone_eval") {
+            return Ok(());
+        }
         if tool_requires_control(name, args) {
             return Err(CoreError::coded(
                 "CONTROL_DISABLED",
@@ -3893,6 +3902,7 @@ impl McpServer {
                 let default_platform = match self.client.backend().platform() {
                     "android" => CanvasPlatform::Android,
                     "ios_simulator" => CanvasPlatform::IosSimulator,
+                    "x86sim" => CanvasPlatform::X86Sim,
                     _ => CanvasPlatform::Ios,
                 };
                 let devices = parse_canvas_device_specs(&raw_devices, default_platform)?;
@@ -9647,5 +9657,54 @@ mod tests {
                 assert_eq!(parsed["error"], "SCHEMA_PROFILE_UNSUPPORTED");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_read_only_allows_read_only_phone_script_and_clamps_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        // Read-only script succeeds without `--allow-control`.
+        let ro_res = server
+            .call_tool(
+                "phone_script",
+                serde_json::json!({
+                    "code": "const s = phone.status(); ({ ok: !!s.ok, sum: 2 + 3 })"
+                }),
+            )
+            .await;
+        assert_eq!(
+            ro_res["isError"], false,
+            "read-only phone_script should succeed when allow_control=false: {ro_res}"
+        );
+        let parsed_ro = parse_tool_json(&ro_res);
+        assert_eq!(parsed_ro["ok"], true);
+        assert_eq!(parsed_ro["value"]["sum"], 5);
+
+        // Mutating script call inside read-only server is still monotonically blocked.
+        let mut_res = server
+            .call_tool(
+                "phone_script",
+                serde_json::json!({
+                    "code": "phone.tap(100, 100)"
+                }),
+            )
+            .await;
+        assert_eq!(
+            mut_res["isError"], true,
+            "mutating phone_script call must stay blocked in read-only mode: {mut_res}"
+        );
+        let parsed_mut = parse_tool_json(&mut_res);
+        assert!(
+            parsed_mut["error"] == "CONTROL_DISABLED"
+                || (parsed_mut["error"] == "SCRIPT_ERROR"
+                    && parsed_mut["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("CONTROL_DISABLED")),
+            "expected CONTROL_DISABLED refusal from mutating script: {parsed_mut}"
+        );
     }
 }

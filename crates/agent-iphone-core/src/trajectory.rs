@@ -41,6 +41,16 @@ pub const STITCHED_SCHEMA_VERSION: &str = "agent-trajectory-stitched/v1";
 pub const TRAJECTORY_CAPTURE_ENV: &str = "AGENT_IPHONE_TRAJECTORY_CAPTURE";
 pub const TRAJECTORY_DIR_ENV: &str = "AGENT_IPHONE_TRAJECTORY_DIR";
 pub const TRAJECTORY_TRACE_ID_ENV: &str = "AGENT_IPHONE_TRAJECTORY_TRACE_ID";
+pub const TRAJECTORY_DUAL_CAPTURE_ENV: &str = "AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE";
+
+/// Strictly opt-in (`"1"` or `"true"`, default `false`) background dual-capture toggle.
+/// When enabled alongside trajectory capture, AX-only `observe()` frames also run AetherUI
+/// ONNX in a detached non-blocking task and write a `0600` sidecar JSON in `artifacts/`.
+pub fn trajectory_dual_capture_enabled() -> bool {
+    std::env::var(TRAJECTORY_DUAL_CAPTURE_ENV)
+        .ok()
+        .is_some_and(|v| is_strict_true(&v))
+}
 pub const MCP_META_PARAM_KEY: &str = "_mcp_meta";
 const ACTIVE_SESSIONS_DIR: &str = ".active_sessions";
 const MAX_COPIED_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
@@ -291,12 +301,53 @@ pub struct TrajectoryLockInfo {
     pub end_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrajectoryDeviceMetadata {
+    pub device_kind: Option<String>,
+    pub form_factor: Option<String>,
+    pub device_model: Option<String>,
+    pub os_version: Option<String>,
+    pub locale: Option<String>,
+}
+
+fn infer_default_device_kind(platform: &str, mock: bool, device_id: Option<&str>) -> String {
+    if mock || platform.eq_ignore_ascii_case("mock") {
+        return "mock".to_string();
+    }
+    match platform.to_ascii_lowercase().as_str() {
+        "x86sim" => "x86sim".to_string(),
+        "ios_simulator" | "simulator" => "simulator".to_string(),
+        "android" => {
+            if device_id.is_some_and(|id| {
+                id.starts_with("emulator-")
+                    || id.starts_with("127.0.0.1:")
+                    || id.starts_with("localhost:")
+            }) {
+                "emulator".to_string()
+            } else {
+                "real_device".to_string()
+            }
+        }
+        _ => "real_device".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrajectoryEnvironment {
     pub runtime_mode: String,
     pub allow_control: bool,
     pub dry_run: bool,
     pub mock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub correlation_hints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -423,6 +474,8 @@ pub struct TrajectoryStep {
     pub flag_secure: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_target: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_feedback: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -528,6 +581,7 @@ pub struct StepRecordInput {
 struct PendingStepTelemetry {
     timing_ms: BTreeMap<String, u64>,
     resolved_target: Option<Value>,
+    action_feedback: Option<Value>,
     pre_observation_id: Option<String>,
     foreground_app: Option<String>,
     screen_changed: Option<bool>,
@@ -543,6 +597,7 @@ struct ActiveSession {
     pending_telemetry: HashMap<u64, PendingStepTelemetry>,
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
+    last_screenshot_path: Option<String>,
     last_screenshot_dhash: Option<u64>,
     last_observation_id: Option<String>,
     last_ax_sha256: Option<String>,
@@ -556,6 +611,7 @@ struct CollectorState {
     tool_version: &'static str,
     platform: &'static str,
     device_id: Option<String>,
+    device_meta: TrajectoryDeviceMetadata,
     runtime_mode: &'static str,
     allow_control: bool,
     dry_run: bool,
@@ -607,6 +663,7 @@ impl TrajectoryCollector {
                 tool_version,
                 platform,
                 device_id: sanitize_opt_str(device_id),
+                device_meta: TrajectoryDeviceMetadata::default(),
                 runtime_mode,
                 allow_control,
                 dry_run,
@@ -674,6 +731,87 @@ impl TrajectoryCollector {
             .unwrap_or_else(|e| e.into_inner())
             .active
             .is_some()
+    }
+
+    pub fn active_session_dir(&self) -> Option<PathBuf> {
+        let inner = self.inner.as_ref()?;
+        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active.as_ref().map(|a| a.session_dir.clone())
+    }
+
+    /// Update device classification and hardware/OS metadata on both the collector and any active
+    /// session manifest (`device_kind`, `form_factor`, `device_model`, `os_version`, `locale`).
+    pub fn update_device_environment(&self, meta: TrajectoryDeviceMetadata) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = sanitize_opt_str(meta.device_kind) {
+            guard.device_meta.device_kind = Some(v);
+        }
+        if let Some(v) = sanitize_opt_str(meta.form_factor) {
+            guard.device_meta.form_factor = Some(v);
+        }
+        if let Some(v) = sanitize_opt_str(meta.device_model) {
+            guard.device_meta.device_model = Some(v);
+        }
+        if let Some(v) = sanitize_opt_str(meta.os_version) {
+            guard.device_meta.os_version = Some(v);
+        }
+        if let Some(v) = sanitize_opt_str(meta.locale) {
+            guard.device_meta.locale = Some(v);
+        }
+        let dm = guard.device_meta.clone();
+        if let Some(active) = guard.active.as_mut() {
+            let _file_lock = acquire_session_file_lock(&active.session_dir);
+            refresh_manifest_from_disk_locked(active);
+            let mut changed = false;
+            let env = &mut active.manifest.environment;
+            if dm.device_kind.is_some() && env.device_kind != dm.device_kind {
+                env.device_kind = dm.device_kind;
+                changed = true;
+            }
+            if dm.form_factor.is_some() && env.form_factor != dm.form_factor {
+                env.form_factor = dm.form_factor;
+                changed = true;
+            }
+            if dm.device_model.is_some() && env.device_model != dm.device_model {
+                env.device_model = dm.device_model;
+                changed = true;
+            }
+            if dm.os_version.is_some() && env.os_version != dm.os_version {
+                env.os_version = dm.os_version;
+                changed = true;
+            }
+            if dm.locale.is_some() && env.locale != dm.locale {
+                env.locale = dm.locale;
+                changed = true;
+            }
+            if changed {
+                let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+            }
+        }
+    }
+
+    /// Record structured action outcome feedback (`action_feedback`) onto the current step
+    /// for offline grounding / interactability supervision.
+    pub fn stage_action_feedback(&self, feedback: Value) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let redacted = redact_trajectory_value(&feedback);
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.active.as_mut() {
+            active
+                .pending_telemetry
+                .entry(step_id)
+                .or_default()
+                .action_feedback = Some(redacted);
+        }
     }
 
     pub fn root_dir(&self) -> Option<PathBuf> {
@@ -1169,12 +1307,14 @@ impl TrajectoryCollector {
         bytes: &[u8],
         width: Option<u32>,
         height: Option<u32>,
-    ) {
-        self.stage_artifact_with_dhash(kind, label, ext, mime_type, bytes, width, height, None);
+    ) -> Option<String> {
+        self.stage_artifact_with_dhash(kind, label, ext, mime_type, bytes, width, height, None)
     }
 
     /// Stage an artifact onto the current step, reusing a precomputed 64-bit perceptual dHash
     /// for screenshot frames so `stage_artifact` avoids re-decoding the encoded PNG/JPEG bytes.
+    /// Returns the relative artifact path (e.g. `"artifacts/art-0001-xxxx-observe.png"`) when
+    /// staged or deduplicated against an existing screenshot.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_artifact_with_dhash(
         &self,
@@ -1186,11 +1326,9 @@ impl TrajectoryCollector {
         width: Option<u32>,
         height: Option<u32>,
         precomputed_dhash: Option<u64>,
-    ) {
+    ) -> Option<String> {
         let ctx = current_call_context();
-        let Some(step_id) = ctx.step_id else {
-            return;
-        };
+        let step_id = ctx.step_id?;
         self.stage_artifact_for_step_with_dedup_key(
             step_id,
             ctx.suppress_unchanged_screenshots,
@@ -1203,7 +1341,7 @@ impl TrajectoryCollector {
             height,
             None,
             precomputed_dhash,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1218,7 +1356,7 @@ impl TrajectoryCollector {
         bytes: &[u8],
         width: Option<u32>,
         height: Option<u32>,
-    ) {
+    ) -> Option<String> {
         self.stage_artifact_for_step_with_dedup_key(
             step_id,
             suppress_unchanged_screenshots,
@@ -1231,7 +1369,7 @@ impl TrajectoryCollector {
             height,
             None,
             None,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1248,13 +1386,11 @@ impl TrajectoryCollector {
         height: Option<u32>,
         dedup_sha256: Option<&str>,
         precomputed_dhash: Option<u64>,
-    ) {
+    ) -> Option<String> {
         if bytes.is_empty() {
-            return;
+            return None;
         }
-        let Some(inner) = &self.inner else {
-            return;
-        };
+        let inner = self.inner.as_ref()?;
 
         // Compute SHA-256 and image dimensions OUTSIDE `Mutex<CollectorState>`.
         let mut hasher = Sha256::new();
@@ -1278,9 +1414,7 @@ impl TrajectoryCollector {
 
         let reservation = {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(active) = guard.active.as_mut() else {
-                return;
-            };
+            let active = guard.active.as_mut()?;
             if is_screenshot && active.last_screenshot_sha256.as_deref() == Some(sha256.as_str()) {
                 let telem = active.pending_telemetry.entry(step_id).or_default();
                 telem.screen_changed = Some(false);
@@ -1288,7 +1422,7 @@ impl TrajectoryCollector {
                 if suppress_unchanged_screenshots {
                     active.pending_dedup_screenshot =
                         active.pending_dedup_screenshot.saturating_add(1);
-                    return;
+                    return active.last_screenshot_path.clone();
                 }
             }
             if is_ax
@@ -1296,7 +1430,7 @@ impl TrajectoryCollector {
                 && active.last_ax_sha256.as_deref() == Some(ax_dedup_hash)
             {
                 active.pending_dedup_ax = active.pending_dedup_ax.saturating_add(1);
-                return;
+                return None;
             }
             let bytes_len = bytes.len() as u64;
             if active.total_artifact_bytes.saturating_add(bytes_len) > MAX_SESSION_ARTIFACT_BYTES
@@ -1310,7 +1444,7 @@ impl TrajectoryCollector {
                         "trajectory session artifact budget reached; suppressing further heavy artifacts"
                     );
                 }
-                return;
+                return None;
             }
             let art_seq = active.next_artifact_seq;
             active.next_artifact_seq = active.next_artifact_seq.saturating_add(1);
@@ -1330,15 +1464,13 @@ impl TrajectoryCollector {
             ensure_private_dir(&artifacts_dir).and_then(|()| write_private_bytes(&full_path, bytes))
         {
             tracing::warn!(error = %err, kind, "failed to write trajectory artifact");
-            return;
+            return None;
         }
 
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.active.as_mut() else {
-            return;
-        };
+        let active = guard.active.as_mut()?;
         if active.manifest.session_id != session_id {
-            return;
+            return None;
         }
         active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
         if is_screenshot {
@@ -1358,6 +1490,7 @@ impl TrajectoryCollector {
                 telem.screen_changed = Some(false);
             }
             active.last_screenshot_sha256 = Some(sha256.clone());
+            active.last_screenshot_path = Some(rel_path.clone());
             if cur_dhash.is_some() {
                 active.last_screenshot_dhash = cur_dhash;
             }
@@ -1371,13 +1504,40 @@ impl TrajectoryCollector {
             .or_default()
             .push(TrajectoryArtifactRef {
                 kind: kind.to_string(),
-                path: rel_path,
+                path: rel_path.clone(),
                 mime_type: mime_type.to_string(),
                 sha256,
                 bytes: bytes_len,
                 width: eff_w,
                 height: eff_h,
             });
+        Some(rel_path)
+    }
+
+    /// Write an asynchronous `0600` sidecar JSON file into `<session_dir>/artifacts/` (used by
+    /// opt-in non-blocking dual-capture tasks). Fail-open and symlink-safe.
+    pub fn write_sidecar_json_to_session_dir(
+        session_dir: &Path,
+        label: &str,
+        value: &Value,
+    ) -> Option<String> {
+        let artifacts_dir = session_dir.join("artifacts");
+        if ensure_private_dir(&artifacts_dir).is_err() {
+            return None;
+        }
+        let redacted = redact_trajectory_value(value);
+        let bytes = serde_json::to_vec_pretty(&redacted).ok()?;
+        let safe_label = sanitize_filename_token(label, 48);
+        let rand_tag = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let rel_path = format!("artifacts/sidecar-{safe_label}-{rand_tag}.json");
+        let full_path = session_dir.join(&rel_path);
+        match write_private_bytes(&full_path, &bytes) {
+            Ok(()) => Some(rel_path),
+            Err(err) => {
+                tracing::warn!(error = %err, label, "failed to write trajectory sidecar JSON");
+                None
+            }
+        }
     }
 
     pub fn stage_json_artifact(&self, kind: &str, label: &str, value: &Value) {
@@ -1800,6 +1960,32 @@ fn commit_step_locked(
         active.last_observation_id = Some(obs_id.clone());
     }
 
+    let action_feedback = telemetry.action_feedback.map(|mut fb| {
+        if let Some(obj) = fb.as_object_mut() {
+            if obj.get("pre_observation_id").is_none_or(Value::is_null)
+                && let Some(ref pre_id) = pre_observation_id
+            {
+                obj.insert("pre_observation_id".into(), Value::String(pre_id.clone()));
+            }
+            if obj.get("post_observation_id").is_none_or(Value::is_null)
+                && let Some(ref post_id) = observation_id
+            {
+                obj.insert("post_observation_id".into(), Value::String(post_id.clone()));
+            }
+            if obj.get("screen_changed").is_none_or(Value::is_null)
+                && let Some(changed) = telemetry.screen_changed
+            {
+                obj.insert("screen_changed".into(), Value::Bool(changed));
+            }
+            if obj.get("screen_dhash_distance").is_none_or(Value::is_null)
+                && let Some(dist) = telemetry.screen_dhash_distance
+            {
+                obj.insert("screen_dhash_distance".into(), Value::from(dist));
+            }
+        }
+        fb
+    });
+
     let step = TrajectoryStep {
         seq,
         ts_ms: now_ms,
@@ -1825,6 +2011,7 @@ fn commit_step_locked(
         foreground_app,
         flag_secure,
         resolved_target: telemetry.resolved_target,
+        action_feedback,
         screen_changed: telemetry.screen_changed,
         screen_dhash_distance: telemetry.screen_dhash_distance,
         timing_ms: telemetry.timing_ms,
@@ -2657,6 +2844,22 @@ fn open_new_session(
             allow_control: state.allow_control,
             dry_run: state.dry_run,
             mock: state.mock,
+            device_kind: state.device_meta.device_kind.clone().or_else(|| {
+                Some(infer_default_device_kind(
+                    state.platform,
+                    state.mock,
+                    state.device_id.as_deref(),
+                ))
+            }),
+            form_factor: state.device_meta.form_factor.clone(),
+            device_model: state.device_meta.device_model.clone(),
+            os_version: state.device_meta.os_version.clone(),
+            locale: state.device_meta.locale.clone().or_else(|| {
+                std::env::var("LC_ALL")
+                    .or_else(|_| std::env::var("LANG"))
+                    .ok()
+                    .and_then(|v| sanitize_opt_str(Some(v)))
+            }),
             correlation_hints: collect_correlation_hints(),
             session_mcp_meta: BTreeMap::new(),
         },
@@ -2676,6 +2879,7 @@ fn open_new_session(
         pending_telemetry: HashMap::new(),
         total_artifact_bytes: 0,
         last_screenshot_sha256: None,
+        last_screenshot_path: None,
         last_screenshot_dhash: None,
         last_observation_id: None,
         last_ax_sha256: None,
@@ -2887,6 +3091,7 @@ fn append_lifecycle_event_locked(
         foreground_app: None,
         flag_secure: None,
         resolved_target: None,
+        action_feedback: None,
         screen_changed: None,
         screen_dhash_distance: None,
         timing_ms: BTreeMap::new(),
@@ -3156,6 +3361,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         pending_telemetry: HashMap::new(),
         total_artifact_bytes,
         last_screenshot_sha256: None,
+        last_screenshot_path: None,
         last_screenshot_dhash: None,
         last_observation_id: None,
         last_ax_sha256: None,

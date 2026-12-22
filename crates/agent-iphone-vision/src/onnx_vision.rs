@@ -178,6 +178,195 @@ impl AetherModelVariant {
     }
 }
 
+/// Default lower confidence floor for pre-fusion raw detector telemetry (`vision_raw`)
+/// used for offline self-augmentation and false-negative mining (never alters live agent output).
+pub const DEFAULT_VISION_RAW_TAIL_CONF: f32 = 0.15;
+/// Maximum number of pre-fusion `aether_boxes` retained in `vision_raw`.
+pub const DEFAULT_VISION_RAW_MAX_BOXES: usize = 150;
+
+/// Single pre-fusion UI detector prediction retained in trajectory `vision_raw`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawAetherBox {
+    pub bounds: Bounds,
+    /// Top predicted probability in `[0.0, 1.0]`.
+    pub confidence: f32,
+    pub role: String,
+    /// Probability for `role` in `[0.0, 1.0]`.
+    pub role_confidence: f32,
+    /// Top-2 `(role, prob)` pairs for multi-class (e.g. 10-role Omega) detectors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_probs: Vec<(String, f32)>,
+}
+
+/// Single pre-fusion OCR line prediction retained in trajectory `vision_raw` (OTP-scrubbed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawOcrBox {
+    pub bounds: Bounds,
+    pub label: String,
+    /// OCR confidence in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
+
+/// Pre-fusion Vision/OCR output and detector metadata recorded in trajectory artifacts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionRawSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_sha256_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tail_conf: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_canvas: Option<[u32; 2]>,
+    pub ocr_backend: String,
+    #[serde(default)]
+    pub aether_boxes: Vec<RawAetherBox>,
+    #[serde(default)]
+    pub ocr_boxes: Vec<RawOcrBox>,
+}
+
+/// Subsampled BT.601 mean luminance (`0.0..=255.0`) of an RGB screenshot.
+pub fn compute_mean_luma_rgb(img: &image::RgbImage) -> f32 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return 255.0;
+    }
+    let step = 8usize;
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for y in (0..h as usize).step_by(step) {
+        for x in (0..w as usize).step_by(step) {
+            let p = img.get_pixel(x as u32, y as u32);
+            sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        255.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
+/// Classify coarse UI appearance (`"dark" | "light" | "unknown"`) from subsampled mean luma.
+pub fn appearance_from_luma(luma_mean: f32) -> &'static str {
+    if luma_mean < 85.0 {
+        "dark"
+    } else if luma_mean >= 145.0 {
+        "light"
+    } else {
+        "unknown"
+    }
+}
+
+/// Decode D-FINE / AetherUI raw low-confidence tail predictions (`prob >= raw_tail_conf`)
+/// sorted descending by confidence and capped at `max_boxes`, preserving top-2 `role_probs`
+/// for multi-class detectors.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_dfine_raw_tail_xy(
+    logits: &[f32],
+    num_queries: usize,
+    num_classes: usize,
+    pred_boxes: &[f32],
+    input_w: f32,
+    input_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    orig_w: u32,
+    orig_h: u32,
+    raw_tail_conf: f32,
+    max_boxes: usize,
+) -> Vec<RawAetherBox> {
+    if num_queries == 0
+        || num_classes == 0
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || max_boxes == 0
+        || logits.len() < num_queries * num_classes
+        || pred_boxes.len() < num_queries * 4
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for q in 0..num_queries {
+        let row = &logits[q * num_classes..(q + 1) * num_classes];
+        let mut best_cls = 0usize;
+        let mut best_prob = 0.0f32;
+        let mut second_cls: Option<usize> = None;
+        let mut second_prob = -1.0f32;
+        for (ci, &v) in row.iter().enumerate() {
+            let p = 1.0 / (1.0 + (-v.clamp(-20.0, 20.0)).exp());
+            if p > best_prob {
+                if ci > 0 || best_prob > 0.0 {
+                    second_cls = Some(best_cls);
+                    second_prob = best_prob;
+                }
+                best_prob = p;
+                best_cls = ci;
+            } else if p > second_prob {
+                second_cls = Some(ci);
+                second_prob = p;
+            }
+        }
+        if best_prob < raw_tail_conf {
+            continue;
+        }
+        let b = &pred_boxes[q * 4..(q + 1) * 4];
+        let cx = b[0] * input_w;
+        let cy = b[1] * input_h;
+        let bw = b[2] * input_w;
+        let bh = b[3] * input_h;
+        let x1 = ((cx - bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y1 = ((cy - bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let x2 = ((cx + bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y2 = ((cy + bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let px_w = (x2 - x1).round() as i32;
+        let px_h = (y2 - y1).round() as i32;
+        if px_w < 8 || px_h < 8 {
+            continue;
+        }
+        let role = semantic_role_for_class(best_cls, num_classes).to_string();
+        let conf_r = (best_prob * 10_000.0).round() / 10_000.0;
+        let mut role_probs = Vec::new();
+        if num_classes > 1 {
+            role_probs.push((role.clone(), conf_r));
+            if let Some(sc) = second_cls
+                && second_prob > 0.0
+            {
+                role_probs.push((
+                    semantic_role_for_class(sc, num_classes).to_string(),
+                    (second_prob * 10_000.0).round() / 10_000.0,
+                ));
+            }
+        }
+        out.push(RawAetherBox {
+            bounds: Bounds {
+                x: x1.round() as i32,
+                y: y1.round() as i32,
+                width: px_w,
+                height: px_h,
+            },
+            confidence: conf_r,
+            role,
+            role_confidence: conf_r,
+            role_probs,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if out.len() > max_boxes {
+        out.truncate(max_boxes);
+    }
+    out
+}
+
 /// Offline inspection details for one cached AetherUI detector slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AetherSlotStatus {
@@ -1559,6 +1748,26 @@ pub fn recognize_with_onnx_local_only_rgb(
     options: &crate::ocr::OcrOptions,
     cache_dir: Option<&Path>,
 ) -> VisionResult<Vec<UiElement>> {
+    recognize_with_onnx_local_only_rgb_with_raw(
+        rgb,
+        fallback_image_bytes,
+        options,
+        cache_dir,
+        false,
+    )
+    .map(|(els, _)| els)
+}
+
+/// Run ONNX OCR recognition on an already-decoded [`image::RgbImage`] and optionally return
+/// the pre-fusion [`VisionRawSnapshot`] for trajectory collection (`capture_raw == false` has
+/// zero extra overhead).
+pub fn recognize_with_onnx_local_only_rgb_with_raw(
+    rgb: &image::RgbImage,
+    fallback_image_bytes: Option<&[u8]>,
+    options: &crate::ocr::OcrOptions,
+    cache_dir: Option<&Path>,
+    capture_raw: bool,
+) -> VisionResult<(Vec<UiElement>, Option<VisionRawSnapshot>)> {
     // Allow local icon-only caches to keep running ONNX icon detection (with Tesseract
     // text fallback inside `OnnxVisionEngine::extract_rgb`) without performing any network I/O.
     let ocr_check = ensure_ocr_models_local_only(cache_dir);
@@ -1571,14 +1780,34 @@ pub fn recognize_with_onnx_local_only_rgb(
     #[cfg(feature = "onnx")]
     {
         let engine = onnx_runtime::OnnxVisionEngine::new(cache_dir.map(Path::to_path_buf));
-        engine.extract_rgb(rgb, fallback_image_bytes, options)
+        engine.extract_rgb_with_raw(rgb, fallback_image_bytes, options, capture_raw)
     }
     #[cfg(not(feature = "onnx"))]
     {
-        let _ = (rgb, fallback_image_bytes, options);
+        let _ = (rgb, fallback_image_bytes, options, capture_raw);
         Err(VisionError::Unavailable(
             "ONNX vision feature is not enabled in this build".to_string(),
         ))
+    }
+}
+
+/// Standalone pre-fusion AetherUI detector pass on an already-decoded [`image::RgbImage`]
+/// (zero OCR, zero network I/O), used by opt-in background dual capture.
+pub fn detect_aether_ui_raw_only_rgb(
+    rgb: &image::RgbImage,
+    prefer_semantic_roles: bool,
+    auto_invert_dark: bool,
+    cache_dir: Option<&Path>,
+) -> VisionResult<Option<VisionRawSnapshot>> {
+    #[cfg(feature = "onnx")]
+    {
+        let engine = onnx_runtime::OnnxVisionEngine::new(cache_dir.map(Path::to_path_buf));
+        engine.detect_ui_raw_only_rgb(rgb, prefer_semantic_roles, auto_invert_dark)
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (rgb, prefer_semantic_roles, auto_invert_dark, cache_dir);
+        Ok(None)
     }
 }
 
@@ -3214,25 +3443,7 @@ fn build_gamma_lut(gamma: f32) -> [u8; 256] {
 
 #[cfg(any(feature = "onnx", test))]
 fn compute_subsampled_mean_luma(img: &image::RgbImage) -> f32 {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return 255.0;
-    }
-    let step = 8usize;
-    let mut sum = 0.0f64;
-    let mut count = 0usize;
-    for y in (0..h as usize).step_by(step) {
-        for x in (0..w as usize).step_by(step) {
-            let p = img.get_pixel(x as u32, y as u32);
-            sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        255.0
-    } else {
-        (sum / count as f64) as f32
-    }
+    compute_mean_luma_rgb(img)
 }
 
 #[cfg(any(feature = "onnx", test))]
@@ -3813,19 +4024,20 @@ pub mod onnx_runtime {
     use crate::error::{VisionError, VisionResult};
     use crate::ocr::{Bounds, OcrEngine, OcrOptions, TesseractEngine, UiElement};
     use crate::onnx_vision::{
-        AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, ArtifactFileFingerprint,
-        DARK_MODE_GAMMA_LUT, DEFAULT_DFINE_CONF, DFINE_ICON_DETECT_FILENAME,
+        AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant,
+        ArtifactFileFingerprint, DARK_MODE_GAMMA_LUT, DEFAULT_DFINE_CONF,
+        DEFAULT_VISION_RAW_MAX_BOXES, DEFAULT_VISION_RAW_TAIL_CONF, DFINE_ICON_DETECT_FILENAME,
         DFINE_ICON_DETECT_UINT8_FILENAME, KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME,
-        OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV,
-        accept_rec_token_with_min_conf, annotate_switch_states, compute_dbnet_resize_dims,
-        ctc_valid_steps, decode_centernet_ui_outputs, decode_ctc_sequence,
-        decode_dfine_outputs_with_roles_xy, detect_vision_info, ep_state,
-        execution_provider_cascade, extract_dbnet_boxes, fill_rec_batch_tensor,
-        fingerprint_artifact_file, fuse_text_and_icons_with_roles, nms_boxes_xyxy,
-        partition_rec_batches, preserve_ocr_on_icon_detector_error,
+        OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, RawAetherBox,
+        RawOcrBox, VisionRawSnapshot, accept_rec_token_with_min_conf, annotate_switch_states,
+        compute_dbnet_resize_dims, ctc_valid_steps, decode_centernet_ui_outputs,
+        decode_ctc_sequence, decode_dfine_outputs_with_roles_xy, decode_dfine_raw_tail_xy,
+        detect_vision_info, ep_state, execution_provider_cascade, extract_dbnet_boxes,
+        fill_rec_batch_tensor, fingerprint_artifact_file, fuse_text_and_icons_with_roles,
+        nms_boxes_xyxy, partition_rec_batches, preserve_ocr_on_icon_detector_error,
         preserve_ocr_on_icon_detector_error_with_roles, resolve_aether_ui_min_conf,
         resolve_onnx_input_hw, resolve_onnx_intra_threads, resolve_vision_cache_dir,
-        select_aether_detector_slot, should_gamma_lift_dark_mode,
+        select_aether_detector_slot, sha256_file, should_gamma_lift_dark_mode,
     };
     use image::imageops::FilterType;
     use ort::environment::Environment;
@@ -4095,10 +4307,64 @@ pub mod onnx_runtime {
         OmniParser,
     }
 
-    fn resolve_detector_session(
+    #[derive(Clone, Debug)]
+    struct DetectorMeta {
+        model_name: String,
+        sha256_prefix: Option<String>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct DetectorRawOutput {
+        conf_threshold: f32,
+        raw_tail_conf: f32,
+        input_canvas: [u32; 2],
+        aether_boxes: Vec<RawAetherBox>,
+    }
+
+    fn cached_detector_meta(path: &Path, kind: DetectorKind) -> DetectorMeta {
+        type DetectorMetaCache = HashMap<PathBuf, (u64, DetectorMeta)>;
+        static META_CACHE: OnceLock<Mutex<DetectorMetaCache>> = OnceLock::new();
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let cache = META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_len, meta)) = guard.get(path)
+            && *cached_len == file_len
+        {
+            return meta.clone();
+        }
+        let sha_opt = sha256_file(path).ok();
+        let sha_prefix = sha_opt.as_deref().map(|s| s.chars().take(12).collect());
+        let model_name = sha_opt
+            .as_deref()
+            .and_then(AetherModelVariant::identify_by_sha256)
+            .map(|v| v.hf_filename().trim_end_matches(".onnx").to_string())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| match kind {
+                        DetectorKind::AetherOmega => "aether-ui-omega".to_string(),
+                        DetectorKind::AetherPrimary => "aether-ui".to_string(),
+                        DetectorKind::Dfine => "dfine".to_string(),
+                        DetectorKind::OmniParser => "omniparser".to_string(),
+                    })
+            });
+        let meta = DetectorMeta {
+            model_name,
+            sha256_prefix: sha_prefix,
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(path.to_path_buf(), (file_len, meta.clone()));
+        }
+        meta
+    }
+
+    type ResolvedDetectorSession = (Arc<Mutex<Session>>, DetectorKind, PathBuf);
+
+    fn resolve_detector_session_with_path(
         cache_dir: &Path,
         prefer_semantic_roles: bool,
-    ) -> VisionResult<Option<(Arc<Mutex<Session>>, DetectorKind)>> {
+    ) -> VisionResult<Option<ResolvedDetectorSession>> {
         let primary_path = cache_dir.join(AETHER_UI_DETECT_FILENAME);
         let omega_path = cache_dir.join(AETHER_UI_OMEGA_FILENAME);
         let has_primary = primary_path.is_file();
@@ -4108,13 +4374,13 @@ pub mod onnx_runtime {
         if slot == Some("aether-ui-omega")
             && let Some(sess) = cached_ort_session(&omega_path)?
         {
-            return Ok(Some((sess, DetectorKind::AetherOmega)));
+            return Ok(Some((sess, DetectorKind::AetherOmega, omega_path)));
         }
         if has_primary && let Some(sess) = cached_ort_session(&primary_path)? {
-            return Ok(Some((sess, DetectorKind::AetherPrimary)));
+            return Ok(Some((sess, DetectorKind::AetherPrimary, primary_path)));
         }
         if has_omega && let Some(sess) = cached_ort_session(&omega_path)? {
-            return Ok(Some((sess, DetectorKind::AetherOmega)));
+            return Ok(Some((sess, DetectorKind::AetherOmega, omega_path)));
         }
 
         for (fname, kind) in [
@@ -4127,10 +4393,20 @@ pub mod onnx_runtime {
             if p.is_file()
                 && let Some(sess) = cached_ort_session(&p)?
             {
-                return Ok(Some((sess, kind)));
+                return Ok(Some((sess, kind, p)));
             }
         }
         Ok(None)
+    }
+
+    fn resolve_detector_session(
+        cache_dir: &Path,
+        prefer_semantic_roles: bool,
+    ) -> VisionResult<Option<(Arc<Mutex<Session>>, DetectorKind)>> {
+        Ok(
+            resolve_detector_session_with_path(cache_dir, prefer_semantic_roles)?
+                .map(|(sess, kind, _)| (sess, kind)),
+        )
     }
 
     /// Run DBNet (`ocr_det.onnx`) to find text-line bounding boxes in image pixel space.
@@ -4433,6 +4709,26 @@ pub mod onnx_runtime {
             is_aether_ui: bool,
             auto_invert_dark: bool,
         ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
+            Self::detect_icons_with_dfine_roles_opts_raw(
+                session,
+                rgb,
+                min_conf_override,
+                is_aether_ui,
+                auto_invert_dark,
+                false,
+            )
+            .map(|(boxes, _)| boxes)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn detect_icons_with_dfine_roles_opts_raw(
+            session: &mut Session,
+            rgb: &image::RgbImage,
+            min_conf_override: Option<f32>,
+            is_aether_ui: bool,
+            auto_invert_dark: bool,
+            capture_raw: bool,
+        ) -> VisionResult<(Vec<(Bounds, f64, &'static str)>, Option<DetectorRawOutput>)> {
             let input_name = session.inputs()[0].name().to_string();
             let (input_h, input_w) = session.inputs()[0]
                 .dtype()
@@ -4496,12 +4792,12 @@ pub mod onnx_runtime {
                     .try_extract_tensor::<f32>()
                     .map_err(|e| VisionError::Execution(e.to_string()))?;
                 if h_shape.len() != 4 || h_shape[1] != 5 {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), None));
                 }
                 let grid_h = h_shape[2] as usize;
                 let grid_w = h_shape[3] as usize;
                 let min_conf = min_conf_override.unwrap_or(0.35).max(0.35);
-                return Ok(decode_centernet_ui_outputs(
+                let items: Vec<(Bounds, f64, &'static str)> = decode_centernet_ui_outputs(
                     h_data,
                     grid_h,
                     grid_w,
@@ -4515,7 +4811,27 @@ pub mod onnx_runtime {
                 )
                 .into_iter()
                 .map(|(b, c)| (b, c, "button"))
-                .collect());
+                .collect();
+                let raw_out = capture_raw.then(|| DetectorRawOutput {
+                    conf_threshold: min_conf,
+                    raw_tail_conf: DEFAULT_VISION_RAW_TAIL_CONF,
+                    input_canvas: [input_w, input_h],
+                    aether_boxes: items
+                        .iter()
+                        .take(DEFAULT_VISION_RAW_MAX_BOXES)
+                        .map(|(b, c, role)| {
+                            let conf = ((*c as f32) / 100.0).clamp(0.0, 1.0);
+                            RawAetherBox {
+                                bounds: *b,
+                                confidence: conf,
+                                role: (*role).to_string(),
+                                role_confidence: conf,
+                                role_probs: Vec::new(),
+                            }
+                        })
+                        .collect(),
+                });
+                return Ok((items, raw_out));
             }
 
             let logits_val = outputs
@@ -4541,13 +4857,13 @@ pub mod onnx_runtime {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
             if l_shape.len() != 3 || b_shape.len() != 3 || b_shape[2] != 4 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             let num_queries = l_shape[1] as usize;
             let num_classes = l_shape[2] as usize;
             let min_conf = min_conf_override
                 .unwrap_or_else(|| resolve_aether_ui_min_conf(num_classes, is_aether_ui));
-            Ok(decode_dfine_outputs_with_roles_xy(
+            let decoded = decode_dfine_outputs_with_roles_xy(
                 l_data,
                 num_queries,
                 num_classes,
@@ -4561,7 +4877,107 @@ pub mod onnx_runtime {
                 orig_w,
                 orig_h,
                 min_conf,
-            ))
+            );
+            let raw_out = capture_raw.then(|| {
+                let raw_tail_conf = DEFAULT_VISION_RAW_TAIL_CONF.min(min_conf);
+                let aether_boxes = decode_dfine_raw_tail_xy(
+                    l_data,
+                    num_queries,
+                    num_classes,
+                    b_data,
+                    input_w as f32,
+                    input_h as f32,
+                    pad_x as f32,
+                    pad_y as f32,
+                    scale_x,
+                    scale_y,
+                    orig_w,
+                    orig_h,
+                    raw_tail_conf,
+                    DEFAULT_VISION_RAW_MAX_BOXES,
+                );
+                DetectorRawOutput {
+                    conf_threshold: min_conf,
+                    raw_tail_conf,
+                    input_canvas: [input_w, input_h],
+                    aether_boxes,
+                }
+            });
+            Ok((decoded, raw_out))
+        }
+
+        /// Standalone pre-fusion AetherUI detector pass (zero OCR) for opt-in async dual capture.
+        pub fn detect_ui_raw_only_rgb(
+            &self,
+            rgb: &image::RgbImage,
+            prefer_semantic_roles: bool,
+            auto_invert_dark: bool,
+        ) -> VisionResult<Option<VisionRawSnapshot>> {
+            let Some((sess_arc, kind, model_path)) =
+                resolve_detector_session_with_path(&self.cache_dir, prefer_semantic_roles)?
+            else {
+                return Ok(None);
+            };
+            let meta = cached_detector_meta(&model_path, kind);
+            let mut session = sess_arc
+                .lock()
+                .map_err(|_| VisionError::Execution("ONNX detector mutex poisoned".into()))?;
+            let raw_opt = match kind {
+                DetectorKind::AetherOmega | DetectorKind::AetherPrimary => {
+                    Self::detect_icons_with_dfine_roles_opts_raw(
+                        &mut session,
+                        rgb,
+                        None,
+                        true,
+                        auto_invert_dark,
+                        true,
+                    )?
+                    .1
+                }
+                DetectorKind::Dfine => {
+                    Self::detect_icons_with_dfine_roles_opts_raw(
+                        &mut session,
+                        rgb,
+                        Some(DEFAULT_DFINE_CONF),
+                        false,
+                        auto_invert_dark,
+                        true,
+                    )?
+                    .1
+                }
+                DetectorKind::OmniParser => {
+                    let items = Self::detect_icons_with_session(&mut session, rgb, 0.07)?;
+                    Some(DetectorRawOutput {
+                        conf_threshold: 0.07,
+                        raw_tail_conf: 0.07,
+                        input_canvas: [640, 640],
+                        aether_boxes: items
+                            .into_iter()
+                            .take(DEFAULT_VISION_RAW_MAX_BOXES)
+                            .map(|(b, c)| {
+                                let conf = ((c as f32) / 100.0).clamp(0.0, 1.0);
+                                RawAetherBox {
+                                    bounds: b,
+                                    confidence: conf,
+                                    role: "button".to_string(),
+                                    role_confidence: conf,
+                                    role_probs: Vec::new(),
+                                }
+                            })
+                            .collect(),
+                    })
+                }
+            };
+            Ok(raw_opt.map(|r| VisionRawSnapshot {
+                detector_model: Some(meta.model_name),
+                detector_sha256_prefix: meta.sha256_prefix,
+                conf_threshold: Some(r.conf_threshold),
+                raw_tail_conf: Some(r.raw_tail_conf),
+                input_canvas: Some(r.input_canvas),
+                ocr_backend: "none".to_string(),
+                aether_boxes: r.aether_boxes,
+                ocr_boxes: Vec::new(),
+            }))
         }
 
         /// Standalone `AetherUI` detection helper operating directly on an already-decoded
@@ -4629,18 +5045,37 @@ pub mod onnx_runtime {
             fallback_image_bytes: Option<&[u8]>,
             options: &OcrOptions,
         ) -> VisionResult<Vec<UiElement>> {
+            self.extract_rgb_with_raw(rgb, fallback_image_bytes, options, false)
+                .map(|(els, _)| els)
+        }
+
+        /// Same as [`Self::extract_rgb`], optionally returning the pre-fusion [`VisionRawSnapshot`]
+        /// (low-conf tail boxes + raw OCR boxes + detector metadata) when `capture_raw` is `true`.
+        pub fn extract_rgb_with_raw(
+            &self,
+            rgb: &image::RgbImage,
+            fallback_image_bytes: Option<&[u8]>,
+            options: &OcrOptions,
+            capture_raw: bool,
+        ) -> VisionResult<(Vec<UiElement>, Option<VisionRawSnapshot>)> {
             let (w, h) = rgb.dimensions();
 
             // Acquire per-model session handles without holding any global inference mutex.
             let det_sess = cached_ort_session(&self.cache_dir.join(OCR_DET_FILENAME))?;
             let rec_sess = cached_ort_session(&self.cache_dir.join(KOREAN_REC_FILENAME))?;
             let dict = cached_dict(&self.cache_dir);
-            let detector_pair = if options.skip_icon_detector {
+            let detector_triple = if options.skip_icon_detector {
                 None
             } else {
-                resolve_detector_session(&self.cache_dir, options.prefer_semantic_roles)?
+                resolve_detector_session_with_path(&self.cache_dir, options.prefer_semantic_roles)?
             };
-            let has_detector = detector_pair.is_some();
+            let has_detector = detector_triple.is_some();
+            let ocr_backend_label = if det_sess.is_some() && rec_sess.is_some() && !dict.is_empty()
+            {
+                "ppocr-v5-onnx"
+            } else {
+                "tesseract"
+            };
 
             let run_ocr = || -> VisionResult<Vec<(Bounds, String, f64)>> {
                 if let (Some(det_arc), Some(rec_arc)) = (det_sess, rec_sess)
@@ -4688,78 +5123,131 @@ pub mod onnx_runtime {
                 }
             };
 
-            let run_detector = || -> (Vec<(Bounds, f64, &'static str)>, &'static str) {
-                let Some((sess_arc, kind)) = detector_pair else {
-                    return (Vec::new(), "omniparser");
+            type DetRunOut = (
+                Vec<(Bounds, f64, &'static str)>,
+                &'static str,
+                Option<(DetectorMeta, DetectorRawOutput)>,
+            );
+            let run_detector = || -> DetRunOut {
+                let Some((sess_arc, kind, model_path)) = detector_triple else {
+                    return (Vec::new(), "omniparser", None);
                 };
+                let meta_opt = capture_raw.then(|| cached_detector_meta(&model_path, kind));
                 let Ok(mut session) = sess_arc.lock() else {
                     tracing::warn!("ONNX detector session mutex poisoned");
-                    return (Vec::new(), "omniparser");
+                    return (Vec::new(), "omniparser", None);
                 };
                 match kind {
-                    DetectorKind::AetherOmega => (
-                        preserve_ocr_on_icon_detector_error_with_roles(
-                            "aether-ui-omega-onnx",
-                            Self::detect_icons_with_dfine_roles_opts(
-                                &mut session,
-                                rgb,
+                    DetectorKind::AetherOmega => {
+                        match Self::detect_icons_with_dfine_roles_opts_raw(
+                            &mut session,
+                            rgb,
+                            None,
+                            true,
+                            options.auto_invert_dark,
+                            capture_raw,
+                        ) {
+                            Ok((items, raw_out)) => {
+                                (items, "aether-ui-omega", meta_opt.zip(raw_out))
+                            }
+                            Err(err) => (
+                                preserve_ocr_on_icon_detector_error_with_roles(
+                                    "aether-ui-omega-onnx",
+                                    Err(err),
+                                ),
+                                "aether-ui-omega",
                                 None,
-                                true,
-                                options.auto_invert_dark,
                             ),
-                        ),
-                        "aether-ui-omega",
-                    ),
-                    DetectorKind::AetherPrimary => (
-                        preserve_ocr_on_icon_detector_error_with_roles(
-                            "aether-ui-onnx",
-                            Self::detect_icons_with_dfine_roles_opts(
-                                &mut session,
-                                rgb,
+                        }
+                    }
+                    DetectorKind::AetherPrimary => {
+                        match Self::detect_icons_with_dfine_roles_opts_raw(
+                            &mut session,
+                            rgb,
+                            None,
+                            true,
+                            options.auto_invert_dark,
+                            capture_raw,
+                        ) {
+                            Ok((items, raw_out)) => (items, "aether-ui", meta_opt.zip(raw_out)),
+                            Err(err) => (
+                                preserve_ocr_on_icon_detector_error_with_roles(
+                                    "aether-ui-onnx",
+                                    Err(err),
+                                ),
+                                "aether-ui",
                                 None,
-                                true,
-                                options.auto_invert_dark,
                             ),
-                        ),
-                        "aether-ui",
-                    ),
-                    DetectorKind::Dfine => (
-                        preserve_ocr_on_icon_detector_error_with_roles(
-                            "dfine-n-onnx",
-                            Self::detect_icons_with_dfine_roles_opts(
-                                &mut session,
-                                rgb,
-                                Some(DEFAULT_DFINE_CONF),
-                                false,
-                                options.auto_invert_dark,
+                        }
+                    }
+                    DetectorKind::Dfine => match Self::detect_icons_with_dfine_roles_opts_raw(
+                        &mut session,
+                        rgb,
+                        Some(DEFAULT_DFINE_CONF),
+                        false,
+                        options.auto_invert_dark,
+                        capture_raw,
+                    ) {
+                        Ok((items, raw_out)) => (items, "dfine", meta_opt.zip(raw_out)),
+                        Err(err) => (
+                            preserve_ocr_on_icon_detector_error_with_roles(
+                                "dfine-n-onnx",
+                                Err(err),
                             ),
+                            "dfine",
+                            None,
                         ),
-                        "dfine",
-                    ),
-                    DetectorKind::OmniParser => (
-                        preserve_ocr_on_icon_detector_error(
-                            "omniparser-yolov8-onnx",
-                            Self::detect_icons_with_session(&mut session, rgb, 0.07),
-                        )
-                        .into_iter()
-                        .map(|(b, c)| (b, c, "button"))
-                        .collect(),
-                        "omniparser",
-                    ),
+                    },
+                    DetectorKind::OmniParser => {
+                        let items: Vec<(Bounds, f64, &'static str)> =
+                            preserve_ocr_on_icon_detector_error(
+                                "omniparser-yolov8-onnx",
+                                Self::detect_icons_with_session(&mut session, rgb, 0.07),
+                            )
+                            .into_iter()
+                            .map(|(b, c)| (b, c, "button"))
+                            .collect();
+                        let raw_pair = meta_opt.map(|m| {
+                            let boxes = items
+                                .iter()
+                                .take(DEFAULT_VISION_RAW_MAX_BOXES)
+                                .map(|(b, c, role)| {
+                                    let conf = ((*c as f32) / 100.0).clamp(0.0, 1.0);
+                                    RawAetherBox {
+                                        bounds: *b,
+                                        confidence: conf,
+                                        role: (*role).to_string(),
+                                        role_confidence: conf,
+                                        role_probs: Vec::new(),
+                                    }
+                                })
+                                .collect();
+                            (
+                                m,
+                                DetectorRawOutput {
+                                    conf_threshold: 0.07,
+                                    raw_tail_conf: 0.07,
+                                    input_canvas: [640, 640],
+                                    aether_boxes: boxes,
+                                },
+                            )
+                        });
+                        (items, "omniparser", raw_pair)
+                    }
                 }
             };
 
             // Run OCR directly when icon detection is skipped (text-only fast path), or run OCR
             // and UI box detection in parallel on separate per-model session locks.
-            let (text_items_res, (icon_items, icon_source)) = if !has_detector {
-                (run_ocr(), (Vec::new(), "ocr_only"))
+            let (text_items_res, (icon_items, icon_source, det_raw_pair)) = if !has_detector {
+                (run_ocr(), (Vec::new(), "ocr_only", None))
             } else {
                 std::thread::scope(|s| {
                     let det_handle = s.spawn(run_detector);
                     let ocr_res = run_ocr();
                     let det_res = det_handle.join().unwrap_or_else(|_| {
                         tracing::warn!("ONNX detector thread panicked; preserving OCR elements");
-                        (Vec::new(), "omniparser")
+                        (Vec::new(), "omniparser", None)
                     });
                     (ocr_res, det_res)
                 })
@@ -4767,6 +5255,57 @@ pub mod onnx_runtime {
             let text_items = text_items_res?;
 
             let is_cropped = options.offset_x != 0 || options.offset_y != 0;
+            let raw_snapshot = capture_raw.then(|| {
+                let (
+                    detector_model,
+                    detector_sha256_prefix,
+                    conf_threshold,
+                    raw_tail_conf,
+                    input_canvas,
+                    mut aether_boxes,
+                ) = if let Some((meta, raw_out)) = det_raw_pair {
+                    (
+                        Some(meta.model_name),
+                        meta.sha256_prefix,
+                        Some(raw_out.conf_threshold),
+                        Some(raw_out.raw_tail_conf),
+                        Some(raw_out.input_canvas),
+                        raw_out.aether_boxes,
+                    )
+                } else {
+                    (None, None, None, None, None, Vec::new())
+                };
+                let mut ocr_boxes: Vec<RawOcrBox> = text_items
+                    .iter()
+                    .map(|(b, lbl, conf)| RawOcrBox {
+                        bounds: *b,
+                        label: lbl.clone(),
+                        confidence: (((*conf as f32) / 100.0).clamp(0.0, 1.0) * 10_000.0).round()
+                            / 10_000.0,
+                    })
+                    .collect();
+                if is_cropped {
+                    for b in &mut aether_boxes {
+                        b.bounds.x += options.offset_x;
+                        b.bounds.y += options.offset_y;
+                    }
+                    for b in &mut ocr_boxes {
+                        b.bounds.x += options.offset_x;
+                        b.bounds.y += options.offset_y;
+                    }
+                }
+                VisionRawSnapshot {
+                    detector_model,
+                    detector_sha256_prefix,
+                    conf_threshold,
+                    raw_tail_conf,
+                    input_canvas,
+                    ocr_backend: ocr_backend_label.to_string(),
+                    aether_boxes,
+                    ocr_boxes,
+                }
+            });
+
             let mut fused = fuse_text_and_icons_with_roles(
                 &text_items,
                 &icon_items,
@@ -4776,14 +5315,15 @@ pub mod onnx_runtime {
                 icon_source,
             );
             annotate_switch_states(&mut fused, rgb);
-            if is_cropped {
-                Ok(fused
+            let out_els = if is_cropped {
+                fused
                     .into_iter()
                     .map(|el| el.with_offset(options.offset_x, options.offset_y))
-                    .collect())
+                    .collect()
             } else {
-                Ok(fused)
-            }
+                fused
+            };
+            Ok((out_els, raw_snapshot))
         }
     }
 
@@ -7040,5 +7580,53 @@ mod tests {
                 "key {key_label} should stay keyboard_key"
             );
         }
+    }
+
+    #[test]
+    fn decode_dfine_raw_tail_xy_and_luma_appearance() {
+        // 3 queries, 10-role Omega logits:
+        // q0: high-conf button (logit 2.5 on idx 0, 1.0 on idx 1) -> kept
+        // q1: tail-conf icon (logit -1.2 => sigmoid ~0.231 >= 0.15) -> kept
+        // q2: noise (all logits -4.0 => sigmoid ~0.018 < 0.15) -> dropped
+        let mut logits = vec![-5.0f32; 3 * 10];
+        logits[0] = 2.5;
+        logits[1] = 1.0;
+        logits[10 + 2] = -1.2;
+        logits[10 + 3] = -2.0;
+        for c in 0..10 {
+            logits[20 + c] = -4.0;
+        }
+        let boxes = vec![
+            0.5f32, 0.5, 0.2, 0.1, // q0
+            0.25, 0.25, 0.1, 0.1, // q1
+            0.8, 0.8, 0.1, 0.1, // q2
+        ];
+        let raw = decode_dfine_raw_tail_xy(
+            &logits,
+            3,
+            10,
+            &boxes,
+            640.0,
+            640.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1000,
+            2000,
+            DEFAULT_VISION_RAW_TAIL_CONF,
+            10,
+        );
+        assert_eq!(raw.len(), 2, "expected 2 boxes above tail conf: {raw:?}");
+        assert!(raw[0].confidence > raw[1].confidence);
+        assert_eq!(raw[0].role.as_str(), "button");
+        assert_eq!(raw[0].role_probs.len(), 2);
+        assert!(raw[1].confidence >= DEFAULT_VISION_RAW_TAIL_CONF);
+
+        // Dark vs light luma classification.
+        let dark = image::RgbImage::from_pixel(32, 32, image::Rgb([18, 20, 24]));
+        let light = image::RgbImage::from_pixel(32, 32, image::Rgb([238, 240, 244]));
+        assert_eq!(appearance_from_luma(compute_mean_luma_rgb(&dark)), "dark");
+        assert_eq!(appearance_from_luma(compute_mean_luma_rgb(&light)), "light");
     }
 }

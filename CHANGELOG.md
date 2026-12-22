@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.27 - 2026-12-23
+
+### AetherUI Real-Device Self-Augmentation Trajectory v1 Extension, `x86sim` Secret Scrubbing & Canvas Routing, and Read-Only Script Clamping
+
+- **AetherUI Self-Augmentation Trajectory v1 Extension (`agent-iphone-vision`, `agent-iphone-core`)**:
+  - **Clean Raw Screenshot & `render_flags`**: Emits a dedicated `kind: "screenshot_clean"` artifact (post-OTP redaction, pre-SoM/grid/wireframe/crop overlays) whenever any visual overlay or crop is applied, referencing the primary `screenshot` without duplication when unrendered.
+  - **Pre-Fusion `vision_raw` & Low-Conf Tail (`conf >= 0.15`)**: Preserves `detector_model`, `detector_sha256_prefix`, `conf_threshold`, `raw_tail_conf`, `input_canvas`, `ocr_backend`, top-150 `aether_boxes` (with top-2 multi-class `role_probs`), and PII-scrubbed `ocr_boxes`.
+  - **Display Normalization, Appearance, & Device/Form-Factor Slicing**: Records `foreground_app`, `display` (`pixel_*`, `point_*`, `scale_factor`, `orientation`), `appearance` (`dark`/`light`/`unknown`), `luma_mean` in `observe_elements.json`, and `device_kind`, `form_factor`, `device_model`, `os_version`, `locale` in `manifest.json` `environment`.
+  - **AX Sync Quality, Redacted BBoxes, Overlays & Action Feedback**: Preserves raw `ax_screen`, `ax_sync` (`screen_moving`, `ax_screenshot_skew_ms`, `reused_prev_ax`, `frame_dhash`), coordinate-only `redacted_bboxes_px`, `active_alert` / `keyboard_visible` / `keyboard_bounds`, and `action_feedback` on `act` steps (`pre_observation_id`, `post_observation_id`, `resolved_point_px`, `resolved_bbox_px`, `resolved_source`, `resolved_role`, `screen_changed`, `screen_dhash_distance`, `foreground_changed`, `post_ax_changed`).
+  - **Opt-In Async Dual Capture (`AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE=1`, default OFF)**: Runs a detached background ONNX AetherUI pass writing `0600` `vision_raw_async` sidecar JSON when `observe()` skips Vision.
+- **`x86sim` Security, Scale, Canvas & Read-Only Script Fixes (`agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone-cli`)**:
+  - Scrubbed typed input from both `x86sim type` command arguments (`<redacted>`) and echoed subprocess `stderr`/`stdout` in `X86SimDriver` and `fill_secret` error paths.
+  - Added `CanvasPlatform::X86Sim` and wired `"x86sim"` fleet routing across `phone_canvas` MCP and CLI.
+  - Fixed `X86SimDriver::status()` display `scale` calculation (`((pw / pt_w) * 10.0).round() / 10.0`).
+  - Allowed read-only `phone_script` / `phone_eval` execution in `agent-iphone-mcp` while strictly clamping internal mutating calls with monotonic `allow_control: false`.
+
 ## 0.4.26 - 2026-12-23
 
 ### Native `x86sim` Raw Launcher Auto-Resolution, Zero-Stall `act()` Preflight, Lossless Host-PNG `observe()`, Bounded Subprocess Timeouts & Error-Path Timing Preservation

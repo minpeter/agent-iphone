@@ -38,13 +38,13 @@ use agent_iphone_vision::{
     DEFAULT_WAIT_STABLE_POLL_INTERVAL, DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD,
     DEFAULT_WAIT_STABLE_TIMEOUT, ElementsMode, InlineImageBlock, ObservationDiff,
     ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry, UiElement,
-    active_ocr_engine_name,
+    VisionRawSnapshot, active_ocr_engine_name, appearance_from_luma,
     budget::{
         MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat, enforce_image_budget,
     },
-    compute_visual_diff, crop_region, decode_rgb, detect_incoming_call, detect_tesseract_info,
-    detect_top_push_banner, detect_vision_info, diff_observations, draw_coordinate_grid_rgba,
-    draw_som_markup_rgba, extract_elements,
+    compute_mean_luma_rgb, compute_visual_diff, crop_region, decode_rgb, detect_incoming_call,
+    detect_tesseract_info, detect_top_push_banner, detect_vision_info, diff_observations,
+    draw_coordinate_grid_rgba, draw_som_markup_rgba, extract_elements,
     fusion::{FusionOptions, fuse_ax_and_ocr},
     is_high_bit_depth_image, make_observation_id, ocr_degraded_warning, ocr_unavailable_hint,
     otp_redact::{
@@ -99,8 +99,9 @@ use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value,
 use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
 use crate::trajectory::{
     StepRecordInput, TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TrajectoryCallContext,
-    TrajectoryCallMeta, TrajectoryCollector, TrajectoryConfig, TrajectoryStatus,
-    compute_dhash64_rgb, current_call_context, image_dimensions_from_bytes, take_mcp_meta,
+    TrajectoryCallMeta, TrajectoryCollector, TrajectoryConfig, TrajectoryDeviceMetadata,
+    TrajectoryStatus, compute_dhash64_rgb, current_call_context, image_dimensions_from_bytes,
+    take_mcp_meta, trajectory_dual_capture_enabled,
 };
 use crate::unlock::{
     CONFIRM_TIMEOUT, DIGIT_INTERVAL, POLL_INTERVAL, PROMPT_TIMEOUT, UnlockRequest, WAKE_PRESS_MS,
@@ -560,6 +561,7 @@ struct ClientState {
     last_observation: Option<ObservationRecord>,
     last_observation_at: Option<Instant>,
     last_geometry: Option<ScreenGeometry>,
+    last_device_info: Option<agent_iphone_protocol::PhysicalDeviceInfo>,
     last_udid: Option<String>,
     last_foreground_bundle: Option<String>,
     last_ax_elements: Vec<AxElement>,
@@ -2458,7 +2460,8 @@ impl PhoneClient {
             let res = self
                 .backend
                 .type_text_detailed(text, "hid", req.clear, req.submit)
-                .await;
+                .await
+                .map_err(|err| scrub_secret_from_core_error(err, text));
             self.touch_hid_stream_activity().await;
             drop(secret);
             match res {
@@ -2931,6 +2934,21 @@ impl PhoneClient {
                     st.last_geometry = Some(geom);
                 }
             }
+        }
+        {
+            let mut st = self.state.lock().await;
+            st.last_device_info = Some(info.clone());
+        }
+        if self.trajectory.is_enabled() {
+            let meta = infer_ios_device_metadata(
+                self.backend.platform(),
+                self.backend.is_mock(),
+                Some(&info),
+                info.screen_width.unwrap_or(0),
+                info.screen_height.unwrap_or(0),
+                info.scale.unwrap_or(1.0),
+            );
+            self.trajectory.update_device_environment(meta);
         }
         let st = self.state.lock().await;
         let last_obs_id = st
@@ -5261,11 +5279,21 @@ impl PhoneClient {
             ax_screen_opt,
             fg_bundle_for_history,
             rendered_png,
+            clean_png_opt,
+            dual_capture_rgb_opt,
             inline_image,
             final_dhash_opt,
+            raw_dhash_opt,
             screen_moving,
             ax_screenshot_skew_ms,
             reused_prev_ax,
+            luma_mean_opt,
+            appearance_str,
+            redacted_bboxes_px,
+            otp_redacted_count,
+            wireframe_synthesized,
+            som_drawn,
+            vision_raw_opt,
         ) = if let Some((iw, ih)) = fast_none_ihdr {
             (
                 iw,
@@ -5278,9 +5306,19 @@ impl PhoneClient {
                 raw_png,
                 None,
                 None,
+                None,
+                None,
+                None,
                 false,
                 None,
                 false,
+                None,
+                "unknown",
+                Vec::new(),
+                0usize,
+                false,
+                false,
+                None,
             )
         } else {
             // Phase 1: Overlap CPU image decode + blank-frame detection + 64-bit dHash with
@@ -5289,6 +5327,7 @@ impl PhoneClient {
             // e.g. no-op taps where iOS emits no AX push) use a cancel-safe 250 ms AX grace probe
             // and fall back to the cached AX tree instead of stalling ~1.2 s.
             let shot_done_at = Instant::now();
+            let traj_enabled = self.trajectory.is_enabled();
             let (prev_unchanged_candidate, prev_blank_candidate) =
                 if mode == ElementsMode::Auto && region_opt.is_none() {
                     let st = self.state.lock().await;
@@ -5319,6 +5358,7 @@ impl PhoneClient {
                 u32,
                 u32,
                 image::RgbImage,
+                Option<image::RgbImage>,
                 Option<Vec<u8>>,
                 i32,
                 i32,
@@ -5356,8 +5396,9 @@ impl PhoneClient {
                     } else {
                         false
                     };
-                    let (work_rgb, reusable_raw_png, offset_x, offset_y) =
+                    let (work_rgb, full_rgb_for_clean, reusable_raw_png, offset_x, offset_y) =
                         if let Some(reg) = region_opt {
+                            let full_copy = traj_enabled.then(|| full_rgb.clone());
                             let (cropped, [cx, cy, _, _]) = crop_region(
                                 &image::DynamicImage::ImageRgb8(full_rgb),
                                 reg.x,
@@ -5365,18 +5406,19 @@ impl PhoneClient {
                                 reg.width,
                                 reg.height,
                             )?;
-                            (cropped.into_rgb8(), None, cx as i32, cy as i32)
+                            (cropped.into_rgb8(), full_copy, None, cx as i32, cy as i32)
                         } else {
                             // Reuse the original bytes when unmutated ONLY if already 8-bit so
                             // 16-bit Display P3 screenshots are always normalized down to 8-bit.
                             let reusable = (!is_high_bit_depth).then_some(raw_png);
-                            (full_rgb, reusable, 0, 0)
+                            (full_rgb, None, reusable, 0, 0)
                         };
                     let frame_dhash = compute_dhash64_rgb(&work_rgb);
                     Ok((
                         full_w,
                         full_h,
                         work_rgb,
+                        full_rgb_for_clean,
                         reusable_raw_png,
                         offset_x,
                         offset_y,
@@ -5389,6 +5431,7 @@ impl PhoneClient {
                     full_w,
                     full_h,
                     work_rgb,
+                    full_rgb_for_clean,
                     reusable_raw_png,
                     offset_x,
                     offset_y,
@@ -5401,14 +5444,14 @@ impl PhoneClient {
                 let decoded = decode_fut.await.map_err(|e| {
                     CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
                 })??;
-                let repeated_blank = decoded.6
+                let repeated_blank = decoded.7
                     && prev_blank_candidate.is_some_and(|(bh, bdims)| {
-                        decoded.7 == bh && (decoded.0, decoded.1) == bdims
+                        decoded.8 == bh && (decoded.0, decoded.1) == bdims
                     });
                 let (ax_opt, reused) = if let Some((prev_h, prev_dims, prev_scr)) =
                     prev_unchanged_candidate
-                    && !decoded.6
-                    && decoded.7 == prev_h
+                    && !decoded.7
+                    && decoded.8 == prev_h
                     && (decoded.0, decoded.1) == prev_dims
                 {
                     match self
@@ -5573,7 +5616,7 @@ impl PhoneClient {
             //   the screenshot is a solid blank/sleeping/DRM frame where CPU OCR would waste 2–30s
             //   scanning solid black pixels), skip full-screen CPU `extract_elements` completely.
             // - `Hybrid` / `Vision` / `Ocr` (or `Auto` with sparse AX `< 3` on a non-blank frame):
-            //   run `extract_elements_nonblocking_local_rgb` directly on the decoded `RgbImage`
+            //   run `extract_elements_nonblocking_local_rgb_with_raw` directly on the decoded `RgbImage`
             //   (and fuse with AX only for `Auto`/`Hybrid`).
             let status_bar_cutoff = if region_opt.is_none() {
                 (f64::from(full_h) * 0.045) as i32
@@ -5593,147 +5636,169 @@ impl PhoneClient {
             let skip_blank_auto_ocr =
                 mode == ElementsMode::Auto && region_opt.is_none() && is_blank_real_frame;
 
-            let (work_rgb, reusable_raw_png, mut elements, engine_name) = if mode
-                == ElementsMode::None
-            {
-                (work_rgb, reusable_raw_png, Vec::new(), "none".to_string())
-            } else if mode == ElementsMode::Ax {
-                (
-                    work_rgb,
-                    reusable_raw_png,
-                    ax_ui_elements.clone(),
-                    "ax".to_string(),
-                )
-            } else if use_ax_fast_path {
-                (
-                    work_rgb,
-                    reusable_raw_png,
-                    ax_ui_elements.clone(),
-                    "ax_fast".to_string(),
-                )
-            } else if skip_blank_auto_ocr {
-                warnings.push(
-                    "Screen appears blank, asleep, or locked; wake or unlock the device before retrying."
-                        .to_string(),
-                );
-                {
-                    let mut st = self.state.lock().await;
-                    st.last_foreground_bundle = None;
-                }
-                (
-                    work_rgb,
-                    reusable_raw_png,
-                    ax_ui_elements.clone(),
-                    "blank_screen".to_string(),
-                )
-            } else {
-                let vision_started = Instant::now();
-                // Non-blocking local-only ONNX OCR path (`C2.6` / `W1-4` / `W1-5`):
-                // - Passes the already-decoded `RgbImage` straight to `recognize_with_onnx_local_only_rgb`
-                //   (zero PNG re-decode, parallel OCR + AetherUI on per-model session locks).
-                // - If weights are missing or corrupt, spawns a single-flight background prefetch
-                //   (`tokio::spawn`) and falls back immediately without blocking `observe()`.
-                #[cfg(feature = "onnx")]
-                maybe_prefetch_onnx_ocr_models_nonblocking(mode);
-
-                let prefer_semantic_roles = mode == ElementsMode::Vision || labeled_ax_count < 3;
-                let skip_icon_detector = opts.skip_icon_detector || mode == ElementsMode::Ocr;
-                let (
-                    work_rgb,
-                    reusable_raw_png,
-                    mut ocr_elements,
-                    ocr_engine,
-                    ocr_warnings,
-                    needs_bg_prefetch,
-                ) = tokio::task::spawn_blocking(move || -> CoreResult<_> {
-                    let ocr_opts = OcrOptions {
-                        lang: ocr_lang,
-                        offset_x,
-                        offset_y,
-                        prefer_semantic_roles,
-                        skip_icon_detector,
-                        ..Default::default()
-                    };
-                    let (els, eng, needs_prefetch) = extract_elements_nonblocking_local_rgb(
-                        &work_rgb,
-                        reusable_raw_png.as_deref(),
-                        mode,
-                        &ocr_opts,
-                    )?;
-                    let mut warns = Vec::new();
-                    if eng == "none" {
-                        let tess = detect_tesseract_info(None);
-                        let vision = detect_vision_info(None);
-                        if let Some(hint) = ocr_unavailable_hint(&tess, &vision) {
-                            warns.push(hint);
-                        }
-                    } else if eng == "tesseract" {
-                        let tess = detect_tesseract_info(None);
-                        let vision = detect_vision_info(None);
-                        if let Some(warn) = ocr_degraded_warning(&tess, &vision) {
-                            tracing::warn!("{warn}");
-                            warns.push(warn);
-                        }
-                    }
-                    Ok((
+            let (work_rgb, reusable_raw_png, mut elements, engine_name, mut vision_raw_opt) =
+                if mode == ElementsMode::None {
+                    (
                         work_rgb,
                         reusable_raw_png,
-                        els,
-                        eng.to_string(),
-                        warns,
-                        needs_prefetch,
-                    ))
-                })
-                .await
-                .map_err(|e| CoreError::coded("INTERNAL", format!("OCR task panicked: {e}")))??;
-                #[cfg(feature = "onnx")]
-                if needs_bg_prefetch {
+                        Vec::new(),
+                        "none".to_string(),
+                        None,
+                    )
+                } else if mode == ElementsMode::Ax {
+                    (
+                        work_rgb,
+                        reusable_raw_png,
+                        ax_ui_elements.clone(),
+                        "ax".to_string(),
+                        None,
+                    )
+                } else if use_ax_fast_path {
+                    (
+                        work_rgb,
+                        reusable_raw_png,
+                        ax_ui_elements.clone(),
+                        "ax_fast".to_string(),
+                        None,
+                    )
+                } else if skip_blank_auto_ocr {
+                    warnings.push(
+                        "Screen appears blank, asleep, or locked; wake or unlock the device before retrying."
+                            .to_string(),
+                    );
+                    {
+                        let mut st = self.state.lock().await;
+                        st.last_foreground_bundle = None;
+                    }
+                    (
+                        work_rgb,
+                        reusable_raw_png,
+                        ax_ui_elements.clone(),
+                        "blank_screen".to_string(),
+                        None,
+                    )
+                } else {
+                    let vision_started = Instant::now();
+                    // Non-blocking local-only ONNX OCR path (`C2.6` / `W1-4` / `W1-5`):
+                    // - Passes the already-decoded `RgbImage` straight to `recognize_with_onnx_local_only_rgb_with_raw`
+                    //   (zero PNG re-decode, parallel OCR + AetherUI on per-model session locks).
+                    // - If weights are missing or corrupt, spawns a single-flight background prefetch
+                    //   (`tokio::spawn`) and falls back immediately without blocking `observe()`.
+                    #[cfg(feature = "onnx")]
                     maybe_prefetch_onnx_ocr_models_nonblocking(mode);
-                }
-                #[cfg(not(feature = "onnx"))]
-                let _ = needs_bg_prefetch;
-                warnings.extend(ocr_warnings);
 
-                if let Some(ax_screen) = ax_screen_opt.as_ref() {
-                    if !ax_ui_elements.is_empty() && !ocr_elements.is_empty() {
-                        if is_blank_real_frame {
-                            let wf_fused = fuse_ax_and_ocr(
-                                &ax_ui_elements,
-                                &ocr_elements,
-                                &FusionOptions {
-                                    containment_threshold: Some(0.75),
-                                    ..FusionOptions::default()
-                                },
-                            );
-                            ax_ui_elements = wf_fused.into_ui_elements();
+                    let prefer_semantic_roles =
+                        mode == ElementsMode::Vision || labeled_ax_count < 3;
+                    let skip_icon_detector = opts.skip_icon_detector || mode == ElementsMode::Ocr;
+                    let capture_raw = traj_enabled;
+                    let (
+                        work_rgb,
+                        reusable_raw_png,
+                        mut ocr_elements,
+                        ocr_engine,
+                        ocr_warnings,
+                        needs_bg_prefetch,
+                        raw_snap,
+                    ) = tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                        let ocr_opts = OcrOptions {
+                            lang: ocr_lang,
+                            offset_x,
+                            offset_y,
+                            prefer_semantic_roles,
+                            skip_icon_detector,
+                            ..Default::default()
+                        };
+                        let (els, eng, needs_prefetch, raw_snap) =
+                            extract_elements_nonblocking_local_rgb_with_raw(
+                                &work_rgb,
+                                reusable_raw_png.as_deref(),
+                                mode,
+                                &ocr_opts,
+                                capture_raw,
+                            )?;
+                        let mut warns = Vec::new();
+                        if eng == "none" {
+                            let tess = detect_tesseract_info(None);
+                            let vision = detect_vision_info(None);
+                            if let Some(hint) = ocr_unavailable_hint(&tess, &vision) {
+                                warns.push(hint);
+                            }
+                        } else if eng == "tesseract" {
+                            let tess = detect_tesseract_info(None);
+                            let vision = detect_vision_info(None);
+                            if let Some(warn) = ocr_degraded_warning(&tess, &vision) {
+                                tracing::warn!("{warn}");
+                                warns.push(warn);
+                            }
                         }
-                        enrich_vision_elements_with_ax(
-                            &mut ocr_elements,
-                            ax_screen,
-                            full_w,
-                            full_h,
-                            region_opt,
-                        );
-                    } else if !ax_ui_elements.is_empty() && ocr_elements.is_empty() {
-                        ocr_elements = ax_ui_elements.clone();
-                    } else {
-                        enrich_vision_elements_with_ax(
-                            &mut ocr_elements,
-                            ax_screen,
-                            full_w,
-                            full_h,
-                            region_opt,
+                        Ok((
+                            work_rgb,
+                            reusable_raw_png,
+                            els,
+                            eng.to_string(),
+                            warns,
+                            needs_prefetch,
+                            raw_snap,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| {
+                        CoreError::coded("INTERNAL", format!("OCR task panicked: {e}"))
+                    })??;
+                    #[cfg(feature = "onnx")]
+                    if needs_bg_prefetch {
+                        maybe_prefetch_onnx_ocr_models_nonblocking(mode);
+                    }
+                    #[cfg(not(feature = "onnx"))]
+                    let _ = needs_bg_prefetch;
+                    warnings.extend(ocr_warnings);
+
+                    if let Some(ax_screen) = ax_screen_opt.as_ref() {
+                        if !ax_ui_elements.is_empty() && !ocr_elements.is_empty() {
+                            if is_blank_real_frame {
+                                let wf_fused = fuse_ax_and_ocr(
+                                    &ax_ui_elements,
+                                    &ocr_elements,
+                                    &FusionOptions {
+                                        containment_threshold: Some(0.75),
+                                        ..FusionOptions::default()
+                                    },
+                                );
+                                ax_ui_elements = wf_fused.into_ui_elements();
+                            }
+                            enrich_vision_elements_with_ax(
+                                &mut ocr_elements,
+                                ax_screen,
+                                full_w,
+                                full_h,
+                                region_opt,
+                            );
+                        } else if !ax_ui_elements.is_empty() && ocr_elements.is_empty() {
+                            ocr_elements = ax_ui_elements.clone();
+                        } else {
+                            enrich_vision_elements_with_ax(
+                                &mut ocr_elements,
+                                ax_screen,
+                                full_w,
+                                full_h,
+                                region_opt,
+                            );
+                        }
+                    }
+                    if self.trajectory.is_enabled() {
+                        self.trajectory.stage_step_timing(
+                            "vision_ocr",
+                            vision_started.elapsed().as_millis() as u64,
                         );
                     }
-                }
-                if self.trajectory.is_enabled() {
-                    self.trajectory.stage_step_timing(
-                        "vision_ocr",
-                        vision_started.elapsed().as_millis() as u64,
-                    );
-                }
-                (work_rgb, reusable_raw_png, ocr_elements, ocr_engine)
-            };
+                    (
+                        work_rgb,
+                        reusable_raw_png,
+                        ocr_elements,
+                        ocr_engine,
+                        raw_snap,
+                    )
+                };
 
             // Phase 2.2: Recover 1–2 missing bottom tab-bar slots on full-screen portrait frames
             // before SoM badge rendering.
@@ -5808,12 +5873,22 @@ impl PhoneClient {
             } else {
                 None
             };
+            let wants_dual_capture = traj_enabled
+                && trajectory_dual_capture_enabled()
+                && engine_name == "ax_fast"
+                && vision_raw_opt.is_none()
+                && !is_blank_real_frame;
             type RenderedObserveTuple = (
                 Vec<UiElement>,
                 Vec<u8>,
+                Option<Vec<u8>>,
+                Option<image::RgbImage>,
                 Option<InlineImageBlock>,
                 u64,
+                f32,
+                Vec<[i32; 4]>,
                 usize,
+                bool,
                 bool,
                 u64,
                 Option<u64>,
@@ -5821,10 +5896,15 @@ impl PhoneClient {
             let (
                 elements,
                 rendered_png,
+                clean_png_opt,
+                dual_capture_rgb_opt,
                 inline_image,
                 final_dhash,
+                luma_mean,
+                redacted_bboxes_px,
                 otp_redacted_count,
                 wireframe_synthesized,
+                som_drawn,
                 render_ms,
                 inline_encode_ms,
             ) = tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
@@ -5847,10 +5927,34 @@ impl PhoneClient {
                 if otp_report.redacted_count > 0 {
                     mutated = true;
                 }
+                let redacted_bboxes_px: Vec<[i32; 4]> = otp_report
+                    .redacted_boxes
+                    .iter()
+                    .map(|rb| {
+                        [
+                            rb.bounds.x + offset_x,
+                            rb.bounds.y + offset_y,
+                            rb.bounds.width,
+                            rb.bounds.height,
+                        ]
+                    })
+                    .collect();
+                let clean_full_rgb_opt = full_rgb_for_clean.map(|mut full_clean| {
+                    let _ = redact_otp_boxes_in_rgb(&mut full_clean, &elements, &otp_cfg);
+                    full_clean
+                });
+                let luma_mean = compute_mean_luma_rgb(clean_full_rgb_opt.as_ref().unwrap_or(&rgb));
                 scrub_otp_in_elements(&mut elements, &otp_cfg);
                 if !ax_ui_elements.is_empty() {
                     scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
                 }
+
+                // Capture clean post-OTP-redaction RGB for opt-in dual capture before overlays.
+                let dual_capture_rgb_opt = if wants_dual_capture {
+                    Some(clean_full_rgb_opt.clone().unwrap_or_else(|| rgb.clone()))
+                } else {
+                    None
+                };
 
                 // 2. Detect DRM/blank screen on `&rgb` and lazily promote to `RgbaImage`
                 //    only when wireframe, grid, or SoM overlays actually draw.
@@ -5884,7 +5988,8 @@ impl PhoneClient {
                     draw_coordinate_grid_rgba(rgba, grid_step)?;
                     mutated = true;
                 }
-                if draw_som && !elements.is_empty() {
+                let som_drawn = draw_som && !elements.is_empty();
+                if som_drawn {
                     let rgba = rgba_opt.get_or_insert_with(|| {
                         image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
                     });
@@ -5901,6 +6006,38 @@ impl PhoneClient {
                     }
                     mutated = true;
                 }
+
+                // 4. Preserve a clean post-OTP-redaction full-frame image for trajectory
+                //    self-augmentation whenever overlays or cropping mutated the primary screenshot.
+                let needs_clean_artifact = traj_enabled
+                    && (som_drawn || draw_grid || wireframe_synthesized || region_opt.is_some());
+                let clean_png_opt = if needs_clean_artifact {
+                    if region_opt.is_none()
+                        && otp_report.redacted_count == 0
+                        && let Some(ref raw) = reusable_raw_png
+                        && (!wants_jpeg_disk || raw.starts_with(&[0xFF, 0xD8]))
+                    {
+                        Some(raw.clone())
+                    } else {
+                        let clean_src = clean_full_rgb_opt.as_ref().unwrap_or(&rgb);
+                        if wants_jpeg_disk {
+                            let mut buf = Vec::with_capacity(256 * 1024);
+                            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                                &mut buf,
+                                jpeg_disk_quality,
+                            );
+                            enc.encode_image(clean_src)
+                                .map_err(|e| CoreError::Vision(e.into()))?;
+                            Some(buf)
+                        } else {
+                            Some(encode_fast_png(&image::DynamicImage::ImageRgb8(
+                                clean_src.clone(),
+                            ))?)
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let final_img = match rgba_opt {
                     Some(rgba) => image::DynamicImage::ImageRgba8(rgba),
@@ -5955,10 +6092,15 @@ impl PhoneClient {
                 Ok((
                     elements,
                     png,
+                    clean_png_opt,
+                    dual_capture_rgb_opt,
                     inline_image,
                     final_dhash,
+                    luma_mean,
+                    redacted_bboxes_px,
                     otp_report.redacted_count,
                     wireframe_synthesized,
+                    som_drawn,
                     render_ms,
                     inline_encode_ms,
                 ))
@@ -5967,6 +6109,11 @@ impl PhoneClient {
             .map_err(|e| {
                 CoreError::coded("INTERNAL", format!("Vision render task panicked: {e}"))
             })??;
+            if let Some(ref mut vraw) = vision_raw_opt {
+                for ob in &mut vraw.ocr_boxes {
+                    ob.label = scrub_otp_text(&ob.label);
+                }
+            }
             if self.trajectory.is_enabled() {
                 self.trajectory.stage_step_timing("render", render_ms);
                 if let Some(ms) = inline_encode_ms {
@@ -5981,6 +6128,7 @@ impl PhoneClient {
             if wireframe_synthesized {
                 warnings.push("Synthesized AX wireframe overlay on DRM/blank screen.".to_string());
             }
+            let appearance_str = appearance_from_luma(luma_mean);
             (
                 full_w,
                 full_h,
@@ -5990,82 +6138,38 @@ impl PhoneClient {
                 ax_screen_opt,
                 fg_bundle_for_history,
                 rendered_png,
+                clean_png_opt,
+                dual_capture_rgb_opt,
                 inline_image,
                 Some(final_dhash),
+                Some(frame_dhash),
                 screen_moving,
                 ax_screenshot_skew_ms,
                 reused_prev_ax,
+                Some((luma_mean * 100.0).round() / 100.0),
+                appearance_str,
+                redacted_bboxes_px,
+                otp_redacted_count,
+                wireframe_synthesized,
+                som_drawn,
+                vision_raw_opt,
             )
         };
-        let _ = reused_prev_ax;
 
-        // Save screenshot inside private runtime dir with matching extension (`.jpg` vs `.png`)
-        let disk_stage_started = Instant::now();
-        let shots_dir = self.runtime_dir.join("screenshots");
-        std::fs::create_dir_all(&shots_dir)?;
-        let fallback_ext = if rendered_png.starts_with(&[0xFF, 0xD8]) {
-            "jpg"
-        } else {
-            "png"
+        // Compute display geometry, foreground app, active alert, and keyboard overlay BEFORE
+        // staging trajectory artifacts so `observe_elements.json` has complete metadata.
+        let (cached_geom, cached_fg, cached_dev_info) = {
+            let st = self.state.lock().await;
+            (
+                st.last_geometry.clone(),
+                st.last_foreground_bundle.clone(),
+                st.last_device_info.clone(),
+            )
         };
-        let fallback_name = format!("obs-{}.{fallback_ext}", uuid::Uuid::new_v4());
-        let (screenshot_path, strip_warning) =
-            resolve_runtime_output_path(opts.output_path.as_deref(), &shots_dir, &fallback_name);
-        if let Some(warn_msg) = strip_warning {
-            warnings.push(warn_msg);
-        }
-        write_0600_bytes(&screenshot_path, &rendered_png)?;
-        if self.trajectory.is_enabled() {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            let halted = self.trajectory_halted_reason();
-            self.trajectory.sync_with_lease(lease_snap.as_ref(), halted);
-            let mime = if fallback_ext == "jpg" {
-                "image/jpeg"
-            } else {
-                "image/png"
-            };
-            let (art_w, art_h) =
-                image_dimensions_from_bytes(&rendered_png).unwrap_or((full_w, full_h));
-            self.trajectory.stage_artifact_with_dhash(
-                "screenshot",
-                "observe",
-                fallback_ext,
-                mime,
-                &rendered_png,
-                Some(art_w),
-                Some(art_h),
-                final_dhash_opt,
-            );
-            let ax_payload = serde_json::json!({
-                "width": full_w,
-                "height": full_h,
-                "elements_engine": engine_name,
-                "elements": elements,
-                "ax_screen": ax_screen_opt,
-                "warnings": warnings,
-            });
-            self.trajectory
-                .stage_json_artifact("ax_tree", "observe_elements", &ax_payload);
-            let fg_for_step = match fg_bundle_for_history.as_ref() {
-                Some(b) => Some(b.clone()),
-                None => self.state.lock().await.last_foreground_bundle.clone(),
-            };
-            if let Some(fg) = fg_for_step {
-                self.trajectory.stage_foreground_app(fg);
-            }
-            self.trajectory.stage_step_timing(
-                "disk_stage",
-                disk_stage_started.elapsed().as_millis() as u64,
-            );
-        }
-
         let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
             f64::from(full_w) / ax_scr.width
         } else {
-            self.state
-                .lock()
-                .await
-                .last_geometry
+            cached_geom
                 .as_ref()
                 .map(|g| {
                     if g.width == full_w && g.height == full_h {
@@ -6078,13 +6182,7 @@ impl PhoneClient {
                 })
                 .unwrap_or_else(|| if full_w.min(full_h) >= 1000 { 3.0 } else { 2.0 })
         };
-        let prev_orientation = self
-            .state
-            .lock()
-            .await
-            .last_geometry
-            .as_ref()
-            .map(|g| g.orientation.clone());
+        let prev_orientation = cached_geom.as_ref().map(|g| g.orientation.clone());
         let orientation = if full_w > full_h {
             match prev_orientation.as_deref() {
                 Some("landscape_right") => "landscape_right",
@@ -6105,8 +6203,168 @@ impl PhoneClient {
             source_height: full_h,
             orientation: orientation.to_string(),
         };
+        let active_alert = ax_screen_opt.as_ref().and_then(detect_active_alert);
+        let (keyboard_visible, keyboard_bounds) = ax_screen_opt
+            .as_ref()
+            .map(|scr| detect_ios_keyboard_overlay(scr, full_w, full_h))
+            .unwrap_or((false, None));
+        let fg_for_step = fg_bundle_for_history.clone().or(cached_fg);
 
+        // Save screenshot inside private runtime dir with matching extension (`.jpg` vs `.png`)
+        let disk_stage_started = Instant::now();
+        let shots_dir = self.runtime_dir.join("screenshots");
+        std::fs::create_dir_all(&shots_dir)?;
+        let fallback_ext = if rendered_png.starts_with(&[0xFF, 0xD8]) {
+            "jpg"
+        } else {
+            "png"
+        };
+        let fallback_name = format!("obs-{}.{fallback_ext}", uuid::Uuid::new_v4());
+        let (screenshot_path, strip_warning) =
+            resolve_runtime_output_path(opts.output_path.as_deref(), &shots_dir, &fallback_name);
+        if let Some(warn_msg) = strip_warning {
+            warnings.push(warn_msg);
+        }
+        write_0600_bytes(&screenshot_path, &rendered_png)?;
         let (obs_id, sha) = make_observation_id(&rendered_png);
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let halted = self.trajectory_halted_reason();
+            self.trajectory.sync_with_lease(lease_snap.as_ref(), halted);
+            let dev_meta = infer_ios_device_metadata(
+                self.backend.platform(),
+                self.backend.is_mock(),
+                cached_dev_info.as_ref(),
+                full_w,
+                full_h,
+                scale,
+            );
+            self.trajectory.update_device_environment(dev_meta);
+            let mime = if fallback_ext == "jpg" {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            let (art_w, art_h) =
+                image_dimensions_from_bytes(&rendered_png).unwrap_or((full_w, full_h));
+            let primary_ss_path = self.trajectory.stage_artifact_with_dhash(
+                "screenshot",
+                "observe",
+                fallback_ext,
+                mime,
+                &rendered_png,
+                Some(art_w),
+                Some(art_h),
+                final_dhash_opt,
+            );
+            let clean_ss_path = if let Some(ref clean_bytes) = clean_png_opt {
+                let clean_ext = if clean_bytes.starts_with(&[0xFF, 0xD8]) {
+                    "jpg"
+                } else {
+                    "png"
+                };
+                let clean_mime = if clean_ext == "jpg" {
+                    "image/jpeg"
+                } else {
+                    "image/png"
+                };
+                let (cw, ch) = image_dimensions_from_bytes(clean_bytes).unwrap_or((full_w, full_h));
+                self.trajectory.stage_artifact_with_dhash(
+                    "screenshot_clean",
+                    "observe_clean",
+                    clean_ext,
+                    clean_mime,
+                    clean_bytes,
+                    Some(cw),
+                    Some(ch),
+                    raw_dhash_opt,
+                )
+            } else {
+                primary_ss_path
+            };
+            let frame_dhash_hex = raw_dhash_opt
+                .or(final_dhash_opt)
+                .map(|h| format!("{h:016x}"));
+            let ax_payload = serde_json::json!({
+                "width": full_w,
+                "height": full_h,
+                "elements_engine": engine_name,
+                "foreground_app": fg_for_step,
+                "display": {
+                    "pixel_width": full_w,
+                    "pixel_height": full_h,
+                    "point_width": screen_geom.point_width(),
+                    "point_height": screen_geom.point_height(),
+                    "scale_factor": (scale * 100.0).round() / 100.0,
+                    "orientation": orientation,
+                },
+                "appearance": appearance_str,
+                "luma_mean": luma_mean_opt,
+                "render_flags": {
+                    "som_drawn": som_drawn,
+                    "grid_drawn": draw_grid,
+                    "wireframe_synthesized": wireframe_synthesized,
+                    "otp_redacted": otp_redacted_count > 0,
+                    "otp_redacted_count": otp_redacted_count,
+                    "region_cropped": region_opt.is_some(),
+                    "clean_screenshot_artifact": clean_ss_path,
+                },
+                "redacted_bboxes_px": redacted_bboxes_px,
+                "ax_sync": {
+                    "screen_moving": screen_moving,
+                    "ax_screenshot_skew_ms": ax_screenshot_skew_ms,
+                    "reused_prev_ax": reused_prev_ax,
+                    "frame_dhash": frame_dhash_hex,
+                },
+                "active_alert": active_alert,
+                "keyboard_visible": keyboard_visible,
+                "keyboard_bounds": keyboard_bounds,
+                "vision_raw": vision_raw_opt,
+                "elements": elements,
+                "ax_screen": ax_screen_opt,
+                "warnings": warnings,
+            });
+            self.trajectory
+                .stage_json_artifact("ax_tree", "observe_elements", &ax_payload);
+            if let Some(fg) = fg_for_step.clone() {
+                self.trajectory.stage_foreground_app(fg);
+            }
+            self.trajectory.stage_step_timing(
+                "disk_stage",
+                disk_stage_started.elapsed().as_millis() as u64,
+            );
+
+            // P1 Opt-In Non-Blocking Dual Capture: run AetherUI ONNX in a detached background
+            // task on AX-only `ax_fast` frames and write a `0600` sidecar JSON in `artifacts/`.
+            if let Some(dual_rgb) = dual_capture_rgb_opt
+                && let Some(session_dir) = self.trajectory.active_session_dir()
+            {
+                let obs_id_bg = obs_id.clone();
+                let dhash_bg = frame_dhash_hex.clone();
+                let fg_bg = fg_for_step.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(Some(vraw)) = agent_iphone_vision::detect_aether_ui_raw_only_rgb(
+                        &dual_rgb, true, true, None,
+                    ) {
+                        let sidecar = serde_json::json!({
+                            "kind": "vision_raw_async",
+                            "observation_id": obs_id_bg,
+                            "frame_dhash": dhash_bg,
+                            "foreground_app": fg_bg,
+                            "generated_at": chrono::Utc::now().to_rfc3339(),
+                            "vision_raw": vraw,
+                        });
+                        let label = format!("vision_raw_async_{obs_id_bg}");
+                        let _ = TrajectoryCollector::write_sidecar_json_to_session_dir(
+                            &session_dir,
+                            &label,
+                            &sidecar,
+                        );
+                    }
+                });
+            }
+        }
+
         let ts = chrono::Utc::now().to_rfc3339();
         let method_name = if used_live_stream {
             "live_hevc_stream".to_string()
@@ -6150,8 +6408,6 @@ impl PhoneClient {
         self.reconcile_takeover_guard();
         self.takeover_guard.record_observe_success();
         self.taint.record_fresh_observe(&obs_id);
-
-        let active_alert = ax_screen_opt.as_ref().and_then(detect_active_alert);
 
         let obs = PhoneObservation {
             ok: true,
@@ -6386,7 +6642,8 @@ impl PhoneClient {
         let (foreground_bundle, cached_ax_elements, live_ax_ok) = self
             .resolve_foreground_context_with_budget(preflight_budget)
             .await;
-        if self.trajectory.is_enabled() {
+        let (pre_obs_id_for_fb, pre_fg_for_fb, pre_ax_sig_for_fb) = if self.trajectory.is_enabled()
+        {
             self.trajectory.stage_step_timing(
                 "preflight_ax",
                 preflight_started.elapsed().as_millis() as u64,
@@ -6394,17 +6651,32 @@ impl PhoneClient {
             if let Some(ref fg) = foreground_bundle {
                 self.trajectory.stage_foreground_app(fg.clone());
             }
-            let pre_obs = self
-                .state
-                .lock()
-                .await
+            let st = self.state.lock().await;
+            let pre_obs = st
                 .last_observation
                 .as_ref()
                 .map(|o| o.observation_id.clone());
-            if let Some(pre_id) = pre_obs {
-                self.trajectory.stage_pre_observation_id(pre_id);
+            let pre_fg = foreground_bundle
+                .clone()
+                .or_else(|| st.last_foreground_bundle.clone());
+            let pre_sig = st.last_ax_screen.as_ref().map(ax_screen_signature);
+            drop(st);
+            if let Some(ref pre_id) = pre_obs {
+                self.trajectory.stage_pre_observation_id(pre_id.clone());
             }
-        }
+            (pre_obs, pre_fg, pre_sig)
+        } else {
+            (None, None, None)
+        };
+        let mut resolved_fb_point_px: Option<[i32; 2]> = None;
+        let mut resolved_fb_bbox_px: Option<[i32; 4]> = None;
+        let mut resolved_fb_source: Option<String> = None;
+        let mut resolved_fb_role: Option<String> = None;
+        let selector_or_intent_for_fb: Option<Value> = req
+            .selector
+            .clone()
+            .or_else(|| req.element_ref.as_ref().map(|r| Value::String(r.clone())))
+            .or_else(|| req.label.as_ref().map(|l| Value::String(l.clone())));
 
         // Single non-batch `Home` 3s escape (`#6367`): when a hung foreground app prevents live
         // AX reads, allow a single non-batch `home` press ONLY if the cached observation did not
@@ -7347,6 +7619,15 @@ impl PhoneClient {
                             "coordinates"
                         };
                         let target_meta = if let Some(el) = matched_el {
+                            resolved_fb_point_px = Some([el.center.x, el.center.y]);
+                            resolved_fb_bbox_px = Some([
+                                el.bounds.x,
+                                el.bounds.y,
+                                el.bounds.width,
+                                el.bounds.height,
+                            ]);
+                            resolved_fb_source = Some(el.source.clone());
+                            resolved_fb_role = Some(el.role.clone());
                             serde_json::json!({
                                 "kind": kind,
                                 "ref": el.ref_id,
@@ -7366,6 +7647,10 @@ impl PhoneClient {
                                 "auto_scrolled": scrolled,
                             })
                         } else {
+                            if let (Some(rx), Some(ry)) = (req.x, req.y) {
+                                resolved_fb_point_px = Some([rx.round() as i32, ry.round() as i32]);
+                            }
+                            resolved_fb_source = Some(kind.to_string());
                             serde_json::json!({
                                 "kind": kind,
                                 "ref": req.element_ref,
@@ -8520,6 +8805,39 @@ impl PhoneClient {
         } else {
             None
         };
+
+        if self.trajectory.is_enabled() {
+            let (post_fg_for_fb, post_ax_sig_for_fb) = {
+                let st = self.state.lock().await;
+                (
+                    st.last_foreground_bundle.clone(),
+                    st.last_ax_screen.as_ref().map(ax_screen_signature),
+                )
+            };
+            let foreground_changed = match (pre_fg_for_fb.as_deref(), post_fg_for_fb.as_deref()) {
+                (Some(a), Some(b)) => Some(a != b),
+                _ => None,
+            };
+            let post_ax_changed = match (pre_ax_sig_for_fb.as_ref(), post_ax_sig_for_fb.as_ref()) {
+                (Some(a), Some(b)) => Some(a != b),
+                _ => None,
+            };
+            let post_obs_id_for_fb = observation.as_ref().map(|o| o.observation_id.clone());
+            self.trajectory.stage_action_feedback(serde_json::json!({
+                "action": action,
+                "pre_observation_id": pre_obs_id_for_fb,
+                "post_observation_id": post_obs_id_for_fb,
+                "resolved_point_px": resolved_fb_point_px,
+                "resolved_bbox_px": resolved_fb_bbox_px,
+                "resolved_source": resolved_fb_source,
+                "resolved_role": resolved_fb_role,
+                "selector_or_intent": selector_or_intent_for_fb,
+                "screen_changed": extra.get("screen_changed").and_then(Value::as_bool),
+                "screen_dhash_distance": Value::Null,
+                "foreground_changed": foreground_changed,
+                "post_ax_changed": post_ax_changed,
+            }));
+        }
 
         let mut resp = Map::new();
         resp.insert("ok".into(), Value::Bool(true));
@@ -13106,18 +13424,222 @@ fn parse_flow_optional_bool(step: &Value, key: &str) -> CoreResult<Option<bool>>
     }
 }
 
+/// Scrub any raw secret value from a [`CoreError`] before returning it to callers or
+/// recording it in audit logs / trajectories (`fill_secret` defense-in-depth).
+fn scrub_secret_from_core_error(err: CoreError, secret: &str) -> CoreError {
+    if secret.is_empty() {
+        return err;
+    }
+    const REDACTED: &str = "[REDACTED_SECRET]";
+    fn scrub_json(val: Value, secret: &str) -> Value {
+        match val {
+            Value::String(s) => Value::String(s.replace(secret, REDACTED)),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|v| scrub_json(v, secret)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, scrub_json(v, secret)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    match err {
+        CoreError::Coded {
+            code,
+            message,
+            hint,
+            details,
+        } => CoreError::Coded {
+            code,
+            message: message.replace(secret, REDACTED),
+            hint: hint.map(|h| h.replace(secret, REDACTED)),
+            details: scrub_json(details, secret),
+        },
+        other => {
+            let rendered = other.to_string();
+            if rendered.contains(secret) {
+                let code = other.code().to_string();
+                CoreError::coded(code, rendered.replace(secret, REDACTED))
+            } else {
+                other
+            }
+        }
+    }
+}
+
+/// Detect whether the iOS software keyboard is currently visible from an [`AxScreen`] snapshot
+/// and return its union pixel bounding box when present.
+fn detect_ios_keyboard_overlay(
+    ax_screen: &AxScreen,
+    full_w: u32,
+    full_h: u32,
+) -> (bool, Option<Bounds>) {
+    if ax_screen.width < 1.0 || ax_screen.height < 1.0 {
+        return (false, None);
+    }
+    let sx = f64::from(full_w) / ax_screen.width;
+    let sy = f64::from(full_h) / ax_screen.height;
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut has_keyboard_container = false;
+    let mut key_count = 0usize;
+
+    for el in &ax_screen.elements {
+        if !el.on_screen {
+            continue;
+        }
+        let role_l = el.role.to_ascii_lowercase();
+        let ident_l = el
+            .identifier
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let is_kb_container = role_l == "keyboard"
+            || ident_l.contains("uikeyboard")
+            || ident_l.contains("keyboardlayout")
+            || ident_l == "keyboard";
+        let is_kb_key = role_l == "key"
+            || el
+                .traits
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("keyboard_key") || t.eq_ignore_ascii_case("key"));
+        if !is_kb_container && !is_kb_key {
+            continue;
+        }
+        if is_kb_container {
+            has_keyboard_container = true;
+        } else {
+            key_count += 1;
+        }
+        if let Some(frame) = el.frame
+            && frame.w > 0.0
+            && frame.h > 0.0
+        {
+            let x1 = (frame.x * sx).round().clamp(0.0, f64::from(full_w)) as i32;
+            let y1 = (frame.y * sy).round().clamp(0.0, f64::from(full_h)) as i32;
+            let x2 = ((frame.x + frame.w) * sx)
+                .round()
+                .clamp(0.0, f64::from(full_w)) as i32;
+            let y2 = ((frame.y + frame.h) * sy)
+                .round()
+                .clamp(0.0, f64::from(full_h)) as i32;
+            if x2 > x1 && y2 > y1 {
+                min_x = min_x.min(x1);
+                min_y = min_y.min(y1);
+                max_x = max_x.max(x2);
+                max_y = max_y.max(y2);
+            }
+        }
+    }
+
+    let visible = has_keyboard_container || key_count >= 5;
+    let bounds = if visible && max_x > min_x && max_y > min_y {
+        Some(Bounds {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        })
+    } else {
+        None
+    };
+    (visible, bounds)
+}
+
+fn infer_ios_device_metadata(
+    platform: &str,
+    is_mock: bool,
+    info: Option<&agent_iphone_protocol::PhysicalDeviceInfo>,
+    full_w: u32,
+    full_h: u32,
+    scale: f64,
+) -> TrajectoryDeviceMetadata {
+    let device_kind = if is_mock || platform.eq_ignore_ascii_case("mock") {
+        "mock"
+    } else if platform.eq_ignore_ascii_case("x86sim") {
+        "x86sim"
+    } else if platform.eq_ignore_ascii_case("ios_simulator") {
+        "simulator"
+    } else if platform.eq_ignore_ascii_case("android") {
+        if info.is_some_and(|i| i.udid.starts_with("emulator-")) {
+            "emulator"
+        } else {
+            "real_device"
+        }
+    } else {
+        "real_device"
+    };
+    let form_factor = if let Some(i) = info {
+        match i.device_class {
+            DeviceClass::IPad => "tablet",
+            DeviceClass::IPhone => "phone",
+            _ => {
+                let min_pt = f64::from(full_w.min(full_h)) / scale.max(1.0);
+                if min_pt >= 600.0 {
+                    "tablet"
+                } else if min_pt > 0.0 {
+                    "phone"
+                } else {
+                    "unknown"
+                }
+            }
+        }
+    } else {
+        let min_pt = f64::from(full_w.min(full_h)) / scale.max(1.0);
+        if min_pt >= 600.0 {
+            "tablet"
+        } else if min_pt > 0.0 {
+            "phone"
+        } else {
+            "unknown"
+        }
+    };
+    let device_model = info
+        .and_then(|i| i.product_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let os_version = info
+        .and_then(|i| i.ios_version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    TrajectoryDeviceMetadata {
+        device_kind: Some(device_kind.to_string()),
+        form_factor: Some(form_factor.to_string()),
+        device_model,
+        os_version,
+        locale,
+    }
+}
+
 /// Strictly local, zero-network-I/O element extraction for `observe()` (`W1-4` / `W1-5`).
 ///
 /// Consumes an already-decoded [`image::RgbImage`] directly for ONNX Vision/OCR
-/// (`recognize_with_onnx_local_only_rgb` — zero redundant PNG encode/decode) and encodes
+/// (`recognize_with_onnx_local_only_rgb_with_raw` — zero redundant PNG encode/decode) and encodes
 /// PNG lazily only if macOS `AppleVisionEngine` or `TesseractEngine` fallback needs bytes
 /// and no `encoded_hint` is already available.
-fn extract_elements_nonblocking_local_rgb(
+fn extract_elements_nonblocking_local_rgb_with_raw(
     rgb: &image::RgbImage,
     encoded_hint: Option<&[u8]>,
     mode: ElementsMode,
     options: &OcrOptions,
-) -> CoreResult<(Vec<UiElement>, &'static str, bool)> {
+    capture_raw: bool,
+) -> CoreResult<(
+    Vec<UiElement>,
+    &'static str,
+    bool,
+    Option<VisionRawSnapshot>,
+)> {
     let encode_once = || -> CoreResult<Vec<u8>> {
         let mut buf = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(rgb.clone())
@@ -13126,8 +13648,8 @@ fn extract_elements_nonblocking_local_rgb(
         Ok(buf.into_inner())
     };
     match mode {
-        ElementsMode::None => Ok((Vec::new(), "none", false)),
-        ElementsMode::Ax => Ok((Vec::new(), "ax", false)),
+        ElementsMode::None => Ok((Vec::new(), "none", false, None)),
+        ElementsMode::Ax => Ok((Vec::new(), "ax", false, None)),
         ElementsMode::Ocr | ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
             let effective_opts = if mode == ElementsMode::Ocr && !options.skip_icon_detector {
                 let mut o = options.clone();
@@ -13147,7 +13669,30 @@ fn extract_elements_nonblocking_local_rgb(
                     }
                 };
                 match apple.extract(bytes, &effective_opts) {
-                    Ok(els) => return Ok((els, apple.name(), false)),
+                    Ok(els) => {
+                        let raw = capture_raw.then(|| VisionRawSnapshot {
+                            detector_model: None,
+                            detector_sha256_prefix: None,
+                            conf_threshold: None,
+                            raw_tail_conf: None,
+                            input_canvas: None,
+                            ocr_backend: apple.name().to_string(),
+                            aether_boxes: Vec::new(),
+                            ocr_boxes: els
+                                .iter()
+                                .map(|e| agent_iphone_vision::RawOcrBox {
+                                    bounds: e.bounds,
+                                    label: e.label.clone(),
+                                    confidence: (((e.confidence.unwrap_or(80.0) as f32) / 100.0)
+                                        .clamp(0.0, 1.0)
+                                        * 10_000.0)
+                                        .round()
+                                        / 10_000.0,
+                                })
+                                .collect(),
+                        });
+                        return Ok((els, apple.name(), false, raw));
+                    }
                     Err(err) => {
                         tracing::warn!(
                             "Apple Vision OCR failed ({err}); falling back to local ONNX/Tesseract"
@@ -13159,19 +13704,20 @@ fn extract_elements_nonblocking_local_rgb(
             let mut needs_bg_prefetch = false;
             #[cfg(feature = "onnx")]
             {
-                match agent_iphone_vision::recognize_with_onnx_local_only_rgb(
+                match agent_iphone_vision::recognize_with_onnx_local_only_rgb_with_raw(
                     rgb,
                     encoded_hint,
                     &effective_opts,
                     None,
+                    capture_raw,
                 ) {
-                    Ok(els) => {
+                    Ok((els, raw_snap)) => {
                         let eng = if effective_opts.skip_icon_detector {
                             "onnx-ocr"
                         } else {
                             "onnx-vision"
                         };
-                        return Ok((els, eng, false));
+                        return Ok((els, eng, false, raw_snap));
                     }
                     Err(agent_iphone_vision::VisionError::Unavailable(reason)) => {
                         tracing::debug!(
@@ -13196,7 +13742,28 @@ fn extract_elements_nonblocking_local_rgb(
                 }
             };
             let (els, eng) = extract_elements(bytes, ElementsMode::Ocr, options)?;
-            Ok((els, eng, needs_bg_prefetch))
+            let raw = (capture_raw && eng != "none").then(|| VisionRawSnapshot {
+                detector_model: None,
+                detector_sha256_prefix: None,
+                conf_threshold: None,
+                raw_tail_conf: None,
+                input_canvas: None,
+                ocr_backend: eng.to_string(),
+                aether_boxes: Vec::new(),
+                ocr_boxes: els
+                    .iter()
+                    .map(|e| agent_iphone_vision::RawOcrBox {
+                        bounds: e.bounds,
+                        label: e.label.clone(),
+                        confidence: (((e.confidence.unwrap_or(80.0) as f32) / 100.0)
+                            .clamp(0.0, 1.0)
+                            * 10_000.0)
+                            .round()
+                            / 10_000.0,
+                    })
+                    .collect(),
+            });
+            Ok((els, eng, needs_bg_prefetch, raw))
         }
     }
 }
@@ -26747,5 +27314,134 @@ mod wait_ready_tests {
             found_type_timing,
             "failed type_text trajectory step should preserve timing_ms"
         );
+    }
+
+    #[tokio::test]
+    async fn aether_trajectory_v1_emits_clean_screenshot_sync_and_action_feedback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("traj");
+        let traj_cfg = crate::trajectory::TrajectoryConfig::explicit_dir(traj_dir.clone());
+        let client = PhoneClient::mock(true, false)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_trajectory_config(traj_cfg, "test");
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-v1"),
+                Some("test-agent"),
+                Some("test-aether-v1"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let _obs = client
+            .observe(&ObserveOptions {
+                som: true,
+                elements_mode: Some("ax".into()),
+                include_image: false,
+                session_key: Some("sess-v1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let _act = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                observe_after: true,
+                session_key: Some("sess-v1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let session_dir = std::fs::read_dir(&traj_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("manifest.json").is_file())
+            .expect("trajectory session dir missing");
+
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(session_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["environment"]["device_kind"], "mock");
+        assert_eq!(manifest["environment"]["form_factor"], "phone");
+
+        let jl = std::fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
+        let steps: Vec<Value> = jl
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let obs_step = steps
+            .iter()
+            .find(|s| s["method"] == "observe")
+            .expect("observe step missing");
+        let arts = obs_step["artifacts"].as_array().unwrap();
+        let primary_art = arts
+            .iter()
+            .find(|a| a["kind"] == "screenshot")
+            .expect("primary screenshot artifact missing");
+        let clean_art = arts
+            .iter()
+            .find(|a| a["kind"] == "screenshot_clean")
+            .expect("clean screenshot artifact missing when som=true");
+        assert_ne!(
+            primary_art["path"], clean_art["path"],
+            "som=true must emit separate screenshot_clean artifact"
+        );
+        assert!(
+            session_dir
+                .join(clean_art["path"].as_str().unwrap())
+                .is_file()
+        );
+
+        let elem_art = arts
+            .iter()
+            .find(|a| a["kind"] == "ax_tree")
+            .expect("elements json artifact missing");
+        let elems_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(session_dir.join(elem_art["path"].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(elems_json["render_flags"]["som_drawn"], true);
+        assert_eq!(
+            elems_json["render_flags"]["clean_screenshot_artifact"],
+            clean_art["path"]
+        );
+        assert!(elems_json["ax_sync"]["frame_dhash"].is_string());
+        assert!(elems_json["redacted_bboxes_px"].is_array());
+        assert!(elems_json["display"]["pixel_width"].as_u64().unwrap_or(0) > 0);
+        assert!(matches!(
+            elems_json["appearance"].as_str(),
+            Some("dark" | "light" | "unknown")
+        ));
+        assert!(elems_json["keyboard_visible"].is_boolean());
+
+        let act_step = steps
+            .iter()
+            .find(|s| s["method"] == "act")
+            .expect("act step missing");
+        let fb = &act_step["action_feedback"];
+        assert!(fb["pre_observation_id"].is_string());
+        assert!(fb["post_observation_id"].is_string());
+        assert!(fb["resolved_point_px"].is_array());
+        assert!(fb["screen_changed"].is_boolean());
+
+        // Secret scrubber strips plain text value from error messages.
+        let leaked = CoreError::coded(
+            "X86SIM_FAILED",
+            "failed typing example-test-placeholder into field",
+        );
+        let scrubbed = scrub_secret_from_core_error(leaked, "example-test-placeholder");
+        assert!(!scrubbed.to_string().contains("example-test-placeholder"));
+        assert!(scrubbed.to_string().contains("[REDACTED_SECRET]"));
     }
 }

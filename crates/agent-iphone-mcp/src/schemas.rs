@@ -960,9 +960,16 @@ fn unwrap_optional_non_nullable(node: &mut Value) {
     }
 }
 
+/// Rust `schemars` numeric format hints that are not standard JSON Schema formats.
+pub(crate) const RUST_NUMERIC_FORMATS: &[&str] = &[
+    "uint", "uint8", "uint16", "uint32", "uint64", "usize", "int", "int8", "int16", "int32",
+    "int64", "isize", "double", "float",
+];
+
 /// Preserve canonical JSON Schema (`format`, `additionalProperties`, honest `required` &
 /// explicit nullability) while inlining local `#/definitions/` references (preserving
-/// referring `description`), closing struct objects with `additionalProperties: false`,
+/// referring `description`), stripping non-standard Rust `schemars` numeric format hints,
+/// closing struct objects with `additionalProperties: false`,
 /// and ensuring boolean schemas / array items always carry concrete object types.
 fn inline_canonical_schema_node(node: &mut Value, defs: &Map<String, Value>, depth: usize) {
     if depth > 32 {
@@ -998,6 +1005,12 @@ fn inline_canonical_schema_node(node: &mut Value, defs: &Map<String, Value>, dep
     let Some(obj) = node.as_object_mut() else {
         return;
     };
+
+    if let Some(fmt) = obj.get("format").and_then(Value::as_str)
+        && RUST_NUMERIC_FORMATS.contains(&fmt)
+    {
+        obj.remove("format");
+    }
 
     for combiner in ["anyOf", "oneOf", "allOf"] {
         if let Some(arr) = obj.get_mut(combiner).and_then(Value::as_array_mut) {
@@ -1483,19 +1496,35 @@ pub fn build_tool_definitions_for_profile(
 }
 
 /// Build tool definitions for both a [`crate::SchemaProfile`] and a [`ToolProfile`] (`full` or `compact`).
+///
+/// On strict profiles (`OpenAiStrict`, `AnthropicStrict`, `DeepSeekStrict`), tools whose
+/// schemas cannot be compiled fail closed and are withheld rather than publishing raw
+/// uncompiled source schemas.
 pub fn build_tool_definitions_for_profiles(
     control_enabled: bool,
     schema_profile: crate::schema_compat::SchemaProfile,
     tool_profile: ToolProfile,
 ) -> Vec<McpToolDefinition> {
     let base = build_semantic_tool_definitions(control_enabled, tool_profile);
+    let strict_profile = matches!(
+        schema_profile,
+        crate::schema_compat::SchemaProfile::OpenAiStrict
+            | crate::schema_compat::SchemaProfile::AnthropicStrict
+            | crate::schema_compat::SchemaProfile::DeepSeekStrict
+    );
+    let opts = crate::schema_compat::CompileOptions {
+        allow_lossy_widening: !strict_profile,
+    };
     base.into_iter()
-        .map(|mut tool| {
-            tool.input_schema = crate::schema_compat::normalize_schema_for_profile(
+        .filter_map(|mut tool| {
+            let compiled = crate::schema_compat::compile_schema_with_options(
                 &tool.input_schema,
                 schema_profile,
+                opts,
             );
-            tool
+            let wire = compiled.wire_schema?;
+            tool.input_schema = wire;
+            Some(tool)
         })
         .collect()
 }

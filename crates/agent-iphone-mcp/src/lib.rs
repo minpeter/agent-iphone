@@ -37,9 +37,9 @@ pub use schema_compat::{
     Enforcement, Fidelity, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaProfile, SchemaViolation,
     TargetProfileMetadata, canonical_tools_json, canonicalize_json, catalog_fingerprint_sha256,
     compile_catalog_for_profile, compile_schema_for_profile, compile_schema_with_options,
-    decode_wire_arguments, normalize_schema_for_profile, sanitize_untrusted_text,
-    strip_wire_null_optionals, validate_arguments_against_source, validate_catalog,
-    validate_schema_for_profile,
+    decode_wire_arguments, normalize_integer_floats, normalize_schema_for_profile,
+    sanitize_untrusted_text, strip_wire_null_optionals, validate_arguments_against_source,
+    validate_catalog, validate_schema_for_profile,
 };
 pub use schemas::{
     AudioParams, ManageWorkflowsParams, McpToolDefinition, ToolProfile,

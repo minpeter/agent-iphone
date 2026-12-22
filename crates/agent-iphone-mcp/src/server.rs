@@ -32,9 +32,10 @@ use crate::audio::{
     validate_whisper_language,
 };
 use crate::schema_compat::{
-    ArgumentValidationError, CompileOptions, CompileResult, DecoderKind, SchemaProfile,
-    compile_schema_with_options, decode_wire_arguments, sanitize_untrusted_text,
-    strip_wire_null_optionals, validate_arguments_against_source, validate_catalog,
+    ArgumentValidationError, CompileDiagnostic, CompileOptions, CompileResult, DecoderKind,
+    SchemaProfile, compile_schema_with_options, decode_wire_arguments, normalize_integer_floats,
+    sanitize_untrusted_text, strip_wire_null_optionals, validate_arguments_against_source,
+    validate_catalog,
 };
 use crate::schemas::{
     AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, CompactControlParams,
@@ -94,6 +95,7 @@ pub struct McpServer {
     tools: Vec<McpToolDefinition>,
     semantic_schemas: BTreeMap<String, Value>,
     compiled_results: BTreeMap<String, CompileResult>,
+    blocked_tools: BTreeMap<String, Vec<CompileDiagnostic>>,
     workflows: WorkflowRegistry,
     frame_leases: FrameLeaseManager,
     schema_profile: SchemaProfile,
@@ -145,19 +147,36 @@ impl McpServer {
         );
         let mut semantic_schemas = BTreeMap::new();
         let mut compiled_results = BTreeMap::new();
+        let mut blocked_tools = BTreeMap::new();
         let mut defs = Vec::with_capacity(semantic_defs.len());
+        let strict_profile = matches!(
+            schema_profile,
+            SchemaProfile::OpenAiStrict
+                | SchemaProfile::AnthropicStrict
+                | SchemaProfile::DeepSeekStrict
+        );
+        let compile_opts = CompileOptions {
+            allow_lossy_widening: !strict_profile,
+        };
         for def in semantic_defs {
-            let compiled = compile_schema_with_options(
-                &def.input_schema,
-                schema_profile,
-                CompileOptions {
-                    allow_lossy_widening: true,
-                },
-            );
-            let wire_schema = compiled
-                .wire_schema
-                .clone()
-                .unwrap_or_else(|| def.input_schema.clone());
+            let compiled =
+                compile_schema_with_options(&def.input_schema, schema_profile, compile_opts);
+            let Some(wire_schema) = compiled.wire_schema.clone() else {
+                let codes: Vec<&str> = compiled
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.code.as_str())
+                    .collect();
+                tracing::warn!(
+                    tool = %def.name,
+                    profile = schema_profile.as_str(),
+                    diagnostics = ?codes,
+                    "Withholding MCP tool whose schema cannot be compiled cleanly for strict profile"
+                );
+                blocked_tools.insert(def.name.clone(), compiled.diagnostics.clone());
+                compiled_results.insert(def.name.clone(), compiled);
+                continue;
+            };
             semantic_schemas.insert(def.name.clone(), def.input_schema);
             compiled_results.insert(def.name.clone(), compiled);
             defs.push(McpToolDefinition {
@@ -220,6 +239,7 @@ impl McpServer {
             tools: defs,
             semantic_schemas,
             compiled_results,
+            blocked_tools,
             workflows: WorkflowRegistry::all_enabled(),
             frame_leases: FrameLeaseManager::default(),
             schema_profile,
@@ -388,11 +408,17 @@ impl McpServer {
         self.compiled_results.get(tool_name)
     }
 
+    /// Return tools withheld because their schemas failed closed under the active strict profile.
+    pub fn blocked_tools(&self) -> &BTreeMap<String, Vec<CompileDiagnostic>> {
+        &self.blocked_tools
+    }
+
     /// Layer-4 decode + runtime semantic validation for incoming `tools/call` arguments.
     ///
     /// Decodes reversible wire encodings (such as `OpenAiStrict` `null-sentinel-to-missing`),
     /// strips non-strict wire `null`s on optional non-nullable fields for wire compatibility,
-    /// and validates strictly against the tool's Layer-1 semantic source contract.
+    /// validates strictly against the tool's Layer-1 semantic source contract, and normalizes
+    /// whole-number JSON floats (e.g. `720.0`) to exact JSON integers for typed serde handlers.
     pub fn validate_tool_arguments(
         &self,
         name: &str,
@@ -420,7 +446,7 @@ impl McpServer {
         };
 
         validate_arguments_against_source(name, source_schema, &decoded)?;
-        Ok(decoded)
+        Ok(normalize_integer_floats(source_schema, &decoded))
     }
 
     /// Access the dynamic workflow registry.
@@ -1176,6 +1202,26 @@ impl McpServer {
 
     /// Invoke one of the enabled `phone_*` MCP tools and return an MCP `CallToolResult` JSON object.
     pub async fn call_tool(&self, name: &str, args: Value) -> Value {
+        if let Some(diags) = self.blocked_tools.get(name) {
+            let safe_name = sanitize_untrusted_text(name, 40);
+            let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+            return tool_error_result(&CoreError::with_details(
+                "SCHEMA_PROFILE_UNSUPPORTED",
+                format!(
+                    "Tool {safe_name:?} is withheld under strict schema profile '{}'",
+                    self.schema_profile.as_str()
+                ),
+                Some(
+                    "Switch to a compatible schema profile (e.g. strict_mcp, gemini, or openai) or inspect tools/list for compiled tools."
+                        .to_owned(),
+                ),
+                serde_json::json!({
+                    "profile": self.schema_profile.as_str(),
+                    "diagnostics": codes,
+                }),
+            ));
+        }
+
         if !self.tools.iter().any(|t| t.name == name) || !self.workflows.is_tool_enabled(name) {
             let active_names: Vec<String> =
                 self.active_tools().into_iter().map(|t| t.name).collect();
@@ -1216,6 +1262,8 @@ impl McpServer {
             })
             .map(ToString::to_string);
 
+        let is_mutating = tool_requires_control(name, &validated_args);
+
         match Box::pin(self.dispatch_tool(name, validated_args)).await {
             Ok((mut payload, inline_image)) => {
                 strip_inline_image_field(&mut payload);
@@ -1241,7 +1289,7 @@ impl McpServer {
                     "isError": is_error,
                 })
             }
-            Err(err) => tool_error_result(&err),
+            Err(err) => tool_error_result_for_tool(&err, is_mutating),
         }
     }
 
@@ -3956,13 +4004,30 @@ fn screen_history_json(client: &PhoneClient) -> Value {
     })
 }
 
-fn is_error_code_retryable(code: &str, details: Option<&Value>) -> bool {
+const AMBIGUOUS_MUTATION_TIMEOUT_HINT: &str = "Action outcome is unknown after timeout; call phone_observe or phone_status first to verify whether the action took effect before retrying.";
+
+fn is_ambiguous_mutation_timeout(code: &str, details: Option<&Value>, is_mutating: bool) -> bool {
+    if !is_mutating {
+        return false;
+    }
+    let outcome = details
+        .and_then(|d| d.get("outcome"))
+        .and_then(Value::as_str);
+    matches!(code, "TIMEOUT" | "AX_TIMEOUT" | "UPSTREAM_TIMEOUT") && outcome != Some("not_applied")
+}
+
+fn is_error_code_retryable(code: &str, details: Option<&Value>, is_mutating: bool) -> bool {
     // Hard safety invariant: never mark `outcome: "unknown"` as auto-retryable.
     if details
         .and_then(|d| d.get("outcome"))
         .and_then(Value::as_str)
         == Some("unknown")
     {
+        return false;
+    }
+    // Mutating calls that time out without an explicit `outcome: "not_applied"` have an
+    // unknown side-effect outcome and must not be auto-retried blindly.
+    if is_ambiguous_mutation_timeout(code, details, is_mutating) {
         return false;
     }
     matches!(
@@ -4048,6 +4113,15 @@ fn tool_validation_error_result(err: &ArgumentValidationError) -> Value {
 }
 
 fn tool_error_result(err: &CoreError) -> Value {
+    tool_error_result_for_tool(err, false)
+}
+
+#[cfg(test)]
+fn tool_error_result_for_call(tool_name: &str, args: &Value, err: &CoreError) -> Value {
+    tool_error_result_for_tool(err, tool_requires_control(tool_name, args))
+}
+
+fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
     let mut env = err.to_json_envelope();
     if let Some(obj) = env.as_object_mut() {
         let code = obj
@@ -4065,19 +4139,37 @@ fn tool_error_result(err: &CoreError) -> Value {
                 Value::String(sanitize_untrusted_text(&msg, 512)),
             );
         }
-        let retryable = is_error_code_retryable(&code, obj.get("details"));
-        obj.entry("retryable".to_owned())
-            .or_insert(Value::Bool(retryable));
+        let ambiguous_timeout = is_ambiguous_mutation_timeout(&code, obj.get("details"), is_mutating);
+        if ambiguous_timeout {
+            let details_slot = obj
+                .entry("details".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(details_obj) = details_slot.as_object_mut() {
+                details_obj
+                    .entry("outcome".to_owned())
+                    .or_insert_with(|| Value::String("unknown".to_owned()));
+            }
+        }
+        let retryable = is_error_code_retryable(&code, obj.get("details"), is_mutating);
+        obj.insert("retryable".to_owned(), Value::Bool(retryable));
         let existing_hint = obj
             .get("hint")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let hint_text =
-            existing_hint.unwrap_or_else(|| default_retry_hint_for_code(&code).to_owned());
-        obj.entry("hint".to_owned())
-            .or_insert_with(|| Value::String(hint_text.clone()));
-        obj.entry("retry_hint".to_owned())
-            .or_insert_with(|| Value::String(hint_text));
+        let hint_text = if ambiguous_timeout {
+            AMBIGUOUS_MUTATION_TIMEOUT_HINT.to_owned()
+        } else {
+            existing_hint.unwrap_or_else(|| default_retry_hint_for_code(&code).to_owned())
+        };
+        if ambiguous_timeout {
+            obj.insert("hint".to_owned(), Value::String(hint_text.clone()));
+            obj.insert("retry_hint".to_owned(), Value::String(hint_text));
+        } else {
+            obj.entry("hint".to_owned())
+                .or_insert_with(|| Value::String(hint_text.clone()));
+            obj.entry("retry_hint".to_owned())
+                .or_insert_with(|| Value::String(hint_text));
+        }
     }
     serde_json::json!({
         "content": [{
@@ -9382,8 +9474,12 @@ mod tests {
     #[tokio::test]
     async fn tool_schema_design_runtime_validation_actionable_errors_and_byte_stable_tools_list() {
         let client = Arc::new(PhoneClient::mock(false, false));
-        let server =
-            McpServer::with_profiles(client, None, SchemaProfile::OpenAi, ToolProfile::Full);
+        let server = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::OpenAi,
+            ToolProfile::Full,
+        );
 
         // 1. Repeated `tools/list` responses are byte-identical (prompt-cache stability, C26/C35).
         let list1 = server
@@ -9464,5 +9560,88 @@ mod tests {
         ));
         let unk_json = parse_tool_json(&unknown_err);
         assert_eq!(unk_json["retryable"], false);
+
+        // 6. Raw TIMEOUT / AX_TIMEOUT (without `details.outcome`) on mutating `phone_act`
+        // must be classified `retryable: false` with an observe-first `retry_hint`.
+        let tap_args = serde_json::json!({ "action": "tap", "x": 100, "y": 200 });
+        for code in ["TIMEOUT", "AX_TIMEOUT"] {
+            let raw_timeout = tool_error_result_for_call(
+                "phone_act",
+                &tap_args,
+                &CoreError::coded(code, "Request timed out"),
+            );
+            let parsed = parse_tool_json(&raw_timeout);
+            assert_eq!(parsed["retryable"], false, "{code} on phone_act must not be retryable");
+            assert_eq!(parsed["details"]["outcome"], "unknown");
+            let hint = parsed["retry_hint"].as_str().unwrap();
+            assert!(
+                hint.contains("phone_observe") || hint.contains("phone_status"),
+                "expected observe-first retry_hint, got: {hint}"
+            );
+        }
+
+        // Explicit `outcome: "not_applied"` on mutating `phone_act` remains retryable.
+        let not_applied = tool_error_result_for_call(
+            "phone_act",
+            &tap_args,
+            &CoreError::with_details(
+                "TIMEOUT",
+                "Timed out before dispatch",
+                None,
+                serde_json::json!({ "outcome": "not_applied" }),
+            ),
+        );
+        assert_eq!(parse_tool_json(&not_applied)["retryable"], true);
+
+        // Read-only `phone_observe` timeout remains retryable.
+        let ro_timeout = tool_error_result_for_call(
+            "phone_observe",
+            &serde_json::json!({}),
+            &CoreError::coded("TIMEOUT", "Observe timed out"),
+        );
+        assert_eq!(parse_tool_json(&ro_timeout)["retryable"], true);
+
+        // 7. Whole-number float (`max_dim: 720.0`) accepted by Layer-4 is normalized to JSON
+        // integer and succeeds through handler deserialization.
+        let float_obs = server
+            .call_tool("phone_observe", serde_json::json!({ "max_dim": 720.0 }))
+            .await;
+        assert_ne!(
+            float_obs["isError"], true,
+            "whole-number float max_dim should succeed: {float_obs}"
+        );
+
+        // 8. Strict profiles fail closed (withholding blocked tools with diagnostics) rather
+        // than silently publishing raw uncompiled source schemas.
+        for strict_profile in [
+            SchemaProfile::OpenAiStrict,
+            SchemaProfile::AnthropicStrict,
+            SchemaProfile::DeepSeekStrict,
+        ] {
+            let strict_server = McpServer::with_profiles(
+                Arc::clone(&client),
+                None,
+                strict_profile,
+                ToolProfile::Full,
+            );
+            let violations = validate_catalog(&strict_server.tools, strict_profile);
+            assert!(
+                violations.is_empty(),
+                "strict profile {strict_profile:?} published invalid schemas: {violations:?}"
+            );
+            for (blocked_name, diags) in strict_server.blocked_tools() {
+                assert!(
+                    !strict_server.tools.iter().any(|t| &t.name == blocked_name),
+                    "blocked tool {blocked_name} must not be published on {strict_profile:?}"
+                );
+                assert!(!diags.is_empty());
+                let blocked_call = strict_server
+                    .call_tool(blocked_name, serde_json::json!({}))
+                    .await;
+                assert_eq!(blocked_call["isError"], true);
+                let parsed = parse_tool_json(&blocked_call);
+                assert_eq!(parsed["error"], "SCHEMA_PROFILE_UNSUPPORTED");
+            }
+        }
     }
 }

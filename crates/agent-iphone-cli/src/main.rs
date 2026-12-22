@@ -3776,7 +3776,7 @@ fn parse_aether_variant_selection(
     use agent_iphone_vision::AetherModelVariant;
     let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
     if norm == "dual" || norm == "default" {
-        return Ok(vec![AetherModelVariant::Nano, AetherModelVariant::OmegaS]);
+        return Ok(vec![AetherModelVariant::Fast, AetherModelVariant::OmegaS]);
     }
     if norm == "all" {
         return Ok(AetherModelVariant::ALL.to_vec());
@@ -3785,7 +3785,7 @@ fn parse_aether_variant_selection(
         agent_iphone_core::CoreError::coded(
             "INVALID_PARAMS",
             format!(
-                "Unsupported Aether --variant {raw:?}; expected dual, nano, s, pro, omega-s, omega-pro, or all"
+                "Unsupported Aether --variant {raw:?}; expected dual, nano, fast, m, s, pro, omega-s, omega-pro, or all"
             ),
         )
     })?;

@@ -34,53 +34,72 @@ pub const PINNED_KOREAN_REC_SHA256: &str =
 pub const PINNED_KOREAN_DICT_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt";
 pub const PINNED_KOREAN_DICT_SHA256: &str =
     "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7";
-/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, Aether v3.1 release).
-pub const PINNED_AETHER_COMMIT: &str = "5af4a28e674303cd26e97a0d55dfd34fd2d18740";
-pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-s-v1.onnx";
-pub const PINNED_AETHER_S_SHA256: &str =
-    "7e98b625eaadb09096294d953d7da434d8f9b7b66dad066f62d1b2443087b323";
-pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-s-v2.onnx";
-pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
-    "502a02377023a8429731950b81577ea6533d351341fa4b45741437a1ffa589df";
-pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-nano-v1.onnx";
+/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, Aether v5 release).
+pub const PINNED_AETHER_COMMIT: &str = "b14d82f868f020aa9fa2e32333743f4c1ddd8ae1";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-nano.onnx";
 pub const PINNED_AETHER_NANO_SHA256: &str =
-    "74e713034f211ac3ac1f5c57cf57e149169237c1b944c9e6dd6eba6e309aa8d2";
-pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-pro-v2.onnx";
+    "86672df8233746a08fc2dcb30ad048af95bf77a298560eef41131849f16561c5";
+pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-fast.onnx";
+pub const PINNED_AETHER_FAST_SHA256: &str =
+    "5b045a01daeb8588288e78b0db27bfee682539564bca61c6703929fd41e40d02";
+pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-m.onnx";
+pub const PINNED_AETHER_M_SHA256: &str =
+    "024ba7e39c92af39fadc72e04b71c8b1148ef9d54f63dd82e5191d8c1600bbf0";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-s.onnx";
+pub const PINNED_AETHER_S_SHA256: &str =
+    "8bcff63b1470192e16e1662c4e9cf7763ef7dc49ea2e7a4e104e7e8ca5080e58";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-omega-s.onnx";
+pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
+    "b97b77a105436947917dc21322b6d5270fa0ba8caed570148198e207c7f7228a";
+pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-pro-v2.onnx";
 pub const PINNED_AETHER_PRO_SHA256: &str =
     "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a";
-pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-pro-v1.onnx";
+pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-omega-pro-v1.onnx";
 pub const PINNED_AETHER_OMEGA_PRO_SHA256: &str =
     "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967";
 pub const ONNX_THREADS_ENV: &str = "AGENT_IPHONE_ONNX_THREADS";
 pub const DBNET_MAX_SIDE_ENV: &str = "AGENT_IPHONE_DBNET_MAX_SIDE";
 
-/// Supported commit-pinned `minpeter/aether@5af4a28e` ONNX UI detector variants.
+/// Supported commit-pinned `minpeter/aether@b14d82f8` ONNX UI detector variants (AetherUI v5 + Pro).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AetherModelVariant {
-    /// 12.3 MB 1-class fast mobile UI detector (`aether-nano-v1.onnx`, 768px, conf 0.60).
+    /// 13.6 MiB 1-class ultra-fast mobile UI detector (`aether-v5-nano.onnx`, 640px, 58ms 4T CPU, conf 0.45).
     Nano,
-    /// 32.8 MB 1-class balanced UI detector (`aether-s-v1.onnx`, 768px, conf 0.55).
+    /// 21.0 MiB 1-class default speed/accuracy mobile UI detector (`aether-v5-fast.onnx`, 640px, 108ms 4T CPU, conf 0.50).
+    Fast,
+    /// 36.9 MiB 1-class balanced general UI detector (`aether-v5-m.onnx`, 640px, 155ms 4T CPU, conf 0.50).
+    M,
+    /// 37.3 MiB 1-class high-resolution UI detector (`aether-v5-s.onnx`, 768px, 197ms 4T CPU, conf 0.50).
     S,
-    /// 160.3 MB 1-class high-accuracy UI detector (`aether-pro-v2.onnx`, 960px, conf 0.65).
+    /// 160.3 MiB 1-class high-accuracy UI detector (`aether-pro-v2.onnx`, 960px, conf 0.65).
     Pro,
-    /// 31.5 MB 10-role semantic UI detector (`aether-omega-s-v2.onnx`, 768px, conf 0.45).
+    /// 38.5 MiB 10-role semantic UI detector (`aether-v5-omega-s.onnx`, 768px, 211ms 4T CPU, conf 0.50).
     OmegaS,
-    /// 162.2 MB 10-role high-accuracy semantic detector (`aether-omega-pro-v1.onnx`, 960px, conf 0.50).
+    /// 162.2 MiB 10-role high-accuracy semantic detector (`aether-omega-pro-v1.onnx`, 960px, conf 0.50).
     OmegaPro,
 }
 
 impl AetherModelVariant {
-    pub const ALL: [Self; 5] = [Self::Nano, Self::S, Self::Pro, Self::OmegaS, Self::OmegaPro];
+    pub const ALL: [Self; 7] = [
+        Self::Nano,
+        Self::Fast,
+        Self::M,
+        Self::S,
+        Self::Pro,
+        Self::OmegaS,
+        Self::OmegaPro,
+    ];
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "nano" | "aether-nano" | "aether-nano-v1" => Some(Self::Nano),
-            "s" | "small" | "aether-s" | "aether-s-v1" => Some(Self::S),
+            "nano" | "aether-nano" | "aether-v5-nano" | "aether-nano-v1" => Some(Self::Nano),
+            "fast" | "aether-fast" | "aether-v5-fast" => Some(Self::Fast),
+            "m" | "medium" | "aether-m" | "aether-v5-m" => Some(Self::M),
+            "s" | "small" | "aether-s" | "aether-v5-s" | "aether-s-v1" => Some(Self::S),
             "pro" | "aether-pro" | "aether-pro-v2" => Some(Self::Pro),
-            "omega" | "omega-s" | "aether-omega" | "aether-omega-s" | "aether-omega-s-v2" => {
-                Some(Self::OmegaS)
-            }
+            "omega" | "omega-s" | "aether-omega" | "aether-omega-s" | "aether-v5-omega-s"
+            | "aether-omega-s-v2" => Some(Self::OmegaS),
             "omega-pro" | "aether-omega-pro" | "aether-omega-pro-v1" => Some(Self::OmegaPro),
             _ => None,
         }
@@ -89,6 +108,8 @@ impl AetherModelVariant {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nano => "nano",
+            Self::Fast => "fast",
+            Self::M => "m",
             Self::S => "s",
             Self::Pro => "pro",
             Self::OmegaS => "omega-s",
@@ -98,17 +119,19 @@ impl AetherModelVariant {
 
     pub const fn hf_filename(self) -> &'static str {
         match self {
-            Self::Nano => "aether-nano-v1.onnx",
-            Self::S => "aether-s-v1.onnx",
+            Self::Nano => "aether-v5-nano.onnx",
+            Self::Fast => "aether-v5-fast.onnx",
+            Self::M => "aether-v5-m.onnx",
+            Self::S => "aether-v5-s.onnx",
             Self::Pro => "aether-pro-v2.onnx",
-            Self::OmegaS => "aether-omega-s-v2.onnx",
+            Self::OmegaS => "aether-v5-omega-s.onnx",
             Self::OmegaPro => "aether-omega-pro-v1.onnx",
         }
     }
 
     pub const fn slot_filename(self) -> &'static str {
         match self {
-            Self::Nano | Self::S | Self::Pro => AETHER_UI_DETECT_FILENAME,
+            Self::Nano | Self::Fast | Self::M | Self::S | Self::Pro => AETHER_UI_DETECT_FILENAME,
             Self::OmegaS | Self::OmegaPro => AETHER_UI_OMEGA_FILENAME,
         }
     }
@@ -120,6 +143,8 @@ impl AetherModelVariant {
     pub const fn pinned_url(self) -> &'static str {
         match self {
             Self::Nano => PINNED_AETHER_NANO_URL,
+            Self::Fast => PINNED_AETHER_FAST_URL,
+            Self::M => PINNED_AETHER_M_URL,
             Self::S => PINNED_AETHER_S_URL,
             Self::Pro => PINNED_AETHER_PRO_URL,
             Self::OmegaS => PINNED_AETHER_OMEGA_S_URL,
@@ -130,6 +155,8 @@ impl AetherModelVariant {
     pub const fn pinned_sha256(self) -> &'static str {
         match self {
             Self::Nano => PINNED_AETHER_NANO_SHA256,
+            Self::Fast => PINNED_AETHER_FAST_SHA256,
+            Self::M => PINNED_AETHER_M_SHA256,
             Self::S => PINNED_AETHER_S_SHA256,
             Self::Pro => PINNED_AETHER_PRO_SHA256,
             Self::OmegaS => PINNED_AETHER_OMEGA_S_SHA256,
@@ -139,11 +166,9 @@ impl AetherModelVariant {
 
     pub const fn recommended_conf(self) -> f32 {
         match self {
-            Self::Nano => 0.60,
-            Self::S => 0.55,
+            Self::Nano => 0.45,
+            Self::Fast | Self::M | Self::S | Self::OmegaS | Self::OmegaPro => 0.50,
             Self::Pro => 0.65,
-            Self::OmegaS => 0.45,
-            Self::OmegaPro => 0.50,
         }
     }
 
@@ -170,11 +195,11 @@ pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub const AETHER_UI_DETECT_FILENAME: &str = "aether_ui_detect.onnx";
 pub const AETHER_UI_OMEGA_FILENAME: &str = "aether_ui_omega_detect.onnx";
 pub const AETHER_UI_CONF_ENV: &str = "AGENT_IPHONE_AETHER_CONF";
-/// Calibrated default confidence threshold for single-class `AetherUI-v3.1` models
-/// (empirically Pareto-optimal `0.60` for `aether-nano-v1` in 50-trial real E2E iPhone-use runs).
-pub const DEFAULT_AETHER_UI_CONF: f32 = 0.60;
-/// Calibrated default confidence threshold for 10-role semantic `AetherUI-Omega` models.
-pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.48;
+/// Calibrated default confidence threshold for single-class `AetherUI` v5 models
+/// (`aether-v5-fast` / `aether-v5-m` / `aether-v5-s` operating point: `0.50`).
+pub const DEFAULT_AETHER_UI_CONF: f32 = 0.50;
+/// Calibrated default confidence threshold for 10-role semantic `AetherUI-Omega` v5 models.
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.50;
 /// Default IoU threshold for deduplicating overlapping Micro/Macro queries from `AetherUI` / D-FINE.
 pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50;
 /// Default containment (`inter / min_area`) threshold for suppressing concentric Micro/Macro duplicates
@@ -600,14 +625,14 @@ pub fn aether_model_spec_for_variant(
 }
 
 /// Build the ordered list of commit-pinned `minpeter/aether` UI detector download specs
-/// (`aether-nano-v1.onnx` -> `aether_ui_detect.onnx`, `aether-omega-s-v2.onnx` ->
+/// (`aether-v5-fast.onnx` -> `aether_ui_detect.onnx`, `aether-v5-omega-s.onnx` ->
 /// `aether_ui_omega_detect.onnx`) for AX-aware dual-slot automatic routing.
 pub fn aether_model_specs(
     base_url: Option<&str>,
     expected_sha256: Option<&std::collections::HashMap<String, String>>,
     skip_sha256: bool,
 ) -> Vec<ModelDownloadSpec> {
-    [AetherModelVariant::Nano, AetherModelVariant::OmegaS]
+    [AetherModelVariant::Fast, AetherModelVariant::OmegaS]
         .into_iter()
         .map(|v| aether_model_spec_for_variant(v, base_url, expected_sha256, skip_sha256))
         .collect()
@@ -993,15 +1018,15 @@ const OCR_ARTIFACTS: &[ModelArtifact] = &[
     },
 ];
 
-/// Canonical commit-pinned `minpeter/aether` v3.1 UI detector pair (Apache-2.0):
-/// - `aether_ui_detect.onnx` (`aether-nano-v1.onnx`, 12.3 MB, 1-class, E2E Pareto #1: 90% success, 136 ms 4T CPU)
-/// - `aether_ui_omega_detect.onnx` (`aether-omega-s-v2.onnx`, 31.5 MB, 10-role semantic for sparse/0-AX UIs)
+/// Canonical commit-pinned `minpeter/aether` v5 UI detector pair (Apache-2.0):
+/// - `aether_ui_detect.onnx` (`aether-v5-fast.onnx`, 21.0 MiB, 1-class, 107.5 ms 4T CPU)
+/// - `aether_ui_omega_detect.onnx` (`aether-v5-omega-s.onnx`, 38.5 MiB, 10-role semantic for sparse/0-AX UIs)
 #[allow(dead_code)]
 const AETHER_ARTIFACTS: &[ModelArtifact] = &[
     ModelArtifact {
         filename: AETHER_UI_DETECT_FILENAME,
-        url: PINNED_AETHER_NANO_URL,
-        sha256: PINNED_AETHER_NANO_SHA256,
+        url: PINNED_AETHER_FAST_URL,
+        sha256: PINNED_AETHER_FAST_SHA256,
     },
     ModelArtifact {
         filename: AETHER_UI_OMEGA_FILENAME,
@@ -3648,10 +3673,12 @@ fn resolve_onnx_intra_threads() -> usize {
     {
         return n.clamp(1, 16);
     }
+    // 4 intra-op threads is the measured Pareto optimum for parallel OCR + AetherUI inference
+    // without oversubscribing CPU cores or thrashing L3 cache.
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 8)
+        .clamp(1, 4)
 }
 
 #[cfg(any(feature = "onnx", test))]
@@ -3911,11 +3938,31 @@ pub mod onnx_runtime {
                     return None;
                 }
             };
-            let mut builder = match builder.with_inter_threads(1) {
+            let builder = match builder.with_inter_threads(1) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(
                         "Failed to set inter_threads(1) for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            let builder = match builder.with_intra_op_spinning(false) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::debug!(
+                        "Failed to disable intra-op spinning for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
+            let mut builder = match builder.with_inter_op_spinning(false) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::debug!(
+                        "Failed to disable inter-op spinning for '{}': {e}",
                         model_path.display()
                     );
                     return None;
@@ -6058,10 +6105,10 @@ mod tests {
         let specs = aether_model_specs(None, None, false);
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].filename, AETHER_UI_DETECT_FILENAME);
-        assert_eq!(specs[0].url, PINNED_AETHER_NANO_URL);
+        assert_eq!(specs[0].url, PINNED_AETHER_FAST_URL);
         assert_eq!(
             specs[0].expected_sha256.as_deref(),
-            Some(PINNED_AETHER_NANO_SHA256)
+            Some(PINNED_AETHER_FAST_SHA256)
         );
         assert_eq!(specs[1].filename, AETHER_UI_OMEGA_FILENAME);
         assert_eq!(specs[1].url, PINNED_AETHER_OMEGA_S_URL);

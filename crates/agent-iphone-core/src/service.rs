@@ -3187,7 +3187,7 @@ impl PhoneClient {
     async fn resolve_foreground_context_detailed(&self) -> (Option<String>, Vec<AxElement>, bool) {
         if let Ok((_, screen)) = self
             .backend
-            .probe_ax_fast(Some(Duration::from_millis(500)), Duration::from_millis(400))
+            .probe_ax_fast(Some(Duration::from_secs(3)), Duration::from_millis(400))
             .await
         {
             let mut fg_bundle = screen.apps.iter().find_map(|a| {
@@ -5266,7 +5266,7 @@ impl PhoneClient {
                 match self
                     .probe_ax_fast_normalized(
                         Some(Duration::from_millis(1500)),
-                        Duration::from_millis(1800),
+                        Duration::from_millis(2500),
                     )
                     .await
                 {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.22 - 2026-12-22
+
+### AetherUI v5 Upgrade, Wi-Fi AX Fast-Path Resilience & Passive 4-Thread ORT Tuning
+
+- **AetherUI v5 Default Model Upgrade (`minpeter/aether` `@b14d82f8`)**:
+  - Upgraded the default dual-slot detector setup (`setup aether --download --variant dual`) to **`aether-v5-fast.onnx`** (640px, 21.0 MiB, 107.5 ms on 4T CPU) + **`aether-v5-omega-s.onnx`** (768px, 38.5 MiB, 210.5 ms on 4T CPU, 10-role Macro-F1 `29.1% -> 58.1%`, Role Acc `50.0% -> 69.1%`), and added `fast` / `m` (`aether-v5-m.onnx`) plus updated `nano` (`aether-v5-nano.onnx`, 58.4 ms) and `s` (`aether-v5-s.onnx`) variants to the new Apache-2.0 commit SHA.
+  - Updated calibrated default confidence thresholds to `DEFAULT_AETHER_UI_CONF = 0.50` and `DEFAULT_AETHER_UI_OMEGA_CONF = 0.50`.
+- **Wi-Fi CoreDevice AX Fast-Path Circuit-Breaker Fix (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - Guarded `read_ax_screen_probe` with `AX_CIRCUIT_BREAKER_MIN_BUDGET = 1500ms` (`should_trip_ax_circuit_breaker`) so short best-effort foreground preflight probes (400ms–600ms) no longer tear down the cancel-safe `ax_conn` or arm the 60s–900s `ax_unhealthy_until` cooldown over healthy Wi-Fi tunnels (~1.2–1.5s AX RTT).
+  - Bumped `resolve_foreground_context_detailed` AX cache reuse window from `500ms` to `3s` and `observe()` `probe_ax_fast_normalized` timeout from `1800ms` to `2500ms`, preventing spurious fallback from `ax_fast` to slow `vision_ocr`.
+- **ONNX Runtime CPU Threading & Passive Spinning Tuning (`agent-iphone-vision`)**:
+  - Capped default `resolve_onnx_intra_threads()` to `4` threads (matching Aether v5 / PP-OCRv5 L2/L3 cache-optimal CPU scaling) and disabled busy spin-wait (`with_intra_op_spinning(false)` + `with_inter_op_spinning(false)`) to eliminate cross-session thread-pool contention.
+
 ## 0.4.21 - 2026-12-22
 
 ### Trajectory Diagnostics v2, Sliding Lease Sync & Vision Role Accuracy

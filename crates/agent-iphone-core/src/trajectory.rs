@@ -4994,15 +4994,17 @@ mod tests {
                 .is_none()
         );
 
+        let expected_root = std::env::temp_dir().join("traj-ok");
+        let expected_root_str = expected_root.to_string_lossy().into_owned();
         for good in ["1", "true", "TRUE", " True "] {
             let env = HashMap::from([
                 (TRAJECTORY_CAPTURE_ENV, good),
-                (TRAJECTORY_DIR_ENV, "/tmp/traj-ok"),
+                (TRAJECTORY_DIR_ENV, expected_root_str.as_str()),
             ]);
             let cfg = TrajectoryConfig::resolve_with_env(None, |k| env.get(k).map(|v| (*v).into()))
                 .expect("expected enabled");
             assert_eq!(cfg.source, TrajectoryEnableSource::EnvVars);
-            assert_eq!(cfg.root_dir, PathBuf::from("/tmp/traj-ok"));
+            assert_eq!(cfg.root_dir, expected_root);
         }
 
         let cli_cfg =

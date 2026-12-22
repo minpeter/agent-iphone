@@ -4139,7 +4139,8 @@ fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
                 Value::String(sanitize_untrusted_text(&msg, 512)),
             );
         }
-        let ambiguous_timeout = is_ambiguous_mutation_timeout(&code, obj.get("details"), is_mutating);
+        let ambiguous_timeout =
+            is_ambiguous_mutation_timeout(&code, obj.get("details"), is_mutating);
         if ambiguous_timeout {
             let details_slot = obj
                 .entry("details".to_owned())
@@ -9571,7 +9572,10 @@ mod tests {
                 &CoreError::coded(code, "Request timed out"),
             );
             let parsed = parse_tool_json(&raw_timeout);
-            assert_eq!(parsed["retryable"], false, "{code} on phone_act must not be retryable");
+            assert_eq!(
+                parsed["retryable"], false,
+                "{code} on phone_act must not be retryable"
+            );
             assert_eq!(parsed["details"]["outcome"], "unknown");
             let hint = parsed["retry_hint"].as_str().unwrap();
             assert!(

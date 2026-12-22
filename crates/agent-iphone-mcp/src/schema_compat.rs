@@ -2311,11 +2311,7 @@ pub fn normalize_integer_floats(source_schema: &Value, args: &Value) -> Value {
     out
 }
 
-fn schema_expects_integer(
-    schema: &Value,
-    defs: &BTreeMap<String, Value>,
-    depth: usize,
-) -> bool {
+fn schema_expects_integer(schema: &Value, defs: &BTreeMap<String, Value>, depth: usize) -> bool {
     if depth > MAX_SCHEMA_DEPTH {
         return false;
     }
@@ -2353,13 +2349,13 @@ fn float_to_json_int(n: &serde_json::Number) -> Option<serde_json::Number> {
     if !f.is_finite() || f.fract() != 0.0 {
         return None;
     }
-    if f >= 0.0 && f < 18446744073709551616.0 {
+    if (0.0..18446744073709551616.0).contains(&f) {
         let u = f as u64;
         if (u as f64) == f {
             return Some(serde_json::Number::from(u));
         }
     }
-    if f >= (i64::MIN as f64) && f < 9223372036854775808.0 {
+    if ((i64::MIN as f64)..9223372036854775808.0).contains(&f) {
         let i = f as i64;
         if (i as f64) == f {
             return Some(serde_json::Number::from(i));
@@ -2403,7 +2399,16 @@ fn normalize_integer_floats_node(
             for comb in ["allOf", "anyOf", "oneOf"] {
                 if let Some(Value::Array(branches)) = s_obj.get(comb) {
                     for sub in branches {
-                        if validate_value_against_schema("", sub, defs, &Value::Object(map.clone()), "$", depth + 1).is_ok() {
+                        if validate_value_against_schema(
+                            "",
+                            sub,
+                            defs,
+                            &Value::Object(map.clone()),
+                            "$",
+                            depth + 1,
+                        )
+                        .is_ok()
+                        {
                             let mut clone_val = Value::Object(std::mem::take(map));
                             normalize_integer_floats_node(sub, defs, &mut clone_val, depth + 1);
                             if let Value::Object(updated) = clone_val {
@@ -2426,7 +2431,16 @@ fn normalize_integer_floats_node(
             for comb in ["allOf", "anyOf", "oneOf"] {
                 if let Some(Value::Array(branches)) = s_obj.get(comb) {
                     for sub in branches {
-                        if validate_value_against_schema("", sub, defs, &Value::Array(items.clone()), "$", depth + 1).is_ok() {
+                        if validate_value_against_schema(
+                            "",
+                            sub,
+                            defs,
+                            &Value::Array(items.clone()),
+                            "$",
+                            depth + 1,
+                        )
+                        .is_ok()
+                        {
                             let mut clone_val = Value::Array(std::mem::take(items));
                             normalize_integer_floats_node(sub, defs, &mut clone_val, depth + 1);
                             if let Value::Array(updated) = clone_val {
@@ -3131,7 +3145,9 @@ fn validate_string_format(s: &str, fmt: &str) -> bool {
                     && label.len() <= 63
                     && !label.starts_with('-')
                     && !label.ends_with('-')
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
         }
         "email" => {
@@ -3678,26 +3694,44 @@ mod tests {
             "additionalProperties": false
         });
         let strict_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::StrictMcp);
-        assert_eq!(strict_norm["properties"]["created_at"]["format"], "date-time");
+        assert_eq!(
+            strict_norm["properties"]["created_at"]["format"],
+            "date-time"
+        );
         assert!(strict_norm["properties"]["max_dim"].get("format").is_none());
 
         let openai_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::OpenAi);
-        assert_eq!(openai_norm["properties"]["created_at"]["format"], "date-time");
+        assert_eq!(
+            openai_norm["properties"]["created_at"]["format"],
+            "date-time"
+        );
         assert!(openai_norm["properties"]["max_dim"].get("format").is_none());
 
         let gemini_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::Gemini);
-        assert!(gemini_norm["properties"]["created_at"].get("format").is_none());
+        assert!(
+            gemini_norm["properties"]["created_at"]
+                .get("format")
+                .is_none()
+        );
         assert!(gemini_norm["properties"]["max_dim"].get("format").is_none());
 
-        for profile in [SchemaProfile::StrictMcp, SchemaProfile::OpenAi, SchemaProfile::Gemini] {
+        for profile in [
+            SchemaProfile::StrictMcp,
+            SchemaProfile::OpenAi,
+            SchemaProfile::Gemini,
+        ] {
             let tools = build_tool_definitions_for_profile(true, profile);
             let obs = tools.iter().find(|t| t.name == "phone_observe").unwrap();
             assert!(
-                obs.input_schema["properties"]["max_dim"].get("format").is_none(),
+                obs.input_schema["properties"]["max_dim"]
+                    .get("format")
+                    .is_none(),
                 "{profile:?} must strip Rust numeric format hint uint32"
             );
             assert!(
-                obs.input_schema["properties"]["stable_timeout"].get("format").is_none(),
+                obs.input_schema["properties"]["stable_timeout"]
+                    .get("format")
+                    .is_none(),
                 "{profile:?} must strip Rust numeric format hint double"
             );
         }
@@ -3720,21 +3754,14 @@ mod tests {
             "한글한글한글한글T12:00:00Z",
             "2026-01-01T한글:00:00Z",
         ] {
-            let err = validate_arguments_against_source(
-                "test_tool",
-                &schema,
-                &json!({ "ts": bad }),
-            )
-            .unwrap_err();
+            let err =
+                validate_arguments_against_source("test_tool", &schema, &json!({ "ts": bad }))
+                    .unwrap_err();
             assert_eq!(err.code, "INVALID_PARAMS");
         }
         assert!(
-            validate_arguments_against_source(
-                "test_tool",
-                &schema,
-                &json!({ "day": "2026-한글" })
-            )
-            .is_err()
+            validate_arguments_against_source("test_tool", &schema, &json!({ "day": "2026-한글" }))
+                .is_err()
         );
         assert!(
             validate_arguments_against_source(
@@ -3793,7 +3820,10 @@ mod tests {
         let parsed: crate::schemas::ObserveParams = serde_json::from_value(normalized).unwrap();
         assert_eq!(parsed.max_dim, Some(720));
         let region = parsed.region.unwrap();
-        assert_eq!((region.x, region.y, region.width, region.height), (10, 20, 300, 400));
+        assert_eq!(
+            (region.x, region.y, region.width, region.height),
+            (10, 20, 300, 400)
+        );
     }
 
     // =========================================================================

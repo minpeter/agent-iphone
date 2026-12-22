@@ -242,10 +242,11 @@ async fn async_main() -> Result<()> {
         timeout_secs: None,
     };
 
+    let udid_for_isolation = cfg.udid.clone();
     let base_client = if args.mock || args.print_tools {
         PhoneClient::mock(args.allow_control, args.dry_run)
     } else {
-        match platform {
+        let client = match platform {
             TargetPlatform::PhysicalIos => {
                 if let Some(ref wda_url) = args.wda_url {
                     PhoneClient::wda(wda_url, args.allow_control, args.dry_run)?
@@ -272,7 +273,8 @@ async fn async_main() -> Result<()> {
                 Arc::new(AndroidAdbDriver::new(cfg.udid)),
                 ControlPolicy::new(args.allow_control, args.dry_run),
             ),
-        }
+        };
+        client.with_isolated_device_runtime(udid_for_isolation.as_deref())?
     };
     let lock_policy = match args.lock_policy.as_deref() {
         Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {

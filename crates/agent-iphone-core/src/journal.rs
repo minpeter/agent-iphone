@@ -430,6 +430,7 @@ pub fn classify_error_effect(err: &CoreError, dispatched_to_backend: bool) -> Ac
         | "ALERT_BUTTON_NOT_FOUND"
         | "ALERT_BUTTON_NO_FRAME"
         | "AX_KEY_UNAVAILABLE"
+        | "NO_FOCUSED_FIELD"
         | "FILE_NOT_FOUND"
         // Lock refusals and deterministic pre-action refusals must never taint the
         // session or trip latches (unlocking the phone and retrying is safe).

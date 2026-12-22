@@ -5415,6 +5415,32 @@ impl DeviceDriver for AndroidAdbDriver {
     }
 }
 
+const DEFAULT_X86SIM_LAUNCH_TIMEOUT_SECS: u64 = 30;
+const X86SIM_LAUNCH_TIMEOUT_ENV: &str = "AGENT_IPHONE_X86SIM_LAUNCH_TIMEOUT_SECS";
+
+fn x86sim_launch_timeout() -> Duration {
+    let secs = std::env::var(X86SIM_LAUNCH_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+        .unwrap_or(DEFAULT_X86SIM_LAUNCH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Fast zero-decode PNG `(width, height)` parser reading only the 24-byte IHDR header.
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 /// Native Linux virtual iOS device driver backed by `x86sim` (local iOS arm64 simulator runtime,
 /// e.g. `bench-ocr` / `iosmux` virtual devices).
 pub struct X86SimDriver {
@@ -5426,6 +5452,7 @@ pub struct X86SimDriver {
     /// Cached logical point dimensions `(w, h)` from `snapshot --json`.
     screen_points: Mutex<(f64, f64)>,
     temp_seq: AtomicU64,
+    launch_timeout: Option<Duration>,
 }
 
 impl X86SimDriver {
@@ -5452,7 +5479,14 @@ impl X86SimDriver {
             screen_pixels: Mutex::new((804, 1748)),
             screen_points: Mutex::new((402.0, 874.0)),
             temp_seq: AtomicU64::new(1),
+            launch_timeout: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_launch_timeout(mut self, timeout: Duration) -> Self {
+        self.launch_timeout = Some(timeout);
+        self
     }
 
     fn build_args(&self, args: &[&str]) -> Vec<String> {
@@ -5852,17 +5886,25 @@ impl PhoneBackend for X86SimDriver {
                 return Err(e);
             }
         };
+        if !jpeg {
+            if let Some((w, h)) = parse_png_dimensions(&png_bytes) {
+                *self.screen_pixels.lock().await = (w, h);
+                return Ok(png_bytes);
+            }
+            if let Ok(img) = image::load_from_memory(&png_bytes) {
+                *self.screen_pixels.lock().await = (img.width(), img.height());
+            }
+            return Ok(png_bytes);
+        }
         if let Ok(img) = image::load_from_memory(&png_bytes) {
             *self.screen_pixels.lock().await = (img.width(), img.height());
-            if jpeg {
-                let mut cur = Cursor::new(Vec::new());
-                img.to_rgb8()
-                    .write_to(&mut cur, ImageFormat::Jpeg)
-                    .map_err(|e| {
-                        CoreError::coded("IMAGE_ENCODE", format!("JPEG encode failed: {e}"))
-                    })?;
-                return Ok(cur.into_inner());
-            }
+            let mut cur = Cursor::new(Vec::new());
+            img.to_rgb8()
+                .write_to(&mut cur, ImageFormat::Jpeg)
+                .map_err(|e| {
+                    CoreError::coded("IMAGE_ENCODE", format!("JPEG encode failed: {e}"))
+                })?;
+            return Ok(cur.into_inner());
         }
         Ok(png_bytes)
     }
@@ -5935,12 +5977,29 @@ impl PhoneBackend for X86SimDriver {
         kill_existing: bool,
         _environment: Option<&HashMap<String, String>>,
     ) -> CoreResult<u32> {
-        let out = if kill_existing {
-            self.run_cmd(&["launch", "--terminate-running-process", bundle_id])
-                .await?
-        } else {
-            self.run_cmd(&["launch", bundle_id]).await?
+        let timeout = self.launch_timeout.unwrap_or_else(x86sim_launch_timeout);
+        let launch_fut = async {
+            if kill_existing {
+                self.run_cmd(&["launch", "--terminate-running-process", bundle_id])
+                    .await
+            } else {
+                self.run_cmd(&["launch", bundle_id]).await
+            }
         };
+        let out = tokio::time::timeout(timeout, launch_fut)
+            .await
+            .map_err(|_| {
+                CoreError::with_hint(
+                    "TIMEOUT",
+                    format!(
+                        "x86sim launch {bundle_id:?} timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    ),
+                    format!(
+                        "Retry or increase {X86SIM_LAUNCH_TIMEOUT_ENV} if the simulator app requires longer cold startup."
+                    ),
+                )
+            })??;
         let pid = out
             .stdout_string()
             .split_whitespace()
@@ -6071,8 +6130,22 @@ impl PhoneBackend for X86SimDriver {
         if submit {
             args.push("--submit");
         }
-        let _ = self.run_cmd(&args).await?;
-        Ok("x86sim_type".to_string())
+        match self.run_cmd(&args).await {
+            Ok(_) => Ok("x86sim_type".to_string()),
+            Err(err)
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("no focused text field") =>
+            {
+                Err(CoreError::with_hint(
+                    "NO_FOCUSED_FIELD",
+                    err.to_string(),
+                    "Tap or focus a text field first (or use `fill` with a target selector/coordinates) before typing.",
+                ))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
@@ -8341,5 +8414,72 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             .unwrap();
         assert_eq!(ax_res["method"], "x86sim_ax_action");
         assert_eq!(ax_res["target"], "@e1");
+    }
+
+    #[tokio::test]
+    async fn x86sim_parse_png_dimensions_and_non_tainting_type_error_and_launch_timeout() {
+        // 1. Minimal valid 24-byte PNG signature + IHDR header (1206x2622) without any image payload
+        //    proves `screenshot(false)` updates `screen_pixels` via IHDR without invoking PNG decode.
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&1206u32.to_be_bytes());
+        fake_png.extend_from_slice(&2622u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&fake_png), Some((1206, 2622)));
+        assert_eq!(parse_png_dimensions(b"not-a-png"), None);
+
+        let fake_png_for_runner = fake_png.clone();
+        let runner = Arc::new(MockSubprocessRunner::new(move |_prog, args| {
+            if let Some(pos) = args.iter().position(|a| a == "screenshot")
+                && let Some(path) = args.get(pos + 1)
+            {
+                std::fs::write(path, &fake_png_for_runner).unwrap();
+                return SubprocessOutput::ok(Vec::new());
+            }
+            if args.iter().any(|a| a == "type") {
+                return SubprocessOutput {
+                    status_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"error: no focused text field on screen\n".to_vec(),
+                };
+            }
+            SubprocessOutput::ok(Vec::new())
+        }));
+
+        let drv = X86SimDriver::with_runner(Some("iosmux-bench-1".into()), "x86sim".into(), runner);
+        let raw = PhoneBackend::screenshot(&drv, false).await.unwrap();
+        assert_eq!(raw, fake_png);
+        assert_eq!(*drv.screen_pixels.lock().await, (1206, 2622));
+
+        // 2. Deterministic `no focused text field` maps to non-tainting `NO_FOCUSED_FIELD`.
+        let err = PhoneBackend::type_text(&drv, "hello", "auto", false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_FOCUSED_FIELD");
+        assert_eq!(
+            crate::journal::classify_error_effect(&err, true),
+            crate::journal::ActionEffect::NotSent
+        );
+
+        // 3. `launch_app` enforces bounded timeout instead of hanging indefinitely.
+        struct SlowLaunchRunner;
+        #[async_trait]
+        impl SubprocessRunner for SlowLaunchRunner {
+            async fn run(&self, _program: &str, _args: &[String]) -> CoreResult<SubprocessOutput> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(SubprocessOutput::ok(b"1234".to_vec()))
+            }
+        }
+        let slow_drv = X86SimDriver::with_runner(
+            Some("iosmux-bench-2".into()),
+            "x86sim".into(),
+            Arc::new(SlowLaunchRunner),
+        )
+        .with_launch_timeout(Duration::from_millis(60));
+        let launch_err = PhoneBackend::launch_app(&slow_drv, "com.apple.Health", &[], false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(launch_err.code(), "TIMEOUT");
     }
 }

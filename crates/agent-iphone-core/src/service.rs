@@ -567,6 +567,7 @@ struct ClientState {
     last_ax_screen_at: Option<Instant>,
     last_frame_dhash: Option<u64>,
     last_frame_dims: Option<(u32, u32)>,
+    last_blank_frame: Option<(u64, (u32, u32), Instant)>,
     last_row_anchors: HashMap<String, RowAnchorRef>,
     observation_generation: u64,
     observation_valid: bool,
@@ -1377,6 +1378,17 @@ impl PhoneClient {
 
     pub fn base_runtime_dir(&self) -> &Path {
         &self.base_runtime_dir
+    }
+
+    /// Scope this client to an isolated per-device runtime directory (`<base>/devices/<udid>`)
+    /// when a non-empty `udid` is provided, while keeping `base_runtime_dir` and global E-stop /
+    /// pause safety controls intact via [`PhoneClient::for_fleet_device`].
+    pub fn with_isolated_device_runtime(self, udid: Option<&str>) -> CoreResult<Self> {
+        let Some(raw) = udid.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self);
+        };
+        let dev_dir = crate::fleet::device_runtime_dir_for(self.base_runtime_dir(), raw)?;
+        Ok(self.for_fleet_device(self.backend().clone(), dev_dir))
     }
 
     /// Record or update the primary/default device UDID associated with this client
@@ -5247,27 +5259,32 @@ impl PhoneClient {
             // e.g. no-op taps where iOS emits no AX push) use a cancel-safe 250 ms AX grace probe
             // and fall back to the cached AX tree instead of stalling ~1.2 s.
             let shot_done_at = Instant::now();
-            let prev_unchanged_candidate = if mode == ElementsMode::Auto && region_opt.is_none() {
-                let st = self.state.lock().await;
-                let fresh = st
-                    .last_ax_screen_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
-                if fresh
-                    && let (Some(h), Some(dims), Some(scr)) = (
-                        st.last_frame_dhash,
-                        st.last_frame_dims,
-                        st.last_ax_screen
-                            .as_ref()
-                            .filter(|s| !s.elements.is_empty()),
-                    )
-                {
-                    Some((h, dims, scr.clone()))
+            let (prev_unchanged_candidate, prev_blank_candidate) =
+                if mode == ElementsMode::Auto && region_opt.is_none() {
+                    let st = self.state.lock().await;
+                    let fresh = st
+                        .last_ax_screen_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                    let unchanged = if fresh
+                        && let (Some(h), Some(dims), Some(scr)) = (
+                            st.last_frame_dhash,
+                            st.last_frame_dims,
+                            st.last_ax_screen
+                                .as_ref()
+                                .filter(|s| !s.elements.is_empty()),
+                        ) {
+                        Some((h, dims, scr.clone()))
+                    } else {
+                        None
+                    };
+                    let blank = st
+                        .last_blank_frame
+                        .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(15))
+                        .map(|(h, dims, _)| (h, dims));
+                    (unchanged, blank)
                 } else {
-                    None
-                }
-            } else {
-                None
-            };
+                    (None, None)
+                };
             type DecodedObserveTuple = (
                 u32,
                 u32,
@@ -5350,13 +5367,20 @@ impl PhoneClient {
                 ),
                 ax_pair_opt,
                 reused_prev_ax,
-            ) = if let Some((prev_h, prev_dims, prev_scr)) = prev_unchanged_candidate {
+            ) = if prev_unchanged_candidate.is_some() || prev_blank_candidate.is_some() {
                 let decoded = decode_fut.await.map_err(|e| {
                     CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
                 })??;
-                let frame_unchanged =
-                    !decoded.6 && decoded.7 == prev_h && (decoded.0, decoded.1) == prev_dims;
-                let (ax_opt, reused) = if frame_unchanged {
+                let repeated_blank = decoded.6
+                    && prev_blank_candidate.is_some_and(|(bh, bdims)| {
+                        decoded.7 == bh && (decoded.0, decoded.1) == bdims
+                    });
+                let (ax_opt, reused) = if let Some((prev_h, prev_dims, prev_scr)) =
+                    prev_unchanged_candidate
+                    && !decoded.6
+                    && decoded.7 == prev_h
+                    && (decoded.0, decoded.1) == prev_dims
+                {
                     match self
                         .probe_ax_fast_normalized(
                             Some(Duration::from_millis(1500)),
@@ -5372,6 +5396,23 @@ impl PhoneClient {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
                             (Some((prev_scr, skew_ms)), true)
                         }
+                    }
+                } else if repeated_blank {
+                    // Repeated pixel-identical blank frame whose prior AX probe produced no
+                    // elements: use a cancel-safe 250 ms grace probe so DRM wireframe AX still
+                    // succeeds if it wakes up, without stalling 2.5 s on every empty splash frame.
+                    match self
+                        .probe_ax_fast_normalized(
+                            Some(Duration::from_millis(1500)),
+                            Duration::from_millis(250),
+                        )
+                        .await
+                    {
+                        Ok((_, screen)) if !screen.elements.is_empty() => {
+                            let skew_ms = shot_done_at.elapsed().as_millis() as u64;
+                            (Some((screen, skew_ms)), false)
+                        }
+                        _ => (None, false),
                     }
                 } else {
                     match self
@@ -5460,9 +5501,11 @@ impl PhoneClient {
                         }
                         st.last_frame_dhash = Some(frame_dhash);
                         st.last_frame_dims = Some((full_w, full_h));
+                        st.last_blank_frame = None;
                     } else if is_blank_real_frame {
                         st.last_ax_screen = None;
                         st.last_ax_screen_at = None;
+                        st.last_blank_frame = None;
                     }
                     if fg_bundle.is_some() {
                         st.last_foreground_bundle = fg_bundle;
@@ -5482,6 +5525,15 @@ impl PhoneClient {
                     for (i, el) in ax_ui_elements.iter_mut().enumerate() {
                         el.ref_id = format!("@e{}", i + 1);
                     }
+                }
+            } else if region_opt.is_none() {
+                let mut st = self.state.lock().await;
+                if is_blank_real_frame {
+                    st.last_ax_screen = None;
+                    st.last_ax_screen_at = None;
+                    st.last_blank_frame = Some((frame_dhash, (full_w, full_h), Instant::now()));
+                } else {
+                    st.last_blank_frame = None;
                 }
             }
 
@@ -6565,7 +6617,12 @@ impl PhoneClient {
                 match action {
                 "home" => {
                     let hold = resolve_button_hold_ms(req.hold, HardwareButton::Home)?;
+                    let hid_started = Instant::now();
                     self.backend.press_button(HardwareButton::Home, hold).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     if home_escape_verified {
                         extra.insert("home_escape".into(), Value::Bool(true));
                     }
@@ -6573,12 +6630,22 @@ impl PhoneClient {
                 "press_button" => {
                     let btn = HardwareButton::parse(req.button.as_deref().unwrap_or(""))?;
                     let hold = resolve_button_hold_ms(req.hold, btn)?;
+                    let hid_started = Instant::now();
                     self.backend.press_button(btn, hold).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     extra.insert("hold_ms".into(), serde_json::json!(hold));
                 }
                 "press_key" => {
                     let key = req.key.as_deref().unwrap_or("");
+                    let hid_started = Instant::now();
                     self.backend.press_key(key, req.count.unwrap_or(1)).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                 }
                 "rotate" => {
                     let dir = req.direction.as_deref().unwrap_or("right");
@@ -6877,6 +6944,7 @@ impl PhoneClient {
                 }
                 "type_text" => {
                     let text = req.text.as_deref().unwrap_or("");
+                    let hid_started = Instant::now();
                     let (method, restore_warn) = self
                         .backend
                         .type_text_detailed(
@@ -6886,6 +6954,10 @@ impl PhoneClient {
                             req.submit,
                         )
                         .await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     let allowed = if method == "pasteboard" {
                         self.settle_paste_permission().await?
                     } else {
@@ -6953,6 +7025,7 @@ impl PhoneClient {
                         }
                     }
 
+                    let mut fill_hid_ms = 0u64;
                     if let Some((hx, hy, resolved_lbl, scrolled)) = tap_target {
                         self.policy
                             .check_target_label_risk(resolved_lbl.as_deref(), effective_confirm_risky)
@@ -6973,12 +7046,16 @@ impl PhoneClient {
                                 Value::Bool(true),
                             );
                         }
+                        let tap_started = Instant::now();
                         self.backend.tap_with_hold(hx, hy, hold_secs).await?;
+                        fill_hid_ms =
+                            fill_hid_ms.saturating_add(tap_started.elapsed().as_millis() as u64);
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
                     let text = req.text.as_deref().unwrap_or("");
                     // Defer Return/submit until verified readback passes when we have a selector target.
                     let verify_before_submit = req.submit && req.selector.is_some();
+                    let type_started = Instant::now();
                     let (method, restore_warn) = self
                         .backend
                         .type_text_detailed(
@@ -6988,6 +7065,11 @@ impl PhoneClient {
                             req.submit && !verify_before_submit,
                         )
                         .await?;
+                    fill_hid_ms =
+                        fill_hid_ms.saturating_add(type_started.elapsed().as_millis() as u64);
+                    if self.trajectory.is_enabled() {
+                        self.trajectory.stage_step_timing("hid", fill_hid_ms);
+                    }
                     let allowed = if method == "pasteboard" {
                         self.settle_paste_permission().await?
                     } else {
@@ -7286,6 +7368,7 @@ impl PhoneClient {
                         let mut stopped_reason = "max_steps";
                         let mut prev_anchors: Option<Vec<(String, i32, i32)>> = None;
                         let mut stagnant_steps = 0usize;
+                        let mut drag_hid_ms = 0u64;
                         for _ in 0..max_s {
                             let screen = match self
                                 .read_ax_normalized(None, sel.needs_identifier(), false, false)
@@ -7323,15 +7406,26 @@ impl PhoneClient {
                                 }
                             }
                             prev_anchors = Some(curr_anchors);
+                            let hid_started = Instant::now();
                             self.backend.drag(x1, y1, x2, y2, dur, steps).await?;
+                            drag_hid_ms = drag_hid_ms
+                                .saturating_add(hid_started.elapsed().as_millis() as u64);
                             steps_taken += 1;
                             tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        if self.trajectory.is_enabled() && drag_hid_ms > 0 {
+                            self.trajectory.stage_step_timing("hid", drag_hid_ms);
                         }
                         extra.insert("until_found".into(), Value::Bool(found));
                         extra.insert("steps_taken".into(), Value::from(steps_taken));
                         extra.insert("stopped_reason".into(), Value::String(stopped_reason.into()));
                     } else {
+                        let hid_started = Instant::now();
                         self.backend.drag(x1, y1, x2, y2, dur, steps).await?;
+                        if self.trajectory.is_enabled() {
+                            self.trajectory
+                                .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                        }
                     }
                     extra.insert("hid_from".into(), serde_json::json!([x1, y1]));
                     extra.insert("hid_to".into(), serde_json::json!([x2, y2]));
@@ -7371,7 +7465,12 @@ impl PhoneClient {
                         hid_pts.push(to_oriented_hid_point(x, y, space, geom.as_ref())?);
                     }
                     let dur = req.duration.unwrap_or(0.45);
+                    let hid_started = Instant::now();
                     self.backend.stroke(&hid_pts, dur, req.steps).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     let first = hid_pts[0];
                     let last = *hid_pts.last().unwrap();
                     extra.insert("point_count".into(), Value::from(hid_pts.len()));
@@ -7570,7 +7669,12 @@ impl PhoneClient {
                     let gap_ms = req.gap_ms.unwrap_or(18);
                     let total_frames =
                         agent_iphone_protocol::estimate_stroke_batch_frames(&segments);
+                    let hid_started = Instant::now();
                     let count = self.backend.strokes(&segments, gap_ms).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     extra.insert("stroke_count".into(), Value::from(count));
                     extra.insert("tap_count".into(), Value::from(tap_count));
                     extra.insert("dot_count".into(), Value::from(dot_count));
@@ -7661,7 +7765,12 @@ impl PhoneClient {
                     let gap_ms = req.gap_ms.unwrap_or(18);
                     let total_frames =
                         agent_iphone_protocol::estimate_stroke_batch_frames(&segments);
+                    let hid_started = Instant::now();
                     let count = self.backend.strokes(&segments, gap_ms).await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                     extra.insert("stroke_count".into(), Value::from(count));
                     extra.insert("total_points".into(), Value::from(total_pts));
                     extra.insert("total_frames".into(), Value::from(total_frames));
@@ -7672,6 +7781,7 @@ impl PhoneClient {
                         Some((hx, hy, _)) => (hx, hy),
                         None => (32768, 32768),
                     };
+                    let hid_started = Instant::now();
                     self.backend
                         .pinch(
                             cx,
@@ -7682,6 +7792,10 @@ impl PhoneClient {
                             req.steps.unwrap_or(20),
                         )
                         .await?;
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
+                    }
                 }
                 "ax_press" => {
                     let hold_secs = resolve_tap_hold_secs(req.hold)?;
@@ -7693,6 +7807,7 @@ impl PhoneClient {
                     let mut verified_all = true;
                     let mut last_screen_changed: Option<bool> = None;
                     let mut no_effect_target: Option<String> = None;
+                    let mut ax_press_hid_ms = 0u64;
 
                     for (display_label, sel) in targets {
                         self.policy
@@ -7742,7 +7857,10 @@ impl PhoneClient {
                         let geom = self.ensure_geometry().await?;
                         let (hx, hy) =
                             to_oriented_hid_point(cx, cy, CoordinateSpace::Point, Some(&geom))?;
+                        let hid_started = Instant::now();
                         self.backend.tap_with_hold(hx, hy, hold_secs).await?;
+                        ax_press_hid_ms = ax_press_hid_ms
+                            .saturating_add(hid_started.elapsed().as_millis() as u64);
                         last_hid = Some([hx, hy]);
                         pressed.push(display_label.clone());
                         tokio::time::sleep(Duration::from_millis(140)).await;
@@ -7760,7 +7878,10 @@ impl PhoneClient {
                                 let _ = self.backend.sleep_hid_and_display().await;
                                 any_hid_gate_refreshed = true;
                                 let retry_hold = hold_secs.max(0.14);
+                                let retry_started = Instant::now();
                                 self.backend.tap_with_hold(hx, hy, retry_hold).await?;
+                                ax_press_hid_ms = ax_press_hid_ms
+                                    .saturating_add(retry_started.elapsed().as_millis() as u64);
                                 tokio::time::sleep(Duration::from_millis(160)).await;
                                 changed = self
                                     .check_ax_press_effect(&sel, &pre_sig, &pre_snap, need_full)
@@ -7781,6 +7902,9 @@ impl PhoneClient {
                         }
                     }
 
+                    if self.trajectory.is_enabled() && ax_press_hid_ms > 0 {
+                        self.trajectory.stage_step_timing("hid", ax_press_hid_ms);
+                    }
                     extra.insert("pressed".into(), serde_json::json!(pressed));
                     extra.insert("hold".into(), serde_json::json!(hold_secs));
                     extra.insert("verified".into(), Value::Bool(verified_all));
@@ -25697,5 +25821,555 @@ mod wait_ready_tests {
             .unwrap();
         assert_eq!(obs2.elements_engine, "ax_fast");
         assert_eq!(obs2.element_count, obs1.element_count);
+    }
+
+    #[tokio::test]
+    async fn isolated_device_runtime_scopes_locks_and_taint_per_udid_preserving_base_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_a = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+        let base_b = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+
+        let dev_a = base_a
+            .with_isolated_device_runtime(Some("iosmux-bench-1"))
+            .unwrap();
+        let dev_b = base_b
+            .with_isolated_device_runtime(Some("iosmux-bench-2"))
+            .unwrap();
+
+        assert_eq!(dev_a.base_runtime_dir(), tmp.path());
+        assert_eq!(dev_b.base_runtime_dir(), tmp.path());
+        assert_ne!(dev_a.runtime_dir(), dev_b.runtime_dir());
+        assert!(dev_a.runtime_dir().ends_with("devices/iosmux-bench-1"));
+        assert!(dev_b.runtime_dir().ends_with("devices/iosmux-bench-2"));
+
+        // Concurrent exclusive control locks on different UDIDs succeed without collision.
+        let lock_a = dev_a
+            .control_lock(
+                "acquire",
+                Some("sess-a"),
+                Some("agent-a"),
+                Some("task-a"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+        let lock_b = dev_b
+            .control_lock(
+                "acquire",
+                Some("sess-b"),
+                Some("agent-b"),
+                Some("task-b"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(lock_a.ok);
+        assert!(lock_b.ok);
+
+        // Tainting device A does not taint device B.
+        dev_a.taint_tracker().mark_tainted("test taint on A", None);
+        assert!(dev_a.taint_tracker().is_tainted());
+        assert!(!dev_b.taint_tracker().is_tainted());
+    }
+
+    #[tokio::test]
+    async fn no_focused_field_error_does_not_taint_session_and_swipe_records_hid_timing() {
+        struct NoFocusBackend {
+            inner: MockPhoneBackend,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for NoFocusBackend {
+            fn platform(&self) -> &'static str {
+                "x86sim"
+            }
+            fn is_mock(&self) -> bool {
+                self.inner.is_mock()
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.inner.screenshot(jpeg).await
+            }
+            async fn list_apps(
+                &self,
+                include_hidden: bool,
+                include_internal: bool,
+                query: Option<&str>,
+            ) -> CoreResult<Vec<AppInfoEntry>> {
+                self.inner
+                    .list_apps(include_hidden, include_internal, query)
+                    .await
+            }
+            async fn launch_app(
+                &self,
+                bundle_id: &str,
+                arguments: &[String],
+                kill_existing: bool,
+                environment: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner
+                    .launch_app(bundle_id, arguments, kill_existing, environment)
+                    .await
+            }
+            async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(bundle_id).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, direction: &str) -> CoreResult<String> {
+                self.inner.rotate(direction).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, hold_secs).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                duration_secs: f64,
+                steps: usize,
+            ) -> CoreResult<()> {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                self.inner.drag(x1, y1, x2, y2, duration_secs, steps).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                scale: f64,
+                rotate_deg: f64,
+                duration_secs: f64,
+                steps: usize,
+            ) -> CoreResult<()> {
+                self.inner
+                    .pinch(cx, cy, scale, rotate_deg, duration_secs, steps)
+                    .await
+            }
+            async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+                self.inner.press_button(button, hold_ms).await
+            }
+            async fn type_text(
+                &self,
+                _text: &str,
+                _type_method: &str,
+                _clear: bool,
+                _submit: bool,
+            ) -> CoreResult<String> {
+                Err(CoreError::coded(
+                    "NO_FOCUSED_FIELD",
+                    "x86sim type failed (exit 1): no focused text field",
+                ))
+            }
+            async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+                self.inner.press_key(key_spec, count).await
+            }
+            async fn read_ax(
+                &self,
+                timeout: Option<Duration>,
+                include_identifiers: bool,
+                force_refresh: bool,
+                include_hidden: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.inner
+                    .read_ax(timeout, include_identifiers, force_refresh, include_hidden)
+                    .await
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("traj");
+        let traj_cfg = crate::trajectory::TrajectoryConfig::explicit_dir(traj_dir.clone());
+        let client = PhoneClient::new(
+            Arc::new(NoFocusBackend {
+                inner: MockPhoneBackend::default(),
+            }),
+            ControlPolicy::new(true, false),
+        )
+        .with_runtime_dir(tmp.path().to_path_buf())
+        .with_trajectory_config(traj_cfg, "test");
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-hid"),
+                Some("test-agent"),
+                Some("test-swipe-hid"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. `type_text` returning `NO_FOCUSED_FIELD` MUST NOT taint the session.
+        let err = client
+            .act(&PhoneAction {
+                action: Some("type_text".into()),
+                text: Some("hello".into()),
+                session_key: Some("sess-hid".into()),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_FOCUSED_FIELD");
+        assert!(
+            !client.taint_tracker().is_tainted(),
+            "NO_FOCUSED_FIELD must not poison session_taint.json"
+        );
+
+        // 2. Subsequent `swipe` succeeds immediately (not blocked by SESSION_TAINTED)
+        //    and records `timing_ms.hid` in the trajectory step row.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let swipe_res = client
+            .act(&PhoneAction {
+                action: Some("swipe".into()),
+                direction: Some("up".into()),
+                session_key: Some("sess-hid".into()),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(swipe_res["ok"], true);
+
+        client
+            .control_lock("release", Some("sess-hid"), None, None, None, false)
+            .await
+            .unwrap();
+
+        let traj_jsonl = std::fs::read_dir(&traj_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().join("trajectory.jsonl"))
+            .find(|p| p.exists())
+            .expect("trajectory.jsonl must exist");
+        let contents = std::fs::read_to_string(traj_jsonl).unwrap();
+        let swipe_row: Value = contents
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["method"] == "act" && v["request"]["action"] == "swipe")
+            .expect("swipe trajectory row must exist");
+        let hid_ms = swipe_row["timing_ms"]["hid"]
+            .as_u64()
+            .expect("swipe must record timing_ms.hid");
+        assert!(
+            hid_ms >= 10,
+            "expected swipe timing_ms.hid >= 10ms, got {hid_ms}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_blank_screen_uses_short_ax_grace_probe() {
+        use std::sync::Mutex as StdMutex;
+
+        struct BlankTimeoutBackend {
+            inner: MockPhoneBackend,
+            blank_png: Vec<u8>,
+            observed_budgets_ms: Arc<StdMutex<Vec<u64>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for BlankTimeoutBackend {
+            fn platform(&self) -> &'static str {
+                "x86sim"
+            }
+            fn is_mock(&self) -> bool {
+                self.inner.is_mock()
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, _jpeg: bool) -> CoreResult<Vec<u8>> {
+                Ok(self.blank_png.clone())
+            }
+            async fn list_apps(
+                &self,
+                include_hidden: bool,
+                include_internal: bool,
+                query: Option<&str>,
+            ) -> CoreResult<Vec<AppInfoEntry>> {
+                self.inner
+                    .list_apps(include_hidden, include_internal, query)
+                    .await
+            }
+            async fn launch_app(
+                &self,
+                bundle_id: &str,
+                arguments: &[String],
+                kill_existing: bool,
+                environment: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner
+                    .launch_app(bundle_id, arguments, kill_existing, environment)
+                    .await
+            }
+            async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(bundle_id).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, direction: &str) -> CoreResult<String> {
+                self.inner.rotate(direction).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, hold_secs).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                duration_secs: f64,
+                steps: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, duration_secs, steps).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                scale: f64,
+                rotate_deg: f64,
+                duration_secs: f64,
+                steps: usize,
+            ) -> CoreResult<()> {
+                self.inner
+                    .pinch(cx, cy, scale, rotate_deg, duration_secs, steps)
+                    .await
+            }
+            async fn press_button(&self, button: HardwareButton, hold_ms: u64) -> CoreResult<()> {
+                self.inner.press_button(button, hold_ms).await
+            }
+            async fn type_text(
+                &self,
+                text: &str,
+                type_method: &str,
+                clear: bool,
+                submit: bool,
+            ) -> CoreResult<String> {
+                self.inner.type_text(text, type_method, clear, submit).await
+            }
+            async fn press_key(&self, key_spec: &str, count: usize) -> CoreResult<()> {
+                self.inner.press_key(key_spec, count).await
+            }
+            async fn read_ax(
+                &self,
+                _timeout: Option<Duration>,
+                _include_identifiers: bool,
+                _force_refresh: bool,
+                _include_hidden: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                Err(CoreError::coded("AX_TIMEOUT", "no ax on blank splash"))
+            }
+            async fn probe_ax_fast(
+                &self,
+                _timeout: Option<Duration>,
+                total_budget: Duration,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.observed_budgets_ms
+                    .lock()
+                    .unwrap()
+                    .push(total_budget.as_millis() as u64);
+                Err(CoreError::coded("AX_TIMEOUT", "no ax on blank splash"))
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let blank_img = image::RgbImage::from_pixel(128, 128, image::Rgb([255, 255, 255]));
+        let mut blank_png = Vec::new();
+        image::DynamicImage::ImageRgb8(blank_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut blank_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let budgets = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(BlankTimeoutBackend {
+            inner: MockPhoneBackend::default(),
+            blank_png,
+            observed_budgets_ms: Arc::clone(&budgets),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::new(backend, ControlPolicy::new(true, false))
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        let obs1 = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("auto".into()),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs1.elements_engine, "blank_screen");
+
+        let obs2 = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("auto".into()),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs2.elements_engine, "blank_screen");
+
+        let recorded = budgets.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![2500, 250],
+            "first blank frame gets full 2500ms DRM AX window; identical repeat uses 250ms grace probe"
+        );
     }
 }

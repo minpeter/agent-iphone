@@ -172,6 +172,16 @@ const AX_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(60);
 /// same session so AX-unresponsive iOS builds do not stall 10–15 s every time a cooldown expires.
 const AX_REPROBE_FAST_TIMEOUT: Duration = Duration::from_millis(2500);
 
+/// Minimum AX probe timeout budget required before a timeout is treated as an unhealthy-AX
+/// circuit-breaker event. Tight best-effort preflight probes (e.g. 400ms–600ms foreground guards)
+/// routinely exceed their local budget over healthy Wi-Fi CoreDevice tunnels (~1.2–1.5s AX RTT)
+/// and must not tear down `ax_conn` or arm the 60s–900s cooldown that disables `ax_fast`.
+const AX_CIRCUIT_BREAKER_MIN_BUDGET: Duration = Duration::from_millis(1500);
+
+pub(crate) fn should_trip_ax_circuit_breaker(timeout: Duration) -> bool {
+    timeout >= AX_CIRCUIT_BREAKER_MIN_BUDGET
+}
+
 /// Exponential AX negative-cache cooldown by consecutive timeout streak (`60s -> 5m -> 15m`).
 pub(crate) fn ax_backoff_cooldown(consecutive_timeouts: u32) -> Duration {
     match consecutive_timeouts {
@@ -5602,6 +5612,7 @@ impl ProtocolSession {
         }
         let started = std::time::Instant::now();
         let deadline = started + timeout;
+        let trip_breaker = should_trip_ax_circuit_breaker(timeout);
         if self
             .ax_conn
             .as_ref()
@@ -5609,7 +5620,9 @@ impl ProtocolSession {
         {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
-                self.note_ax_timeout();
+                if trip_breaker {
+                    self.note_ax_timeout();
+                }
                 return Err(ProtocolError::AxTimeout(format!(
                     "AX probe budget ({} ms) exhausted before open",
                     timeout.as_millis()
@@ -5617,7 +5630,9 @@ impl ProtocolSession {
             }
             if let Err(err) = self.open_ax_connection(rem).await {
                 if matches!(err, ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)) {
-                    self.note_ax_timeout();
+                    if trip_breaker {
+                        self.note_ax_timeout();
+                    }
                     return Err(ProtocolError::AxTimeout(err.to_string()));
                 }
                 return Err(err);
@@ -5625,8 +5640,10 @@ impl ProtocolSession {
         }
         let rem = deadline.saturating_duration_since(std::time::Instant::now());
         if rem.is_zero() {
-            self.ax_conn = None;
-            self.note_ax_timeout();
+            if trip_breaker {
+                self.ax_conn = None;
+                self.note_ax_timeout();
+            }
             return Err(ProtocolError::AxTimeout(format!(
                 "AX probe budget ({} ms) exhausted after open",
                 timeout.as_millis()
@@ -5652,8 +5669,10 @@ impl ProtocolSession {
                 Ok((seq, screen))
             }
             Ok(Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_)))) => {
-                self.ax_conn = None;
-                self.note_ax_timeout();
+                if trip_breaker {
+                    self.ax_conn = None;
+                    self.note_ax_timeout();
+                }
                 Err(ProtocolError::AxTimeout(err.to_string()))
             }
             Ok(Err(err)) => {
@@ -5661,8 +5680,10 @@ impl ProtocolSession {
                 Err(err)
             }
             Err(_) => {
-                self.ax_conn = None;
-                self.note_ax_timeout();
+                if trip_breaker {
+                    self.ax_conn = None;
+                    self.note_ax_timeout();
+                }
                 Err(ProtocolError::AxTimeout(format!(
                     "AX probe timed out after {} ms",
                     timeout.as_millis()
@@ -10180,5 +10201,15 @@ mod tests {
             estimate_stroke_batch_frames(&[seg]),
             prepared.trajectory.len() + 7
         );
+    }
+
+    #[test]
+    fn tight_preflight_ax_probes_do_not_trip_circuit_breaker() {
+        assert!(!should_trip_ax_circuit_breaker(Duration::from_millis(400)));
+        assert!(!should_trip_ax_circuit_breaker(Duration::from_millis(600)));
+        assert!(!should_trip_ax_circuit_breaker(Duration::from_millis(1499)));
+        assert!(should_trip_ax_circuit_breaker(Duration::from_millis(1500)));
+        assert!(should_trip_ax_circuit_breaker(Duration::from_millis(1800)));
+        assert!(should_trip_ax_circuit_breaker(Duration::from_millis(2500)));
     }
 }

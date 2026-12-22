@@ -30,13 +30,21 @@ pub use oauth::{
     validate_redirect_uri, verify_pkce_s256,
 };
 pub use schema_compat::{
-    SchemaProfile, SchemaViolation, normalize_schema_for_profile, validate_catalog,
+    ANTHROPIC_STRICT_MAX_OPTIONAL_PARAMS, ANTHROPIC_STRICT_MAX_TOOLS,
+    ANTHROPIC_STRICT_MAX_UNION_PARAMS, ArgumentValidationError, CODEX_COMPACTION_THRESHOLD_BYTES,
+    CatalogCompileReport, CompileDiagnostic, CompileOptions, CompileResult,
+    DEFAULT_CATALOG_BUDGET_BYTES_COMPACT, DEFAULT_CATALOG_BUDGET_BYTES_FULL, DecoderKind,
+    Enforcement, Fidelity, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaProfile, SchemaViolation,
+    TargetProfileMetadata, canonical_tools_json, canonicalize_json, catalog_fingerprint_sha256,
+    compile_catalog_for_profile, compile_schema_for_profile, compile_schema_with_options,
+    decode_wire_arguments, normalize_schema_for_profile, sanitize_untrusted_text,
+    strip_wire_null_optionals, validate_arguments_against_source, validate_catalog,
     validate_schema_for_profile,
 };
 pub use schemas::{
     AudioParams, ManageWorkflowsParams, McpToolDefinition, ToolProfile,
-    build_compact_tool_definitions, build_tool_definitions, build_tool_definitions_for_profile,
-    build_tool_definitions_for_profiles, filter_tools,
+    build_compact_tool_definitions, build_semantic_tool_definitions, build_tool_definitions,
+    build_tool_definitions_for_profile, build_tool_definitions_for_profiles, filter_tools,
 };
 pub use server::{MCP_PROTOCOL_VERSION, McpServer};
 pub use workflows::{

@@ -105,6 +105,7 @@ dependencies = [
  "agent-iphone-vision",
  "base64 0.22.1",
  "image",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

@@ -2,11 +2,11 @@
 //!
 //! Matches `src/agent_iphone/mcp_server.py::build_tool_schemas` 1:1.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDefinition {
@@ -35,7 +35,11 @@ pub struct DevicesParams {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ControlLockParams {
+    /// Lock operation: `status` (default), `acquire`, `release`, or `wait`.
     pub operation: Option<String>,
+    /// Legacy alias for `operation` (`status`, `acquire`, `release`, `wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     pub owner: Option<String>,
     pub reason: Option<String>,
     pub ttl: Option<u64>,
@@ -177,22 +181,22 @@ pub struct ActParams {
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
-    /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
+    // Waypoints (`[[x,y],...]`) for `action="stroke"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
-    /// Batched HID drawing timeline for `action="strokes"` executed on a single persistent HID stream (up to 1024 steps): accepts polylines (`{"points": [[x,y],...], "duration": 0.2, "steps": 24, "after_ms": 20}`), inline fast taps (`{"tap": [x,y], "hold_ms": 40, "after_ms": 45}`), solid filled dots (`{"dot": [x,y], "radius": 5}`), and inline sleeps (`{"sleep_ms": 350}`).
+    // Batched drawing timeline (polylines/taps/dots/sleeps, <=1024) for `action="strokes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strokes: Option<Vec<Value>>,
-    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.
+    // W3C SVG path `d` string for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_path: Option<String>,
-    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
+    // Pause between strokes in ms (`0..=2000`, default 20).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_ms: Option<u64>,
-    /// Optional target bounding-box width for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `height`).
+    // Target bounding-box width for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
-    /// Optional target bounding-box height for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `width`).
+    // Target bounding-box height for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
     pub coord_space: Option<String>,
@@ -216,7 +220,7 @@ pub struct ActParams {
     pub until: Option<Value>,
     pub max_steps: Option<usize>,
     pub arguments: Option<Vec<String>>,
-    pub environment: Option<HashMap<String, String>>,
+    pub environment: Option<BTreeMap<String, String>>,
     pub banner_guard: Option<bool>,
     pub banner_wait_timeout: Option<f64>,
     pub call_guard: Option<bool>,
@@ -238,41 +242,41 @@ pub struct ActParams {
     pub image_format: Option<String>,
     pub image_quality: Option<u8>,
     pub session_key: Option<String>,
-    /// Optional single-use out-of-band human `ApprovalCard` ID authorizing a risky action.
+    /// Single-use human ApprovalCard ID for risky actions.
     pub approval_card_id: Option<String>,
-    /// Target normalized ratio (`0.0..=1.0`) for closed-loop `action="slider"` drags (`0.5%` convergence tolerance).
+    // Target normalized ratio (`0.0..=1.0`) for `action="slider"`.
     pub target_ratio: Option<f64>,
-    /// Target web or custom-scheme URL/deep-link for `action="open_url"`.
+    // Target URL/deep-link for `action="open_url"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// Local `.ipa`/`.app`/`.apk` package path for `action="install_app"`.
+    // Local `.ipa`/`.app`/`.apk` path for `action="install_app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
-    /// Whether `action="install_app"` should upgrade an existing installation (default: `true`).
+    // Upgrade existing installation on `install_app` (default `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<bool>,
-    /// Simulated GPS latitude (`-90.0..=90.0`) for `action="set_location"`.
+    // Simulated GPS latitude (`-90..=90`) for `set_location`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latitude: Option<f64>,
-    /// Simulated GPS longitude (`-180.0..=180.0`) for `action="set_location"`.
+    // Simulated GPS longitude (`-180..=180`) for `set_location`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longitude: Option<f64>,
-    /// Target UI appearance (`"light"` or `"dark"`) for `action="set_appearance"`.
+    // UI appearance (`light`|`dark`) for `set_appearance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
-    /// Optional BCP-47 locale override (e.g. `"ko_KR"`, `"en_US"`) for `action="launch_app"`.
+    // BCP-47 locale override (e.g. `en_US`) for `launch_app`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
-    /// Native accessibility action for `action="ax_action"` (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    // Native AX action for `ax_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_action: Option<String>,
-    /// Preferred alert button class for `action="handle_alert"` (`cancel` default, `accept`, or explicit `label`).
+    // Preferred alert button (`cancel`|`accept`|label) for `handle_alert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer: Option<String>,
-    /// Local PNG/JPEG image file path for `action="clipboard_set"`.
+    // Local PNG/JPEG file path for `clipboard_set`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
-    /// Optional target device UDID/serial for multi-device concurrent fleet routing.
+    // Target device UDID/serial for fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udid: Option<String>,
 }
@@ -772,22 +776,22 @@ pub struct CompactActParams {
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
-    /// Multi-point waypoint list (`[[x, y], ...]` or `[{"x": ..., "y": ...}]`) for continuous `action="stroke"` drawing.
+    // Waypoints (`[[x,y],...]`) for `action="stroke"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<Value>>,
-    /// Batched HID drawing timeline for `action="strokes"` executed on a single persistent HID stream (up to 1024 steps): accepts polylines (`{"points": [[x,y],...], "duration": 0.2, "steps": 24, "after_ms": 20}`), inline fast taps (`{"tap": [x,y], "hold_ms": 40, "after_ms": 45}`), solid filled dots (`{"dot": [x,y], "radius": 5}`), and inline sleeps (`{"sleep_ms": 350}`).
+    // Batched drawing timeline (polylines/taps/dots/sleeps, <=1024) for `action="strokes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strokes: Option<Vec<Value>>,
-    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes for `action="svg_path"`.
+    // W3C SVG path `d` string for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_path: Option<String>,
-    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
+    // Pause between strokes in ms (`0..=2000`, default 20).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_ms: Option<u64>,
-    /// Optional target bounding-box width for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `height`).
+    // Target bounding-box width for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
-    /// Optional target bounding-box height for `action="svg_path"` (aspect-preserving fit with `x`, `y`, `width`).
+    // Target bounding-box height for `action="svg_path"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
     pub coord_space: Option<String>,
@@ -803,7 +807,7 @@ pub struct CompactActParams {
     pub direction: Option<String>,
     pub no_wait: Option<bool>,
     pub duration: Option<f64>,
-    /// Ordered step objects array for `action="batch"`, or interpolation step count for swipe/drag.
+    // Ordered step objects array for `action="batch"`, or interpolation step count for swipe/drag.
     pub steps: Option<Value>,
     pub hold: Option<f64>,
     pub confirm_risky: Option<bool>,
@@ -812,7 +816,7 @@ pub struct CompactActParams {
     pub until: Option<Value>,
     pub max_steps: Option<usize>,
     pub arguments: Option<Vec<String>>,
-    pub environment: Option<HashMap<String, String>>,
+    pub environment: Option<BTreeMap<String, String>>,
     pub banner_guard: Option<bool>,
     pub banner_wait_timeout: Option<f64>,
     pub call_guard: Option<bool>,
@@ -834,90 +838,132 @@ pub struct CompactActParams {
     pub image_format: Option<String>,
     pub image_quality: Option<u8>,
     pub session_key: Option<String>,
-    /// Optional single-use out-of-band human `ApprovalCard` ID authorizing a risky action.
+    // Single-use human ApprovalCard ID for risky actions.
     pub approval_card_id: Option<String>,
-    /// Target normalized ratio (`0.0..=1.0`) for closed-loop `action="slider"` drags (`0.5%` convergence tolerance).
+    // Target normalized ratio (`0.0..=1.0`) for `action="slider"`.
     pub target_ratio: Option<f64>,
-    /// Target web or custom-scheme URL/deep-link for `action="open_url"`.
+    // Target URL/deep-link for `action="open_url"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// Local path for `action="install_app"`, `action="push"`, or `action="pull"`.
+    // Local path for `install_app`, `push`, or `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
-    /// Whether `action="install_app"` should upgrade an existing installation (default: `true`).
+    // Upgrade existing app on `install_app` (default `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<bool>,
-    /// Simulated GPS latitude (`-90.0..=90.0`) for `action="set_location"`.
+    // GPS latitude (`-90..=90`) for `set_location`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latitude: Option<f64>,
-    /// Simulated GPS longitude (`-180.0..=180.0`) for `action="set_location"`.
+    // GPS longitude (`-180..=180`) for `set_location`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longitude: Option<f64>,
-    /// Target UI appearance (`"light"` or `"dark"`) for `action="set_appearance"`.
+    // UI appearance (`light`|`dark`) for `set_appearance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
-    /// Optional BCP-47 locale override (e.g. `"ko_KR"`, `"en_US"`) for `action="launch_app"`.
+    // BCP-47 locale override (e.g. `en_US`) for `launch_app`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
-    /// Native accessibility action for `action="ax_action"` (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    // Native AX action for `ax_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_action: Option<String>,
-    /// Preferred alert button class for `action="handle_alert"` (`cancel` default, `accept`, or explicit `label`).
+    // Preferred alert button (`cancel`|`accept`|label) for `handle_alert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer: Option<String>,
-    /// Local PNG/JPEG image file path for `action="clipboard_set"`.
+    // Local PNG/JPEG path for `clipboard_set`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
-    /// Opaque secret handle URI (e.g. `env://MY_PIN`, `memory://APP_PIN`) for `action="fill_secret"`.
+    /// Secret handle URI (e.g. env://MY_PIN) for fill_secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    /// Remote file path for `action="push"` or `action="pull"`.
+    // Remote file path for `push` or `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_path: Option<String>,
-    /// CoreDevice file domain for `action="push"` or `action="pull"`.
+    // CoreDevice file domain for `push` or `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// Transport override (`"coredevice"` or `"afc"`) for `action="push"` or `action="pull"`.
+    // File transport (`coredevice`|`afc`) for `push` or `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// Overwrite local destination file when `action="pull"`.
+    // Overwrite local file on `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overwrite: Option<bool>,
-    /// List remote directory entries without downloading when `action="pull"`.
+    // List remote directory entries without downloading on `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_only: Option<bool>,
-    /// DND/Focus sub-operation (`"status"`, `"on"`, `"off"`, `"toggle"`) when `action="dnd"` (default: `"status"`).
+    // DND sub-op (`status`|`on`|`off`|`toggle`) for `dnd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnd_action: Option<String>,
-    /// Optional Focus mode name when `action="dnd"`.
+    // Focus mode name for `dnd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
-    /// Optional Focus control name when `action="dnd"`.
+    // Focus control name for `dnd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<String>,
-    /// Template substitution args object when `action="batch"`.
+    // Template args map for `batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Map<String, Value>>,
-    /// Stop batch execution on first error (default: `true`) when `action="batch"`.
+    // Stop batch on first error (default `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_on_error: Option<bool>,
-    /// Optional Maestro YAML/JSON flow string when `action="batch"`.
+    // Maestro YAML/JSON flow string for `batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_yaml: Option<String>,
-    /// Optional `MacroRecording` JSON object when `action="batch"`.
+    // `MacroRecording` JSON object for `batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_recording: Option<Value>,
-    /// Append AX elements list at end when `action="batch"`.
+    // Append AX element list after `batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_elements_at_end: Option<bool>,
-    /// Optional target device UDID/serial for multi-device concurrent fleet routing.
+    // Target device UDID/serial for fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udid: Option<String>,
 }
 
-/// Preserve canonical JSON Schema (`format`, `additionalProperties`, nullable `type`/`anyOf`)
-/// while inlining local `#/definitions/` references (preserving referring `description`) and
-/// ensuring boolean schemas / array items always carry concrete object types.
+/// Unwrap `schemars`'s `Option<T>` nullability (`["T", "null"]` or `anyOf: [T, {"type": "null"}]`)
+/// on optional Rust struct fields into honest **optional non-nullable** `T` in the semantic
+/// source contract, so `StrictMcp` stays clean and `OpenAiStrict` can compile optional fields
+/// reversibly with the null-sentinel transform.
+fn unwrap_optional_non_nullable(node: &mut Value) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(types)) = obj.get("type").cloned() {
+        let non_null: Vec<Value> = types
+            .into_iter()
+            .filter(|t| t.as_str() != Some("null"))
+            .collect();
+        if non_null.len() == 1 {
+            obj.insert("type".to_owned(), non_null[0].clone());
+        } else if !non_null.is_empty() {
+            obj.insert("type".to_owned(), Value::Array(non_null));
+        }
+        return;
+    }
+    if let Some(Value::Array(variants)) = obj.get("anyOf").cloned() {
+        let non_null: Vec<Value> = variants
+            .into_iter()
+            .filter(|v| {
+                v.as_object()
+                    .and_then(|o| o.get("type"))
+                    .and_then(Value::as_str)
+                    != Some("null")
+            })
+            .collect();
+        if non_null.len() == 1 {
+            let desc = obj.get("description").cloned();
+            let mut single = non_null[0].clone();
+            if let (Some(d), Some(s_obj)) = (desc, single.as_object_mut()) {
+                s_obj.entry("description".to_owned()).or_insert(d);
+            }
+            *node = single;
+        }
+    }
+}
+
+/// Preserve canonical JSON Schema (`format`, `additionalProperties`, honest `required` &
+/// explicit nullability) while inlining local `#/definitions/` references (preserving
+/// referring `description`), closing struct objects with `additionalProperties: false`,
+/// and ensuring boolean schemas / array items always carry concrete object types.
 fn inline_canonical_schema_node(node: &mut Value, defs: &Map<String, Value>, depth: usize) {
     if depth > 32 {
         return;
@@ -961,9 +1007,29 @@ fn inline_canonical_schema_node(node: &mut Value, defs: &Map<String, Value>, dep
         }
     }
 
+    // Collect required property names so optional fields unwrap `Option<T>` cleanly.
+    let required_names: std::collections::BTreeSet<String> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
     if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
-        for (_, v) in props.iter_mut() {
+        for (k, v) in props.iter_mut() {
             inline_canonical_schema_node(v, defs, depth + 1);
+            if !required_names.contains(k) {
+                unwrap_optional_non_nullable(v);
+            }
+        }
+        // Close struct objects explicitly unless intentionally declared as an open map.
+        if obj.get("type").and_then(Value::as_str) == Some("object") {
+            obj.entry("additionalProperties".to_owned())
+                .or_insert(Value::Bool(false));
         }
     }
 
@@ -1004,11 +1070,173 @@ fn schema_json<T: JsonSchema>() -> Value {
         obj.remove("title");
     }
     inline_canonical_schema_node(&mut val, &defs, 0);
-    val
+    if let Some(obj) = val.as_object_mut()
+        && obj.get("type").and_then(Value::as_str) == Some("object")
+    {
+        obj.entry("additionalProperties".to_owned())
+            .or_insert(Value::Bool(false));
+    }
+    crate::schema_compat::canonicalize_json(&val)
 }
 
-/// Canonical un-normalized `phone_*` MCP tool definitions (profile-specific stripping is
-/// applied by [`crate::schema_compat::normalize_schema_for_profile`]).
+fn set_prop_enum(schema: &mut Value, prop: &str, values: &[&str]) {
+    if let Some(prop_obj) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut(prop))
+        .and_then(Value::as_object_mut)
+    {
+        prop_obj.insert(
+            "enum".to_owned(),
+            Value::Array(
+                values
+                    .iter()
+                    .map(|s| Value::String((*s).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn set_prop_bounds(schema: &mut Value, prop: &str, min: Option<Value>, max: Option<Value>) {
+    if let Some(prop_obj) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut(prop))
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(mn) = min {
+            prop_obj.insert("minimum".to_owned(), mn);
+        }
+        if let Some(mx) = max {
+            prop_obj.insert("maximum".to_owned(), mx);
+        }
+    }
+}
+
+fn set_prop_schema(schema: &mut Value, prop: &str, mut replacement: Value) {
+    if let Some(prop_slot) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut(prop))
+    {
+        if let Some(desc) = prop_slot
+            .as_object()
+            .and_then(|o| o.get("description"))
+            .cloned()
+            && let Some(rep_obj) = replacement.as_object_mut()
+        {
+            rep_obj.entry("description".to_owned()).or_insert(desc);
+        }
+        *prop_slot = replacement;
+    }
+}
+
+/// Attach closed-set enums, polymorphic union schemas, and numeric range constraints to
+/// the Layer-1 semantic source contracts so both strict wire compilers and the Layer-4
+/// runtime validator enforce them accurately.
+fn apply_semantic_constraints(tool_name: &str, schema: &mut Value) {
+    let string_or_object = || json!({ "anyOf": [{ "type": "string" }, { "type": "object" }] });
+    match tool_name {
+        "phone_find" => {
+            set_prop_schema(schema, "selector", string_or_object());
+        }
+        "phone_observe" => {
+            set_prop_enum(
+                schema,
+                "elements_mode",
+                &["auto", "ax", "hybrid", "vision", "ocr", "none"],
+            );
+            set_prop_enum(schema, "image_format", &["jpeg", "png"]);
+            set_prop_bounds(schema, "image_quality", Some(json!(1)), Some(json!(100)));
+        }
+        "phone_act" => {
+            set_prop_schema(schema, "selector", string_or_object());
+            set_prop_schema(schema, "until", string_or_object());
+            set_prop_schema(
+                schema,
+                "points",
+                json!({
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "type": "array", "items": { "type": "number" } },
+                            { "type": "object" }
+                        ]
+                    }
+                }),
+            );
+            // Compact `phone_act` accepts integer swipe steps OR array of batch step objects.
+            if schema
+                .pointer("/properties/steps/type")
+                .and_then(Value::as_str)
+                != Some("integer")
+            {
+                set_prop_schema(
+                    schema,
+                    "steps",
+                    json!({
+                        "anyOf": [
+                            { "type": "integer", "minimum": 1 },
+                            { "type": "array", "items": { "type": "object" } }
+                        ]
+                    }),
+                );
+            }
+            if schema.pointer("/properties/macro_recording").is_some() {
+                set_prop_schema(schema, "macro_recording", json!({ "type": "object" }));
+            }
+            set_prop_enum(schema, "appearance", &["light", "dark"]);
+            set_prop_enum(schema, "image_format", &["jpeg", "png"]);
+            set_prop_bounds(schema, "image_quality", Some(json!(1)), Some(json!(100)));
+            set_prop_bounds(schema, "latitude", Some(json!(-90.0)), Some(json!(90.0)));
+            set_prop_bounds(schema, "longitude", Some(json!(-180.0)), Some(json!(180.0)));
+            set_prop_bounds(schema, "target_ratio", Some(json!(0.0)), Some(json!(1.0)));
+            set_prop_bounds(schema, "gap_ms", Some(json!(0)), Some(json!(2000)));
+        }
+        "phone_record" => {
+            set_prop_enum(schema, "action", &["start", "stop", "status"]);
+        }
+        "phone_dnd" => {
+            set_prop_enum(schema, "action", &["status", "on", "off", "toggle"]);
+        }
+        "phone_read" => {
+            set_prop_enum(schema, "fallback", &["vision", "auto", "ocr"]);
+        }
+        "phone_audio" => {
+            set_prop_enum(
+                schema,
+                "action",
+                &[
+                    "transcribe",
+                    "check_silence",
+                    "capture",
+                    "capture_and_transcribe",
+                    "status",
+                ],
+            );
+            set_prop_bounds(schema, "duration_secs", Some(json!(0.1)), Some(json!(60.0)));
+        }
+        "phone_canvas" => {
+            set_prop_enum(schema, "op", &["observe", "act", "status"]);
+            set_prop_enum(
+                schema,
+                "layout",
+                &["auto", "horizontal", "vertical", "grid"],
+            );
+            set_prop_enum(
+                schema,
+                "elements_mode",
+                &["auto", "ax", "hybrid", "vision", "ocr", "none"],
+            );
+        }
+        _ => {}
+    }
+    *schema = crate::schema_compat::canonicalize_json(schema);
+}
+
+/// Canonical un-normalized Layer-1 semantic source contracts for the full 30-tool suite
+/// (routing-first 5-part descriptions: what, when, when NOT + alternative, returns, caveats).
 fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
     let control_note = if control_enabled {
         "Control is ENABLED for this session."
@@ -1016,160 +1244,163 @@ fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         "Control is DISABLED (read-only mode); pass --allow-control to enable."
     };
 
-    vec![
+    let mut defs = vec![
         McpToolDefinition {
             name: "phone_devices".into(),
-            description: "List available iOS devices discovered via usbmux (USB), tunneld, saved Wi-Fi userspace tunnel, or optional live LAN multicast mDNS (`include_mdns=true`).".into(),
+            description: "List all discoverable iOS devices across USB (usbmux), tunneld, saved Wi-Fi tunnels, and optional LAN mDNS (`include_mdns=true`). Use this to find device UDIDs before targeting a specific phone. Do not use it to inspect the connected phone's lock or screen state (use `phone_status`) or to pair/save an IP (use `phone_connect`). Returns device records with `udid`, `name`, `connection_type`, and transport metadata. Read-only.".into(),
             input_schema: schema_json::<DevicesParams>(),
         },
         McpToolDefinition {
             name: "phone_capabilities".into(),
-            description: "Inspect supported features on this Rust CoreDevice bridge (v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, Apple Vision/Tesseract/ONNX OCR, HID, RemoteAX, stale-screen guard, control_enabled).".into(),
+            description: "Inspect supported features on this Rust CoreDevice bridge (AetherUI / AetherUI-Omega ONNX UI detector, OCR engines, HID, RemoteAX, stale-screen guard, `control_enabled`). Use this to check which capture, vision, or control features are active in the current session. Do not use it for live device lock/screen status (use `phone_status`) or troubleshooting broken pairing/DDI (use `phone_doctor`). Returns capability flags and engine versions. Read-only.".into(),
             input_schema: schema_json::<SessionOnlyParams>(),
         },
         McpToolDefinition {
             name: "phone_status".into(),
-            description: "Inspect the connected iPhone's status, UDID, iOS version, screen dimensions, lock state (iOS 27.3 safe), last observation_id, and whether control is enabled.".into(),
+            description: "Inspect the connected iPhone's UDID, iOS version, screen dimensions, lock state, last `observation_id`, and `control_enabled`. Use this to verify device readiness or screen geometry before acting. Do not use it to enumerate all attached devices (use `phone_devices`) or run full host/device health checks (use `phone_doctor`). Returns a structured status snapshot. Read-only.".into(),
             input_schema: schema_json::<SessionOnlyParams>(),
         },
         McpToolDefinition {
             name: "phone_control_lock".into(),
-            description: "Inspect, acquire, release, or wait for exclusive device control. Acquire engages non-intrusive 12s screen keep-awake; operation='wait' waits event-driven with FIFO handoff (optional auto_acquire=true); proactive release sleeps DisplayService/virtual HID while keeping screen keep-awake unless end_keep_awake=true.".into(),
+            description: "Inspect, acquire, release, or FIFO-wait for the exclusive multi-agent device control lock. Use this up front for multi-step flows (`operation=\"acquire\"`), to wait cleanly on `CONTROL_LOCKED` (`operation=\"wait\", auto_acquire=true`), or to release immediately when done. Do not use it to pause HID for human typing (use `phone_pause`) or wait for UI content (use `phone_wait`). Returns lock ownership, lease TTL, and queue state. Acquire engages 12s keep-awake; release sleeps DisplayService/HID while keeping keep-awake unless `end_keep_awake=true`.".into(),
             input_schema: schema_json::<ControlLockParams>(),
         },
         McpToolDefinition {
             name: "phone_apps".into(),
-            description: "List installed applications on the iPhone (bundle_id, name, version). Read-only; optionally filter by substring query.".into(),
+            description: "List installed applications on the iPhone, optionally filtered by substring `query`. Use this to resolve an app's exact `bundle_id` before calling `phone_act(action=\"launch_app\")`. Do not use it to inspect home-screen icon pages or folders (use `phone_icons`) or to launch/terminate apps (use `phone_act`). Returns app entries with `bundle_id`, `name`, and `version`. Read-only.".into(),
             input_schema: schema_json::<AppsParams>(),
         },
         McpToolDefinition {
             name: "phone_icons".into(),
-            description: "List the home-screen layout (page, slot, type, bundle_id, name; widgets and folder children included) from SpringBoard.".into(),
+            description: "List the SpringBoard home-screen layout including pages, slots, apps, widgets, and folder children. Use this when locating icons on the home screen. Do not use it to list all installed app bundles (use `phone_apps`) or inspect foreground app UI (use `phone_observe`). Returns page/slot entries with `type`, `bundle_id`, and `name`. Read-only.".into(),
             input_schema: schema_json::<SessionOnlyParams>(),
         },
         McpToolDefinition {
             name: "phone_ax".into(),
-            description: "Walk focused accessibility elements of the foreground app over remoteAXService (DTX).".into(),
+            description: "Walk focused accessibility elements of the foreground app over RemoteAX (DTX). Use this for a lightweight foreground AX snapshot with bounded `max_elements`. Do not use it for the full accessibility tree with Vision/OCR fallback (use `phone_read`), targeted selector queries (use `phone_find`), or screenshots (use `phone_observe`). Returns element roles, labels, and frames. Read-only.".into(),
             input_schema: schema_json::<AxParams>(),
         },
         McpToolDefinition {
             name: "phone_push".into(),
-            description: "Upload one local file into the iPhone's CoreDevice file-service domain or USB AFC. Mutating action: requires --allow-control.".into(),
+            description: format!("Upload one local file into an iPhone CoreDevice file-service domain or USB AFC path. Use this to copy test assets or documents onto the device. Do not use it to download files or list remote directories (use `phone_pull`). Returns transfer metadata and destination path. Mutating action ({control_note})."),
             input_schema: schema_json::<PushParams>(),
         },
         McpToolDefinition {
             name: "phone_pull".into(),
-            description: "Download one file from the iPhone's CoreDevice file-service domain or USB AFC to a local path, or list directory entries (`list_only=true` / `house_arrest`). Read-only.".into(),
+            description: "Download one file from an iPhone CoreDevice file-service domain or USB AFC, or list remote directory entries (`list_only=true`). Use this to retrieve device files or inspect app containers (`house_arrest`). Do not use it to upload local files (use `phone_push`). Returns local destination metadata or directory entries. Read-only.".into(),
             input_schema: schema_json::<PullParams>(),
         },
         McpToolDefinition {
             name: "phone_observe".into(),
-            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and Apple Vision / ONNX / Tesseract OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Each element returns `ref`, `role`, `label`, `value` (including toggle switch `\"on\"`/`\"off\"` states and paired labels), `bounds`, `center`, `coord_source` (`\"tree\"`|`\"pixels\"`), and top-level `elements_engine`, with optional Cobalt #3A5CFF Set-of-Mark badges and compact inline JPEG/PNG.".into(),
+            description: "Capture the current iPhone screen and extract clickable `@e1..@eN` elements via AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Use this as the primary step in the observe-act loop when you need visual context or element refs. Do not use it when you only need the raw AX tree without a screenshot (use `phone_read`), a single selector match (use `phone_find`), or multi-device tiled capture (use `phone_canvas`). Returns `observation_id`, `elements_engine`, elements (`ref`, `role`, `label`, `value` including toggle switch `\"on\"`/`\"off\"` states, `bounds`, `center`, `coord_source`), and optional inline JPEG/PNG with Set-of-Mark badges. Read-only.".into(),
             input_schema: schema_json::<ObserveParams>(),
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform an input action on the iPhone via CoreDevice HID ({control_note}) Supports tap, double_tap, long_press, fill, swipe, drag, stroke (continuous multi-point polyline drawing), slider, type_text, press_key, press_button, home, rotate, launch_app (with optional locale), terminate_app, ax_press, pinch, scroll, webview_eval, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance."),
+            description: format!("Perform one UI, HID, or device action (`tap`, `double_tap`, `long_press`, `fill`, `swipe`, `drag`, `stroke`, `strokes`, `svg_path`, `slider`, `type_text`, `press_key`, `press_button`, `home`, `rotate`, `launch_app`, `terminate_app`, `ax_press`, `ax_action`, `handle_alert`, `clipboard_set`, `pinch`, `scroll`, `webview_eval`, `open_url`, `install_app`, `uninstall_app`, `set_location`, `clear_location`, `set_appearance`). Use this for single actions targeting an observed `ref`/`label`/coordinate. Do not use it for multi-step flows (use `phone_batch` or `phone_script`), passwords/PINs/OTPs (use `phone_fill_secret`), or multi-device actions (use `phone_canvas`). Returns action outcome and optional post-action observation. Mutating ({control_note})."),
             input_schema: schema_json::<ActParams>(),
         },
         McpToolDefinition {
             name: "phone_batch".into(),
-            description: format!("Execute a sequence of actions/sleeps/observes inside ONE session ({control_note}) with {{{{arg}}}} template expansion, OR run a declarative Maestro YAML/JSON flow (`flow_yaml`), replay a `macro_recording` with LLM divergence handoff, run bounded autonomous BFS UI exploration (`explore=true`), or run the autonomous VLM sub-agent pilot (`pilot_goal` with `pilot_provider`/`pilot_model`/`pilot_api_key_handle`)."),
+            description: format!("Execute ordered action/sleep/observe/assert/when steps with `{{{{arg}}}}` templates, a Maestro YAML/JSON `flow_yaml`, a `macro_recording` replay, bounded BFS UI exploration (`explore=true`), or an autonomous VLM sub-agent (`pilot_goal`). Use this to run multi-step workflows in one round-trip. Do not use it for a single tap/type action (use `phone_act`) or general JS logic (use `phone_script`). Returns per-step `results`, `steps_executed`, and optional final observation. Mutating ({control_note})."),
             input_schema: schema_json::<BatchParams>(),
         },
         McpToolDefinition {
             name: "phone_pause".into(),
-            description: "Release virtual HID so the human owner can safely type on the iPhone (without latching a persistent lock; persistent halts require `agent-iphone stop`).".into(),
+            description: "Release virtual HID temporarily so the human owner can type safely on the iPhone without latching a persistent halt. Use this when handing control back to the user for manual input. Do not use it to wait for Face ID/PIN auth completion (use `phone_wait_auth`) or to release the multi-agent control lock (use `phone_control_lock`). Returns pause confirmation. Persistent halts require local CLI `agent-iphone stop`.".into(),
             input_schema: schema_json::<PauseParams>(),
         },
         McpToolDefinition {
             name: "phone_wait".into(),
-            description: "Poll phone_observe until a postcondition matches (text appears, text disappears, or screen changes) or timeout expires.".into(),
+            description: "Poll screen observations until a UI condition matches (`text`, `label`, `identifier`, `gone_text`, or `screen_changed`) or `timeout` expires. Use this after navigation or loading spinners to wait for on-screen UI state. Do not use it for Face ID/PIN human authentication (use `phone_wait_auth`) or screenshot-free lock/unlock waiting (use `phone_wait_ready`). Returns matched observation and elapsed time. Read-only.".into(),
             input_schema: schema_json::<WaitParams>(),
         },
         McpToolDefinition {
             name: "phone_wait_auth".into(),
-            description: "Release virtual HID (restoring the iOS software keyboard for human typing) and block until Face ID / PIN / manual auth completes.".into(),
+            description: "Release virtual HID (restoring the iOS software keyboard) and block until human Face ID, PIN, or passcode authentication completes and the screen settles. Use this whenever a biometric or passcode prompt blocks automation. Do not use it for general UI text polling (use `phone_wait`) or non-auth manual typing (use `phone_pause`). Returns post-auth status and optional screenshot.".into(),
             input_schema: schema_json::<WaitAuthParams>(),
         },
         McpToolDefinition {
             name: "phone_wait_ready".into(),
-            description: "Wait without taking screenshots until the iPhone is ready for control: control_lock free (event-driven), device unlocked, not paused, and any specified gone_bundle_id/gone_app has exited. Optionally atomically acquire control_lock when ready.".into(),
+            description: "Wait without taking screenshots until the iPhone is ready for control: `control_lock` free (event-driven), unlocked, unpaused, and any `gone_bundle_id`/`gone_app` exited, with optional atomic `auto_acquire=true`. Use this when waiting for a busy or locked phone before starting work. Do not use it to poll for on-screen UI text (use `phone_wait`) or to manually inspect/release locks (use `phone_control_lock`). Returns readiness state and optional acquired lock lease.".into(),
             input_schema: schema_json::<WaitReadyParams>(),
         },
         McpToolDefinition {
             name: "phone_doctor".into(),
-            description: "Run local workstation diagnostics and optional iPhone device readiness checks (pairing, Developer Mode, zero-config Cryptex DDI auto-mount & inspection via `install_ddi=true` and optional `ddi_dir`, v0.4.0 AetherUI / AetherUI-Omega vision detector readiness in `checks.ocr` and `checks.vision_detector`, AX tree, Wi-Fi).".into(),
+            description: "Run workstation and optional iPhone readiness checks covering pairing, Developer Mode, Cryptex DDI inspection/mount (`install_ddi=true`), AetherUI / AetherUI-Omega vision & OCR readiness, RemoteAX, and Wi-Fi. Use this to diagnose setup or connectivity issues. Do not use it to collect a full diagnostic bundle/pcap/MITM trace (use `phone_diagnose`) or read live logs (use `phone_syslog`). Returns structured `checks` report. `reset_stream=true` or `install_ddi=true` requires control.".into(),
             input_schema: schema_json::<DoctorParams>(),
         },
         McpToolDefinition {
             name: "phone_read".into(),
-            description: "Read the iPhone's full accessibility tree over remoteAXService with exact logical-point frames (id, role, label, value, identifier, frame, traits, enabled, focused). Set `fallback=\"vision\"` (or `\"auto\"`/`\"ocr\"`) to seamlessly fall back to Vision/OCR element extraction on canvas/Metal apps where RemoteAX is unavailable.".into(),
+            description: "Read the iPhone's full accessibility tree over RemoteAX with exact logical-point frames (`id`, `role`, `label`, `value`, `identifier`, `frame`, `traits`, `enabled`, `focused`), with optional `fallback=\"vision\"` (`auto`/`ocr`) on canvas/Metal apps. Use this when you need complete structured UI hierarchy without screenshot overhead. Do not use it when you need a visual screenshot or SoM image (use `phone_observe`) or a single selector match (use `phone_find`). Returns structured element tree. Read-only.".into(),
             input_schema: schema_json::<ReadParams>(),
         },
         McpToolDefinition {
             name: "phone_find".into(),
-            description: "Find accessibility-tree elements matching a selector (e.g. 'General', 'label~=\"Wi\" role=button', or selector object).".into(),
+            description: "Find accessibility-tree elements matching a `selector` string or object (e.g. `General` or `label~=\"Wi\" role=button`). Use this to locate specific UI controls quickly without dumping the entire tree. Do not use it to capture a screenshot (use `phone_observe`) or read the full tree (use `phone_read`). Returns matching elements with frames and refs. Read-only.".into(),
             input_schema: schema_json::<FindParams>(),
         },
         McpToolDefinition {
             name: "phone_syslog".into(),
-            description: "Capture and incrementally read the iPhone's system log (ring buffer with seq cursor and app/process/pid/level/grep filters).".into(),
+            description: "Capture and incrementally read the iPhone's live system log ring buffer with `after` sequence cursor and `apps`/`processes`/`pid`/`level`/`grep` filters. Use this to inspect live runtime logs while reproducing app behavior. Do not use it for historical `.ips`/`.crash` crash logs (use `phone_crashes`) or full diagnostic bundles (use `phone_diagnose`). Returns log entries and next `seq` cursor. Read-only.".into(),
             input_schema: schema_json::<SyslogParams>(),
         },
         McpToolDefinition {
             name: "phone_record".into(),
-            description: "Record the iPhone screen directly to an HEVC MP4 file without ffmpeg (start, stop, status).".into(),
+            description: format!("Record the iPhone screen directly to an HEVC MP4 file without ffmpeg (`action`: `start`, `stop`, `status`). Use this to capture video evidence of an automation run. Do not use it for single screenshots (use `phone_observe`) or system audio capture (use `phone_audio`). Returns recording state and confined MP4 output path. `start`/`stop` require control ({control_note})."),
             input_schema: schema_json::<RecordParams>(),
         },
         McpToolDefinition {
             name: "phone_script".into(),
-            description: format!("Run an embedded QuickJS Code Mode automation script or saved script in one call ({control_note})"),
+            description: format!("Run an embedded QuickJS Code Mode JavaScript script (`code`), invoke a saved script (`name`), or list/inspect saved scripts (`list_only`/`show`) in one call. Use this for branching logic, loops, or multi-step observe-act orchestration without extra LLM turns. Do not use it for a single UI action (use `phone_act`) or declarative Maestro YAML flows (use `phone_batch`). Returns script return value and execution telemetry. Synchronous JS only (no async/Promise); {control_note}."),
             input_schema: schema_json::<ScriptParams>(),
         },
         McpToolDefinition {
             name: "phone_dnd".into(),
-            description: format!("Inspect iPhone Do Not Disturb / Focus status (`action=\"status\"` reports honest `supported: false, applied_to_device: false`; mutating actions return `DND_DEVICE_UNSUPPORTED` because iOS CoreDevice exposes no Focus/DND mutation service; {control_note})"),
+            description: format!("Inspect iPhone Do Not Disturb / Focus availability (`action=\"status\"` returns `supported: false, applied_to_device: false`). Use this only to check DND capability status. Do not use it expecting CoreDevice to toggle Focus/DND: mutating actions (`on`/`off`/`toggle`) fail closed with `DND_DEVICE_UNSUPPORTED` because iOS CoreDevice exposes no Focus mutation service (toggle via Control Center UI with `phone_act` if needed). {control_note}."),
             input_schema: schema_json::<DndParams>(),
         },
         McpToolDefinition {
             name: "phone_connect".into(),
-            description: "Verify a direct Wi-Fi IP or Tailscale WAN `tailnet_ip` against a paired iPhone and save it persistently, list/remove saved device addresses, or run action='pair' over USB to cache remote_<UDID>.plist.".into(),
+            description: format!("Verify and save a direct Wi-Fi IP or Tailscale WAN `tailnet_ip`, list/remove saved device addresses, or USB-pair (`action=\"pair\"`) to cache `remote_<UDID>.plist`. Use this to establish or manage network connectivity to a paired iPhone. Do not use it to enumerate currently attached USB/mDNS devices (use `phone_devices`) or inspect live device status (use `phone_status`). Returns saved connection records. Mutating actions (`pair`/`connect`/`remove`) require control ({control_note})."),
             input_schema: schema_json::<ConnectParams>(),
         },
         McpToolDefinition {
             name: "phone_diagnose".into(),
-            description: "Collect a self-contained, secret-redacted diagnostic report JSON inside the private runtime directory, with optional `pcapd` network traffic capture (`capture_traffic_secs`), Wi-Fi HTTPS MITM proxy control (`mitm_action=start|stop|status|exchanges|export_ca`), structured Live Activities (`include_live_activities=true`), rich read-only WebView inspection (`webview_mode=list|dom|console|network`), remote directory listing (`list_files_domain`/`list_files_path`), and bounded `ScreenHistory` (`include_screen_history=true`).".into(),
+            description: "Collect a secret-redacted diagnostic report JSON inside the private runtime directory, with optional `pcapd` traffic capture, Wi-Fi HTTPS MITM proxy control (`mitm_action`), structured Live Activities, read-only WebView inspection (`webview_mode`), remote file listing, and `ScreenHistory`. Use this for deep bug reports or network/WebView forensics. Do not use it for quick readiness checks (use `phone_doctor`), live syslog streaming (use `phone_syslog`), or crash summaries (use `phone_crashes`). Returns report path and requested diagnostic payloads. MITM mutations require control.".into(),
             input_schema: schema_json::<DiagnoseParams>(),
         },
         McpToolDefinition {
             name: "phone_crashes".into(),
-            description: "List and summarize iOS crash reports (.ips/.crash) from the connected device with optional process and limit filters.".into(),
+            description: "List and summarize iOS `.ips`/`.crash` crash reports from the connected device with optional `process`, `limit`, and `include_retired` filters. Use this to investigate app crashes after a failure. Do not use it for live system log streaming (use `phone_syslog`) or full diagnostic bundles (use `phone_diagnose`). Returns crash report metadata and summaries. Read-only.".into(),
             input_schema: schema_json::<CrashesParams>(),
         },
         McpToolDefinition {
             name: "phone_fill_secret".into(),
-            description: format!("Zero-touch secret injection via an opaque handle URI (e.g. env://APP_PIN); raw secret values are never passed in tool arguments ({control_note})"),
+            description: format!("Inject a credential, PIN, or OTP into the focused iPhone field using an opaque `handle` URI (`env://`, `vault://`, `keychain://`) without exposing raw secret text in tool arguments or logs. Use this for every password, PIN, or secret entry. Do not use it for non-sensitive text (use `phone_act`). Returns injection outcome without echoing the secret. Never cold-auto-acquires a lock (hold a lock first); mutating ({control_note})."),
             input_schema: schema_json::<FillSecretParams>(),
         },
         McpToolDefinition {
             name: "phone_manage_workflows".into(),
-            description: "List, enable, disable, or set active MCP tool workflow groups (core, input, vision, safety, diagnostics, audio) and trigger notifications/tools/list_changed.".into(),
+            description: "List, enable, disable, or set active MCP tool workflow groups (`core`, `input`, `vision`, `safety`, `diagnostics`, `audio`) and emit `notifications/tools/list_changed`. Use this to scope the exposed tool catalog to the groups needed for your task. Do not use it for device control (use `phone_act`) or lock coordination (use `phone_control_lock`). Returns active workflow groups and tool counts. Always remains callable.".into(),
             input_schema: schema_json::<ManageWorkflowsParams>(),
         },
         McpToolDefinition {
             name: "phone_audio".into(),
-            description: "Capture live CoreDevice iPhone system audio (`capture`, `capture_and_transcribe`) or inspect/transcribe a local WAV inside the runtime directory using a -50 dB RMS silence gate and local whisper.cpp CLI (`status`, `check_silence`, `transcribe`).".into(),
+            description: "Capture live CoreDevice iPhone system audio (`capture`, `capture_and_transcribe`) or inspect/transcribe a confined local WAV file (`status`, `check_silence`, `transcribe`) with a `-50 dB` RMS silence gate and local `whisper.cpp`. Use this to verify audio playback or transcribe speech from the iPhone. Do not use it for screen video recording (use `phone_record`). Returns RMS dBFS metrics, WAV path, and transcript text. Audio paths are strictly confined to the runtime directory.".into(),
             input_schema: schema_json::<AudioParams>(),
         },
         McpToolDefinition {
             name: "phone_canvas".into(),
-            description: format!(
-                "Multi-device `--canvas` orchestrator (`agent-canvas/v1`): `op=\"observe\"` captures N devices concurrently into one auto-tiled composite PNG + unified namespaced element tree (`ios:<udid>:e1`, `iphone:e1`, `android:<serial>:e2`) with per-device timeout isolation; `op=\"act\"` dispatches concurrent multi-device actions ({control_note}); `op=\"status\"` inspects fleet locks/taint/quarantine/estop."
-            ),
+            description: format!("Orchestrate multiple devices concurrently (`agent-canvas/v1`): `op=\"observe\"` tiles N devices into one composite PNG + namespaced element tree (`ios:<udid>:e1`, `iphone:e1`), `op=\"act\"` dispatches concurrent multi-device actions ({control_note}), and `op=\"status\"` inspects fleet locks/estop. Use this only when coordinating 2+ devices together. Do not use it for single-device observation (use `phone_observe`) or single-device input (use `phone_act`). Returns composite image, per-device tiles, and isolated error statuses."),
             input_schema: schema_json::<CanvasParams>(),
         },
-    ]
+    ];
+
+    for def in &mut defs {
+        apply_semantic_constraints(&def.name, &mut def.input_schema);
+    }
+    defs
 }
 
 fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
@@ -1179,33 +1410,49 @@ fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         "Control is DISABLED (read-only mode); pass --allow-control to enable."
     };
 
-    vec![
+    let mut defs = vec![
         McpToolDefinition {
             name: "phone_describe".into(),
-            description: "Read-only device/UI inspection multiplexed by `op`: devices, capabilities, status, apps, icons, ax, read, find, crashes, doctor, diagnose, syslog, webview (list/dom/console/network), files/ls, traffic, history, appearance, location_scenarios, live_activities, mitm/mitm_proxy (read-only status/exchanges).".into(),
+            description: "Inspect read-only device, app, accessibility, log, crash, WebView, file, traffic, history, appearance, live-activity, clipboard, alert, or MITM status multiplexed by `op`. Use this for any read-only query that does not need a screenshot. Do not use it for screenshots/SoM observation (use `phone_observe`), UI mutations (use `phone_act`), or locks/waits/recording (use `phone_control`). Returns the operation-specific JSON payload. Read-only.".into(),
             input_schema: schema_json::<CompactDescribeParams>(),
         },
         McpToolDefinition {
             name: "phone_observe".into(),
-            description: "Capture the current iPhone screen as PNG and extract clickable @e1..@eN elements via v0.4.0 AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Elements return `ref`, `role`, `label`, `value` (including toggle switch `\"on\"`/`\"off\"` states), `bounds`, `center`, `coord_source`, and `elements_engine`, with optional Cobalt #3A5CFF Set-of-Mark badges and inline image.".into(),
+            description: "Capture the current iPhone screen and extract clickable `@e1..@eN` elements via AetherUI / AetherUI-Omega ONNX UI detector, RemoteAX, and OCR (`elements_mode`: auto, ax, hybrid, vision, ocr, none). Use this whenever you need visual context or fresh element refs before acting. Do not use it for non-visual status/tree/log queries (use `phone_describe`) or mutations (use `phone_act`). Returns `observation_id`, `elements_engine`, elements (`ref`, `role`, `label`, `value` including toggle switch `\"on\"`/`\"off\"` states, `bounds`, `center`, `coord_source`), and optional inline image with Set-of-Mark badges. Read-only.".into(),
             input_schema: schema_json::<ObserveParams>(),
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform an input/mutation action on the iPhone ({control_note}) Supports tap, fill, swipe, stroke, strokes, svg_path, slider, type_text, press_key, press_button, home, launch_app (with locale), terminate_app, open_url, install_app, uninstall_app, set_location, clear_location, set_appearance, webview_eval, batch, fill_secret (via handle URI), push, pull, dnd."),
+            description: format!("Perform UI, HID, app, file, DND, secret-fill (`action=\"fill_secret\"`), or batched (`action=\"batch\"`) actions on the iPhone. Use this for taps, typing, swipes, drawing (`stroke`/`strokes`/`svg_path`), app/URL/location/appearance controls, and file push/pull. Do not use it for read-only inspection (use `phone_describe`/`phone_observe`), QuickJS scripts (use `phone_eval`), or locks/waits/recording (use `phone_control`). Returns action outcome and optional post-action observation. Mutating ({control_note})."),
             input_schema: schema_json::<CompactActParams>(),
         },
         McpToolDefinition {
             name: "phone_eval".into(),
-            description: format!("Run an embedded QuickJS Code Mode automation script or saved script in one call ({control_note})"),
+            description: format!("Run an embedded QuickJS Code Mode automation script (`code`) or saved script (`name`/`list_only`/`show`) in one call. Use this for loops, branching, or multi-step automation in a single round-trip. Do not use it for a single UI action (use `phone_act`) or simple read-only inspection (use `phone_describe`). Returns script output and telemetry. Synchronous JS only; {control_note}."),
             input_schema: schema_json::<ScriptParams>(),
         },
         McpToolDefinition {
             name: "phone_control".into(),
-            description: "Coordinate device lifecycle & synchronization multiplexed by `op`: lock, pause, wait, wait_auth, wait_ready, connect, record, estop, flow, explore, pilot, mitm/mitm_proxy.".into(),
+            description: "Coordinate device lifecycle and synchronization multiplexed by `op`: `lock`, `pause`, `wait`, `wait_auth`, `wait_ready`, `connect`, `record`, `estop` (status only), `flow`, `explore`, `pilot`, or `mitm`. Use this for locks, waits, pairing, recording, and flow/explore/pilot runs. Do not use it for read-only queries (use `phone_describe`), screenshots (use `phone_observe`), or single UI input actions (use `phone_act`). Returns operation state; operator-only halts remain local CLI only.".into(),
             input_schema: schema_json::<CompactControlParams>(),
         },
-    ]
+    ];
+
+    for def in &mut defs {
+        apply_semantic_constraints(&def.name, &mut def.input_schema);
+    }
+    defs
+}
+
+/// Layer-1 semantic source contracts before target-profile wire compilation.
+pub fn build_semantic_tool_definitions(
+    control_enabled: bool,
+    tool_profile: ToolProfile,
+) -> Vec<McpToolDefinition> {
+    match tool_profile {
+        ToolProfile::Full => build_raw_tool_definitions(control_enabled),
+        ToolProfile::Compact => build_raw_compact_tool_definitions(control_enabled),
+    }
 }
 
 /// Canonical list of `phone_*` MCP tool definitions (Gemini-safe default normalization).
@@ -1241,10 +1488,7 @@ pub fn build_tool_definitions_for_profiles(
     schema_profile: crate::schema_compat::SchemaProfile,
     tool_profile: ToolProfile,
 ) -> Vec<McpToolDefinition> {
-    let base = match tool_profile {
-        ToolProfile::Full => build_raw_tool_definitions(control_enabled),
-        ToolProfile::Compact => build_raw_compact_tool_definitions(control_enabled),
-    };
+    let base = build_semantic_tool_definitions(control_enabled, tool_profile);
     base.into_iter()
         .map(|mut tool| {
             tool.input_schema = crate::schema_compat::normalize_schema_for_profile(

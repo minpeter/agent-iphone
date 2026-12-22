@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.23 - 2026-12-23
+
+### Transient AX Spike Soft-Cooldown & Consecutive-Timeout Breaker Escalation
+
+- **Session-Aware AX Circuit Breaker (`agent-iphone-protocol`)**:
+  - Tracked `ever_succeeded` inside a dedicated `AxCircuitBreakerState` on `ProtocolSession` (`ax_backoff_cooldown_for_session`).
+  - Once `remoteAXService` has succeeded at least once on a session (`ever_succeeded == true`), a single full-budget timeout (e.g. a transient Wi-Fi jitter or SpringBoard/app sheet-animation spike exceeding `2500 ms`) now arms only a brief `3 s` soft cooldown (`AX_TRANSIENT_SOFT_COOLDOWN`) to short-circuit immediate back-to-back preflight probes, requiring **2 consecutive** full-budget timeouts before escalating to the `60 s -> 5 m -> 15 m` long backoff.
+  - Preserved immediate `60 s -> 5 m -> 15 m` backoff on AX-unresponsive iOS builds where AX has never succeeded (`ever_succeeded == false`), and allowed `reset_transient_ax_cooldown` (on `launch_app` / Home button) to clear the first `60 s` app-specific timeout while retaining multi-minute backoff on `>= 300 s` streaks.
+
 ## 0.4.22 - 2026-12-22
 
 ### AetherUI v5 Upgrade, Wi-Fi AX Fast-Path Resilience & Passive 4-Thread ORT Tuning

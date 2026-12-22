@@ -47,6 +47,7 @@ const PLACEHOLDER_TILE_HEIGHT: u32 = 640;
 pub enum CanvasPlatform {
     Ios,
     IosSimulator,
+    X86Sim,
     Android,
     AndroidEmulator,
 }
@@ -56,6 +57,7 @@ impl CanvasPlatform {
         match self {
             Self::Ios => "ios",
             Self::IosSimulator => "ios_simulator",
+            Self::X86Sim => "x86sim",
             Self::Android => "android",
             Self::AndroidEmulator => "android_emulator",
         }
@@ -65,12 +67,13 @@ impl CanvasPlatform {
         match self {
             Self::Ios => "iphone",
             Self::IosSimulator => "sim",
+            Self::X86Sim => "x86sim",
             Self::Android | Self::AndroidEmulator => "android",
         }
     }
 
     pub const fn is_ios(self) -> bool {
-        matches!(self, Self::Ios | Self::IosSimulator)
+        matches!(self, Self::Ios | Self::IosSimulator | Self::X86Sim)
     }
 
     pub const fn is_android(self) -> bool {
@@ -82,6 +85,7 @@ impl CanvasPlatform {
         match norm.as_str() {
             "ios" | "iphone" | "ipad" | "physical_ios" => Some(Self::Ios),
             "ios_simulator" | "simulator" | "sim" | "ios_sim" => Some(Self::IosSimulator),
+            "x86sim" | "x86_sim" => Some(Self::X86Sim),
             "android" | "adb" | "android_adb" => Some(Self::Android),
             "android_emulator" | "emulator" | "avd" => Some(Self::AndroidEmulator),
             _ => None,
@@ -1409,6 +1413,7 @@ impl CanvasOrchestrator {
             let platform = match self.fleet.default_client().backend().platform() {
                 "android" => CanvasPlatform::Android,
                 "ios_simulator" => CanvasPlatform::IosSimulator,
+                "x86sim" => CanvasPlatform::X86Sim,
                 _ => CanvasPlatform::Ios,
             };
             return Ok(vec![CanvasDeviceSpec {

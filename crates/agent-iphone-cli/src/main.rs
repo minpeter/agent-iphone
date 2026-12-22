@@ -3494,7 +3494,8 @@ fn build_canvas_fleet(
 )> {
     let default_platform = match parsed_platform {
         TargetPlatform::PhysicalIos => CanvasPlatform::Ios,
-        TargetPlatform::IosSimulator | TargetPlatform::X86Sim => CanvasPlatform::IosSimulator,
+        TargetPlatform::IosSimulator => CanvasPlatform::IosSimulator,
+        TargetPlatform::X86Sim => CanvasPlatform::X86Sim,
         TargetPlatform::AndroidAdb => CanvasPlatform::Android,
     };
     let mut specs_input = raw_devices.to_vec();
@@ -3536,6 +3537,9 @@ fn build_canvas_fleet(
                                 sim = sim.with_wda_url(wda_url)?;
                             }
                             Arc::new(sim)
+                        }
+                        CanvasPlatform::X86Sim => {
+                            Arc::new(X86SimDriver::new(Some(target_udid.to_string())))
                         }
                         CanvasPlatform::Ios => {
                             if let Some(ref wda_url) = factory_wda {

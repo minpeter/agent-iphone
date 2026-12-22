@@ -75,8 +75,10 @@ pub use agent_iphone_protocol::{
 pub use agent_iphone_vision::{
     Bounds, CoordinateSpace, ElementsMode, InlineImageBlock, ModelCacheInspection,
     ModelDownloadOutcome, ModelDownloadSpec, ObservationDiff, ObservationGeometry,
-    ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry, UiElement, VisionRuntimeInfo,
-    default_vision_model_specs, detect_vision_info, download_vision_models, inspect_model_cache,
+    ObservationRecord, OcrEngine, OcrOptions, RawAetherBox, RawOcrBox, ScreenGeometry, UiElement,
+    VisionRawSnapshot, VisionRuntimeInfo, appearance_from_luma, compute_mean_luma_rgb,
+    default_vision_model_specs, detect_aether_ui_raw_only_rgb, detect_vision_info,
+    download_vision_models, inspect_model_cache,
 };
 
 pub use anti_self_approval::{

@@ -1,7 +1,7 @@
 //! Reusable MCP JSON-RPC 2.0 stdio/HTTP server dispatching the `phone_*` tool suite
 //! to `agent_iphone_core::PhoneClient`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,14 +31,18 @@ use crate::audio::{
     server_whisper_bin_from_env, server_whisper_model_from_env, validate_silence_gate_dbfs,
     validate_whisper_language,
 };
-use crate::schema_compat::{SchemaProfile, validate_catalog};
+use crate::schema_compat::{
+    ArgumentValidationError, CompileOptions, CompileResult, DecoderKind, SchemaProfile,
+    compile_schema_with_options, decode_wire_arguments, sanitize_untrusted_text,
+    strip_wire_null_optionals, validate_arguments_against_source, validate_catalog,
+};
 use crate::schemas::{
     AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, CompactControlParams,
     CompactDescribeParams, ConnectParams, ControlLockParams, CrashesParams, DevicesParams,
     DiagnoseParams, DndParams, DoctorParams, FillSecretParams, FindParams, ManageWorkflowsParams,
     McpToolDefinition, ObserveParams, PauseParams, PullParams, PushParams, ReadParams,
     RecordParams, ScriptParams, SyslogParams, ToolProfile, WaitAuthParams, WaitParams,
-    WaitReadyParams, build_tool_definitions_for_profiles, filter_tools,
+    WaitReadyParams, build_semantic_tool_definitions, filter_tools,
 };
 #[cfg(test)]
 use crate::schemas::{build_compact_tool_definitions, build_tool_definitions};
@@ -88,6 +92,8 @@ pub struct McpServer {
     client: Arc<PhoneClient>,
     fleet: Arc<DeviceFleetRouter>,
     tools: Vec<McpToolDefinition>,
+    semantic_schemas: BTreeMap<String, Value>,
+    compiled_results: BTreeMap<String, CompileResult>,
     workflows: WorkflowRegistry,
     frame_leases: FrameLeaseManager,
     schema_profile: SchemaProfile,
@@ -133,10 +139,33 @@ impl McpServer {
         tool_profile: ToolProfile,
     ) -> Self {
         let control_enabled = client.policy().allow_control;
-        let defs = filter_tools(
-            build_tool_definitions_for_profiles(control_enabled, schema_profile, tool_profile),
+        let semantic_defs = filter_tools(
+            build_semantic_tool_definitions(control_enabled, tool_profile),
             tool_filter,
         );
+        let mut semantic_schemas = BTreeMap::new();
+        let mut compiled_results = BTreeMap::new();
+        let mut defs = Vec::with_capacity(semantic_defs.len());
+        for def in semantic_defs {
+            let compiled = compile_schema_with_options(
+                &def.input_schema,
+                schema_profile,
+                CompileOptions {
+                    allow_lossy_widening: true,
+                },
+            );
+            let wire_schema = compiled
+                .wire_schema
+                .clone()
+                .unwrap_or_else(|| def.input_schema.clone());
+            semantic_schemas.insert(def.name.clone(), def.input_schema);
+            compiled_results.insert(def.name.clone(), compiled);
+            defs.push(McpToolDefinition {
+                name: def.name,
+                description: def.description,
+                input_schema: wire_schema,
+            });
+        }
         let violations = validate_catalog(&defs, schema_profile);
         if !violations.is_empty() {
             tracing::warn!(
@@ -189,6 +218,8 @@ impl McpServer {
             client,
             fleet,
             tools: defs,
+            semantic_schemas,
+            compiled_results,
             workflows: WorkflowRegistry::all_enabled(),
             frame_leases: FrameLeaseManager::default(),
             schema_profile,
@@ -345,6 +376,51 @@ impl McpServer {
     /// Return the currently active tool definitions filtered by [`WorkflowRegistry`].
     pub fn active_tools(&self) -> Vec<McpToolDefinition> {
         self.workflows.filter_definitions(&self.tools)
+    }
+
+    /// Return the Layer-1 semantic source schema for `tool_name`, if registered.
+    pub fn semantic_schema(&self, tool_name: &str) -> Option<&Value> {
+        self.semantic_schemas.get(tool_name)
+    }
+
+    /// Return the Layer-3 [`CompileResult`] for `tool_name`, if registered.
+    pub fn compiled_schema(&self, tool_name: &str) -> Option<&CompileResult> {
+        self.compiled_results.get(tool_name)
+    }
+
+    /// Layer-4 decode + runtime semantic validation for incoming `tools/call` arguments.
+    ///
+    /// Decodes reversible wire encodings (such as `OpenAiStrict` `null-sentinel-to-missing`),
+    /// strips non-strict wire `null`s on optional non-nullable fields for wire compatibility,
+    /// and validates strictly against the tool's Layer-1 semantic source contract.
+    pub fn validate_tool_arguments(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, Box<ArgumentValidationError>> {
+        let Some(source_schema) = self.semantic_schemas.get(name) else {
+            return Err(Box::new(ArgumentValidationError {
+                code: "UNKNOWN_TOOL".to_owned(),
+                path: "$".to_owned(),
+                message: format!(
+                    "Tool '{}' is not registered on this server",
+                    sanitize_untrusted_text(name, 40)
+                ),
+                retryable: false,
+                retry_hint: "Call tools/list to inspect available tool names.".to_owned(),
+                allowed_values: Some(self.active_tools().into_iter().map(|t| t.name).collect()),
+            }));
+        };
+
+        let decoded = match self.compiled_results.get(name) {
+            Some(compiled) if compiled.decoder == DecoderKind::NullSentinelToMissing => {
+                decode_wire_arguments(args, compiled)
+            }
+            _ => strip_wire_null_optionals(source_schema, args),
+        };
+
+        validate_arguments_against_source(name, source_schema, &decoded)?;
+        Ok(decoded)
     }
 
     /// Access the dynamic workflow registry.
@@ -1101,23 +1177,46 @@ impl McpServer {
     /// Invoke one of the enabled `phone_*` MCP tools and return an MCP `CallToolResult` JSON object.
     pub async fn call_tool(&self, name: &str, args: Value) -> Value {
         if !self.tools.iter().any(|t| t.name == name) || !self.workflows.is_tool_enabled(name) {
-            return tool_error_result(&CoreError::coded(
+            let active_names: Vec<String> =
+                self.active_tools().into_iter().map(|t| t.name).collect();
+            let safe_name = sanitize_untrusted_text(name, 40);
+            return tool_error_result(&CoreError::with_details(
                 "UNKNOWN_TOOL",
-                format!("Tool {name:?} is not enabled on this server"),
+                format!("Tool {safe_name:?} is not enabled on this server"),
+                Some(
+                    "Check tools/list for enabled tool names, or enable the owning workflow via phone_manage_workflows."
+                        .to_owned(),
+                ),
+                serde_json::json!({ "allowed_tools": active_names }),
             ));
         }
 
-        let steering_udid = args
+        // Preserve `OPERATOR_ONLY` rejection for `allow_while_locked` smuggling ahead of
+        // generic parameter-schema validation.
+        if matches!(name, "phone_act" | "phone_batch" | "phone_flow") {
+            if let Err(err) = reject_allow_while_locked(&args) {
+                return tool_error_result(&err);
+            }
+        }
+
+        // Layer-4 decode + runtime validation against the semantic source contract before dispatch.
+        let validated_args = match self.validate_tool_arguments(name, &args) {
+            Ok(decoded) => decoded,
+            Err(val_err) => return tool_validation_error_result(&val_err),
+        };
+
+        let steering_udid = validated_args
             .get("udid")
             .and_then(Value::as_str)
             .or_else(|| {
-                args.get("params")
+                validated_args
+                    .get("params")
                     .and_then(|p| p.get("udid"))
                     .and_then(Value::as_str)
             })
             .map(ToString::to_string);
 
-        match Box::pin(self.dispatch_tool(name, args)).await {
+        match Box::pin(self.dispatch_tool(name, validated_args)).await {
             Ok((mut payload, inline_image)) => {
                 strip_inline_image_field(&mut payload);
                 let steering_client = self
@@ -3857,8 +3956,129 @@ fn screen_history_json(client: &PhoneClient) -> Value {
     })
 }
 
+fn is_error_code_retryable(code: &str, details: Option<&Value>) -> bool {
+    // Hard safety invariant: never mark `outcome: "unknown"` as auto-retryable.
+    if details
+        .and_then(|d| d.get("outcome"))
+        .and_then(Value::as_str)
+        == Some("unknown")
+    {
+        return false;
+    }
+    matches!(
+        code,
+        "INVALID_PARAMS"
+            | "VALIDATION_ERROR"
+            | "JSON_ERROR"
+            | "TIMEOUT"
+            | "AX_TIMEOUT"
+            | "LOCK_WAIT_TIMEOUT"
+            | "WAIT_TIMEOUT"
+            | "CONTROL_LOCKED"
+            | "CONTROL_LOCK_NOT_HELD"
+            | "DEVICE_LOCKED"
+            | "DEVICE_NOT_FOUND"
+            | "AX_UNAVAILABLE"
+            | "APPSERVICE_UNAVAILABLE"
+            | "STALE_OBSERVATION"
+            | "SCREEN_CHANGED"
+            | "RATE_LIMITED"
+            | "UPSTREAM_TIMEOUT"
+            | "UPSTREAM_UNAVAILABLE"
+            | "CONFLICT"
+    )
+}
+
+fn default_retry_hint_for_code(code: &str) -> &'static str {
+    match code {
+        "CONTROL_DISABLED" => {
+            "This server is in read-only mode. Restart with --allow-control or use read-only observation tools."
+        }
+        "CONTROL_LOCKED" => {
+            "Wait cleanly via phone_control_lock(operation=\"wait\", auto_acquire=true) or phone_wait_ready(auto_acquire=true)."
+        }
+        "CONTROL_LOCK_NOT_HELD" => {
+            "Acquire a control lock via phone_control_lock(operation=\"acquire\") or run phone_observe first."
+        }
+        "DEVICE_LOCKED" => {
+            "Unlock the iPhone (Face ID or passcode) or call phone_wait_auth before retrying."
+        }
+        "UNKNOWN_TOOL" => {
+            "Inspect tools/list for enabled tool names, or enable the workflow group via phone_manage_workflows."
+        }
+        "OPERATOR_ONLY" | "RESUME_LOCAL_CLI_ONLY" | "ESTOP_CLEAR_LOCAL_CLI_ONLY" => {
+            "This action is restricted to the local human operator CLI and cannot be performed over MCP."
+        }
+        "DND_DEVICE_UNSUPPORTED" => {
+            "iOS CoreDevice exposes no Focus/DND mutation service; use action=\"status\" or toggle via Control Center UI with phone_act."
+        }
+        "PATH_NOT_ALLOWED" => {
+            "Use a relative filename or a path confined strictly inside the private runtime directory."
+        }
+        "UNSUPPORTED" => "Remove unsupported flags or switch to the documented alternative tool.",
+        "INVALID_PARAMS" | "VALIDATION_ERROR" | "JSON_ERROR" => {
+            "Fix the invalid argument according to the tool's inputSchema and retry."
+        }
+        "TIMEOUT" | "AX_TIMEOUT" | "LOCK_WAIT_TIMEOUT" | "WAIT_TIMEOUT" => {
+            "Check device lock/connectivity with phone_status and retry with a higher timeout."
+        }
+        _ => "Inspect the error message and device status before retrying.",
+    }
+}
+
+fn tool_validation_error_result(err: &ArgumentValidationError) -> Value {
+    let mut env = Map::new();
+    env.insert("ok".into(), Value::Bool(false));
+    env.insert("error".into(), Value::String(err.code.clone()));
+    env.insert("message".into(), Value::String(err.message.clone()));
+    env.insert("path".into(), Value::String(err.path.clone()));
+    env.insert("retryable".into(), Value::Bool(err.retryable));
+    env.insert("retry_hint".into(), Value::String(err.retry_hint.clone()));
+    env.insert("hint".into(), Value::String(err.retry_hint.clone()));
+    if let Some(ref allowed) = err.allowed_values {
+        env.insert("allowed_values".into(), serde_json::json!(allowed));
+    }
+    serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&Value::Object(env)).unwrap_or_else(|_| err.message.clone()),
+        }],
+        "isError": true,
+    })
+}
+
 fn tool_error_result(err: &CoreError) -> Value {
-    let env = err.to_json_envelope();
+    let mut env = err.to_json_envelope();
+    if let Some(obj) = env.as_object_mut() {
+        let code = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("INTERNAL_ERROR")
+            .to_owned();
+        if let Some(msg) = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+        {
+            obj.insert(
+                "message".into(),
+                Value::String(sanitize_untrusted_text(&msg, 512)),
+            );
+        }
+        let retryable = is_error_code_retryable(&code, obj.get("details"));
+        obj.entry("retryable".to_owned())
+            .or_insert(Value::Bool(retryable));
+        let existing_hint = obj
+            .get("hint")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let hint_text =
+            existing_hint.unwrap_or_else(|| default_retry_hint_for_code(&code).to_owned());
+        obj.entry("hint".to_owned())
+            .or_insert_with(|| Value::String(hint_text.clone()));
+        obj.entry("retry_hint".to_owned())
+            .or_insert_with(|| Value::String(hint_text));
+    }
     serde_json::json!({
         "content": [{
             "type": "text",
@@ -4538,6 +4758,7 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schemas::build_tool_definitions_for_profiles;
 
     const EXPECTED_29_TOOLS: &[&str] = &[
         "phone_devices",
@@ -9156,5 +9377,92 @@ mod tests {
             ro_client.control_lock_ref().status(None).unwrap().is_none(),
             "read-only MCP must never auto-acquire lease.json"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_schema_design_runtime_validation_actionable_errors_and_byte_stable_tools_list() {
+        let client = Arc::new(PhoneClient::mock(false, false));
+        let server =
+            McpServer::with_profiles(client, None, SchemaProfile::OpenAi, ToolProfile::Full);
+
+        // 1. Repeated `tools/list` responses are byte-identical (prompt-cache stability, C26/C35).
+        let list1 = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        let list2 = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&list1["result"]).unwrap(),
+            serde_json::to_string(&list2["result"]).unwrap()
+        );
+
+        // 2. Invalid enum value blocked at Layer-4 before dispatch with `isError: true`,
+        //    single-line compact JSON, `retryable: true`, `retry_hint`, and `allowed_values` (C27).
+        let bad_enum = server
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mode": "turbo_invalid" }),
+            )
+            .await;
+        assert_eq!(bad_enum["isError"], true);
+        let raw_text = bad_enum["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !raw_text.contains('\n'),
+            "MCP error must be compact single-line JSON"
+        );
+        let parsed = parse_tool_json(&bad_enum);
+        assert_eq!(parsed["error"], "INVALID_PARAMS");
+        assert_eq!(parsed["retryable"], true);
+        assert!(parsed["retry_hint"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            parsed["allowed_values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "hybrid")
+        );
+
+        // 3. Unknown parameter returns did-you-mean hint + sanitized echo (C30).
+        let typo = server
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mod": "hybrid" }),
+            )
+            .await;
+        assert_eq!(typo["isError"], true);
+        let typo_json = parse_tool_json(&typo);
+        assert_eq!(typo_json["error"], "INVALID_PARAMS");
+        assert!(
+            typo_json["retry_hint"]
+                .as_str()
+                .unwrap()
+                .contains("elements_mode"),
+            "expected did-you-mean suggestion: {typo_json}"
+        );
+
+        // 4. Unauthorized control call returns `CONTROL_DISABLED` with `retryable: false` (C28).
+        let ro_act = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({ "action": "tap", "x": 100, "y": 200 }),
+            )
+            .await;
+        assert_eq!(ro_act["isError"], true);
+        let ro_json = parse_tool_json(&ro_act);
+        assert_eq!(ro_json["error"], "CONTROL_DISABLED");
+        assert_eq!(ro_json["retryable"], false);
+
+        // 5. `outcome: "unknown"` error classification is strictly non-retryable (C29).
+        let unknown_err = tool_error_result(&CoreError::with_details(
+            "HID_TIMEOUT",
+            "Touch delivery timed out",
+            None,
+            serde_json::json!({ "outcome": "unknown" }),
+        ));
+        let unk_json = parse_tool_json(&unknown_err);
+        assert_eq!(unk_json["retryable"], false);
     }
 }

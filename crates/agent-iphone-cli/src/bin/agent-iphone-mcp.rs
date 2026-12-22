@@ -108,7 +108,7 @@ struct McpCli {
     #[arg(long, env = "AGENT_IPHONE_OAUTH_CONSENT_TOKEN")]
     oauth_consent_token: Option<String>,
 
-    /// JSON Schema profile for tools/list: strict_mcp, gemini (default), openai, openapi.
+    /// JSON Schema profile for tools/list: strict_mcp, gemini (default), openai, openai_strict, anthropic_strict, deepseek_strict, openapi.
     #[arg(long, default_value = "gemini", env = "AGENT_IPHONE_SCHEMA_PROFILE")]
     schema_profile: String,
 

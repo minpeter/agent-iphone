@@ -182,12 +182,83 @@ pub(crate) fn should_trip_ax_circuit_breaker(timeout: Duration) -> bool {
     timeout >= AX_CIRCUIT_BREAKER_MIN_BUDGET
 }
 
+/// Brief soft cooldown used after the *first* full-budget AX timeout on a session where AX
+/// has already succeeded at least once (`ever_succeeded == true`). Short-circuits back-to-back
+/// preflight probes within the same step (0 ms stall) while letting the very next `observe()`
+/// re-probe AX instead of locking out `ax_fast` for 60 s on a single Wi-Fi or sheet-animation spike.
+const AX_TRANSIENT_SOFT_COOLDOWN: Duration = Duration::from_secs(3);
+
 /// Exponential AX negative-cache cooldown by consecutive timeout streak (`60s -> 5m -> 15m`).
 pub(crate) fn ax_backoff_cooldown(consecutive_timeouts: u32) -> Duration {
     match consecutive_timeouts {
         0 | 1 => AX_UNHEALTHY_COOLDOWN,
         2 => Duration::from_secs(300),
         _ => Duration::from_secs(900),
+    }
+}
+
+/// Session-aware AX negative-cache cooldown.
+///
+/// - When AX has never succeeded on this session (`ever_succeeded == false`, e.g. an
+///   AX-unresponsive iOS build), the first full-budget timeout immediately arms the
+///   `60s -> 5m -> 15m` exponential backoff.
+/// - When AX has already succeeded on this session (`ever_succeeded == true`), the first
+///   full-budget timeout arms only a brief `3s` soft cooldown (`AX_TRANSIENT_SOFT_COOLDOWN`),
+///   requiring **2 consecutive** full-budget timeouts before escalating to the `60s -> 5m -> 15m`
+///   long backoff.
+pub(crate) fn ax_backoff_cooldown_for_session(
+    consecutive_timeouts: u32,
+    ever_succeeded: bool,
+) -> Duration {
+    if ever_succeeded {
+        match consecutive_timeouts {
+            0 | 1 => AX_TRANSIENT_SOFT_COOLDOWN,
+            n => ax_backoff_cooldown(n - 1),
+        }
+    } else {
+        ax_backoff_cooldown(consecutive_timeouts)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AxCircuitBreakerState {
+    unhealthy_until: Option<std::time::Instant>,
+    consecutive_timeouts: u32,
+    ever_succeeded: bool,
+}
+
+impl AxCircuitBreakerState {
+    pub(crate) fn is_unhealthy_at(&self, now: std::time::Instant) -> bool {
+        self.unhealthy_until.is_some_and(|until| now < until)
+    }
+
+    pub(crate) fn has_prior_timeout_streak(&self) -> bool {
+        self.consecutive_timeouts > 0
+    }
+
+    pub(crate) fn note_timeout_at(&mut self, now: std::time::Instant) -> Duration {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        let cooldown =
+            ax_backoff_cooldown_for_session(self.consecutive_timeouts, self.ever_succeeded);
+        self.unhealthy_until = Some(now + cooldown);
+        cooldown
+    }
+
+    pub(crate) fn mark_succeeded(&mut self) {
+        self.unhealthy_until = None;
+        self.consecutive_timeouts = 0;
+        self.ever_succeeded = true;
+    }
+
+    /// Clear a transient app-specific AX timeout cooldown (e.g. leaving an infinite
+    /// Metal/PencilKit canvas like Apple Freeform via `launch_app` or Home button) while
+    /// preserving multi-minute exponential backoff (`>= 300s`) on genuinely AX-broken builds.
+    pub(crate) fn reset_transient(&mut self) {
+        let transient_limit = if self.ever_succeeded { 2 } else { 1 };
+        if self.consecutive_timeouts <= transient_limit {
+            self.unhealthy_until = None;
+            self.consecutive_timeouts = 0;
+        }
     }
 }
 
@@ -1731,8 +1802,7 @@ pub struct ProtocolSession {
         Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     screencapture_jpeg_unsupported: bool,
     getlockstate_unsupported: bool,
-    ax_unhealthy_until: Option<std::time::Instant>,
-    ax_consecutive_timeouts: u32,
+    ax_breaker: AxCircuitBreakerState,
     last_backlight_probe: Option<(std::time::Instant, DisplayAodState)>,
     pasteboard_pool: Option<PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>>,
     last_clipboard_restore_warning: Option<String>,
@@ -1852,8 +1922,7 @@ impl ProtocolSession {
             screen_capture_client: None,
             screencapture_jpeg_unsupported: false,
             getlockstate_unsupported: false,
-            ax_unhealthy_until: None,
-            ax_consecutive_timeouts: 0,
+            ax_breaker: AxCircuitBreakerState::default(),
             last_backlight_probe: None,
             pasteboard_pool: None,
             last_clipboard_restore_warning: None,
@@ -5573,24 +5642,24 @@ impl ProtocolSession {
     /// times out on an AX-unresponsive build, caches a negative cooldown (`AX_UNHEALTHY_COOLDOWN`)
     /// so subsequent probes fail fast in 0 ms.
     fn note_ax_timeout(&mut self) {
-        self.ax_consecutive_timeouts = self.ax_consecutive_timeouts.saturating_add(1);
-        let cooldown = ax_backoff_cooldown(self.ax_consecutive_timeouts);
-        self.ax_unhealthy_until = Some(std::time::Instant::now() + cooldown);
+        let cooldown = self.ax_breaker.note_timeout_at(std::time::Instant::now());
+        tracing::warn!(
+            consecutive_timeouts = self.ax_breaker.consecutive_timeouts,
+            ax_ever_succeeded = self.ax_breaker.ever_succeeded,
+            cooldown_secs = cooldown.as_secs(),
+            "AX timeout recorded; arming cooldown"
+        );
     }
 
     fn clear_ax_unhealthy(&mut self) {
-        self.ax_unhealthy_until = None;
-        self.ax_consecutive_timeouts = 0;
+        self.ax_breaker.mark_succeeded();
     }
 
-    /// Clear a single transient app-specific AX timeout cooldown (e.g. leaving an infinite
+    /// Clear a transient app-specific AX timeout cooldown (e.g. leaving an infinite
     /// Metal/PencilKit canvas like Apple Freeform via `launch_app` or Home button) while
-    /// preserving exponential backoff (`>= 2` consecutive timeouts) on genuinely AX-broken builds.
+    /// preserving multi-minute exponential backoff on genuinely AX-broken builds.
     fn reset_transient_ax_cooldown(&mut self) {
-        if self.ax_consecutive_timeouts == 1 {
-            self.ax_unhealthy_until = None;
-            self.ax_consecutive_timeouts = 0;
-        }
+        self.ax_breaker.reset_transient();
     }
 
     pub async fn read_ax_screen_probe(
@@ -5600,7 +5669,7 @@ impl ProtocolSession {
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
         let now = std::time::Instant::now();
-        if self.ax_unhealthy_until.is_some_and(|until| now < until) {
+        if self.ax_breaker.is_unhealthy_at(now) {
             return Err(ProtocolError::AxTimeout(
                 "AX probe skipped during recent AX-timeout cooldown".into(),
             ));
@@ -5705,10 +5774,7 @@ impl ProtocolSession {
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
-        if self
-            .ax_unhealthy_until
-            .is_some_and(|until| std::time::Instant::now() < until)
-        {
+        if self.ax_breaker.is_unhealthy_at(std::time::Instant::now()) {
             return Err(ProtocolError::AxTimeout(
                 "AX read skipped during recent AX-timeout cooldown".into(),
             ));
@@ -5718,7 +5784,7 @@ impl ProtocolSession {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let prior_timeout_streak = self.ax_consecutive_timeouts > 0;
+        let prior_timeout_streak = self.ax_breaker.has_prior_timeout_streak();
         let open_timeout = if prior_timeout_streak {
             self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
         } else {
@@ -5822,10 +5888,7 @@ impl ProtocolSession {
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
-        if self
-            .ax_unhealthy_until
-            .is_some_and(|until| std::time::Instant::now() < until)
-        {
+        if self.ax_breaker.is_unhealthy_at(std::time::Instant::now()) {
             return Err(ProtocolError::AxTimeout(
                 "AX fast read skipped during recent AX-timeout cooldown".into(),
             ));
@@ -5835,7 +5898,7 @@ impl ProtocolSession {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
             self.invalidate_ax_cache().await;
         }
-        let prior_timeout_streak = self.ax_consecutive_timeouts > 0;
+        let prior_timeout_streak = self.ax_breaker.has_prior_timeout_streak();
         let open_timeout = if prior_timeout_streak {
             self.io_timeout.min(AX_REPROBE_FAST_TIMEOUT)
         } else {
@@ -10211,5 +10274,83 @@ mod tests {
         assert!(should_trip_ax_circuit_breaker(Duration::from_millis(1500)));
         assert!(should_trip_ax_circuit_breaker(Duration::from_millis(1800)));
         assert!(should_trip_ax_circuit_breaker(Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn ax_circuit_breaker_uses_soft_cooldown_after_prior_success_and_escalates_on_consecutive_timeouts()
+     {
+        // Never-succeeded session (AX-unresponsive iOS build): immediate 60s -> 5m -> 15m.
+        assert_eq!(
+            ax_backoff_cooldown_for_session(1, false),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            ax_backoff_cooldown_for_session(2, false),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            ax_backoff_cooldown_for_session(3, false),
+            Duration::from_secs(900)
+        );
+
+        // Previously-healthy session: 3s soft cooldown on 1st spike, 60s on 2nd consecutive.
+        assert_eq!(
+            ax_backoff_cooldown_for_session(1, true),
+            AX_TRANSIENT_SOFT_COOLDOWN
+        );
+        assert_eq!(
+            ax_backoff_cooldown_for_session(2, true),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            ax_backoff_cooldown_for_session(3, true),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            ax_backoff_cooldown_for_session(4, true),
+            Duration::from_secs(900)
+        );
+
+        let t0 = std::time::Instant::now();
+        let mut breaker = AxCircuitBreakerState::default();
+
+        // 1) Never succeeded: 1st timeout arms 60s, reset_transient clears it, 2nd sticks.
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(60));
+        assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(30)));
+        breaker.reset_transient();
+        assert!(!breaker.is_unhealthy_at(t0 + Duration::from_secs(1)));
+
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(60));
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(300));
+        breaker.reset_transient();
+        assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(120)));
+
+        // 2) After AX succeeds at least once: 1st spike arms only 3s soft cooldown.
+        breaker.mark_succeeded();
+        assert!(!breaker.is_unhealthy_at(t0));
+        assert!(!breaker.has_prior_timeout_streak());
+
+        assert_eq!(breaker.note_timeout_at(t0), AX_TRANSIENT_SOFT_COOLDOWN);
+        assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(1)));
+        assert!(!breaker.is_unhealthy_at(t0 + Duration::from_secs(4)));
+        assert!(breaker.has_prior_timeout_streak());
+
+        // Recovery clears streak while preserving `ever_succeeded`.
+        breaker.mark_succeeded();
+        assert!(!breaker.has_prior_timeout_streak());
+        assert_eq!(breaker.note_timeout_at(t0), AX_TRANSIENT_SOFT_COOLDOWN);
+
+        // 2nd consecutive full-budget timeout escalates to 60s; leaving app still clears it.
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(60));
+        assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(30)));
+        breaker.reset_transient();
+        assert!(!breaker.is_unhealthy_at(t0 + Duration::from_secs(1)));
+
+        // 3rd consecutive timeout (300s) is NOT cleared by transient app-switch reset.
+        assert_eq!(breaker.note_timeout_at(t0), AX_TRANSIENT_SOFT_COOLDOWN);
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(60));
+        assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(300));
+        breaker.reset_transient();
+        assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(120)));
     }
 }

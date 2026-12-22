@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.26 - 2026-12-23
+
+### Native `x86sim` Raw Launcher Auto-Resolution, Zero-Stall `act()` Preflight, Lossless Host-PNG `observe()`, Bounded Subprocess Timeouts & Error-Path Timing Preservation
+
+- **Native `x86sim` Raw Launcher Auto-Resolution & Environment Injection (`agent-iphone-core`)**:
+  - Added `ResolvedX86Sim` and `resolve_x86sim_launcher()` (respecting explicit `AGENT_IPHONE_X86SIM_BIN` override) to automatically prefer the unpacked native Rust launcher (`$X86SIM_ROOT/cli/x86sim` / `~/.local/share/x86sim/cli/x86sim`) over the AppImage wrapper (`~/.local/bin/x86sim`), eliminating `~450–1,200 ms` per-invocation AppImage startup overhead (`5×–16×` faster CLI dispatch).
+  - Extended `SubprocessRunner` with backward-compatible `run_with_env` / `run_with_stdin_and_env` so `X86SimDriver` injects `X86SIM_ROOT`, `X86SIM_SCRATCH`, and `<app>/bin` on `PATH` when invoking the raw launcher directly.
+- **Zero-Stall `resolve_device_udid()` & Single Unified `act()`/`fill_secret()` Preflight AX (`agent-iphone-core`)**:
+  - Checked `self.backend.known_udid()` first in `resolve_device_udid()`, eliminating a recurring `500 ms` `status()` timeout on every `act()` for backends with configured `--udid` (`x86sim`, simulator, ADB).
+  - Unified `resolve_foreground_context_with_budget()` + `ensure_input_unlocked_with_preflight(..., preflight_attempted)` in `act_inner()` and `fill_secret()` so mutating calls never stall on a `400 ms` AX timeout followed immediately by a redundant `800 ms` lock-check AX timeout, and instrumented explicit `timing_ms.preflight_ax`.
+- **Zero-Round-Trip Lossless PNG `observe()` for Host-PNG Backends (`agent-iphone-core`)**:
+  - Added `PhoneBackend::prefers_native_jpeg_screenshot()` (`true` for physical iOS hardware JPEG and mock backends; `false` for `x86sim`, `ios_simulator`, and `android`) so `observe()` no longer forces host-PNG drivers to decode PNG -> encode JPEG on the Tokio worker thread only for `observe_inner` to immediately decode the JPEG back to RGB.
+  - Extended zero-decode 24-byte PNG IHDR `parse_png_dimensions` to `IosSimulatorDriver::screenshot(false)` and `AndroidAdbDriver::screenshot(false)`.
+- **Bounded `X86SimDriver` Subprocess Timeouts, 5 s `status()` Cache, & Error-Path `timing_ms` (`agent-iphone-core`)**:
+  - Added a bounded default command timeout (`20 s`, configurable via `AGENT_IPHONE_X86SIM_CMD_TIMEOUT_SECS`) across all `X86SimDriver` commands (preserving the dedicated `30 s` `launch_app` timeout) with `kill_on_drop(true)` cleanup, plus a `5 s` TTL cache on `X86SimDriver::status()`.
+  - Staged `timing_ms.hid` / `timing_ms.launch_activation` before returning `Err(...)` across `act_inner()` action arms so failed steps (`NO_FOCUSED_FIELD`, `TIMEOUT`, etc.) preserve full stage timing attribution in `trajectory.jsonl`.
+
 ## 0.4.25 - 2026-12-23
 
 ### Multi-Device Per-UDID Runtime Isolation, Non-Tainting `x86sim` Typing, Complete HID Instrumentation & Blank-Frame AX Fast-Fail

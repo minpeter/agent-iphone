@@ -54,6 +54,14 @@ pub trait PhoneBackend: Send + Sync {
         None
     }
 
+    /// True when `screenshot(true)` produces native/on-device hardware JPEG without host-side
+    /// PNG -> RGB -> JPEG transcoding (e.g. physical iOS CoreDevice over Wi-Fi).
+    /// Host-PNG drivers (`x86sim`, `ios_simulator`, `android`) return `false` so `observe()`
+    /// avoids a pointless synchronous PNG -> JPEG -> RGB round-trip.
+    fn prefers_native_jpeg_screenshot(&self) -> bool {
+        matches!(self.platform(), "ios" | "mock")
+    }
+
     async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>>;
     async fn list_devices_with_mdns(
         &self,

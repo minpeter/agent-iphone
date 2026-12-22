@@ -2311,8 +2311,11 @@ impl PhoneClient {
         // 4. Session taint guard.
         self.taint.check_mutating_allowed("fill_secret")?;
 
-        // 5. Resolve actual live/cached foreground bundle ID and AX elements.
-        let (foreground_bundle, cached_ax_elements) = self.resolve_foreground_context().await;
+        // 5. Resolve actual live/cached foreground bundle ID and AX elements (single unified
+        //    800ms preflight AX probe so `ensure_input_unlocked` never fires a duplicate second probe).
+        let (foreground_bundle, cached_ax_elements, live_ax_ok) = self
+            .resolve_foreground_context_with_budget(Duration::from_millis(800))
+            .await;
 
         // 6. Hidden secure keypad guard.
         if !cached_ax_elements.is_empty() {
@@ -2431,7 +2434,14 @@ impl PhoneClient {
             ));
         }
         if !self.policy.dry_run {
-            self.ensure_input_unlocked("fill_secret", false).await?;
+            self.ensure_input_unlocked_with_preflight(
+                "fill_secret",
+                false,
+                live_ax_ok,
+                &cached_ax_elements,
+                true,
+            )
+            .await?;
         }
         let decision = self.policy.check_action(
             "fill_secret",
@@ -3214,6 +3224,24 @@ impl PhoneClient {
             }
             return cached;
         }
+        // Fast path: backends with a configured/known UDID (e.g. `--udid` on x86sim/simulator/adb)
+        // avoid a 500ms `status()` subprocess timeout on every cold `act()`.
+        if let Some(known) = self
+            .backend
+            .known_udid()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if self.global_control_lock.is_none() {
+                let mut primary = self.primary_udid.write().unwrap_or_else(|e| e.into_inner());
+                if primary.is_none() {
+                    *primary = Some(known.clone());
+                }
+            }
+            self.state.lock().await.last_udid = Some(known.clone());
+            self.trajectory.set_device_id(Some(known.clone()));
+            return known;
+        }
         if let Ok(Ok(info)) =
             tokio::time::timeout(Duration::from_millis(500), self.backend.status()).await
         {
@@ -3234,17 +3262,15 @@ impl PhoneClient {
     }
 
     /// Resolve the actual foreground bundle ID and current/cached AX elements so
-    /// Messenger Enter-to-send guard and hidden secure keypad detection run on
-    /// every live `act()` call.
-    async fn resolve_foreground_context(&self) -> (Option<String>, Vec<AxElement>) {
-        let (fg, els, _) = self.resolve_foreground_context_detailed().await;
-        (fg, els)
-    }
-
-    async fn resolve_foreground_context_detailed(&self) -> (Option<String>, Vec<AxElement>, bool) {
+    /// Messenger Enter-to-send guard, lock-screen check, and hidden secure keypad
+    /// detection share a single live AX probe on every `act()` / `fill_secret()` call.
+    async fn resolve_foreground_context_with_budget(
+        &self,
+        ax_timeout: Duration,
+    ) -> (Option<String>, Vec<AxElement>, bool) {
         if let Ok((_, screen)) = self
             .backend
-            .probe_ax_fast(Some(Duration::from_secs(3)), Duration::from_millis(400))
+            .probe_ax_fast(Some(Duration::from_secs(3)), ax_timeout)
             .await
         {
             let mut fg_bundle = screen.apps.iter().find_map(|a| {
@@ -5039,12 +5065,16 @@ impl PhoneClient {
             .await?;
         self.heal_orphaned_display_stream_if_needed().await;
 
-        // Request on-device hardware JPEG (~150-250 KB vs ~5.1 MB PNG over Wi-Fi jktcp) unless
-        // the caller explicitly requested lossless PNG inline output or an explicit `.png` path.
-        let prefer_jpeg = !opts
-            .image_format
-            .as_deref()
-            .is_some_and(|f| f.trim().eq_ignore_ascii_case("png"))
+        // Request on-device hardware JPEG (~150-250 KB vs ~5.1 MB PNG over Wi-Fi jktcp) ONLY on
+        // backends that capture native hardware JPEG (`prefers_native_jpeg_screenshot() == true`)
+        // and when the caller did not request lossless PNG. Host-PNG backends (`x86sim`,
+        // `ios_simulator`, `android`) stay lossless PNG to avoid a pointless PNG -> JPEG -> RGB
+        // round-trip on the Tokio worker thread.
+        let prefer_jpeg = self.backend.prefers_native_jpeg_screenshot()
+            && !opts
+                .image_format
+                .as_deref()
+                .is_some_and(|f| f.trim().eq_ignore_ascii_case("png"))
             && !opts
                 .output_path
                 .as_deref()
@@ -6335,9 +6365,32 @@ impl PhoneClient {
         let require_human = self.policy.require_human_approval || req.require_human_approval;
         let lease_id = self.current_lease_binding_id(req.session_key.as_deref());
 
-        let (foreground_bundle, cached_ax_elements, live_ax_ok) =
-            self.resolve_foreground_context_detailed().await;
+        // Single unified preflight AX probe: pick 800ms when lock-screen verification needs a
+        // fresh live probe (no recent `<5s` non-empty AX cache), otherwise 400ms, so `act()`
+        // never stalls on a 400ms timeout followed immediately by a second 800ms timeout.
+        let needs_lock_ax_budget = !self.policy.dry_run
+            && !req.allow_while_locked
+            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
+            && {
+                let st = self.state.lock().await;
+                !(st.last_observation_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                    && !st.last_ax_elements.is_empty())
+            };
+        let preflight_budget = if needs_lock_ax_budget {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_millis(400)
+        };
+        let preflight_started = Instant::now();
+        let (foreground_bundle, cached_ax_elements, live_ax_ok) = self
+            .resolve_foreground_context_with_budget(preflight_budget)
+            .await;
         if self.trajectory.is_enabled() {
+            self.trajectory.stage_step_timing(
+                "preflight_ax",
+                preflight_started.elapsed().as_millis() as u64,
+            );
             if let Some(ref fg) = foreground_bundle {
                 self.trajectory.stage_foreground_app(fg.clone());
             }
@@ -6496,6 +6549,7 @@ impl PhoneClient {
                     req.allow_while_locked,
                     live_ax_ok,
                     &cached_ax_elements,
+                    true,
                 )
                 .await
             {
@@ -6618,11 +6672,12 @@ impl PhoneClient {
                 "home" => {
                     let hold = resolve_button_hold_ms(req.hold, HardwareButton::Home)?;
                     let hid_started = Instant::now();
-                    self.backend.press_button(HardwareButton::Home, hold).await?;
+                    let res = self.backend.press_button(HardwareButton::Home, hold).await;
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    res?;
                     if home_escape_verified {
                         extra.insert("home_escape".into(), Value::Bool(true));
                     }
@@ -6631,21 +6686,23 @@ impl PhoneClient {
                     let btn = HardwareButton::parse(req.button.as_deref().unwrap_or(""))?;
                     let hold = resolve_button_hold_ms(req.hold, btn)?;
                     let hid_started = Instant::now();
-                    self.backend.press_button(btn, hold).await?;
+                    let res = self.backend.press_button(btn, hold).await;
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    res?;
                     extra.insert("hold_ms".into(), serde_json::json!(hold));
                 }
                 "press_key" => {
                     let key = req.key.as_deref().unwrap_or("");
                     let hid_started = Instant::now();
-                    self.backend.press_key(key, req.count.unwrap_or(1)).await?;
+                    let res = self.backend.press_key(key, req.count.unwrap_or(1)).await;
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    res?;
                 }
                 "rotate" => {
                     let dir = req.direction.as_deref().unwrap_or("right");
@@ -6735,11 +6792,21 @@ impl PhoneClient {
                                     "recovered_from".into(),
                                     Value::String(err.to_string()),
                                 );
+                                let act_ms = launch_started.elapsed().as_millis() as u64;
                                 extra.insert(
                                     "activation_ms".into(),
-                                    serde_json::json!(launch_started.elapsed().as_millis() as u64),
+                                    serde_json::json!(act_ms),
                                 );
+                                if self.trajectory.is_enabled() {
+                                    self.trajectory.stage_step_timing("launch_activation", act_ms);
+                                }
                             } else {
+                                if self.trajectory.is_enabled() {
+                                    self.trajectory.stage_step_timing(
+                                        "launch_activation",
+                                        launch_started.elapsed().as_millis() as u64,
+                                    );
+                                }
                                 return Err(err);
                             }
                         }
@@ -6945,7 +7012,7 @@ impl PhoneClient {
                 "type_text" => {
                     let text = req.text.as_deref().unwrap_or("");
                     let hid_started = Instant::now();
-                    let (method, restore_warn) = self
+                    let type_res = self
                         .backend
                         .type_text_detailed(
                             text,
@@ -6953,11 +7020,12 @@ impl PhoneClient {
                             req.clear,
                             req.submit,
                         )
-                        .await?;
+                        .await;
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    let (method, restore_warn) = type_res?;
                     let allowed = if method == "pasteboard" {
                         self.settle_paste_permission().await?
                     } else {
@@ -7329,24 +7397,28 @@ impl PhoneClient {
                             .await?;
                     }
                     let hid_started = Instant::now();
-                    match action {
+                    let hid_res: CoreResult<()> = match action {
                         "tap" => {
                             let hold_secs = tap_hold.unwrap_or(DEFAULT_TAP_HOLD_SECS);
-                            self.backend.tap_with_hold(hx, hy, hold_secs).await?;
-                            extra.insert("hold".into(), serde_json::json!(hold_secs));
+                            let res = self.backend.tap_with_hold(hx, hy, hold_secs).await;
+                            if res.is_ok() {
+                                extra.insert("hold".into(), serde_json::json!(hold_secs));
+                            }
+                            res
                         }
-                        "double_tap" => self.backend.double_tap(hx, hy).await?,
+                        "double_tap" => self.backend.double_tap(hx, hy).await,
                         "long_press" => {
                             self.backend
                                 .long_press(hx, hy, req.hold.unwrap_or(0.8))
-                                .await?
+                                .await
                         }
                         _ => unreachable!(),
-                    }
+                    };
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    hid_res?;
                     if scrolled {
                         extra.insert("auto_scrolled_for_bottom_chrome".into(), Value::Bool(true));
                     }
@@ -7421,11 +7493,12 @@ impl PhoneClient {
                         extra.insert("stopped_reason".into(), Value::String(stopped_reason.into()));
                     } else {
                         let hid_started = Instant::now();
-                        self.backend.drag(x1, y1, x2, y2, dur, steps).await?;
+                        let res = self.backend.drag(x1, y1, x2, y2, dur, steps).await;
                         if self.trajectory.is_enabled() {
                             self.trajectory
                                 .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                         }
+                        res?;
                     }
                     extra.insert("hid_from".into(), serde_json::json!([x1, y1]));
                     extra.insert("hid_to".into(), serde_json::json!([x2, y2]));
@@ -7782,7 +7855,8 @@ impl PhoneClient {
                         None => (32768, 32768),
                     };
                     let hid_started = Instant::now();
-                    self.backend
+                    let res = self
+                        .backend
                         .pinch(
                             cx,
                             cy,
@@ -7791,11 +7865,12 @@ impl PhoneClient {
                             req.duration.unwrap_or(0.4),
                             req.steps.unwrap_or(20),
                         )
-                        .await?;
+                        .await;
                     if self.trajectory.is_enabled() {
                         self.trajectory
                             .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
+                    res?;
                 }
                 "ax_press" => {
                     let hold_secs = resolve_tap_hold_secs(req.hold)?;
@@ -11287,26 +11362,18 @@ impl PhoneClient {
     /// stray tap away, and a wrong code sequence burns an attempt. The check is a
     /// single AX read that only ever *denies* when the lock screen is positively
     /// identified, so an unreadable tree cannot block normal work.
-    async fn ensure_input_unlocked(
-        &self,
-        operation: &str,
-        allow_while_locked: bool,
-    ) -> CoreResult<()> {
-        self.ensure_input_unlocked_with_preflight(operation, allow_while_locked, false, &[])
-            .await
-    }
-
     async fn ensure_input_unlocked_with_preflight(
         &self,
         operation: &str,
         allow_while_locked: bool,
         live_ax_ok: bool,
         preflight_ax_elements: &[AxElement],
+        preflight_attempted: bool,
     ) -> CoreResult<()> {
         if allow_while_locked {
             return Ok(());
         }
-        // Fast path 1: reuse the live AX tree just fetched by `resolve_foreground_context_detailed()`
+        // Fast path 1: reuse the live AX tree just fetched by `resolve_foreground_context_*()`
         // milliseconds earlier instead of firing a redundant second AX probe on every `act()`.
         let locked = if live_ax_ok {
             classify_lock_from_ax(&AxScreen {
@@ -11339,6 +11406,11 @@ impl PhoneClient {
                     elements: elements.clone(),
                     element_count: elements.len(),
                 })
+            } else if preflight_attempted {
+                // `act()` / `fill_secret()` already ran a full 800ms live preflight AX probe
+                // milliseconds ago and it was unreadable/timed out; avoid burning another 800ms
+                // on an identical duplicate probe.
+                None
             } else {
                 // Bounded below `AX_CIRCUIT_BREAKER_MIN_BUDGET` (1500ms) so best-effort preflight
                 // lock checks never tear down `ax_conn` or arm the session AX circuit breaker.
@@ -24520,11 +24592,12 @@ mod wait_ready_tests {
             0,
             "hot-path guards must use probe_ax_fast instead of unbounded read_ax"
         );
-        assert!(
+        assert_eq!(
             backend
                 .probe_calls
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= 2
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "launch_app should issue a single unified preflight probe_ax_fast call"
         );
 
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -26370,6 +26443,309 @@ mod wait_ready_tests {
             recorded,
             vec![2500, 250],
             "first blank frame gets full 2500ms DRM AX window; identical repeat uses 250ms grace probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn x86sim_preflight_single_probe_known_udid_lossless_png_and_error_timing() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct X86SimPerfBackend {
+            inner: MockPhoneBackend,
+            png_bytes: Vec<u8>,
+            status_calls: Arc<AtomicUsize>,
+            probe_budgets_ms: Arc<StdMutex<Vec<u64>>>,
+            screenshot_jpeg_flags: Arc<StdMutex<Vec<bool>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for X86SimPerfBackend {
+            fn platform(&self) -> &'static str {
+                "x86sim"
+            }
+            fn known_udid(&self) -> Option<String> {
+                Some("iosmux-bench-1".to_string())
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.status_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.status().await
+            }
+            async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
+                self.screenshot_jpeg_flags.lock().unwrap().push(jpeg);
+                Ok(self.png_bytes.clone())
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                _b: &str,
+                _a: &[String],
+                _k: bool,
+                _e: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                Err(CoreError::coded("TIMEOUT", "simulated launch timeout"))
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<agent_iphone_protocol::IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, hold: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, hold).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                scale: f64,
+                rot: f64,
+                dur: f64,
+                steps: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, scale, rot, dur, steps).await
+            }
+            async fn press_button(
+                &self,
+                b: agent_iphone_protocol::HardwareButton,
+                h: u64,
+            ) -> CoreResult<()> {
+                self.inner.press_button(b, h).await
+            }
+            async fn type_text(
+                &self,
+                _text: &str,
+                _type_method: &str,
+                _clear: bool,
+                _submit: bool,
+            ) -> CoreResult<String> {
+                Err(CoreError::coded(
+                    "NO_FOCUSED_FIELD",
+                    "no focused text field",
+                ))
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn read_ax(
+                &self,
+                _t: Option<Duration>,
+                _f: bool,
+                _o: bool,
+                _r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                Err(CoreError::coded("AX_TIMEOUT", "simulated slow ax"))
+            }
+            async fn probe_ax_fast(
+                &self,
+                _t: Option<Duration>,
+                total_budget: Duration,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.probe_budgets_ms
+                    .lock()
+                    .unwrap()
+                    .push(total_budget.as_millis() as u64);
+                Err(CoreError::coded("AX_TIMEOUT", "simulated slow ax"))
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let img = image::RgbImage::from_pixel(64, 64, image::Rgb([240, 240, 240]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let probe_budgets_ms = Arc::new(StdMutex::new(Vec::new()));
+        let screenshot_jpeg_flags = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(X86SimPerfBackend {
+            inner: MockPhoneBackend::default(),
+            png_bytes,
+            status_calls: Arc::clone(&status_calls),
+            probe_budgets_ms: Arc::clone(&probe_budgets_ms),
+            screenshot_jpeg_flags: Arc::clone(&screenshot_jpeg_flags),
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("traj");
+        let traj_cfg = crate::trajectory::TrajectoryConfig::explicit_dir(traj_dir.clone());
+        let client = PhoneClient::new(backend, ControlPolicy::new(true, false))
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_trajectory_config(traj_cfg, "test");
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-perf"),
+                Some("test-agent"),
+                Some("test-x86sim-perf"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. `observe()` on `x86sim` MUST pass `jpeg = false` (no host PNG->JPEG->RGB round-trip).
+        let _obs = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("none".into()),
+                include_image: false,
+                session_key: Some("sess-perf".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            *screenshot_jpeg_flags.lock().unwrap(),
+            vec![false],
+            "x86sim observe() must request lossless PNG (jpeg=false)"
+        );
+
+        // 2. `act(type_text)` on slow/unreadable AX must:
+        //    - resolve UDID via `known_udid()` with 0 `status()` calls
+        //    - fire ONLY ONE preflight AX probe (800ms), never 400ms + 800ms
+        //    - preserve `preflight_ax` and `hid` timings in trajectory even on `NO_FOCUSED_FIELD` error!
+        let err = client
+            .act(&PhoneAction {
+                action: Some("type_text".into()),
+                text: Some("Display".into()),
+                session_key: Some("sess-perf".into()),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_FOCUSED_FIELD");
+        assert_eq!(
+            status_calls.load(Ordering::SeqCst),
+            0,
+            "resolve_device_udid must use known_udid() without calling status()"
+        );
+        assert_eq!(
+            *probe_budgets_ms.lock().unwrap(),
+            vec![800],
+            "act() must issue a single unified 800ms preflight AX probe, never 400ms + 800ms"
+        );
+
+        // Verify trajectory recorded both `preflight_ax` and `hid` on the failed `type_text` step.
+        let mut found_type_timing = false;
+        for entry in std::fs::read_dir(&traj_dir).unwrap().flatten() {
+            let jl = entry.path().join("trajectory.jsonl");
+            if jl.is_file() {
+                let text = std::fs::read_to_string(&jl).unwrap();
+                for line in text.lines() {
+                    let v: Value = serde_json::from_str(line).unwrap();
+                    if v.get("error_code").and_then(Value::as_str) == Some("NO_FOCUSED_FIELD") {
+                        let tm = v.get("timing_ms").and_then(Value::as_object).unwrap();
+                        assert!(
+                            tm.contains_key("preflight_ax"),
+                            "missing preflight_ax: {tm:?}"
+                        );
+                        assert!(tm.contains_key("hid"), "missing hid on error step: {tm:?}");
+                        found_type_timing = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_type_timing,
+            "failed type_text trajectory step should preserve timing_ms"
         );
     }
 }

@@ -128,13 +128,13 @@ pub use control_lock::{
 };
 pub use driver::{
     AndroidAdbDriver, DeviceDriver, DeviceDriverCapabilities, IosSimulatorDriver,
-    PhoneBackendDriverAdapter, SubprocessOutput, SubprocessRunner, TargetPlatform,
+    PhoneBackendDriverAdapter, ResolvedX86Sim, SubprocessOutput, SubprocessRunner, TargetPlatform,
     TokioSubprocessRunner, X86SimDriver, build_android_monkey_pinch_script, escape_adb_input_text,
     map_key_to_android_keycode, map_key_to_macos_keycode, parse_adb_devices_output,
     parse_adb_logcat, parse_simctl_devices_json, parse_simulator_jxa_ax_json,
     parse_uiautomator_xml_to_ax_screen, parse_wm_size, probe_adb_available, probe_osascript,
     probe_x86sim_available, probe_xcrun_simctl, resolve_adb_binary, resolve_x86sim_binary,
-    shell_single_quote,
+    resolve_x86sim_launcher, shell_single_quote,
 };
 pub use error::{ActionOutcome, CoreError, CoreResult};
 pub use explorer::{

@@ -299,6 +299,8 @@ pub struct TrajectoryEnvironment {
     pub mock: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub correlation_hints: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_mcp_meta: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -327,6 +329,12 @@ pub struct TrajectoryAnnotations {
     pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tainted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taint_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted_steps: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,9 +416,19 @@ pub struct TrajectoryStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_observation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag_secure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_target: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_dhash_distance: Option<u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timing_ms: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -487,6 +505,7 @@ impl Drop for StepToken {
                 && active.manifest.session_id == self.session_id
             {
                 active.pending_artifacts.remove(&self.step_id);
+                active.pending_telemetry.remove(&self.step_id);
             }
         }
     }
@@ -505,14 +524,27 @@ pub struct StepRecordInput {
     pub response: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PendingStepTelemetry {
+    timing_ms: BTreeMap<String, u64>,
+    resolved_target: Option<Value>,
+    pre_observation_id: Option<String>,
+    foreground_app: Option<String>,
+    screen_changed: Option<bool>,
+    screen_dhash_distance: Option<u8>,
+}
+
 struct ActiveSession {
     session_dir: PathBuf,
     manifest: TrajectoryManifest,
     next_seq: u64,
     next_artifact_seq: u64,
     pending_artifacts: HashMap<u64, Vec<TrajectoryArtifactRef>>,
+    pending_telemetry: HashMap<u64, PendingStepTelemetry>,
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
+    last_screenshot_dhash: Option<u64>,
+    last_observation_id: Option<String>,
     last_ax_sha256: Option<String>,
     pending_dedup_screenshot: u64,
     pending_dedup_ax: u64,
@@ -832,6 +864,138 @@ impl TrajectoryCollector {
         }
     }
 
+    /// Sync an in-place sliding lease renewal (e.g. `LeaseMode::Auto` TTL slide) into the
+    /// active trajectory session manifest and `.active_sessions` pointer without emitting a
+    /// duplicate lifecycle event (the enclosing RPC step is already recorded).
+    pub fn on_lock_renewed(&self, lease: &TrajectoryLockSnapshot) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.is_none() {
+            try_reattach_from_pointer(&mut guard, Some(lease));
+        }
+        let root_dir = guard.config.root_dir.clone();
+        let device_id = guard.device_id.clone();
+        if let Some(active) = guard.active.as_mut()
+            && active.manifest.lock.owner_hash == lease.owner_hash
+            && active.manifest.lock.control_epoch == lease.control_epoch
+            && lease.expires_at_ms > active.manifest.lock.expires_at_ms
+        {
+            let _file_lock = acquire_session_file_lock(&active.session_dir);
+            refresh_manifest_from_disk_locked(active);
+            if lease.expires_at_ms > active.manifest.lock.expires_at_ms {
+                active.manifest.lock.expires_at_ms = lease.expires_at_ms;
+                active.manifest.lock.renew_count =
+                    active.manifest.lock.renew_count.saturating_add(1);
+                let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+                let _ = write_active_pointer(&root_dir, &device_id, active);
+            }
+        }
+    }
+
+    /// Record a structured sub-phase latency measurement (milliseconds) onto the current step.
+    pub fn stage_step_timing(&self, phase: &str, duration_ms: u64) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        self.stage_step_timing_for_step(step_id, phase, duration_ms);
+    }
+
+    pub fn stage_step_timing_for_step(&self, step_id: u64, phase: &str, duration_ms: u64) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let key = phase.trim();
+        if key.is_empty() {
+            return;
+        }
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.active.as_mut() {
+            let entry = active
+                .pending_telemetry
+                .entry(step_id)
+                .or_default()
+                .timing_ms
+                .entry(key.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(duration_ms);
+        }
+    }
+
+    /// Record the resolved target metadata (e.g. `@e8` label, bounds, pixel coords, HID coords)
+    /// onto the current step for offline semantic-failure analysis.
+    pub fn stage_resolved_target(&self, target: Value) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        self.stage_resolved_target_for_step(step_id, target);
+    }
+
+    pub fn stage_resolved_target_for_step(&self, step_id: u64, target: Value) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let redacted = redact_trajectory_value(&target);
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.active.as_mut() {
+            active
+                .pending_telemetry
+                .entry(step_id)
+                .or_default()
+                .resolved_target = Some(redacted);
+        }
+    }
+
+    /// Record the pre-action observation ID onto the current step.
+    pub fn stage_pre_observation_id(&self, obs_id: impl Into<String>) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let clean = obs_id.into();
+        if clean.trim().is_empty() {
+            return;
+        }
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.active.as_mut() {
+            active
+                .pending_telemetry
+                .entry(step_id)
+                .or_default()
+                .pre_observation_id = Some(clean);
+        }
+    }
+
+    /// Record the best-known foreground app bundle/package onto the current step.
+    pub fn stage_foreground_app(&self, app: impl Into<String>) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let clean = app.into();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.active.as_mut() {
+            active
+                .pending_telemetry
+                .entry(step_id)
+                .or_default()
+                .foreground_app = Some(trimmed.to_string());
+        }
+    }
+
     /// Finalize the active trajectory session unconditionally (e.g. E-STOP or manual pause).
     pub fn on_lock_ended(&self, end_reason: &str, status: &str) {
         let Some(inner) = &self.inner else {
@@ -1085,18 +1249,26 @@ impl TrajectoryCollector {
         };
         let is_screenshot = matches!(kind, "screenshot" | "canvas");
         let is_ax = matches!(kind, "ax_tree" | "elements");
+        let cur_dhash = if is_screenshot {
+            compute_dhash64(bytes)
+        } else {
+            None
+        };
 
         let reservation = {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = guard.active.as_mut() else {
                 return;
             };
-            if is_screenshot
-                && suppress_unchanged_screenshots
-                && active.last_screenshot_sha256.as_deref() == Some(sha256.as_str())
-            {
-                active.pending_dedup_screenshot = active.pending_dedup_screenshot.saturating_add(1);
-                return;
+            if is_screenshot && active.last_screenshot_sha256.as_deref() == Some(sha256.as_str()) {
+                let telem = active.pending_telemetry.entry(step_id).or_default();
+                telem.screen_changed = Some(false);
+                telem.screen_dhash_distance = Some(0);
+                if suppress_unchanged_screenshots {
+                    active.pending_dedup_screenshot =
+                        active.pending_dedup_screenshot.saturating_add(1);
+                    return;
+                }
             }
             if is_ax
                 && suppress_unchanged_screenshots
@@ -1149,7 +1321,25 @@ impl TrajectoryCollector {
         }
         active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
         if is_screenshot {
+            let exact_same = active.last_screenshot_sha256.as_deref() == Some(sha256.as_str());
+            if let (Some(prev_h), Some(cur_h)) = (active.last_screenshot_dhash, cur_dhash) {
+                let dist = if exact_same {
+                    0
+                } else {
+                    (prev_h ^ cur_h).count_ones() as u8
+                };
+                let telem = active.pending_telemetry.entry(step_id).or_default();
+                telem.screen_dhash_distance = Some(dist);
+                telem.screen_changed = Some(!exact_same && dist > 2);
+            } else if exact_same {
+                let telem = active.pending_telemetry.entry(step_id).or_default();
+                telem.screen_dhash_distance = Some(0);
+                telem.screen_changed = Some(false);
+            }
             active.last_screenshot_sha256 = Some(sha256.clone());
+            if cur_dhash.is_some() {
+                active.last_screenshot_dhash = cur_dhash;
+            }
         }
         if is_ax {
             active.last_ax_sha256 = Some(ax_dedup_hash.to_string());
@@ -1383,6 +1573,10 @@ impl TrajectoryCollector {
             .pending_artifacts
             .remove(&tok.step_id)
             .unwrap_or_default();
+        let telemetry = active
+            .pending_telemetry
+            .remove(&tok.step_id)
+            .unwrap_or_default();
 
         commit_step_locked(
             active,
@@ -1395,6 +1589,7 @@ impl TrajectoryCollector {
             redacted_meta,
             redacted_error_msg,
             artifacts,
+            telemetry,
         )
     }
 
@@ -1436,6 +1631,7 @@ impl TrajectoryCollector {
             redacted_meta,
             redacted_error_msg,
             Vec::new(),
+            PendingStepTelemetry::default(),
         )
     }
 }
@@ -1452,6 +1648,7 @@ fn commit_step_locked(
     redacted_meta: Option<Value>,
     redacted_error_msg: Option<String>,
     artifacts: Vec<TrajectoryArtifactRef>,
+    telemetry: PendingStepTelemetry,
 ) -> Option<u64> {
     let _file_lock = acquire_session_file_lock(&active.session_dir);
     let existing_steps = count_jsonl_lines(&active.session_dir.join("trajectory.jsonl"));
@@ -1482,6 +1679,27 @@ fn commit_step_locked(
         })
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let pre_observation_id = telemetry
+        .pre_observation_id
+        .or_else(|| {
+            input
+                .request
+                .get("observation_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            if observation_id.is_some()
+                || matches!(
+                    normalize_tool_method(&input.method).as_str(),
+                    "act" | "observe" | "batch" | "script" | "flow"
+                )
+            {
+                active.last_observation_id.clone()
+            } else {
+                None
+            }
+        });
     let foreground_app = input
         .response
         .as_ref()
@@ -1491,9 +1709,17 @@ fn commit_step_locked(
                 .or_else(|| v.get("bundle_id"))
                 .or_else(|| v.get("foreground_package"))
                 .or_else(|| v.get("package"))
+                .or_else(|| {
+                    v.get("observation").and_then(|o| {
+                        o.get("foreground_app")
+                            .or_else(|| o.get("foreground_bundle"))
+                            .or_else(|| o.get("foreground_package"))
+                    })
+                })
         })
         .and_then(Value::as_str)
-        .map(ToString::to_string);
+        .map(ToString::to_string)
+        .or(telemetry.foreground_app);
     let flag_secure = input.response.as_ref().and_then(|v| {
         let fs = v.get("flag_secure").and_then(Value::as_bool);
         let cb = v.get("capture_blocked").and_then(Value::as_bool);
@@ -1513,6 +1739,10 @@ fn commit_step_locked(
         .iter()
         .filter(|a| a.kind == "ax_tree" || a.kind == "elements")
         .count() as u64;
+    let elements_artifact_path = artifacts
+        .iter()
+        .find(|a| a.kind == "ax_tree" || a.kind == "elements")
+        .map(|a| a.path.clone());
 
     let redacted_response = redacted_response.map(|mut resp| {
         let base = normalize_tool_method(&input.method);
@@ -1531,8 +1761,22 @@ fn commit_step_locked(
             obj.insert("text".into(), Value::String("<redacted:clipboard>".into()));
             obj.insert("text_len".into(), Value::Number(len.into()));
         }
+        if let Some(ref art_path) = elements_artifact_path {
+            strip_duplicate_elements_from_response(&mut resp, art_path);
+        }
         resp
     });
+
+    // Re-read manifest before hoisting static `mcp_meta` keys so multi-process updates stay synced.
+    refresh_manifest_from_disk_locked(active);
+    let delta_meta = hoist_and_delta_mcp_meta(
+        &mut active.manifest.environment.session_mcp_meta,
+        redacted_meta,
+    );
+
+    if let Some(ref obs_id) = observation_id {
+        active.last_observation_id = Some(obs_id.clone());
+    }
 
     let step = TrajectoryStep {
         seq,
@@ -1548,15 +1792,20 @@ fn commit_step_locked(
         peer_pid: input.peer_pid,
         peer_uid: input.peer_uid,
         request_id,
-        mcp_meta: redacted_meta,
+        mcp_meta: delta_meta,
         request: redacted_request,
         ok: input.ok,
         outcome,
         error_code: input.error_code,
         error_message: redacted_error_msg,
         observation_id,
+        pre_observation_id,
         foreground_app,
         flag_secure,
+        resolved_target: telemetry.resolved_target,
+        screen_changed: telemetry.screen_changed,
+        screen_dhash_distance: telemetry.screen_dhash_distance,
+        timing_ms: telemetry.timing_ms,
         response: redacted_response,
         artifacts,
     };
@@ -1674,6 +1923,22 @@ fn sync_state_locked(
             }
         }
         return;
+    }
+
+    let root_dir = guard.config.root_dir.clone();
+    let device_id = guard.device_id.clone();
+    if let (Some(active), Some(cur)) = (guard.active.as_mut(), current_lease)
+        && cur.owner_hash == active.manifest.lock.owner_hash
+        && cur.control_epoch == active.manifest.lock.control_epoch
+        && cur.expires_at_ms > active.manifest.lock.expires_at_ms
+    {
+        let _file_lock = acquire_session_file_lock(&active.session_dir);
+        refresh_manifest_from_disk_locked(active);
+        if cur.expires_at_ms > active.manifest.lock.expires_at_ms {
+            active.manifest.lock.expires_at_ms = cur.expires_at_ms;
+            let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+            let _ = write_active_pointer(&root_dir, &device_id, active);
+        }
     }
 
     let now_ms = now_epoch_ms();
@@ -2371,6 +2636,7 @@ fn open_new_session(
             dry_run: state.dry_run,
             mock: state.mock,
             correlation_hints: collect_correlation_hints(),
+            session_mcp_meta: BTreeMap::new(),
         },
         summary: TrajectorySummary::default(),
         annotations: TrajectoryAnnotations::default(),
@@ -2385,8 +2651,11 @@ fn open_new_session(
         next_seq: 1,
         next_artifact_seq: 1,
         pending_artifacts: HashMap::new(),
+        pending_telemetry: HashMap::new(),
         total_artifact_bytes: 0,
         last_screenshot_sha256: None,
+        last_screenshot_dhash: None,
+        last_observation_id: None,
         last_ax_sha256: None,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
@@ -2558,17 +2827,25 @@ fn append_lifecycle_event_locked(
             .and_then(|cm| cm.request.get("request_id"))
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        mcp_meta: call_meta
-            .and_then(|cm| cm.mcp_meta.as_ref())
-            .map(redact_trajectory_value),
+        mcp_meta: hoist_and_delta_mcp_meta(
+            &mut active.manifest.environment.session_mcp_meta,
+            call_meta
+                .and_then(|cm| cm.mcp_meta.as_ref())
+                .map(redact_trajectory_value),
+        ),
         request: details,
         ok: true,
         outcome: Some("done".to_string()),
         error_code: None,
         error_message: None,
         observation_id: None,
+        pre_observation_id: None,
         foreground_app: None,
         flag_secure: None,
+        resolved_target: None,
+        screen_changed: None,
+        screen_dhash_distance: None,
+        timing_ms: BTreeMap::new(),
         response: None,
         artifacts: Vec::new(),
     };
@@ -2817,8 +3094,11 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         next_seq: existing_steps.saturating_add(1),
         next_artifact_seq: existing_artifacts.saturating_add(1),
         pending_artifacts: HashMap::new(),
+        pending_telemetry: HashMap::new(),
         total_artifact_bytes,
         last_screenshot_sha256: None,
+        last_screenshot_dhash: None,
+        last_observation_id: None,
         last_ax_sha256: None,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
@@ -3137,6 +3417,8 @@ pub struct TrajectoryAnnotationUpdate {
     pub final_result: Option<String>,
     pub note: Option<String>,
     pub tags: Vec<String>,
+    pub tainted: Option<bool>,
+    pub taint_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3533,8 +3815,207 @@ pub fn annotate_trajectory_session(
             manifest.annotations.tags.push(trimmed.to_string());
         }
     }
+    if let Some(tainted) = update.tainted {
+        manifest.annotations.tainted = tainted;
+        if !tainted {
+            manifest.annotations.taint_reason = None;
+        }
+    }
+    if let Some(reason) = update
+        .taint_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        manifest.annotations.tainted = true;
+        manifest.annotations.taint_reason = Some(redact_trajectory_text(reason));
+    }
     write_manifest_atomic(session_dir, &manifest)?;
     Ok(manifest)
+}
+
+/// Redact and remove artifacts for a single recorded step (e.g., an accidental personal/PII
+/// screen) in-place, preserving sequence numbering and manifest auditability.
+pub fn redact_trajectory_step(
+    session_dir: &Path,
+    seq: u64,
+    reason: Option<&str>,
+) -> CoreResult<TrajectoryManifest> {
+    validate_session_dir_non_symlink(session_dir)?;
+    let _file_lock = acquire_session_file_lock(session_dir);
+    let manifest_path = session_dir.join("manifest.json");
+    let raw_manifest = fs::read_to_string(&manifest_path)?;
+    let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
+
+    let jsonl_path = session_dir.join("trajectory.jsonl");
+    let raw_jsonl = fs::read_to_string(&jsonl_path)?;
+    let clean_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_trajectory_text)
+        .unwrap_or_else(|| "operator_redacted".to_string());
+
+    let mut found = false;
+    let mut removed_artifacts = 0u64;
+    let mut removed_screenshots = 0u64;
+    let mut removed_ax = 0u64;
+    let mut rewritten = String::with_capacity(raw_jsonl.len());
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut step: TrajectoryStep = serde_json::from_str(trimmed)?;
+        if step.seq == seq {
+            found = true;
+            for art in &step.artifacts {
+                if is_safe_artifact_rel_path(&art.path) {
+                    let target = session_dir.join(&art.path);
+                    if let Ok(meta) = fs::symlink_metadata(&target)
+                        && !meta.file_type().is_symlink()
+                        && meta.file_type().is_file()
+                    {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+                removed_artifacts = removed_artifacts.saturating_add(1);
+                if art.kind == "screenshot" || art.kind == "canvas" {
+                    removed_screenshots = removed_screenshots.saturating_add(1);
+                } else if art.kind == "ax_tree" || art.kind == "elements" {
+                    removed_ax = removed_ax.saturating_add(1);
+                }
+            }
+            step.artifacts.clear();
+            step.resolved_target = None;
+            step.response = Some(json!({
+                "redacted": true,
+                "redaction_reason": clean_reason,
+            }));
+        }
+        rewritten.push_str(&serde_json::to_string(&step)?);
+        rewritten.push('\n');
+    }
+
+    if !found {
+        return Err(CoreError::coded(
+            "NOT_FOUND",
+            format!("Step seq={seq} not found in {}", jsonl_path.display()),
+        ));
+    }
+
+    write_private_atomic(&jsonl_path, rewritten.as_bytes())?;
+    manifest.summary.artifact_count = manifest
+        .summary
+        .artifact_count
+        .saturating_sub(removed_artifacts);
+    manifest.summary.screenshot_count = manifest
+        .summary
+        .screenshot_count
+        .saturating_sub(removed_screenshots);
+    manifest.summary.ax_snapshot_count = manifest
+        .summary
+        .ax_snapshot_count
+        .saturating_sub(removed_ax);
+    if !manifest.annotations.redacted_steps.contains(&seq) {
+        manifest.annotations.redacted_steps.push(seq);
+        manifest.annotations.redacted_steps.sort_unstable();
+    }
+    write_manifest_atomic(session_dir, &manifest)?;
+    Ok(manifest)
+}
+
+fn is_safe_artifact_rel_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    let mut comps = p.components();
+    matches!(comps.next(), Some(Component::Normal(c)) if c == OsStr::new("artifacts"))
+        && matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+}
+
+/// Compute a fast 64-bit perceptual difference hash (9x8 grayscale horizontal gradient) from an
+/// encoded PNG/JPEG frame. Used for zero-cost offline detection of no-op taps and screen jumps.
+fn compute_dhash64(bytes: &[u8]) -> Option<u64> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img
+        .grayscale()
+        .resize_exact(9, 8, image::imageops::FilterType::Triangle);
+    let gray = small.to_luma8();
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for y in 0..8 {
+        for x in 0..8 {
+            let left = gray.get_pixel(x, y).0[0];
+            let right = gray.get_pixel(x + 1, y).0[0];
+            if left > right {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    Some(hash)
+}
+
+/// Strip heavy `elements` arrays from a trajectory step's inline `response` when an `ax_tree` /
+/// `elements` artifact file was already staged, replacing them with an `"elements_artifact"` link.
+fn strip_duplicate_elements_from_response(resp: &mut Value, art_path: &str) {
+    if let Some(obj) = resp.as_object_mut() {
+        if obj.get("elements").is_some_and(Value::is_array) {
+            obj.remove("elements");
+            obj.insert(
+                "elements_artifact".to_string(),
+                Value::String(art_path.to_string()),
+            );
+        }
+        if let Some(obs) = obj.get_mut("observation").and_then(Value::as_object_mut)
+            && obs.get("elements").is_some_and(Value::is_array)
+        {
+            obs.remove("elements");
+            obs.insert(
+                "elements_artifact".to_string(),
+                Value::String(art_path.to_string()),
+            );
+        }
+    }
+}
+
+/// Hoist first-seen `_meta` entries onto `manifest.environment.session_mcp_meta` and emit only
+/// first-seen or changed entries on `TrajectoryStep.mcp_meta` to eliminate per-step bloat.
+fn hoist_and_delta_mcp_meta(
+    session_meta: &mut BTreeMap<String, Value>,
+    step_meta: Option<Value>,
+) -> Option<Value> {
+    let val = step_meta?;
+    let Value::Object(map) = val else {
+        return Some(val);
+    };
+    let mut delta = Map::new();
+    for (k, v) in map {
+        let is_transient = k == "progressToken" || k == "request_id" || k == "traceparent";
+        if is_transient {
+            delta.insert(k, v);
+            continue;
+        }
+        match session_meta.get(&k) {
+            Some(existing) if existing == &v => {
+                // Already recorded identically on manifest.environment.session_mcp_meta.
+            }
+            Some(_) => {
+                // Value changed mid-session: emit delta on this step (keep original on manifest).
+                delta.insert(k, v);
+            }
+            None => {
+                // First occurrence: hoist to manifest AND emit on this step for backward compat.
+                session_meta.insert(k.clone(), v.clone());
+                delta.insert(k, v);
+            }
+        }
+    }
+    if delta.is_empty() {
+        None
+    } else {
+        Some(Value::Object(delta))
+    }
 }
 
 /// Explicitly attach an external coding-agent transcript (Claude Code, Codex CLI, Antigravity,

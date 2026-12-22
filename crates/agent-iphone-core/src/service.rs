@@ -1135,19 +1135,25 @@ impl PhoneClient {
             ttl_override: None,
         })?;
 
-        if let AdmitOutcome::AutoAcquired {
-            ref snapshot,
-            ref previous,
-        } = outcome
-        {
-            self.ensure_keep_awake_running().await;
-            if self.trajectory.is_enabled() {
-                self.trajectory.on_lock_acquired_with_prev(
-                    snapshot,
-                    previous.as_ref(),
-                    trajectory_source,
-                );
+        match &outcome {
+            AdmitOutcome::AutoAcquired { snapshot, previous } => {
+                self.ensure_keep_awake_running().await;
+                if self.trajectory.is_enabled() {
+                    self.trajectory.on_lock_acquired_with_prev(
+                        snapshot,
+                        previous.as_ref(),
+                        trajectory_source,
+                    );
+                }
             }
+            AdmitOutcome::AlreadyHeld {
+                renewed: true,
+                snapshot: Some(snapshot),
+                ..
+            } if self.trajectory.is_enabled() => {
+                self.trajectory.on_lock_renewed(snapshot);
+            }
+            _ => {}
         }
         Ok(outcome)
     }
@@ -5004,6 +5010,7 @@ impl PhoneClient {
                 .as_deref(),
             Some("stream" | "live_stream" | "live_hevc_stream" | "hevc")
         );
+        let capture_started = Instant::now();
         let mut used_live_stream = false;
         let raw_png = if opts.wait_stable {
             let timeout = parse_validated_duration(
@@ -5130,6 +5137,12 @@ impl PhoneClient {
         } else {
             self.capture_fast_screenshot(prefer_jpeg).await?
         };
+        if self.trajectory.is_enabled() {
+            self.trajectory.stage_step_timing(
+                "screencapture",
+                capture_started.elapsed().as_millis() as u64,
+            );
+        }
 
         let wants_jpeg_disk = opts.output_path.as_deref().is_some_and(|p| {
             let lower = p.trim().to_ascii_lowercase();
@@ -5265,6 +5278,10 @@ impl PhoneClient {
                 }
             };
             let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
+            if self.trajectory.is_enabled() {
+                self.trajectory
+                    .stage_step_timing("decode_and_ax", shot_done_at.elapsed().as_millis() as u64);
+            }
             let (
                 full_w,
                 full_h,
@@ -5374,6 +5391,14 @@ impl PhoneClient {
                     "ax_fast".to_string(),
                 )
             } else if skip_blank_auto_ocr {
+                warnings.push(
+                    "Screen appears blank, asleep, or locked; wake or unlock the device before retrying."
+                        .to_string(),
+                );
+                {
+                    let mut st = self.state.lock().await;
+                    st.last_foreground_bundle = None;
+                }
                 (
                     work_rgb,
                     reusable_raw_png,
@@ -5381,6 +5406,7 @@ impl PhoneClient {
                     "blank_screen".to_string(),
                 )
             } else {
+                let vision_started = Instant::now();
                 // Non-blocking local-only ONNX OCR path (`C2.6` / `W1-4` / `W1-5`):
                 // - Passes the already-decoded `RgbImage` straight to `recognize_with_onnx_local_only_rgb`
                 //   (zero PNG re-decode, parallel OCR + AetherUI on per-model session locks).
@@ -5479,6 +5505,12 @@ impl PhoneClient {
                         );
                     }
                 }
+                if self.trajectory.is_enabled() {
+                    self.trajectory.stage_step_timing(
+                        "vision_ocr",
+                        vision_started.elapsed().as_millis() as u64,
+                    );
+                }
                 (work_rgb, reusable_raw_png, ocr_elements, ocr_engine)
             };
 
@@ -5503,6 +5535,7 @@ impl PhoneClient {
             // Phase 3: In-memory CJK + English OTP redaction, DRM blank-screen AX wireframe
             // synthesis (`>= 3` labeled AX elements), optional grid + Cobalt SoM markup, and
             // single final PNG encode (zero re-encode when unmutated 8-bit full-screen).
+            let render_started = Instant::now();
             type RenderedObserveTuple = (Vec<UiElement>, Vec<u8>, image::DynamicImage, usize, bool);
             let (elements, rendered_png, final_img, otp_redacted_count, wireframe_synthesized) =
                 tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
@@ -5632,6 +5665,10 @@ impl PhoneClient {
                 .map_err(|e| {
                     CoreError::coded("INTERNAL", format!("Vision render task panicked: {e}"))
                 })??;
+            if self.trajectory.is_enabled() {
+                self.trajectory
+                    .stage_step_timing("render", render_started.elapsed().as_millis() as u64);
+            }
             if otp_redacted_count > 0 {
                 warnings.push(format!(
                 "Redacted {otp_redacted_count} OTP/verification code region(s) from screenshot and elements."
@@ -5700,6 +5737,13 @@ impl PhoneClient {
             });
             self.trajectory
                 .stage_json_artifact("ax_tree", "observe_elements", &ax_payload);
+            let fg_for_step = match fg_bundle_for_history.as_ref() {
+                Some(b) => Some(b.clone()),
+                None => self.state.lock().await.last_foreground_bundle.clone(),
+            };
+            if let Some(fg) = fg_for_step {
+                self.trajectory.stage_foreground_app(fg);
+            }
         }
 
         let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
@@ -6043,6 +6087,21 @@ impl PhoneClient {
 
         let (foreground_bundle, cached_ax_elements, live_ax_ok) =
             self.resolve_foreground_context_detailed().await;
+        if self.trajectory.is_enabled() {
+            if let Some(ref fg) = foreground_bundle {
+                self.trajectory.stage_foreground_app(fg.clone());
+            }
+            let pre_obs = self
+                .state
+                .lock()
+                .await
+                .last_observation
+                .as_ref()
+                .map(|o| o.observation_id.clone());
+            if let Some(pre_id) = pre_obs {
+                self.trajectory.stage_pre_observation_id(pre_id);
+            }
+        }
 
         // Single non-batch `Home` 3s escape (`#6367`): when a hung foreground app prevents live
         // AX reads, allow a single non-batch `home` press ONLY if the cached observation did not
@@ -6364,11 +6423,19 @@ impl PhoneClient {
                         .await
                     {
                         Ok(pid) => {
+                            let act_ms = launch_started.elapsed().as_millis() as u64;
                             extra.insert("pid".into(), Value::Number(pid.into()));
-                            extra.insert(
-                                "activation_ms".into(),
-                                serde_json::json!(launch_started.elapsed().as_millis() as u64),
-                            );
+                            extra.insert("activation_ms".into(), serde_json::json!(act_ms));
+                            if !resolved_bid.trim().is_empty() {
+                                self.state.lock().await.last_foreground_bundle =
+                                    Some(resolved_bid.clone());
+                                if self.trajectory.is_enabled() {
+                                    self.trajectory.stage_foreground_app(resolved_bid.clone());
+                                }
+                            }
+                            if self.trajectory.is_enabled() {
+                                self.trajectory.stage_step_timing("launch_activation", act_ms);
+                            }
                         }
                         Err(err) => {
                             // Read-only 8s foreground settle on uncertain launch outcome (`#6349`).
@@ -6901,6 +6968,64 @@ impl PhoneClient {
                     };
                     let (hx, hy, resolved_lbl, scrolled) =
                         self.resolve_required_target_with_meta(req).await?;
+                    if self.trajectory.is_enabled() {
+                        let matched_el = if let Some(ref wanted_ref) = req.element_ref {
+                            self.state
+                                .lock()
+                                .await
+                                .last_observation
+                                .as_ref()
+                                .and_then(|o| {
+                                    o.elements
+                                        .iter()
+                                        .find(|e| e.ref_id.eq_ignore_ascii_case(wanted_ref.trim()))
+                                        .cloned()
+                                })
+                        } else {
+                            None
+                        };
+                        let kind = if req.element_ref.is_some() {
+                            "ref"
+                        } else if req.selector.is_some() {
+                            "selector"
+                        } else if req.label.is_some() {
+                            "label"
+                        } else {
+                            "coordinates"
+                        };
+                        let target_meta = if let Some(el) = matched_el {
+                            serde_json::json!({
+                                "kind": kind,
+                                "ref": el.ref_id,
+                                "label": el.label,
+                                "role": el.role,
+                                "source": el.source,
+                                "x": el.center.x,
+                                "y": el.center.y,
+                                "center": { "x": el.center.x, "y": el.center.y },
+                                "bounds": {
+                                    "x": el.bounds.x,
+                                    "y": el.bounds.y,
+                                    "width": el.bounds.width,
+                                    "height": el.bounds.height,
+                                },
+                                "hid": [hx, hy],
+                                "auto_scrolled": scrolled,
+                            })
+                        } else {
+                            serde_json::json!({
+                                "kind": kind,
+                                "ref": req.element_ref,
+                                "label": resolved_lbl,
+                                "x": req.x,
+                                "y": req.y,
+                                "coord_space": req.coord_space.as_deref().unwrap_or("pixel"),
+                                "hid": [hx, hy],
+                                "auto_scrolled": scrolled,
+                            })
+                        };
+                        self.trajectory.stage_resolved_target(target_meta);
+                    }
                     self.policy
                         .check_target_label_risk(resolved_lbl.as_deref(), effective_confirm_risky)
                         .map_err(|e| {
@@ -6918,6 +7043,7 @@ impl PhoneClient {
                         self.maybe_dismiss_banner(req.banner_wait_timeout.unwrap_or(1.5))
                             .await?;
                     }
+                    let hid_started = Instant::now();
                     match action {
                         "tap" => {
                             let hold_secs = tap_hold.unwrap_or(DEFAULT_TAP_HOLD_SECS);
@@ -6931,6 +7057,10 @@ impl PhoneClient {
                                 .await?
                         }
                         _ => unreachable!(),
+                    }
+                    if self.trajectory.is_enabled() {
+                        self.trajectory
+                            .stage_step_timing("hid", hid_started.elapsed().as_millis() as u64);
                     }
                     if scrolled {
                         extra.insert("auto_scrolled_for_bottom_chrome".into(), Value::Bool(true));
@@ -7934,7 +8064,14 @@ impl PhoneClient {
         let observation = if req.observe_after {
             let delay = validated_observe_delay.unwrap_or_else(|| Duration::from_secs_f64(0.4));
             if !delay.is_zero() {
+                let delay_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                if self.trajectory.is_enabled() {
+                    self.trajectory.stage_step_timing(
+                        "observe_delay",
+                        delay_started.elapsed().as_millis() as u64,
+                    );
+                }
             }
             let obs_opts = ObserveOptions {
                 output_path: req.observe_output_path.clone(),
@@ -7955,7 +8092,29 @@ impl PhoneClient {
                 session_key: req.session_key.clone(),
                 ..Default::default()
             };
-            Some(Box::pin(self.observe(&obs_opts)).await?)
+            let obs_started = Instant::now();
+            let obs = Box::pin(self.observe(&obs_opts)).await?;
+            if self.trajectory.is_enabled() {
+                self.trajectory
+                    .stage_step_timing("observe_after", obs_started.elapsed().as_millis() as u64);
+            }
+            if action == "launch_app"
+                && obs.elements_engine == "blank_screen"
+                && extra
+                    .get("activation_ms")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|ms| ms >= 5_000)
+            {
+                extra.insert("possible_lock_screen".into(), Value::Bool(true));
+                extra.insert(
+                    "warning".into(),
+                    Value::String(
+                        "launch_app took >=5s and observe_after captured a blank screen; the device may be locked or asleep."
+                            .to_string(),
+                    ),
+                );
+            }
+            Some(obs)
         } else {
             None
         };

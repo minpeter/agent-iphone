@@ -1852,6 +1852,26 @@ enum TrajectoryCommand {
         note: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Mark or clear whether this session contains sensitive/PII data (`true`/`false`).
+        #[arg(long)]
+        taint: Option<bool>,
+        /// Human-readable reason when marking a session as tainted.
+        #[arg(long)]
+        taint_reason: Option<String>,
+    },
+    /// Permanently redact one recorded step (scrubs its JSONL response and deletes its artifact files).
+    RedactStep {
+        /// Session ID or direct path to the session directory (defaults to latest when omitted).
+        #[arg(id = "trajectory_session", value_name = "SESSION")]
+        trajectory_session: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 1-based step `seq` number to redact.
+        #[arg(long)]
+        seq: u64,
+        /// Redaction reason stored in the step and manifest.
+        #[arg(long, default_value = "manual_pii_redaction")]
+        reason: String,
     },
     /// Attach an external coding-agent transcript (Claude Code / Codex / Antigravity / generic JSONL)
     /// to a recorded trajectory session with zero runtime LLM overhead.
@@ -2963,6 +2983,8 @@ async fn async_main() -> Result<()> {
                     result,
                     note,
                     tags,
+                    taint,
+                    taint_reason,
                 } => {
                     let root = resolve_root(dir.as_ref());
                     let session_dir = agent_iphone_core::resolve_session_dir(
@@ -2976,6 +2998,8 @@ async fn async_main() -> Result<()> {
                             final_result: result,
                             note,
                             tags,
+                            tainted: taint,
+                            taint_reason,
                         },
                     )?;
                     Ok(serde_json::json!({
@@ -2983,6 +3007,32 @@ async fn async_main() -> Result<()> {
                         "session_id": manifest.session_id,
                         "session_dir": session_dir.display().to_string(),
                         "annotations": manifest.annotations,
+                    }))
+                }
+                TrajectoryCommand::RedactStep {
+                    trajectory_session: session,
+                    dir,
+                    seq,
+                    reason,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let session_dir = agent_iphone_core::resolve_session_dir(
+                        root.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let manifest = agent_iphone_core::redact_trajectory_step(
+                        &session_dir,
+                        seq,
+                        Some(reason.as_str()),
+                    )?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "session_id": manifest.session_id,
+                        "session_dir": session_dir.display().to_string(),
+                        "redacted_seq": seq,
+                        "reason": reason,
+                        "annotations": manifest.annotations,
+                        "summary": manifest.summary,
                     }))
                 }
                 TrajectoryCommand::AttachTranscript {

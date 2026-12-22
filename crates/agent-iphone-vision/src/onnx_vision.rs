@@ -2692,13 +2692,49 @@ pub fn fuse_text_and_icons_with_roles(
         }
     };
 
+    let min_kb_y = if is_tall {
+        (f64::from(image_height) * 0.45) as i32
+    } else {
+        (f64::from(image_height) * 0.40) as i32
+    };
+    let max_regular_kb_w = (f64::from(image_width) * 0.36) as i32;
+    let max_regular_kb_h = (f64::from(image_height) * 0.10) as i32;
+    let max_spacebar_kb_w = (f64::from(image_width) * 0.55) as i32;
+    let max_spacebar_kb_h = (f64::from(image_height) * 0.11) as i32;
+    let min_list_row_w = (f64::from(image_width) * 0.50) as i32;
+    let max_list_row_h = (f64::from(image_height) * 0.12) as i32;
+    let kb_cluster_count = icon_items
+        .iter()
+        .filter(|(ib, conf, r)| {
+            *conf >= 10.0
+                && *r == "keyboard_key"
+                && ib.center().1 >= min_kb_y
+                && ib.width <= max_regular_kb_w
+                && ib.height <= max_regular_kb_h
+        })
+        .count();
+
     for (ibounds, icon_conf, raw_role) in icon_items {
-        let role = if raw_role.trim().is_empty() {
+        let mut role = if raw_role.trim().is_empty() {
             "button"
         } else {
             static_role_of(raw_role)
         };
         let (_, icy) = ibounds.center();
+        if role == "keyboard_key"
+            && !(kb_cluster_count >= 4
+                && icy >= min_kb_y
+                && ibounds.width <= max_spacebar_kb_w
+                && ibounds.height <= max_spacebar_kb_h)
+        {
+            role = if ibounds.width >= min_list_row_w && ibounds.height <= max_list_row_h {
+                "list_row"
+            } else if is_icon_sized(ibounds) {
+                "icon_button"
+            } else {
+                "button"
+            };
+        }
         let allowed_max_w = if is_aether || is_wide_semantic_role(role) {
             max_wide_control_w
         } else {
@@ -6799,5 +6835,163 @@ mod tests {
             labels.contains(&"7"),
             "app UI content must be preserved: {labels:?}"
         );
+    }
+
+    #[test]
+    fn reclassifies_isolated_false_positive_keyboard_keys_while_preserving_real_keyboard_cluster() {
+        // Case 1: Isolated false-positive `keyboard_key` detections on a portrait app screen
+        // (top header button, wide account-switcher row, single small icon) must be reclassified.
+        let text_items = vec![
+            (
+                Bounds {
+                    x: 40,
+                    y: 260,
+                    width: 240,
+                    height: 60,
+                },
+                "minpeterx".to_string(),
+                98.0,
+            ),
+            (
+                Bounds {
+                    x: 120,
+                    y: 1620,
+                    width: 300,
+                    height: 55,
+                },
+                "dev_account".to_string(),
+                97.0,
+            ),
+        ];
+        let icon_items = vec![
+            (
+                Bounds {
+                    x: 32,
+                    y: 250,
+                    width: 280,
+                    height: 80,
+                },
+                82.0,
+                "keyboard_key",
+            ),
+            (
+                Bounds {
+                    x: 40,
+                    y: 1590,
+                    width: 1080,
+                    height: 120,
+                },
+                75.0,
+                "keyboard_key",
+            ),
+            (
+                Bounds {
+                    x: 1020,
+                    y: 250,
+                    width: 72,
+                    height: 72,
+                },
+                79.0,
+                "keyboard_key",
+            ),
+        ];
+        let els = fuse_text_and_icons_with_roles(
+            &text_items,
+            &icon_items,
+            1170,
+            2532,
+            false,
+            "aether-ui-omega",
+        );
+        let header = els
+            .iter()
+            .find(|e| e.label == "minpeterx")
+            .expect("header element");
+        assert_eq!(header.role, "button");
+        let row = els
+            .iter()
+            .find(|e| e.label == "dev_account")
+            .expect("wide row element");
+        assert_eq!(row.role, "list_row");
+        assert!(
+            !els.iter().any(|e| e.role == "keyboard_key"),
+            "no isolated false positive should remain keyboard_key: {els:?}"
+        );
+
+        // Case 2: Real soft keyboard cluster (>= 4 keys in bottom half + spacebar) stays `keyboard_key`.
+        let kb_texts = vec![
+            (
+                Bounds {
+                    x: 20,
+                    y: 1700,
+                    width: 90,
+                    height: 110,
+                },
+                "Q".to_string(),
+                96.0,
+            ),
+            (
+                Bounds {
+                    x: 130,
+                    y: 1700,
+                    width: 90,
+                    height: 110,
+                },
+                "W".to_string(),
+                96.0,
+            ),
+            (
+                Bounds {
+                    x: 240,
+                    y: 1700,
+                    width: 90,
+                    height: 110,
+                },
+                "E".to_string(),
+                96.0,
+            ),
+            (
+                Bounds {
+                    x: 350,
+                    y: 1700,
+                    width: 90,
+                    height: 110,
+                },
+                "R".to_string(),
+                96.0,
+            ),
+            (
+                Bounds {
+                    x: 300,
+                    y: 2150,
+                    width: 560,
+                    height: 110,
+                },
+                "space".to_string(),
+                95.0,
+            ),
+        ];
+        let kb_icons: Vec<(Bounds, f64, &str)> = kb_texts
+            .iter()
+            .map(|(b, _, _)| (*b, 85.0, "keyboard_key"))
+            .collect();
+        let kb_els = fuse_text_and_icons_with_roles(
+            &kb_texts,
+            &kb_icons,
+            1170,
+            2532,
+            false,
+            "aether-ui-omega",
+        );
+        for key_label in ["Q", "W", "E", "R", "space"] {
+            let el = kb_els
+                .iter()
+                .find(|e| e.label == key_label)
+                .unwrap_or_else(|| panic!("missing key {key_label}: {kb_els:?}"));
+            assert_eq!(
+                el.role, "keyboard_key",
+                "key {key_label} should stay keyboard_key"
+            );
+        }
     }
 }

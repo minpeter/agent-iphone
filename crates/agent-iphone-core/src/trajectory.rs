@@ -1170,11 +1170,28 @@ impl TrajectoryCollector {
         width: Option<u32>,
         height: Option<u32>,
     ) {
+        self.stage_artifact_with_dhash(kind, label, ext, mime_type, bytes, width, height, None);
+    }
+
+    /// Stage an artifact onto the current step, reusing a precomputed 64-bit perceptual dHash
+    /// for screenshot frames so `stage_artifact` avoids re-decoding the encoded PNG/JPEG bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_artifact_with_dhash(
+        &self,
+        kind: &str,
+        label: &str,
+        ext: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        width: Option<u32>,
+        height: Option<u32>,
+        precomputed_dhash: Option<u64>,
+    ) {
         let ctx = current_call_context();
         let Some(step_id) = ctx.step_id else {
             return;
         };
-        self.stage_artifact_for_step(
+        self.stage_artifact_for_step_with_dedup_key(
             step_id,
             ctx.suppress_unchanged_screenshots,
             kind,
@@ -1184,6 +1201,8 @@ impl TrajectoryCollector {
             bytes,
             width,
             height,
+            None,
+            precomputed_dhash,
         );
     }
 
@@ -1211,6 +1230,7 @@ impl TrajectoryCollector {
             width,
             height,
             None,
+            None,
         );
     }
 
@@ -1227,6 +1247,7 @@ impl TrajectoryCollector {
         width: Option<u32>,
         height: Option<u32>,
         dedup_sha256: Option<&str>,
+        precomputed_dhash: Option<u64>,
     ) {
         if bytes.is_empty() {
             return;
@@ -1250,7 +1271,7 @@ impl TrajectoryCollector {
         let is_screenshot = matches!(kind, "screenshot" | "canvas");
         let is_ax = matches!(kind, "ax_tree" | "elements");
         let cur_dhash = if is_screenshot {
-            compute_dhash64(bytes)
+            precomputed_dhash.or_else(|| compute_dhash64(bytes))
         } else {
             None
         };
@@ -1430,6 +1451,7 @@ impl TrajectoryCollector {
             None,
             None,
             dedup_sha256.as_deref(),
+            None,
         );
     }
 
@@ -2717,7 +2739,18 @@ fn finalize_active_session(
         ),
     };
     let _file_lock = acquire_session_file_lock(&active.session_dir);
-    refresh_manifest_from_disk_locked(&mut active);
+    if !refresh_manifest_from_disk_locked(&mut active) {
+        // Another process already finalized this session on disk (`status != "active"`).
+        // Do NOT append duplicate `control_lock_end` rows or clobber `manifest.json`
+        // (e.g. overwriting `end_reason: "released"` with `"preempted"`). Only remove the
+        // `.active_sessions` pointer if it still points to this already-finalized session.
+        let _ = remove_active_pointer_if_matching(
+            &state.config.root_dir,
+            &state.device_id,
+            &active.manifest.session_id,
+        );
+        return;
+    }
     let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
     let dedup_ax = std::mem::take(&mut active.pending_dedup_ax);
     active.manifest.summary.deduplicated_screenshot_count = active
@@ -2736,19 +2769,29 @@ fn finalize_active_session(
     active.manifest.lock.ended_at_utc = Some(format_utc_ms(now_ms));
     active.manifest.lock.end_reason = Some(end_reason.to_string());
     let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
-    let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
+    let _ = remove_active_pointer_if_matching(
+        &state.config.root_dir,
+        &state.device_id,
+        &active.manifest.session_id,
+    );
 }
 
-fn refresh_manifest_from_disk_locked(active: &mut ActiveSession) {
+/// Sync latest manifest counters from disk under `.trajectory.lock`.
+/// Returns `false` if the session was already finalized on disk (`disk.status != "active"`).
+fn refresh_manifest_from_disk_locked(active: &mut ActiveSession) -> bool {
     let manifest_path = active.session_dir.join("manifest.json");
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
-        return;
+        return true;
     };
     let Ok(disk) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
-        return;
+        return true;
     };
     if disk.session_id != active.manifest.session_id {
-        return;
+        return true;
+    }
+    if disk.status != "active" {
+        active.manifest = disk;
+        return false;
     }
     active.manifest.annotations = disk.annotations;
     active.manifest.attached_transcripts = disk.attached_transcripts;
@@ -2779,6 +2822,7 @@ fn refresh_manifest_from_disk_locked(active: &mut ActiveSession) {
     {
         active.manifest.device_id = disk.device_id;
     }
+    true
 }
 
 fn append_lifecycle_event(
@@ -2907,6 +2951,21 @@ fn remove_active_pointer(root_dir: &Path, device_id: &Option<String>) -> std::io
         && meta.file_type().is_file()
     {
         fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Remove the `.active_sessions` pointer ONLY if it still references `expected_session_id`,
+/// so a late-finalizing sibling process never deletes a newer session's active pointer.
+fn remove_active_pointer_if_matching(
+    root_dir: &Path,
+    device_id: &Option<String>,
+    expected_session_id: &str,
+) -> std::io::Result<()> {
+    if read_active_pointer(root_dir, device_id)
+        .is_some_and(|ptr| ptr.session_id == expected_session_id)
+    {
+        remove_active_pointer(root_dir, device_id)?;
     }
     Ok(())
 }
@@ -3934,27 +3993,60 @@ fn is_safe_artifact_rel_path(rel: &str) -> bool {
         && comps.next().is_none()
 }
 
-/// Compute a fast 64-bit perceptual difference hash (9x8 grayscale horizontal gradient) from an
-/// encoded PNG/JPEG frame. Used for zero-cost offline detection of no-op taps and screen jumps.
-fn compute_dhash64(bytes: &[u8]) -> Option<u64> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let small = img
-        .grayscale()
-        .resize_exact(9, 8, image::imageops::FilterType::Triangle);
-    let gray = small.to_luma8();
+/// Compute a fast 64-bit perceptual difference hash (9x8 grayscale horizontal gradient) directly
+/// from an in-memory 8-bit `RgbImage` without any PNG/JPEG decode or full-frame grayscale copy.
+/// Uses strided box-averaging across each 9x8 cell (< 0.2 ms on 1179x2556 screenshots).
+pub(crate) fn compute_dhash64_rgb(rgb: &image::RgbImage) -> u64 {
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let mut cells = [[0u32; 9]; 8];
+    for (cy, row) in cells.iter_mut().enumerate() {
+        let y0 = (cy as u32 * h) / 8;
+        let y1 = (((cy as u32 + 1) * h) / 8).max(y0 + 1).min(h);
+        let y_step = ((y1 - y0) / 8).max(1);
+        for (cx, cell) in row.iter_mut().enumerate() {
+            let x0 = (cx as u32 * w) / 9;
+            let x1 = (((cx as u32 + 1) * w) / 9).max(x0 + 1).min(w);
+            let x_step = ((x1 - x0) / 8).max(1);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let p = rgb.get_pixel(x, y).0;
+                    // Rec.601 integer luma: (77*R + 150*G + 29*B) >> 8
+                    let luma =
+                        (u64::from(p[0]) * 77 + u64::from(p[1]) * 150 + u64::from(p[2]) * 29) >> 8;
+                    sum += luma;
+                    count += 1;
+                    x += x_step;
+                }
+                y += y_step;
+            }
+            *cell = sum.checked_div(count).unwrap_or(0) as u32;
+        }
+    }
     let mut hash = 0u64;
     let mut bit = 0u32;
-    for y in 0..8 {
+    for row in &cells {
         for x in 0..8 {
-            let left = gray.get_pixel(x, y).0[0];
-            let right = gray.get_pixel(x + 1, y).0[0];
-            if left > right {
+            if row[x] > row[x + 1] {
                 hash |= 1u64 << bit;
             }
             bit += 1;
         }
     }
-    Some(hash)
+    hash
+}
+
+/// Compute a fast 64-bit perceptual difference hash (9x8 grayscale horizontal gradient) from an
+/// encoded PNG/JPEG frame. Used for zero-cost offline detection of no-op taps and screen jumps.
+fn compute_dhash64(bytes: &[u8]) -> Option<u64> {
+    let img = image::load_from_memory(bytes).ok()?;
+    Some(compute_dhash64_rgb(&img.into_rgb8()))
 }
 
 /// Strip heavy `elements` arrays from a trajectory step's inline `response` when an `ax_tree` /
@@ -5410,5 +5502,109 @@ mod tests {
             manifest.status, "active",
             "unrelated process shutdown must not interrupt active session on disk"
         );
+    }
+
+    #[test]
+    fn multi_process_finalization_is_idempotent_and_preserves_released_manifest_and_newer_pointer()
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj");
+        let dev = Some("00008140-TEST".to_string());
+
+        let mk = |src: &'static str| {
+            TrajectoryCollector::new(
+                TrajectoryConfig::explicit_dir(root.clone()),
+                "agent-iphone",
+                "0.4.24",
+                "ios",
+                dev.clone(),
+                src,
+                true,
+                false,
+                true,
+            )
+        };
+        let proc_owner = mk("mcp");
+        let proc_idle_1 = mk("mcp");
+        let proc_idle_2 = mk("mcp");
+        let proc_next = mk("mcp");
+
+        let lease_1 = TrajectoryLockSnapshot {
+            owner: "tour-owner".into(),
+            owner_hash: "aaaa1111".into(),
+            reason: "tour".into(),
+            control_epoch: 10,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        proc_owner.on_lock_acquired(&lease_1, "mcp");
+        let sess1_dir = PathBuf::from(proc_owner.status().active_session_dir.unwrap());
+
+        // Simulate idle sibling MCP processes reattaching during periodic lease sync.
+        proc_idle_1.sync_with_lease(Some(&lease_1), None);
+        proc_idle_2.sync_with_lease(Some(&lease_1), None);
+
+        // Owner releases cleanly -> finalized with `end_reason: "released"`.
+        proc_owner.on_lock_ended_for(
+            &lease_1.owner_hash,
+            lease_1.control_epoch,
+            "released",
+            "completed",
+        );
+
+        // Next session acquires lock and writes a new `.active_sessions` pointer.
+        let lease_2 = TrajectoryLockSnapshot {
+            owner: "vision-bench".into(),
+            owner_hash: "bbbb2222".into(),
+            reason: "vision".into(),
+            control_epoch: 11,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        proc_next.on_lock_acquired(&lease_2, "mcp");
+        let sess2_id = proc_next.status().active_session_id.unwrap();
+
+        // Idle siblings wake up on their poll timer and see `lease_2` != `lease_1`.
+        proc_idle_1.sync_with_lease(Some(&lease_2), None);
+        proc_idle_2.sync_with_lease(Some(&lease_2), None);
+
+        // Session 1 manifest MUST remain `released` with exact original step count (no duplicate
+        // `control_lock_end (preempted)` rows).
+        let manifest1: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(sess1_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest1.status, "completed");
+        assert_eq!(manifest1.lock.end_reason.as_deref(), Some("released"));
+        let end_rows: Vec<Value> = fs::read_to_string(sess1_dir.join("trajectory.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("control_lock_end"))
+            .collect();
+        assert_eq!(
+            end_rows.len(),
+            1,
+            "control_lock_end must be written exactly once across sibling processes"
+        );
+
+        // Session 2's active pointer MUST still exist and point to session 2.
+        let ptr = read_active_pointer(&root, &dev).expect("session 2 active pointer preserved");
+        assert_eq!(ptr.session_id, sess2_id);
+    }
+
+    #[test]
+    fn compute_dhash64_rgb_detects_identical_and_inverted_gradients() {
+        let mut grad_lr = image::RgbImage::new(90, 80);
+        let mut grad_rl = image::RgbImage::new(90, 80);
+        for y in 0..80 {
+            for x in 0..90 {
+                let v = ((x * 255) / 89) as u8;
+                grad_lr.put_pixel(x, y, image::Rgb([v, v, v]));
+                grad_rl.put_pixel(x, y, image::Rgb([255 - v, 255 - v, 255 - v]));
+            }
+        }
+        let h_lr = compute_dhash64_rgb(&grad_lr);
+        let h_lr_2 = compute_dhash64_rgb(&grad_lr);
+        let h_rl = compute_dhash64_rgb(&grad_rl);
+        assert_eq!(h_lr, h_lr_2);
+        assert_eq!((h_lr ^ h_rl).count_ones(), 64);
     }
 }

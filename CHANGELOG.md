@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.24 - 2026-12-23
+
+### Multi-Process Trajectory Finalization Idempotency, Zero-Redecode `observe()`, & Preflight AX Deduplication
+
+- **Idempotent Multi-Process `TrajectoryCollector` Finalization (`agent-iphone-core`)**:
+  - Guarded `finalize_active_session` under `.trajectory.lock` so `refresh_manifest_from_disk_locked` returns `false` whenever `disk.status != "active"`, preventing idle sibling `agent-iphone-mcp` processes from appending duplicate `control_lock_end (preempted)` rows or clobbering a cleanly released session's `manifest.json` (`end_reason`, `step_count`).
+  - Added `remove_active_pointer_if_matching` so a late-finalizing process never deletes a newer session's `.active_sessions` pointer.
+- **Fast `observe()` Render, Inline Budget Offload, & Zero-Redecode dHash (`agent-iphone-core`)**:
+  - Replaced default PNG compression in `observe()` with `PngEncoder::new_with_quality(..., CompressionType::Fast, FilterType::Sub)` (`encode_fast_png`) for normalized 8-bit screenshots.
+  - Moved `enforce_image_budget` into the Phase 3 `spawn_blocking` render task (no longer blocking the Tokio async worker thread) and staged explicit `inline_encode` and `disk_stage` phase timings in `trajectory.jsonl`.
+  - Added strided in-memory `compute_dhash64_rgb(&RgbImage)` and `stage_artifact_with_dhash` so trajectory staging reuses the already-computed 64-bit perceptual dHash without re-decoding PNG bytes.
+- **Eliminated Duplicate `act()` AX Preflight & Unchanged-Frame AX Stall (`agent-iphone-core`)**:
+  - Passed `(live_ax_ok, &cached_ax_elements)` from `resolve_foreground_context_detailed()` directly into `ensure_input_unlocked_with_preflight()`, eliminating the redundant second `probe_ax_fast` call per `act()`, reusing fresh `< 5 s` observation AX when live preflight misses, and lowering the fallback lock probe timeout to `800 ms` (safely below `AX_CIRCUIT_BREAKER_MIN_BUDGET = 1500 ms`).
+  - Cached the scrubbed full-screen `last_ax_screen` + `last_frame_dhash` on `observe(auto)` so pixel-identical frames (`dhash_distance == 0`, e.g. no-op taps where iOS emits no AX push) use a cancel-safe `250 ms` grace probe and fall back to the cached AX tree instead of stalling `~1.2 s`.
+
 ## 0.4.23 - 2026-12-23
 
 ### Transient AX Spike Soft-Cooldown & Consecutive-Timeout Breaker Escalation

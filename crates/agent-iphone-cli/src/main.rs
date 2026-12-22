@@ -1925,6 +1925,7 @@ fn build_platform_client(
     if mock {
         return Ok((PhoneClient::mock(allow_control, dry_run), platform));
     }
+    let udid_for_isolation = cfg.udid.clone();
     let client = match platform {
         TargetPlatform::PhysicalIos => {
             if let Some(url) = wda_url {
@@ -1950,6 +1951,7 @@ fn build_platform_client(
             ControlPolicy::new(allow_control, dry_run),
         ),
     };
+    let client = client.with_isolated_device_runtime(udid_for_isolation.as_deref())?;
     Ok((client, platform))
 }
 
@@ -9246,6 +9248,46 @@ mod cli_tests {
         )
         .unwrap();
         assert_eq!(and_plat, TargetPlatform::AndroidAdb);
+        let (x86_client_a, x86_plat) = build_platform_client(
+            "x86sim",
+            false,
+            None,
+            ConnectionConfig {
+                udid: Some("iosmux-bench-1".to_string()),
+                ..ConnectionConfig::default()
+            },
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(x86_plat, TargetPlatform::X86Sim);
+        let (x86_client_b, _) = build_platform_client(
+            "x86sim",
+            false,
+            None,
+            ConnectionConfig {
+                udid: Some("iosmux-bench-2".to_string()),
+                ..ConnectionConfig::default()
+            },
+            false,
+            false,
+        )
+        .unwrap();
+        assert_ne!(x86_client_a.runtime_dir(), x86_client_b.runtime_dir());
+        assert_eq!(
+            x86_client_a.base_runtime_dir(),
+            x86_client_b.base_runtime_dir()
+        );
+        assert!(
+            x86_client_a
+                .runtime_dir()
+                .ends_with("devices/iosmux-bench-1")
+        );
+        assert!(
+            x86_client_b
+                .runtime_dir()
+                .ends_with("devices/iosmux-bench-2")
+        );
         assert!(
             build_platform_client(
                 "blackberry",

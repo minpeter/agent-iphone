@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.25 - 2026-12-23
+
+### Multi-Device Per-UDID Runtime Isolation, Non-Tainting `x86sim` Typing, Complete HID Instrumentation & Blank-Frame AX Fast-Fail
+
+- **Per-UDID Runtime Dir Isolation in CLI & MCP (`agent-iphone-core`, `agent-iphone-cli`)**:
+  - Added `PhoneClient::with_isolated_device_runtime(udid)` (backed by `PhoneClient::for_fleet_device` + `device_runtime_dir_for`) and wired it into both `agent-iphone` CLI (`build_platform_client`) and `agent-iphone-mcp`.
+  - Parallel `--udid <device>` processes (`x86sim`, `simulator`, `android`, `ios`) now isolate `control_lock.json`, `session_taint.json`, and device artifacts under `<base_runtime_dir>/devices/<sanitized_udid>` while keeping `base_runtime_dir` and global E-stop/pause safety controls intact — eliminating cross-device `CONTROL_LOCKED` / `CONTROL_BUSY` collisions without requiring `AGENT_IPHONE_RUNTIME_DIR` workarounds.
+- **Deterministic Non-Tainting `NO_FOCUSED_FIELD` for `x86sim type` (`agent-iphone-core`)**:
+  - Mapped `x86sim type` `"no focused text field"` failures to `CoreError` code `"NO_FOCUSED_FIELD"` and added `"NO_FOCUSED_FIELD"` to `classify_error_effect`'s `ActionEffect::NotSent` list, preventing deterministic pre-input refusals from poisoning `session_taint.json` with `SESSION_TAINTED`.
+- **Complete `timing_ms.hid` Instrumentation Across All HID Actions (`agent-iphone-core`)**:
+  - Instrumented `stage_step_timing("hid", ...)` around `swipe`, `drag`, `scroll` (including `until` loops), `stroke`, `strokes`, `svg_path`, `pinch`, `type_text`, `fill`, `home`, `press_button`, `press_key`, and `ax_press` so trajectory profiling accurately attributes backend HID latency instead of reporting it as unaccounted `act_unacc`.
+- **Zero-Decode `X86SimDriver::screenshot()` & Bounded `launch_app` Timeout (`agent-iphone-core`)**:
+  - Added a 24-byte PNG IHDR header parser (`parse_png_dimensions`) so `X86SimDriver::screenshot(false)` updates `screen_pixels` without running a redundant full `image::load_from_memory` PNG decode on every `observe()`.
+  - Wrapped `X86SimDriver::launch_app` in a bounded timeout (`30 s` default, configurable via `AGENT_IPHONE_X86SIM_LAUNCH_TIMEOUT_SECS`) that kills hung `x86sim launch` child processes (`kill_on_drop(true)`) and returns a clean `TIMEOUT` error instead of hanging 130+ s.
+- **Repeated Blank-Screen (`dhash == 0`) AX Grace Probe (`agent-iphone-core`)**:
+  - Tracked `last_blank_frame` on `ClientState` when a full-screen blank frame yields no AX elements, so pixel-identical repeated blank frames within `15 s` use a cancel-safe `250 ms` `probe_ax_fast_normalized` grace probe instead of stalling `2,500 ms` on every repeat `observe(auto)` while preserving the full `2,500 ms` window on first blank frames and DRM wireframe screens.
+
 ## 0.4.24 - 2026-12-23
 
 ### Multi-Process Trajectory Finalization Idempotency, Zero-Redecode `observe()`, & Preflight AX Deduplication

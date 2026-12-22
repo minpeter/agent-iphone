@@ -1528,6 +1528,9 @@ impl CompilerCtx {
 
     fn compile_format(&mut self, v: &Value, path: &str, out: &mut Map<String, Value>) {
         let fmt = v.as_str().unwrap_or_default();
+        if crate::schemas::RUST_NUMERIC_FORMATS.contains(&fmt) {
+            return;
+        }
         match self.profile {
             SchemaProfile::StrictMcp | SchemaProfile::OpenAi | SchemaProfile::OpenApi => {
                 out.insert("format".to_owned(), v.clone());
@@ -2298,6 +2301,163 @@ fn strip_wire_nulls_node(
     }
 }
 
+/// Normalize whole-number JSON floats (e.g. `720.0`) into exact JSON integers where the
+/// semantic source schema declares `"integer"` so downstream `serde` integer deserialization
+/// (`u32`, `i64`, `usize`, etc.) succeeds cleanly after Layer-4 validation.
+pub fn normalize_integer_floats(source_schema: &Value, args: &Value) -> Value {
+    let defs = collect_definitions(source_schema);
+    let mut out = args.clone();
+    normalize_integer_floats_node(source_schema, &defs, &mut out, 0);
+    out
+}
+
+fn schema_expects_integer(schema: &Value, defs: &BTreeMap<String, Value>, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let resolved = resolve_local_ref(schema, defs, depth);
+    let Some(obj) = resolved.as_object() else {
+        return false;
+    };
+    if let Some(ty) = obj.get("type") {
+        if ty.as_str() == Some("integer") {
+            return true;
+        }
+        if let Some(arr) = ty.as_array()
+            && arr.iter().any(|t| t.as_str() == Some("integer"))
+        {
+            return true;
+        }
+    }
+    for comb in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(comb).and_then(Value::as_array)
+            && arr
+                .iter()
+                .any(|sub| schema_expects_integer(sub, defs, depth + 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn float_to_json_int(n: &serde_json::Number) -> Option<serde_json::Number> {
+    if n.is_i64() || n.is_u64() {
+        return None;
+    }
+    let f = n.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    if (0.0..18446744073709551616.0).contains(&f) {
+        let u = f as u64;
+        if (u as f64) == f {
+            return Some(serde_json::Number::from(u));
+        }
+    }
+    if ((i64::MIN as f64)..9223372036854775808.0).contains(&f) {
+        let i = f as i64;
+        if (i as f64) == f {
+            return Some(serde_json::Number::from(i));
+        }
+    }
+    None
+}
+
+fn normalize_integer_floats_node(
+    schema: &Value,
+    defs: &BTreeMap<String, Value>,
+    val: &mut Value,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return;
+    }
+    let resolved = resolve_local_ref(schema, defs, depth);
+    let Some(s_obj) = resolved.as_object() else {
+        return;
+    };
+
+    match val {
+        Value::Number(n) => {
+            if schema_expects_integer(resolved, defs, depth)
+                && let Some(int_num) = float_to_json_int(n)
+            {
+                *n = int_num;
+            }
+        }
+        Value::Object(map) => {
+            let props = s_obj.get("properties").and_then(Value::as_object);
+            let addl = s_obj.get("additionalProperties").filter(|v| v.is_object());
+            for (k, v) in map.iter_mut() {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    normalize_integer_floats_node(prop_schema, defs, v, depth + 1);
+                } else if let Some(addl_schema) = addl {
+                    normalize_integer_floats_node(addl_schema, defs, v, depth + 1);
+                }
+            }
+            for comb in ["allOf", "anyOf", "oneOf"] {
+                if let Some(Value::Array(branches)) = s_obj.get(comb) {
+                    for sub in branches {
+                        if validate_value_against_schema(
+                            "",
+                            sub,
+                            defs,
+                            &Value::Object(map.clone()),
+                            "$",
+                            depth + 1,
+                        )
+                        .is_ok()
+                        {
+                            let mut clone_val = Value::Object(std::mem::take(map));
+                            normalize_integer_floats_node(sub, defs, &mut clone_val, depth + 1);
+                            if let Value::Object(updated) = clone_val {
+                                *map = updated;
+                            }
+                            if comb != "allOf" {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = s_obj.get("items") {
+                for item in items.iter_mut() {
+                    normalize_integer_floats_node(item_schema, defs, item, depth + 1);
+                }
+            }
+            for comb in ["allOf", "anyOf", "oneOf"] {
+                if let Some(Value::Array(branches)) = s_obj.get(comb) {
+                    for sub in branches {
+                        if validate_value_against_schema(
+                            "",
+                            sub,
+                            defs,
+                            &Value::Array(items.clone()),
+                            "$",
+                            depth + 1,
+                        )
+                        .is_ok()
+                        {
+                            let mut clone_val = Value::Array(std::mem::take(items));
+                            normalize_integer_floats_node(sub, defs, &mut clone_val, depth + 1);
+                            if let Value::Array(updated) = clone_val {
+                                *items = updated;
+                            }
+                            if comb != "allOf" {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Layer 4B: Validate decoded tool arguments strictly against the **semantic source contract**
 /// before execution (`additionalProperties: false`, required fields, explicit nullability,
 /// strict integer checks, enums, bounds, linear-time `pattern`, `anyOf`/`oneOf`/`allOf`).
@@ -2912,10 +3072,12 @@ fn json_value_type_name(val: &Value) -> &'static str {
 fn validate_string_format(s: &str, fmt: &str) -> bool {
     match fmt {
         "date" => {
-            // YYYY-MM-DD
+            // YYYY-MM-DD (strict ASCII guard before any byte indexing/slicing).
+            if !s.is_ascii() || s.len() != 10 {
+                return false;
+            }
             let b = s.as_bytes();
-            b.len() == 10
-                && b[4] == b'-'
+            b[4] == b'-'
                 && b[7] == b'-'
                 && b[..4].iter().all(u8::is_ascii_digit)
                 && b[5..7].iter().all(u8::is_ascii_digit)
@@ -2923,14 +3085,70 @@ fn validate_string_format(s: &str, fmt: &str) -> bool {
                 && s[5..7].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
                 && s[8..10].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d))
         }
+        "time" => {
+            // RFC 3339 full-time: HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)
+            if !s.is_ascii() || s.len() < 9 {
+                return false;
+            }
+            let b = s.as_bytes();
+            if b[2] != b':' || b[5] != b':' {
+                return false;
+            }
+            if !b[0..2].iter().all(u8::is_ascii_digit)
+                || !b[3..5].iter().all(u8::is_ascii_digit)
+                || !b[6..8].iter().all(u8::is_ascii_digit)
+            {
+                return false;
+            }
+            let hh = s[0..2].parse::<u8>().ok();
+            let mm = s[3..5].parse::<u8>().ok();
+            let ss = s[6..8].parse::<u8>().ok();
+            if !matches!((hh, mm, ss), (Some(h), Some(m), Some(sec)) if h <= 23 && m <= 59 && sec <= 60)
+            {
+                return false;
+            }
+            let mut rest = &s[8..];
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                let frac_digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+                if frac_digits == 0 {
+                    return false;
+                }
+                rest = &after_dot[frac_digits..];
+            }
+            if rest == "Z" || rest == "z" {
+                return true;
+            }
+            let rb = rest.as_bytes();
+            rb.len() == 6
+                && (rb[0] == b'+' || rb[0] == b'-')
+                && rb[3] == b':'
+                && rb[1..3].iter().all(u8::is_ascii_digit)
+                && rb[4..6].iter().all(u8::is_ascii_digit)
+                && rest[1..3].parse::<u8>().is_ok_and(|h| h <= 23)
+                && rest[4..6].parse::<u8>().is_ok_and(|m| m <= 59)
+        }
         "date-time" => {
-            s.len() >= 20
-                && (s.contains('T') || s.contains('t'))
+            if !s.is_ascii() || s.len() < 20 {
+                return false;
+            }
+            let b = s.as_bytes();
+            (b[10] == b'T' || b[10] == b't')
                 && validate_string_format(&s[..10], "date")
-                && (s.ends_with('Z')
-                    || s.ends_with('z')
-                    || s[11..].contains('+')
-                    || s[11..].contains('-'))
+                && validate_string_format(&s[11..], "time")
+        }
+        "hostname" => {
+            if !s.is_ascii() || s.is_empty() || s.len() > 253 {
+                return false;
+            }
+            s.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
         }
         "email" => {
             let mut parts = s.split('@');
@@ -3465,28 +3683,146 @@ mod tests {
         assert_eq!(openapi_norm["properties"]["output_path"]["type"], "string");
         assert_eq!(openapi_norm["properties"]["region"]["nullable"], true);
 
-        // 4. `format` is preserved under StrictMcp and OpenAi, stripped under Gemini
-        let strict_tools = build_tool_definitions_for_profile(true, SchemaProfile::StrictMcp);
-        let strict_obs = strict_tools
-            .iter()
-            .find(|t| t.name == "phone_observe")
-            .unwrap();
-        assert!(
-            strict_obs.input_schema["properties"]["max_dim"]
-                .get("format")
-                .is_some(),
-            "StrictMcp should preserve format"
+        // 4. Standard JSON Schema `format` is preserved under StrictMcp and OpenAi, stripped under Gemini;
+        // non-standard Rust `schemars` numeric format hints (`uint32`, `int64`, `double`, etc.) are stripped everywhere.
+        let std_fmt_schema = json!({
+            "type": "object",
+            "properties": {
+                "created_at": { "type": "string", "format": "date-time" },
+                "max_dim": { "type": "integer", "format": "uint32" }
+            },
+            "additionalProperties": false
+        });
+        let strict_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::StrictMcp);
+        assert_eq!(
+            strict_norm["properties"]["created_at"]["format"],
+            "date-time"
         );
-        let openai_tools = build_tool_definitions_for_profile(true, SchemaProfile::OpenAi);
-        let openai_obs = openai_tools
-            .iter()
-            .find(|t| t.name == "phone_observe")
-            .unwrap();
+        assert!(strict_norm["properties"]["max_dim"].get("format").is_none());
+
+        let openai_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::OpenAi);
+        assert_eq!(
+            openai_norm["properties"]["created_at"]["format"],
+            "date-time"
+        );
+        assert!(openai_norm["properties"]["max_dim"].get("format").is_none());
+
+        let gemini_norm = normalize_schema_for_profile(&std_fmt_schema, SchemaProfile::Gemini);
         assert!(
-            openai_obs.input_schema["properties"]["max_dim"]
+            gemini_norm["properties"]["created_at"]
                 .get("format")
-                .is_some(),
-            "OpenAi should preserve format"
+                .is_none()
+        );
+        assert!(gemini_norm["properties"]["max_dim"].get("format").is_none());
+
+        for profile in [
+            SchemaProfile::StrictMcp,
+            SchemaProfile::OpenAi,
+            SchemaProfile::Gemini,
+        ] {
+            let tools = build_tool_definitions_for_profile(true, profile);
+            let obs = tools.iter().find(|t| t.name == "phone_observe").unwrap();
+            assert!(
+                obs.input_schema["properties"]["max_dim"]
+                    .get("format")
+                    .is_none(),
+                "{profile:?} must strip Rust numeric format hint uint32"
+            );
+            assert!(
+                obs.input_schema["properties"]["stable_timeout"]
+                    .get("format")
+                    .is_none(),
+                "{profile:?} must strip Rust numeric format hint double"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_utf8_date_time_returns_validation_error_without_panicking() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "ts": { "type": "string", "format": "date-time" },
+                "day": { "type": "string", "format": "date" },
+                "clock": { "type": "string", "format": "time" }
+            },
+            "additionalProperties": false
+        });
+        for bad in [
+            "2026-한글-01T00:00:00Z",
+            "2026-한글1234567890T00:00:00Z",
+            "한글한글한글한글T12:00:00Z",
+            "2026-01-01T한글:00:00Z",
+        ] {
+            let err =
+                validate_arguments_against_source("test_tool", &schema, &json!({ "ts": bad }))
+                    .unwrap_err();
+            assert_eq!(err.code, "INVALID_PARAMS");
+        }
+        assert!(
+            validate_arguments_against_source("test_tool", &schema, &json!({ "day": "2026-한글" }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source(
+                "test_tool",
+                &schema,
+                &json!({ "clock": "한글:00:00Z" })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arguments_against_source(
+                "test_tool",
+                &schema,
+                &json!({
+                    "ts": "2026-12-22T15:30:00Z",
+                    "day": "2026-12-22",
+                    "clock": "15:30:00+09:00"
+                })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn whole_number_floats_normalize_to_json_integers_for_serde() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "max_dim": { "type": "integer", "minimum": 1 },
+                "region": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" }
+                    },
+                    "required": ["x", "y", "width", "height"],
+                    "additionalProperties": false
+                },
+                "stable_timeout": { "type": "number" }
+            },
+            "additionalProperties": false
+        });
+        let raw = json!({
+            "max_dim": 720.0,
+            "region": { "x": 10.0, "y": 20.0, "width": 300.0, "height": 400.0 },
+            "stable_timeout": 2.5
+        });
+        assert!(validate_arguments_against_source("phone_observe", &schema, &raw).is_ok());
+        let normalized = normalize_integer_floats(&schema, &raw);
+        assert!(normalized["max_dim"].is_u64() || normalized["max_dim"].is_i64());
+        assert_eq!(normalized["max_dim"], json!(720));
+        assert!(normalized["region"]["x"].is_u64() || normalized["region"]["x"].is_i64());
+        assert_eq!(normalized["stable_timeout"], json!(2.5));
+        let parsed: crate::schemas::ObserveParams = serde_json::from_value(normalized).unwrap();
+        assert_eq!(parsed.max_dim, Some(720));
+        let region = parsed.region.unwrap();
+        assert_eq!(
+            (region.x, region.y, region.width, region.height),
+            (10, 20, 300, 400)
         );
     }
 

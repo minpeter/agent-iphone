@@ -100,7 +100,7 @@ use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservatio
 use crate::trajectory::{
     StepRecordInput, TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TrajectoryCallContext,
     TrajectoryCallMeta, TrajectoryCollector, TrajectoryConfig, TrajectoryStatus,
-    current_call_context, image_dimensions_from_bytes, take_mcp_meta,
+    compute_dhash64_rgb, current_call_context, image_dimensions_from_bytes, take_mcp_meta,
 };
 use crate::unlock::{
     CONFIRM_TIMEOUT, DIGIT_INTERVAL, POLL_INTERVAL, PROMPT_TIMEOUT, UnlockRequest, WAKE_PRESS_MS,
@@ -515,13 +515,58 @@ impl Default for WaitReadyOptions {
     }
 }
 
+/// Fast 8-bit PNG encoder using `CompressionType::Fast` + `FilterType::Sub`, reducing
+/// 1179×2556 iPhone screenshot re-encoding from ~100–140 ms (default compression) to ~15–25 ms.
+fn encode_fast_png(img: &image::DynamicImage) -> CoreResult<Vec<u8>> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut buf = Vec::with_capacity(512 * 1024);
+    let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub);
+    match img {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            enc.write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| CoreError::Vision(e.into()))?;
+        }
+        image::DynamicImage::ImageRgba8(rgba) => {
+            enc.write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| CoreError::Vision(e.into()))?;
+        }
+        other => {
+            let rgb = other.to_rgb8();
+            enc.write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| CoreError::Vision(e.into()))?;
+        }
+    }
+    Ok(buf)
+}
+
 #[derive(Default)]
 struct ClientState {
     last_observation: Option<ObservationRecord>,
+    last_observation_at: Option<Instant>,
     last_geometry: Option<ScreenGeometry>,
     last_udid: Option<String>,
     last_foreground_bundle: Option<String>,
     last_ax_elements: Vec<AxElement>,
+    last_ax_screen: Option<AxScreen>,
+    last_ax_screen_at: Option<Instant>,
+    last_frame_dhash: Option<u64>,
+    last_frame_dims: Option<(u32, u32)>,
     last_row_anchors: HashMap<String, RowAnchorRef>,
     observation_generation: u64,
     observation_valid: bool,
@@ -5174,9 +5219,11 @@ impl PhoneClient {
             ax_screen_opt,
             fg_bundle_for_history,
             rendered_png,
-            final_img_opt,
+            inline_image,
+            final_dhash_opt,
             screen_moving,
             ax_screenshot_skew_ms,
+            reused_prev_ax,
         ) = if let Some((iw, ih)) = fast_none_ihdr {
             (
                 iw,
@@ -5188,17 +5235,49 @@ impl PhoneClient {
                 None,
                 raw_png,
                 None,
+                None,
                 false,
                 None,
+                false,
             )
         } else {
-            // Phase 1: Overlap CPU image decode + blank-frame detection with bounded RemoteAX fetch
-            // Single-decode pipeline (`W1-4`): decode the captured PNG ONCE into an 8-bit `RgbImage`
-            // (normalizing 16-bit Display P3 PNGs automatically), reuse that buffer across blank-frame
-            // detection, ROI cropping, ONNX Vision/OCR, OTP redaction, AX wireframe synthesis, grid,
-            // SoM markup, and inline budget encoding without redundant PNG encode/decode roundtrips.
+            // Phase 1: Overlap CPU image decode + blank-frame detection + 64-bit dHash with
+            // bounded RemoteAX fetch (`W1-4`). When a fresh cached AX tree exists on `Auto`
+            // full-screen mode, decode first (~25-40 ms) so pixel-identical frames (`dhash == 0`,
+            // e.g. no-op taps where iOS emits no AX push) use a cancel-safe 250 ms AX grace probe
+            // and fall back to the cached AX tree instead of stalling ~1.2 s.
             let shot_done_at = Instant::now();
-            type DecodedObserveTuple = (u32, u32, image::RgbImage, Option<Vec<u8>>, i32, i32, bool);
+            let prev_unchanged_candidate = if mode == ElementsMode::Auto && region_opt.is_none() {
+                let st = self.state.lock().await;
+                let fresh = st
+                    .last_ax_screen_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                if fresh
+                    && let (Some(h), Some(dims), Some(scr)) = (
+                        st.last_frame_dhash,
+                        st.last_frame_dims,
+                        st.last_ax_screen
+                            .as_ref()
+                            .filter(|s| !s.elements.is_empty()),
+                    )
+                {
+                    Some((h, dims, scr.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            type DecodedObserveTuple = (
+                u32,
+                u32,
+                image::RgbImage,
+                Option<Vec<u8>>,
+                i32,
+                i32,
+                bool,
+                u64,
+            );
             let decode_fut =
                 tokio::task::spawn_blocking(move || -> CoreResult<DecodedObserveTuple> {
                     let img = image::load_from_memory(&raw_png)
@@ -5246,6 +5325,7 @@ impl PhoneClient {
                             let reusable = (!is_high_bit_depth).then_some(raw_png);
                             (full_rgb, reusable, 0, 0)
                         };
+                    let frame_dhash = compute_dhash64_rgb(&work_rgb);
                     Ok((
                         full_w,
                         full_h,
@@ -5254,45 +5334,93 @@ impl PhoneClient {
                         offset_x,
                         offset_y,
                         is_blank_real_frame,
+                        frame_dhash,
                     ))
                 });
-            let ax_fut = async {
-                if matches!(
-                    mode,
-                    ElementsMode::None | ElementsMode::Vision | ElementsMode::Ocr
-                ) {
-                    return None;
-                }
-                match self
-                    .probe_ax_fast_normalized(
-                        Some(Duration::from_millis(1500)),
-                        Duration::from_millis(2500),
-                    )
-                    .await
-                {
-                    Ok((_, screen)) if !screen.elements.is_empty() => {
-                        let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                        Some((screen, skew_ms))
+            let (
+                (
+                    full_w,
+                    full_h,
+                    work_rgb,
+                    reusable_raw_png,
+                    offset_x,
+                    offset_y,
+                    is_blank_real_frame,
+                    frame_dhash,
+                ),
+                ax_pair_opt,
+                reused_prev_ax,
+            ) = if let Some((prev_h, prev_dims, prev_scr)) = prev_unchanged_candidate {
+                let decoded = decode_fut.await.map_err(|e| {
+                    CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
+                })??;
+                let frame_unchanged =
+                    !decoded.6 && decoded.7 == prev_h && (decoded.0, decoded.1) == prev_dims;
+                let (ax_opt, reused) = if frame_unchanged {
+                    match self
+                        .probe_ax_fast_normalized(
+                            Some(Duration::from_millis(1500)),
+                            Duration::from_millis(250),
+                        )
+                        .await
+                    {
+                        Ok((_, screen)) if !screen.elements.is_empty() => {
+                            let skew_ms = shot_done_at.elapsed().as_millis() as u64;
+                            (Some((screen, skew_ms)), false)
+                        }
+                        _ => {
+                            let skew_ms = shot_done_at.elapsed().as_millis() as u64;
+                            (Some((prev_scr, skew_ms)), true)
+                        }
                     }
-                    _ => None,
-                }
+                } else {
+                    match self
+                        .probe_ax_fast_normalized(
+                            Some(Duration::from_millis(1500)),
+                            Duration::from_millis(2500),
+                        )
+                        .await
+                    {
+                        Ok((_, screen)) if !screen.elements.is_empty() => {
+                            let skew_ms = shot_done_at.elapsed().as_millis() as u64;
+                            (Some((screen, skew_ms)), false)
+                        }
+                        _ => (None, false),
+                    }
+                };
+                (decoded, ax_opt, reused)
+            } else {
+                let ax_fut = async {
+                    if matches!(
+                        mode,
+                        ElementsMode::None | ElementsMode::Vision | ElementsMode::Ocr
+                    ) {
+                        return None;
+                    }
+                    match self
+                        .probe_ax_fast_normalized(
+                            Some(Duration::from_millis(1500)),
+                            Duration::from_millis(2500),
+                        )
+                        .await
+                    {
+                        Ok((_, screen)) if !screen.elements.is_empty() => {
+                            let skew_ms = shot_done_at.elapsed().as_millis() as u64;
+                            Some((screen, skew_ms))
+                        }
+                        _ => None,
+                    }
+                };
+                let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
+                let decoded = decode_res.map_err(|e| {
+                    CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
+                })??;
+                (decoded, ax_pair_opt, false)
             };
-            let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
             if self.trajectory.is_enabled() {
                 self.trajectory
                     .stage_step_timing("decode_and_ax", shot_done_at.elapsed().as_millis() as u64);
             }
-            let (
-                full_w,
-                full_h,
-                work_rgb,
-                reusable_raw_png,
-                offset_x,
-                offset_y,
-                is_blank_real_frame,
-            ) = decode_res.map_err(|e| {
-                CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
-            })??;
 
             let mut warnings = Vec::new();
             let ax_screenshot_skew_ms = ax_pair_opt.as_ref().map(|(_, ms)| *ms);
@@ -5325,6 +5453,17 @@ impl PhoneClient {
                 {
                     let mut st = self.state.lock().await;
                     st.last_ax_elements = ax_screen.elements.clone();
+                    if region_opt.is_none() && !is_blank_real_frame {
+                        if !reused_prev_ax {
+                            st.last_ax_screen = Some(ax_screen.clone());
+                            st.last_ax_screen_at = Some(Instant::now());
+                        }
+                        st.last_frame_dhash = Some(frame_dhash);
+                        st.last_frame_dims = Some((full_w, full_h));
+                    } else if is_blank_real_frame {
+                        st.last_ax_screen = None;
+                        st.last_ax_screen_at = None;
+                    }
                     if fg_bundle.is_some() {
                         st.last_foreground_bundle = fg_bundle;
                     }
@@ -5533,141 +5672,224 @@ impl PhoneClient {
             }
 
             // Phase 3: In-memory CJK + English OTP redaction, DRM blank-screen AX wireframe
-            // synthesis (`>= 3` labeled AX elements), optional grid + Cobalt SoM markup, and
-            // single final PNG encode (zero re-encode when unmutated 8-bit full-screen).
-            let render_started = Instant::now();
-            type RenderedObserveTuple = (Vec<UiElement>, Vec<u8>, image::DynamicImage, usize, bool);
-            let (elements, rendered_png, final_img, otp_redacted_count, wireframe_synthesized) =
-                tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
-                    let mut rgb = work_rgb;
-                    let mut mutated = false;
+            // synthesis (`>= 3` labeled AX elements), optional grid + Cobalt SoM markup, fast
+            // PNG encode, and inline image budget encoding — all inside one `spawn_blocking` task
+            // so the Tokio runtime thread never blocks on image resize/compression.
+            let inline_budget_cfg = if opts.include_image {
+                let scale_est =
+                    if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
+                        f64::from(full_w) / ax_scr.width
+                    } else {
+                        self.state
+                            .lock()
+                            .await
+                            .last_geometry
+                            .as_ref()
+                            .map(|g| {
+                                if g.width == full_w && g.height == full_h {
+                                    g.scale
+                                } else if g.point_width() > 0 {
+                                    f64::from(full_w) / f64::from(g.point_width())
+                                } else {
+                                    g.scale
+                                }
+                            })
+                            .unwrap_or_else(|| if full_w.min(full_h) >= 1000 { 3.0 } else { 2.0 })
+                    };
+                let fmt = opts
+                    .image_format
+                    .as_deref()
+                    .unwrap_or(DEFAULT_INLINE_IMAGE_FORMAT);
+                let quality = opts.image_quality.unwrap_or(DEFAULT_INLINE_IMAGE_QUALITY);
+                let preferred_format = if fmt.eq_ignore_ascii_case("png") {
+                    ScreenshotFormat::Png
+                } else {
+                    ScreenshotFormat::Jpeg
+                };
+                let max_dim = if opts.point_coords {
+                    let pt_longest = ((f64::from(full_w) / scale_est).round() as u32)
+                        .max((f64::from(full_h) / scale_est).round() as u32)
+                        .max(1);
+                    opts.max_dim
+                        .map(|m| m.min(pt_longest))
+                        .unwrap_or(pt_longest)
+                } else {
+                    opts.max_dim.unwrap_or(DEFAULT_INLINE_IMAGE_MAX_DIM)
+                };
+                Some(ScreenshotBudgetConfig {
+                    max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+                    max_dim,
+                    preferred_format,
+                    initial_jpeg_quality: quality,
+                    fast_filter: true,
+                })
+            } else {
+                None
+            };
+            type RenderedObserveTuple = (
+                Vec<UiElement>,
+                Vec<u8>,
+                Option<InlineImageBlock>,
+                u64,
+                usize,
+                bool,
+                u64,
+                Option<u64>,
+            );
+            let (
+                elements,
+                rendered_png,
+                inline_image,
+                final_dhash,
+                otp_redacted_count,
+                wireframe_synthesized,
+                render_ms,
+                inline_encode_ms,
+            ) = tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
+                let render_started = Instant::now();
+                let mut rgb = work_rgb;
+                let mut mutated = false;
 
-                    // 1. Redact OTP digits directly on the in-memory RGB pixels AND scrub OTP
-                    //    text from elements BEFORE saving to disk or encoding inline image.
-                    let otp_cfg = OtpRedactionConfig::default();
-                    let otp_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
-                        elements
+                // 1. Redact OTP digits directly on the in-memory RGB pixels AND scrub OTP
+                //    text from elements BEFORE saving to disk or encoding inline image.
+                let otp_cfg = OtpRedactionConfig::default();
+                let otp_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
+                    elements
+                        .iter()
+                        .map(|el| el.clone().with_offset(-offset_x, -offset_y))
+                        .collect()
+                } else {
+                    elements.clone()
+                };
+                let otp_report = redact_otp_boxes_in_rgb(&mut rgb, &otp_local_elements, &otp_cfg);
+                if otp_report.redacted_count > 0 {
+                    mutated = true;
+                }
+                scrub_otp_in_elements(&mut elements, &otp_cfg);
+                if !ax_ui_elements.is_empty() {
+                    scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
+                }
+
+                // 2. Detect DRM/blank screen on `&rgb` and lazily promote to `RgbaImage`
+                //    only when wireframe, grid, or SoM overlays actually draw.
+                let mut wireframe_synthesized = false;
+                let mut rgba_opt: Option<image::RgbaImage> = None;
+                if !ax_ui_elements.is_empty() {
+                    let wf_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
+                        ax_ui_elements
                             .iter()
                             .map(|el| el.clone().with_offset(-offset_x, -offset_y))
                             .collect()
                     } else {
-                        elements.clone()
+                        ax_ui_elements
                     };
-                    let otp_report =
-                        redact_otp_boxes_in_rgb(&mut rgb, &otp_local_elements, &otp_cfg);
-                    if otp_report.redacted_count > 0 {
+                    let wf_cfg = WireframeConfig::default();
+                    let status = detect_drm_blank_screen(&rgb, &wf_local_elements, &wf_cfg)?;
+                    if status.should_synthesize {
+                        let mut rgba = image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8();
+                        render_ax_wireframe_rgba(&mut rgba, &wf_local_elements, &wf_cfg);
+                        rgba_opt = Some(rgba);
+                        wireframe_synthesized = true;
                         mutated = true;
                     }
-                    scrub_otp_in_elements(&mut elements, &otp_cfg);
-                    if !ax_ui_elements.is_empty() {
-                        scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
-                    }
+                }
 
-                    // 2. Detect DRM/blank screen on `&rgb` and lazily promote to `RgbaImage`
-                    //    only when wireframe, grid, or SoM overlays actually draw.
-                    let mut wireframe_synthesized = false;
-                    let mut rgba_opt: Option<image::RgbaImage> = None;
-                    if !ax_ui_elements.is_empty() {
-                        let wf_local_elements: Vec<UiElement> = if offset_x != 0 || offset_y != 0 {
-                            ax_ui_elements
-                                .iter()
-                                .map(|el| el.clone().with_offset(-offset_x, -offset_y))
-                                .collect()
-                        } else {
-                            ax_ui_elements
-                        };
-                        let wf_cfg = WireframeConfig::default();
-                        let status = detect_drm_blank_screen(&rgb, &wf_local_elements, &wf_cfg)?;
-                        if status.should_synthesize {
-                            let mut rgba = image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8();
-                            render_ax_wireframe_rgba(&mut rgba, &wf_local_elements, &wf_cfg);
-                            rgba_opt = Some(rgba);
-                            wireframe_synthesized = true;
-                            mutated = true;
-                        }
-                    }
-
-                    // 3. Optional coordinate grid and Cobalt SoM markup directly in RGBA memory.
-                    if draw_grid {
-                        let rgba = rgba_opt.get_or_insert_with(|| {
-                            image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
-                        });
-                        draw_coordinate_grid_rgba(rgba, grid_step)?;
-                        mutated = true;
-                    }
-                    if draw_som && !elements.is_empty() {
-                        let rgba = rgba_opt.get_or_insert_with(|| {
-                            image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
-                        });
-                        // `elements` hold global screen coordinates for tapping; convert to crop-local
-                        // coordinates before drawing overlays onto a cropped ROI canvas.
-                        if offset_x != 0 || offset_y != 0 {
-                            let local_elements: Vec<_> = elements
-                                .iter()
-                                .map(|el| el.clone().with_offset(-offset_x, -offset_y))
-                                .collect();
-                            draw_som_markup_rgba(rgba, &local_elements);
-                        } else {
-                            draw_som_markup_rgba(rgba, &elements);
-                        }
-                        mutated = true;
-                    }
-
-                    let final_img = match rgba_opt {
-                        Some(rgba) => image::DynamicImage::ImageRgba8(rgba),
-                        None => image::DynamicImage::ImageRgb8(rgb),
-                    };
-
-                    let png = if wants_jpeg_disk {
-                        if !mutated
-                            && let Some(raw) = reusable_raw_png
-                            && raw.starts_with(&[0xFF, 0xD8])
-                        {
-                            raw
-                        } else {
-                            let rgb8 = final_img.to_rgb8();
-                            let mut buf = Vec::with_capacity(256 * 1024);
-                            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                                &mut buf,
-                                jpeg_disk_quality,
-                            );
-                            enc.encode_image(&rgb8)
-                                .map_err(|e| CoreError::Vision(e.into()))?;
-                            buf
-                        }
-                    } else if !mutated {
-                        if let Some(raw) = reusable_raw_png {
-                            raw
-                        } else {
-                            let mut buf = std::io::Cursor::new(Vec::new());
-                            final_img
-                                .write_to(&mut buf, image::ImageFormat::Png)
-                                .map_err(|e| CoreError::Vision(e.into()))?;
-                            buf.into_inner()
-                        }
+                // 3. Optional coordinate grid and Cobalt SoM markup directly in RGBA memory.
+                if draw_grid {
+                    let rgba = rgba_opt.get_or_insert_with(|| {
+                        image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
+                    });
+                    draw_coordinate_grid_rgba(rgba, grid_step)?;
+                    mutated = true;
+                }
+                if draw_som && !elements.is_empty() {
+                    let rgba = rgba_opt.get_or_insert_with(|| {
+                        image::DynamicImage::ImageRgb8(rgb.clone()).into_rgba8()
+                    });
+                    // `elements` hold global screen coordinates for tapping; convert to crop-local
+                    // coordinates before drawing overlays onto a cropped ROI canvas.
+                    if offset_x != 0 || offset_y != 0 {
+                        let local_elements: Vec<_> = elements
+                            .iter()
+                            .map(|el| el.clone().with_offset(-offset_x, -offset_y))
+                            .collect();
+                        draw_som_markup_rgba(rgba, &local_elements);
                     } else {
-                        let mut buf = std::io::Cursor::new(Vec::new());
-                        final_img
-                            .write_to(&mut buf, image::ImageFormat::Png)
-                            .map_err(|e| CoreError::Vision(e.into()))?;
-                        buf.into_inner()
-                    };
+                        draw_som_markup_rgba(rgba, &elements);
+                    }
+                    mutated = true;
+                }
 
-                    Ok((
-                        elements,
-                        png,
-                        final_img,
-                        otp_report.redacted_count,
-                        wireframe_synthesized,
-                    ))
-                })
-                .await
-                .map_err(|e| {
-                    CoreError::coded("INTERNAL", format!("Vision render task panicked: {e}"))
-                })??;
+                let final_img = match rgba_opt {
+                    Some(rgba) => image::DynamicImage::ImageRgba8(rgba),
+                    None => image::DynamicImage::ImageRgb8(rgb),
+                };
+
+                let final_dhash = if mutated {
+                    compute_dhash64_rgb(&final_img.to_rgb8())
+                } else {
+                    frame_dhash
+                };
+
+                let png = if wants_jpeg_disk {
+                    if !mutated
+                        && let Some(raw) = reusable_raw_png
+                        && raw.starts_with(&[0xFF, 0xD8])
+                    {
+                        raw
+                    } else {
+                        let rgb8 = final_img.to_rgb8();
+                        let mut buf = Vec::with_capacity(256 * 1024);
+                        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                            &mut buf,
+                            jpeg_disk_quality,
+                        );
+                        enc.encode_image(&rgb8)
+                            .map_err(|e| CoreError::Vision(e.into()))?;
+                        buf
+                    }
+                } else if !mutated {
+                    if let Some(raw) = reusable_raw_png {
+                        raw
+                    } else {
+                        encode_fast_png(&final_img)?
+                    }
+                } else {
+                    encode_fast_png(&final_img)?
+                };
+                let render_ms = render_started.elapsed().as_millis() as u64;
+
+                let (inline_image, inline_encode_ms) = if let Some(budget_cfg) = inline_budget_cfg {
+                    let inline_started = Instant::now();
+                    let encoded = enforce_image_budget(&final_img, &budget_cfg)?;
+                    (
+                        Some(encoded.to_inline_image_block()),
+                        Some(inline_started.elapsed().as_millis() as u64),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                Ok((
+                    elements,
+                    png,
+                    inline_image,
+                    final_dhash,
+                    otp_report.redacted_count,
+                    wireframe_synthesized,
+                    render_ms,
+                    inline_encode_ms,
+                ))
+            })
+            .await
+            .map_err(|e| {
+                CoreError::coded("INTERNAL", format!("Vision render task panicked: {e}"))
+            })??;
             if self.trajectory.is_enabled() {
-                self.trajectory
-                    .stage_step_timing("render", render_started.elapsed().as_millis() as u64);
+                self.trajectory.stage_step_timing("render", render_ms);
+                if let Some(ms) = inline_encode_ms {
+                    self.trajectory.stage_step_timing("inline_encode", ms);
+                }
             }
             if otp_redacted_count > 0 {
                 warnings.push(format!(
@@ -5686,13 +5908,17 @@ impl PhoneClient {
                 ax_screen_opt,
                 fg_bundle_for_history,
                 rendered_png,
-                Some(final_img),
+                inline_image,
+                Some(final_dhash),
                 screen_moving,
                 ax_screenshot_skew_ms,
+                reused_prev_ax,
             )
         };
+        let _ = reused_prev_ax;
 
         // Save screenshot inside private runtime dir with matching extension (`.jpg` vs `.png`)
+        let disk_stage_started = Instant::now();
         let shots_dir = self.runtime_dir.join("screenshots");
         std::fs::create_dir_all(&shots_dir)?;
         let fallback_ext = if rendered_png.starts_with(&[0xFF, 0xD8]) {
@@ -5718,7 +5944,7 @@ impl PhoneClient {
             };
             let (art_w, art_h) =
                 image_dimensions_from_bytes(&rendered_png).unwrap_or((full_w, full_h));
-            self.trajectory.stage_artifact(
+            self.trajectory.stage_artifact_with_dhash(
                 "screenshot",
                 "observe",
                 fallback_ext,
@@ -5726,6 +5952,7 @@ impl PhoneClient {
                 &rendered_png,
                 Some(art_w),
                 Some(art_h),
+                final_dhash_opt,
             );
             let ax_payload = serde_json::json!({
                 "width": full_w,
@@ -5744,6 +5971,10 @@ impl PhoneClient {
             if let Some(fg) = fg_for_step {
                 self.trajectory.stage_foreground_app(fg);
             }
+            self.trajectory.stage_step_timing(
+                "disk_stage",
+                disk_stage_started.elapsed().as_millis() as u64,
+            );
         }
 
         let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
@@ -5826,45 +6057,12 @@ impl PhoneClient {
                 None
             };
             st.last_observation = Some(record);
+            st.last_observation_at = Some(Instant::now());
             st.last_geometry = Some(screen_geom.clone());
             st.last_row_anchors = row_anchors;
             st.observation_generation = st.observation_generation.wrapping_add(1);
             st.observation_valid = true;
             d
-        };
-
-        let inline_image = if opts.include_image {
-            let final_img = final_img_opt
-                .ok_or_else(|| CoreError::coded("INTERNAL", "missing decoded image for inline"))?;
-            let fmt = opts
-                .image_format
-                .as_deref()
-                .unwrap_or(DEFAULT_INLINE_IMAGE_FORMAT);
-            let quality = opts.image_quality.unwrap_or(DEFAULT_INLINE_IMAGE_QUALITY);
-            let preferred_format = if fmt.eq_ignore_ascii_case("png") {
-                ScreenshotFormat::Png
-            } else {
-                ScreenshotFormat::Jpeg
-            };
-            let max_dim = if opts.point_coords {
-                let pt_longest = screen_geom.point_width().max(screen_geom.point_height());
-                opts.max_dim
-                    .map(|m| m.min(pt_longest))
-                    .unwrap_or(pt_longest)
-            } else {
-                opts.max_dim.unwrap_or(DEFAULT_INLINE_IMAGE_MAX_DIM)
-            };
-            let budget_cfg = ScreenshotBudgetConfig {
-                max_bytes: MAX_RAW_SCREENSHOT_BYTES,
-                max_dim,
-                preferred_format,
-                initial_jpeg_quality: quality,
-                fast_filter: true,
-            };
-            let encoded = enforce_image_budget(&final_img, &budget_cfg)?;
-            Some(encoded.to_inline_image_block())
-        } else {
-            None
         };
 
         self.reconcile_takeover_guard();
@@ -6241,7 +6439,12 @@ impl PhoneClient {
             && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
         {
             if let Err(err) = self
-                .ensure_input_unlocked(action, req.allow_while_locked)
+                .ensure_input_unlocked_with_preflight(
+                    action,
+                    req.allow_while_locked,
+                    live_ax_ok,
+                    &cached_ax_elements,
+                )
                 .await
             {
                 let effect = classify_error_effect(&err, false);
@@ -10965,16 +11168,65 @@ impl PhoneClient {
         operation: &str,
         allow_while_locked: bool,
     ) -> CoreResult<()> {
+        self.ensure_input_unlocked_with_preflight(operation, allow_while_locked, false, &[])
+            .await
+    }
+
+    async fn ensure_input_unlocked_with_preflight(
+        &self,
+        operation: &str,
+        allow_while_locked: bool,
+        live_ax_ok: bool,
+        preflight_ax_elements: &[AxElement],
+    ) -> CoreResult<()> {
         if allow_while_locked {
             return Ok(());
         }
-        let locked = match self
-            .backend
-            .probe_ax_fast(Some(Duration::from_secs(2)), Duration::from_millis(1500))
-            .await
-        {
-            Ok((_, screen)) => classify_lock_from_ax(&screen),
-            Err(_) => None,
+        // Fast path 1: reuse the live AX tree just fetched by `resolve_foreground_context_detailed()`
+        // milliseconds earlier instead of firing a redundant second AX probe on every `act()`.
+        let locked = if live_ax_ok {
+            classify_lock_from_ax(&AxScreen {
+                width: 0.0,
+                height: 0.0,
+                apps: Vec::new(),
+                elements: preflight_ax_elements.to_vec(),
+                element_count: preflight_ax_elements.len(),
+            })
+        } else {
+            // Fast path 2: when a fresh observation (< 5s) already captured non-empty AX elements,
+            // classify directly without stalling 800-1500ms on another preflight AX probe.
+            let recent_obs_ax = {
+                let st = self.state.lock().await;
+                if st
+                    .last_observation_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                    && !st.last_ax_elements.is_empty()
+                {
+                    Some(st.last_ax_elements.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(elements) = recent_obs_ax {
+                classify_lock_from_ax(&AxScreen {
+                    width: 0.0,
+                    height: 0.0,
+                    apps: Vec::new(),
+                    elements: elements.clone(),
+                    element_count: elements.len(),
+                })
+            } else {
+                // Bounded below `AX_CIRCUIT_BREAKER_MIN_BUDGET` (1500ms) so best-effort preflight
+                // lock checks never tear down `ax_conn` or arm the session AX circuit breaker.
+                match self
+                    .backend
+                    .probe_ax_fast(Some(Duration::from_secs(3)), Duration::from_millis(800))
+                    .await
+                {
+                    Ok((_, screen)) => classify_lock_from_ax(&screen),
+                    Err(_) => None,
+                }
+            }
         };
         if locked != Some(true) {
             return Ok(());
@@ -25172,5 +25424,278 @@ mod wait_ready_tests {
                 .unwrap_or("")
                 .contains("agent-iphone lock wait --auto-acquire")
         );
+    }
+
+    #[tokio::test]
+    async fn act_preflight_reuses_live_ax_without_duplicate_probe_and_unchanged_frame_reuses_cached_ax()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAxBackend {
+            inner: MockPhoneBackend,
+            screenshot_png: Vec<u8>,
+            probe_calls: Arc<AtomicUsize>,
+            fail_probe_after: usize,
+        }
+
+        #[async_trait::async_trait]
+        impl PhoneBackend for CountingAxBackend {
+            fn platform(&self) -> &'static str {
+                "ios"
+            }
+            async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
+                self.inner.list_devices().await
+            }
+            async fn status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+                self.inner.status().await
+            }
+            async fn screenshot(&self, _prefer_jpeg: bool) -> CoreResult<Vec<u8>> {
+                Ok(self.screenshot_png.clone())
+            }
+            async fn list_apps(
+                &self,
+                h: bool,
+                i: bool,
+                q: Option<&str>,
+            ) -> CoreResult<Vec<AppInfoEntry>> {
+                self.inner.list_apps(h, i, q).await
+            }
+            async fn launch_app(
+                &self,
+                b: &str,
+                a: &[String],
+                k: bool,
+                e: Option<&HashMap<String, String>>,
+            ) -> CoreResult<u32> {
+                self.inner.launch_app(b, a, k, e).await
+            }
+            async fn terminate_app(&self, b: &str) -> CoreResult<Vec<u32>> {
+                self.inner.terminate_app(b).await
+            }
+            async fn icons(&self) -> CoreResult<Vec<IconEntry>> {
+                self.inner.icons().await
+            }
+            async fn rotate(&self, d: &str) -> CoreResult<String> {
+                self.inner.rotate(d).await
+            }
+            async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.tap(hx, hy).await
+            }
+            async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
+                self.inner.double_tap(hx, hy).await
+            }
+            async fn long_press(&self, hx: u16, hy: u16, h: f64) -> CoreResult<()> {
+                self.inner.long_press(hx, hy, h).await
+            }
+            async fn drag(
+                &self,
+                x1: u16,
+                y1: u16,
+                x2: u16,
+                y2: u16,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.drag(x1, y1, x2, y2, d, s).await
+            }
+            async fn pinch(
+                &self,
+                cx: u16,
+                cy: u16,
+                sc: f64,
+                r: f64,
+                d: f64,
+                s: usize,
+            ) -> CoreResult<()> {
+                self.inner.pinch(cx, cy, sc, r, d, s).await
+            }
+            async fn type_text(&self, t: &str, m: &str, c: bool, s: bool) -> CoreResult<String> {
+                self.inner.type_text(t, m, c, s).await
+            }
+            async fn press_key(&self, k: &str, c: usize) -> CoreResult<()> {
+                self.inner.press_key(k, c).await
+            }
+            async fn press_button(&self, b: HardwareButton, d: u64) -> CoreResult<()> {
+                self.inner.press_button(b, d).await
+            }
+            async fn push_file(
+                &self,
+                l: &Path,
+                r: &str,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.push_file(l, r, d, i, t).await
+            }
+            async fn pull_file(
+                &self,
+                r: &str,
+                l: &Path,
+                o: bool,
+                d: FileDomain,
+                i: Option<&str>,
+                t: FileTransport,
+            ) -> CoreResult<u64> {
+                self.inner.pull_file(r, l, o, d, i, t).await
+            }
+            async fn read_ax(
+                &self,
+                m: Option<Duration>,
+                f: bool,
+                o: bool,
+                r: bool,
+            ) -> CoreResult<(u64, AxScreen)> {
+                self.inner.read_ax(m, f, o, r).await
+            }
+            async fn probe_ax_fast(
+                &self,
+                max_age: Option<Duration>,
+                timeout: Duration,
+            ) -> CoreResult<(u64, AxScreen)> {
+                let n = self.probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n > self.fail_probe_after {
+                    return Err(CoreError::coded(
+                        "TIMEOUT",
+                        "simulated quiet unchanged screen",
+                    ));
+                }
+                self.inner.probe_ax_fast(max_age, timeout).await
+            }
+            async fn syslog_start(
+                &self,
+                p: Option<u32>,
+            ) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_start(p).await
+            }
+            async fn syslog_read(
+                &self,
+                f: &SyslogFilter,
+            ) -> CoreResult<Vec<agent_iphone_protocol::SyslogEntry>> {
+                self.inner.syslog_read(f).await
+            }
+            async fn syslog_stop(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_stop().await
+            }
+            async fn syslog_status(&self) -> CoreResult<agent_iphone_protocol::SyslogStatus> {
+                self.inner.syslog_status().await
+            }
+            async fn keep_awake_pulse(&self) -> CoreResult<()> {
+                self.inner.keep_awake_pulse().await
+            }
+            async fn sleep_hid_and_display(&self) -> CoreResult<()> {
+                self.inner.sleep_hid_and_display().await
+            }
+            async fn display_status(&self) -> CoreResult<Value> {
+                self.inner.display_status().await
+            }
+            async fn record_start(
+                &self,
+                o: std::path::PathBuf,
+                d: i64,
+                r: u16,
+                m: Option<f64>,
+            ) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_start(o, d, r, m).await
+            }
+            async fn record_stop(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_stop().await
+            }
+            async fn record_status(&self) -> CoreResult<agent_iphone_protocol::RecordingStatus> {
+                self.inner.record_status().await
+            }
+        }
+
+        let mut sample_img = image::RgbImage::new(180, 320);
+        for (x, y, px) in sample_img.enumerate_pixels_mut() {
+            let r = ((x * 255) / 180) as u8;
+            let g = ((y * 255) / 320) as u8;
+            let b = (((x + y) * 3) % 256) as u8;
+            *px = image::Rgb([r, g, b]);
+        }
+        let screenshot_png = encode_fast_png(&image::DynamicImage::ImageRgb8(sample_img)).unwrap();
+
+        let inner = MockPhoneBackend::default();
+        inner.ax_screen.lock().await.elements.push(AxElement {
+            id: "btn00003".into(),
+            role: "button".into(),
+            label: Some("Bluetooth".into()),
+            value: Some("On".into()),
+            identifier: Some("BLUETOOTH_ROW".into()),
+            hint: None,
+            frame: Some(agent_iphone_protocol::AxRect {
+                x: 16.0,
+                y: 260.0,
+                w: 361.0,
+                h: 44.0,
+            }),
+            traits: vec!["button".into()],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: Some("app00001".into()),
+            depth: 1,
+            pid: 1001,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        });
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(CountingAxBackend {
+            inner,
+            screenshot_png,
+            probe_calls: Arc::clone(&probe_calls),
+            fail_probe_after: 2,
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::new(backend, ControlPolicy::new(true, false))
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        // 1. First observe populates `last_ax_screen` + `last_frame_dhash` (probe #1).
+        let obs1 = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("auto".into()),
+                include_image: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs1.elements_engine, "ax_fast");
+        assert!(obs1.inline_image.is_some());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // 2. `act(tap)` MUST invoke `probe_ax_fast` at most ONCE (not twice for
+        //    `resolve_foreground_context_detailed` + `ensure_input_unlocked`).
+        let res = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(90.0),
+                y: Some(160.0),
+                observe_after: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "act() must reuse live preflight AX inside ensure_input_unlocked (no duplicate probe)"
+        );
+
+        // 3. Second observe on an identical frame (`dhash == 0`): even when `probe_ax_fast`
+        //    times out (probe #3 > fail_probe_after), `observe(auto)` reuses cached `last_ax_screen`
+        //    and stays on `ax_fast` instead of falling back to slow Vision/OCR.
+        let obs2 = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("auto".into()),
+                include_image: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs2.elements_engine, "ax_fast");
+        assert_eq!(obs2.element_count, obs1.element_count);
     }
 }

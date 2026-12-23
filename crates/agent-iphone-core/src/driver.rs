@@ -5632,6 +5632,7 @@ pub struct X86SimDriver {
     temp_seq: AtomicU64,
     launch_timeout: Option<Duration>,
     cmd_timeout: Option<Duration>,
+    #[cfg(unix)]
     simhid_socket_override: Option<PathBuf>,
 }
 
@@ -5673,6 +5674,7 @@ impl X86SimDriver {
             temp_seq: AtomicU64::new(1),
             launch_timeout: None,
             cmd_timeout: None,
+            #[cfg(unix)]
             simhid_socket_override: None,
         }
     }
@@ -5689,7 +5691,7 @@ impl X86SimDriver {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn with_simhid_socket(mut self, path: PathBuf) -> Self {
         self.simhid_socket_override = Some(path);
         self
@@ -5699,6 +5701,7 @@ impl X86SimDriver {
         self.cmd_timeout.unwrap_or_else(x86sim_cmd_timeout)
     }
 
+    #[cfg(unix)]
     fn resolve_simhid_socket(&self) -> Option<PathBuf> {
         if let Some(ref custom) = self.simhid_socket_override {
             return custom.exists().then(|| custom.clone());
@@ -5734,6 +5737,7 @@ impl X86SimDriver {
 
     /// Resample a 16-bit HID polyline to `target_samples` evenly spaced waypoints when requested,
     /// always preserving the exact start and end coordinates.
+    #[cfg(unix)]
     fn resample_hid_polyline(points: &[(u16, u16)], samples: Option<usize>) -> Vec<(u16, u16)> {
         let Some(target) = samples else {
             return points.to_vec();

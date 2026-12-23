@@ -34,27 +34,27 @@ pub const PINNED_KOREAN_REC_SHA256: &str =
 pub const PINNED_KOREAN_DICT_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt";
 pub const PINNED_KOREAN_DICT_SHA256: &str =
     "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7";
-/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, AetherUI v6.0.0 release).
-pub const PINNED_AETHER_COMMIT: &str = "3f1cc7a804ab9bb46f9dfc197387aee6f8af1005";
-pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-nano.onnx";
+/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, AetherUI v6.0.1 release).
+pub const PINNED_AETHER_COMMIT: &str = "6d785bd75c00d24bce3f78d5762a50cfc4402b57";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-nano.onnx";
 pub const PINNED_AETHER_NANO_SHA256: &str =
     "572a31466a8cb8ea4199c6bebc9a03c2b1af6939af9621a60be4ff71ccfb264e";
-pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-fast.onnx";
+pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-fast.onnx";
 pub const PINNED_AETHER_FAST_SHA256: &str =
-    "d8615e856ce96108f0d6d3185fc3bf00b5bd4274f5fa6d9463196df06dce31c2";
-pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-m.onnx";
+    "9e97006d19d5ca2a931c754ba24adda4b148e546c83dfff556fabbeed23479fb";
+pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-m.onnx";
 pub const PINNED_AETHER_M_SHA256: &str =
-    "78975271a7c1d547ec5174c1f4410884da30c62e65cd93effa570d50c5a7dc5e";
-pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-s.onnx";
+    "772ca887776435265c64584fa42eb8de517309af731945d595852a2f5725b977";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-s.onnx";
 pub const PINNED_AETHER_S_SHA256: &str =
-    "c0aef7057aa4d776a65b74ccb13a69ff6936ffbac7bf2fa237076be8d8213085";
-pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-omega-s.onnx";
+    "1556a55b443a71c021fb9ffbf967b599cc9bdbcb6dd5e4ae93b2559cc0d8b65e";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-omega-s.onnx";
 pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
-    "a5dde88129bc195d90486ab492fa022e01e34351bc0b57e0bb199a7a45e73bbf";
-pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-pro-v2.onnx";
+    "3e8f4c053cbd2120400ebf6464afe25fb92ba1a5bae743791ff0fd41eac39295";
+pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-pro-v2.onnx";
 pub const PINNED_AETHER_PRO_SHA256: &str =
     "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a";
-pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-omega-pro-v1.onnx";
+pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-omega-pro-v1.onnx";
 pub const PINNED_AETHER_OMEGA_PRO_SHA256: &str =
     "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967";
 pub const ONNX_THREADS_ENV: &str = "AGENT_IPHONE_ONNX_THREADS";
@@ -63,7 +63,7 @@ pub const AETHER_MAX_SIDE_ENV: &str = "AGENT_IPHONE_AETHER_MAX_SIDE";
 pub const AETHER_DYNAMIC_STRIDE: u32 = 32;
 pub const AETHER_DYNAMIC_MIN_SIDE: u32 = 160;
 
-/// Supported commit-pinned `minpeter/aether@3f1cc7a8` ONNX UI detector variants (AetherUI v6.0.0 Dynamic + Pro).
+/// Supported commit-pinned `minpeter/aether@6d785bd7` ONNX UI detector variants (AetherUI v6.0.1 Dynamic + Pro).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AetherModelVariant {
@@ -1229,7 +1229,7 @@ const OCR_ARTIFACTS: &[ModelArtifact] = &[
     },
 ];
 
-/// Canonical commit-pinned `minpeter/aether` v6.0.0 dynamic aspect-ratio UI detector pair (Apache-2.0):
+/// Canonical commit-pinned `minpeter/aether` v6.0.1 dynamic aspect-ratio UI detector pair (Apache-2.0):
 /// - `aether_ui_detect.onnx` (`aether-v6-fast.onnx`, 20.2 MiB, 1-class, stride-32 dyn640, ~73 ms 4T CPU on 9:19.5)
 /// - `aether_ui_omega_detect.onnx` (`aether-v6-omega-s.onnx`, 38.4 MiB, 10-role semantic, stride-32 dyn768 for sparse/0-AX UIs)
 #[allow(dead_code)]
@@ -3510,6 +3510,234 @@ pub fn annotate_switch_states(elements: &mut [UiElement], rgb: &image::RgbImage)
 static DARK_MODE_GAMMA_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| build_gamma_lut(0.60));
 
 #[cfg(any(feature = "onnx", test))]
+static UNIT_F32_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = (i as f32) / 255.0;
+    }
+    lut
+});
+
+#[cfg(any(feature = "onnx", test))]
+static DARK_GAMMA_UNIT_F32_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let gamma = &*DARK_MODE_GAMMA_LUT;
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = f32::from(gamma[i]) / 255.0;
+    }
+    lut
+});
+
+#[cfg(any(feature = "onnx", test))]
+const DBNET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+
+#[cfg(any(feature = "onnx", test))]
+const DBNET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+#[cfg(any(feature = "onnx", test))]
+static DBNET_BGR_F32_LUTS: LazyLock<[[f32; 256]; 3]> = LazyLock::new(|| {
+    let mut luts = [[0.0f32; 256]; 3];
+    for c in 0..3 {
+        for (i, slot) in luts[c].iter_mut().enumerate() {
+            *slot = ((i as f32) / 255.0 - DBNET_MEAN[c]) / DBNET_STD[c];
+        }
+    }
+    luts
+});
+
+#[cfg(any(feature = "onnx", test))]
+static DBNET_DARK_BGR_F32_LUTS: LazyLock<[[f32; 256]; 3]> = LazyLock::new(|| {
+    let gamma = &*DARK_MODE_GAMMA_LUT;
+    let mut luts = [[0.0f32; 256]; 3];
+    for c in 0..3 {
+        for (i, slot) in luts[c].iter_mut().enumerate() {
+            *slot = (f32::from(gamma[i]) / 255.0 - DBNET_MEAN[c]) / DBNET_STD[c];
+        }
+    }
+    luts
+});
+
+#[cfg(any(feature = "onnx", test))]
+static PPOCR_REC_F32_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = ((i as f32) / 255.0 - 0.5) / 0.5;
+    }
+    lut
+});
+
+/// Compute stride-aligned dynamic `(canvas_h, canvas_w)` matching `aether_ui.detector.compute_dynamic_canvas`.
+#[cfg(any(feature = "onnx", test))]
+pub fn compute_dynamic_canvas_hw(
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+    stride: u32,
+    min_side: u32,
+) -> (u32, u32) {
+    compute_dynamic_canvas(orig_w, orig_h, max_side, stride, min_side)
+}
+
+/// Resize an `RgbImage` (or a sub-crop of it) into a reusable tightly-packed RGB byte buffer
+/// using SIMD-accelerated bilinear convolution (`fast_image_resize`).
+#[cfg(feature = "onnx")]
+fn resize_rgb_bilinear_into(
+    resizer: &mut fast_image_resize::Resizer,
+    src: &image::RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    crop: Option<(u32, u32, u32, u32)>,
+    dst_buf: &mut Vec<u8>,
+) -> VisionResult<()> {
+    use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, images};
+
+    let (src_w, src_h) = src.dimensions();
+    let dst_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| VisionError::Execution("resize target dimensions overflow".into()))?;
+    if dst_len == 0 || src_w == 0 || src_h == 0 {
+        dst_buf.clear();
+        return Ok(());
+    }
+    if crop.is_none() && src_w == dst_w && src_h == dst_h {
+        dst_buf.clear();
+        dst_buf.extend_from_slice(src.as_raw());
+        return Ok(());
+    }
+
+    dst_buf.resize(dst_len, 0);
+    let src_view = images::ImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x3)
+        .map_err(|e| VisionError::Execution(format!("fast_image_resize src view error: {e}")))?;
+    let mut dst_view =
+        images::Image::from_slice_u8(dst_w, dst_h, &mut dst_buf[..dst_len], PixelType::U8x3)
+            .map_err(|e| {
+                VisionError::Execution(format!("fast_image_resize dst view error: {e}"))
+            })?;
+
+    let mut opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FirFilter::Bilinear))
+        .use_alpha(false);
+    if let Some((cx, cy, cw, ch)) = crop {
+        opts = opts.crop(f64::from(cx), f64::from(cy), f64::from(cw), f64::from(ch));
+    }
+    resizer
+        .resize(&src_view, &mut dst_view, &opts)
+        .map_err(|e| VisionError::Execution(format!("fast_image_resize failed: {e}")))
+}
+
+/// Pack a resized RGB buffer into a letterboxed `[1, 3, input_h, input_w]` NCHW FP32 scratch buffer
+/// using an arbitrary `[f32; 256]` channel LUT and branch-free planar slice writes.
+#[cfg(any(feature = "onnx", test))]
+#[allow(clippy::too_many_arguments)]
+fn pack_letterbox_nchw_f32_with_lut(
+    resized_rgb: &[u8],
+    new_w: usize,
+    new_h: usize,
+    input_w: usize,
+    input_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    lut: &[f32; 256],
+    dst: &mut Vec<f32>,
+) {
+    let hw = input_h * input_w;
+    let total = 3 * hw;
+    dst.resize(total, 0.0);
+    if new_w != input_w || new_h != input_h {
+        dst[..total].fill(114.0f32 / 255.0);
+    }
+    let (r_plane, rest) = dst[..total].split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
+    let src_stride = new_w * 3;
+    for y in 0..new_h {
+        let src_row = &resized_rgb[y * src_stride..(y + 1) * src_stride];
+        let dst_off = (y + pad_y) * input_w + pad_x;
+        let r_dst = &mut r_plane[dst_off..dst_off + new_w];
+        let g_dst = &mut g_plane[dst_off..dst_off + new_w];
+        let b_dst = &mut b_plane[dst_off..dst_off + new_w];
+        for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+            r_dst[x] = lut[usize::from(px[0])];
+            g_dst[x] = lut[usize::from(px[1])];
+            b_dst[x] = lut[usize::from(px[2])];
+        }
+    }
+}
+
+/// Pack a resized RGB buffer into a letterboxed `[1, 3, input_h, input_w]` NCHW FP32 scratch buffer
+/// using precomputed `[f32; 256]` LUTs and branch-free planar slice writes.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn pack_letterbox_nchw_f32(
+    resized_rgb: &[u8],
+    new_w: usize,
+    new_h: usize,
+    input_w: usize,
+    input_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    gamma_lift: bool,
+    dst: &mut Vec<f32>,
+) {
+    let lut = if gamma_lift {
+        &*DARK_GAMMA_UNIT_F32_LUT
+    } else {
+        &*UNIT_F32_LUT
+    };
+    pack_letterbox_nchw_f32_with_lut(
+        resized_rgb,
+        new_w,
+        new_h,
+        input_w,
+        input_h,
+        pad_x,
+        pad_y,
+        lut,
+        dst,
+    );
+}
+
+/// Pack a resized RGB buffer into a `[1, 3, nh, nw]` NCHW FP32 scratch buffer (no letterbox).
+#[cfg(any(feature = "onnx", test))]
+fn pack_rgb_nchw_f32(resized_rgb: &[u8], hw: usize, gamma_lift: bool, dst: &mut Vec<f32>) {
+    let total = 3 * hw;
+    dst.resize(total, 0.0);
+    let lut = if gamma_lift {
+        &*DARK_GAMMA_UNIT_F32_LUT
+    } else {
+        &*UNIT_F32_LUT
+    };
+    let (r_plane, rest) = dst[..total].split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
+    for (idx, px) in resized_rgb.as_chunks::<3>().0.iter().take(hw).enumerate() {
+        r_plane[idx] = lut[usize::from(px[0])];
+        g_plane[idx] = lut[usize::from(px[1])];
+        b_plane[idx] = lut[usize::from(px[2])];
+    }
+}
+
+/// Pack a resized RGB buffer into a PaddleOCR BGR-normalized `[1, 3, nh, nw]` NCHW FP32 buffer
+/// using precomputed per-channel LUTs (zero inner-loop divisions or branches).
+#[cfg(any(feature = "onnx", test))]
+fn pack_dbnet_bgr_nchw_f32(resized_rgb: &[u8], hw: usize, gamma_lift: bool, dst: &mut Vec<f32>) {
+    let total = 3 * hw;
+    dst.resize(total, 0.0);
+    let luts = if gamma_lift {
+        &*DBNET_DARK_BGR_F32_LUTS
+    } else {
+        &*DBNET_BGR_F32_LUTS
+    };
+    let (lut_b, lut_g, lut_r) = (&luts[0], &luts[1], &luts[2]);
+    let (b_plane, rest) = dst[..total].split_at_mut(hw);
+    let (g_plane, r_plane) = rest.split_at_mut(hw);
+    for (idx, px) in resized_rgb.as_chunks::<3>().0.iter().take(hw).enumerate() {
+        b_plane[idx] = lut_b[usize::from(px[2])];
+        g_plane[idx] = lut_g[usize::from(px[1])];
+        r_plane[idx] = lut_r[usize::from(px[0])];
+    }
+}
+
+#[cfg(any(feature = "onnx", test))]
 fn build_gamma_lut(gamma: f32) -> [u8; 256] {
     let mut lut = [0u8; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
@@ -3540,7 +3768,7 @@ pub fn compute_dark_mode_gamma(luma: f32) -> f32 {
     }
 }
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(test)]
 fn dark_mode_gamma_lut_for_image(img: &image::RgbImage) -> Option<[u8; 256]> {
     let gamma = compute_dark_mode_gamma(compute_subsampled_mean_luma(img));
     if gamma >= 0.999 {
@@ -3553,7 +3781,25 @@ fn dark_mode_gamma_lut_for_image(img: &image::RgbImage) -> Option<[u8; 256]> {
     }
 }
 
-#[cfg(any(feature = "onnx", test))]
+/// Build an FP32 `[0.0, 1.0]` channel LUT matching the smooth dark-mode gamma ramp
+/// (`luma <= 70 -> 0.60`, `luma >= 100 -> 1.00`), returning `None` when no lift is needed.
+#[cfg(feature = "onnx")]
+fn dark_mode_gamma_f32_lut_for_image(img: &image::RgbImage) -> Option<[f32; 256]> {
+    let gamma = compute_dark_mode_gamma(compute_subsampled_mean_luma(img));
+    if gamma >= 0.999 {
+        return None;
+    }
+    if (gamma - 0.60).abs() < 1e-4 {
+        return Some(*DARK_GAMMA_UNIT_F32_LUT);
+    }
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = (f32::from(i as u8) / 255.0).powf(gamma);
+    }
+    Some(lut)
+}
+
+#[cfg(feature = "onnx")]
 fn should_gamma_lift_dark_mode(img: &image::RgbImage) -> bool {
     compute_subsampled_mean_luma(img) < 85.0
 }
@@ -3846,29 +4092,60 @@ fn partition_rec_batches(
     ranges
 }
 
-/// Fill a batched PP-OCRv5 recognition NCHW tensor using canonical `0.0f32` right-padding
-/// (PP-OCRv5 SVTR zero-padding instead of `border_median_rgb` white-slab padding).
+/// Fill a batched PP-OCRv5 recognition NCHW tensor into reusable scratch `dst` using
+/// precomputed `PPOCR_REC_F32_LUT` and canonical `0.0f32` right-padding.
 #[cfg(any(feature = "onnx", test))]
-fn fill_rec_batch_tensor(crops: &[&image::RgbImage], rec_h: usize, max_w: usize) -> Vec<f32> {
+fn fill_rec_batch_tensor_slices_into(
+    crops: &[(&[u8], usize, usize)],
+    rec_h: usize,
+    max_w: usize,
+    dst: &mut Vec<f32>,
+) {
     let hw = rec_h * max_w;
-    let mut input_data = vec![0.0f32; crops.len() * 3 * hw];
-    for (b_idx, img) in crops.iter().enumerate() {
+    let total = crops.len() * 3 * hw;
+    dst.resize(total, 0.0);
+    dst[..total].fill(0.0);
+    let lut = &*PPOCR_REC_F32_LUT;
+    for (b_idx, &(raw, crop_w, crop_h)) in crops.iter().enumerate() {
         let base = b_idx * 3 * hw;
-        let w = (img.width() as usize).min(max_w);
-        let h = (img.height() as usize).min(rec_h);
+        let (b_plane, rest) = dst[base..base + 3 * hw].split_at_mut(hw);
+        let (g_plane, r_plane) = rest.split_at_mut(hw);
+        let w = crop_w.min(max_w);
+        let h = crop_h.min(rec_h);
+        let src_stride = crop_w * 3;
         for y in 0..h {
-            let row_off = y * max_w;
-            for x in 0..w {
-                let p = img.get_pixel(x as u32, y as u32);
-                let idx = row_off + x;
-                input_data[base + idx] = (f32::from(p[2]) / 255.0 - 0.5) / 0.5;
-                input_data[base + hw + idx] = (f32::from(p[1]) / 255.0 - 0.5) / 0.5;
-                input_data[base + 2 * hw + idx] = (f32::from(p[0]) / 255.0 - 0.5) / 0.5;
+            let src_row = &raw[y * src_stride..y * src_stride + w * 3];
+            let dst_off = y * max_w;
+            let b_dst = &mut b_plane[dst_off..dst_off + w];
+            let g_dst = &mut g_plane[dst_off..dst_off + w];
+            let r_dst = &mut r_plane[dst_off..dst_off + w];
+            for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+                b_dst[x] = lut[usize::from(px[2])];
+                g_dst[x] = lut[usize::from(px[1])];
+                r_dst[x] = lut[usize::from(px[0])];
             }
             // x in w..max_w remains strictly 0.0f32 (mid-gray zero padding).
         }
     }
-    input_data
+}
+
+/// Fill a batched PP-OCRv5 recognition NCHW tensor using canonical `0.0f32` right-padding
+/// (PP-OCRv5 SVTR zero-padding instead of `border_median_rgb` white-slab padding).
+#[cfg(test)]
+fn fill_rec_batch_tensor(crops: &[&image::RgbImage], rec_h: usize, max_w: usize) -> Vec<f32> {
+    let slices: Vec<(&[u8], usize, usize)> = crops
+        .iter()
+        .map(|img| {
+            (
+                img.as_raw().as_slice(),
+                img.width() as usize,
+                img.height() as usize,
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    fill_rec_batch_tensor_slices_into(&slices, rec_h, max_w, &mut out);
+    out
 }
 
 /// Decode one CTC sequence (`[seq_len, num_classes]`), auto-detecting post-Softmax probabilities vs
@@ -4130,27 +4407,28 @@ pub mod onnx_runtime {
     use crate::onnx_vision::{
         AETHER_DYNAMIC_MIN_SIDE, AETHER_DYNAMIC_STRIDE, AETHER_MAX_SIDE_ENV,
         AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant,
-        ArtifactFileFingerprint, DARK_MODE_GAMMA_LUT, DEFAULT_DFINE_CONF,
-        DEFAULT_VISION_RAW_MAX_BOXES, DEFAULT_VISION_RAW_TAIL_CONF, DFINE_ICON_DETECT_FILENAME,
-        DFINE_ICON_DETECT_UINT8_FILENAME, KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME,
-        OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, RawAetherBox,
-        RawOcrBox, VisionRawSnapshot, accept_rec_token_with_min_conf, annotate_switch_states,
+        ArtifactFileFingerprint, DEFAULT_DFINE_CONF, DEFAULT_VISION_RAW_MAX_BOXES,
+        DEFAULT_VISION_RAW_TAIL_CONF, DFINE_ICON_DETECT_FILENAME, DFINE_ICON_DETECT_UINT8_FILENAME,
+        KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME, OCR_DET_FILENAME, OMNIPARSER_FILENAME,
+        OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, RawAetherBox, RawOcrBox, UNIT_F32_LUT,
+        VisionRawSnapshot, accept_rec_token_with_min_conf, annotate_switch_states,
         compute_dbnet_resize_dims, compute_dynamic_canvas, ctc_valid_steps,
-        dark_mode_gamma_lut_for_image, decode_centernet_ui_outputs, decode_ctc_sequence,
+        dark_mode_gamma_f32_lut_for_image, decode_centernet_ui_outputs, decode_ctc_sequence,
         decode_dfine_outputs_with_roles_xy, decode_dfine_raw_tail_xy, detect_vision_info, ep_state,
-        execution_provider_cascade, extract_dbnet_boxes, fill_rec_batch_tensor,
+        execution_provider_cascade, extract_dbnet_boxes, fill_rec_batch_tensor_slices_into,
         fingerprint_artifact_file, fuse_text_and_icons_with_roles, nms_boxes_xyxy,
+        pack_dbnet_bgr_nchw_f32, pack_letterbox_nchw_f32_with_lut, pack_rgb_nchw_f32,
         partition_rec_batches, preserve_ocr_on_icon_detector_error,
-        preserve_ocr_on_icon_detector_error_with_roles, resolve_aether_ui_min_conf,
-        resolve_onnx_input_hw_for_image, resolve_onnx_intra_threads, resolve_vision_cache_dir,
-        select_aether_detector_slot, sha256_file, should_gamma_lift_dark_mode,
+        preserve_ocr_on_icon_detector_error_with_roles, resize_rgb_bilinear_into,
+        resolve_aether_ui_min_conf, resolve_onnx_input_hw_for_image, resolve_onnx_intra_threads,
+        resolve_vision_cache_dir, select_aether_detector_slot, sha256_file,
+        should_gamma_lift_dark_mode,
     };
-    use image::imageops::FilterType;
     use ort::environment::Environment;
     use ort::ep::ExecutionProviderDispatch;
     use ort::session::Session;
     use ort::session::builder::GraphOptimizationLevel;
-    use ort::value::Tensor;
+    use ort::value::{TensorRef, ValueType};
 
     static SHARED_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
@@ -4214,7 +4492,111 @@ pub mod onnx_runtime {
         Some(dispatch)
     }
 
+    /// Reusable per-worker SIMD resizer and scratch buffers to eliminate per-frame heap
+    /// allocations across scoped parallel threads and steady-state `observe` calls.
+    struct OnnxPreprocScratch {
+        resizer: fast_image_resize::Resizer,
+        rgb_buf: Vec<u8>,
+        tensor_buf: Vec<f32>,
+    }
+
+    impl OnnxPreprocScratch {
+        fn new() -> Self {
+            Self {
+                resizer: fast_image_resize::Resizer::new(),
+                rgb_buf: Vec::new(),
+                tensor_buf: Vec::new(),
+            }
+        }
+    }
+
+    const MAX_SCRATCH_POOL_LEN: usize = 8;
+
+    fn preproc_scratch_pool() -> &'static Mutex<Vec<OnnxPreprocScratch>> {
+        static POOL: OnceLock<Mutex<Vec<OnnxPreprocScratch>>> = OnceLock::new();
+        POOL.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    struct ScratchGuard(Option<OnnxPreprocScratch>);
+
+    impl ScratchGuard {
+        fn checkout() -> Self {
+            let item = preproc_scratch_pool()
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .unwrap_or_else(OnnxPreprocScratch::new);
+            Self(Some(item))
+        }
+    }
+
+    impl std::ops::Deref for ScratchGuard {
+        type Target = OnnxPreprocScratch;
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().expect("scratch present")
+        }
+    }
+
+    impl std::ops::DerefMut for ScratchGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.0.as_mut().expect("scratch present")
+        }
+    }
+
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(scratch) = self.0.take()
+                && let Ok(mut pool) = preproc_scratch_pool().lock()
+                && pool.len() < MAX_SCRATCH_POOL_LEN
+            {
+                pool.push(scratch);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DynamicHwSymbols {
+        batch: Option<String>,
+        height: String,
+        width: String,
+    }
+
+    fn extract_dynamic_hw_symbols(session: &Session) -> Option<DynamicHwSymbols> {
+        let input = session.inputs().first()?;
+        let ValueType::Tensor {
+            shape,
+            dimension_symbols,
+            ..
+        } = input.dtype()
+        else {
+            return None;
+        };
+        if shape.len() < 4 || dimension_symbols.len() < 4 {
+            return None;
+        }
+        let h_dyn = shape[2] <= 0 && !dimension_symbols[2].is_empty();
+        let w_dyn = shape[3] <= 0 && !dimension_symbols[3].is_empty();
+        if !h_dyn || !w_dyn {
+            return None;
+        }
+        let batch = (shape[0] <= 0 && !dimension_symbols[0].is_empty())
+            .then(|| dimension_symbols[0].clone());
+        Some(DynamicHwSymbols {
+            batch,
+            height: dimension_symbols[2].clone(),
+            width: dimension_symbols[3].clone(),
+        })
+    }
+
     fn load_ort_session(env: &Environment, model_path: &Path) -> Option<Session> {
+        load_ort_session_with_overrides(env, model_path, &[])
+    }
+
+    fn load_ort_session_with_overrides(
+        env: &Environment,
+        model_path: &Path,
+        dim_overrides: &[(&str, i64)],
+    ) -> Option<Session> {
         if !model_path.is_file() {
             return None;
         }
@@ -4246,6 +4628,16 @@ pub mod onnx_runtime {
                     return None;
                 }
             };
+            let builder = match builder.with_memory_pattern(true) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::debug!(
+                        "Failed to enable memory pattern for '{}': {e}",
+                        model_path.display()
+                    );
+                    return None;
+                }
+            };
             let builder = match builder.with_intra_threads(intra) {
                 Ok(b) => b,
                 Err(e) => {
@@ -4261,7 +4653,7 @@ pub mod onnx_runtime {
                 Err(e) => {
                     tracing::warn!(
                         "Failed to set inter_threads(1) for '{}': {e}",
-                        model_path.display()
+                        p_disp(model_path)
                     );
                     return None;
                 }
@@ -4286,6 +4678,31 @@ pub mod onnx_runtime {
                     return None;
                 }
             };
+            // Best-effort CPU throughput tuning (safe to ignore on older libonnxruntime builds).
+            for (k, v) in [
+                ("session.set_denormal_as_zero", "1"),
+                ("optimization.enable_gelu_approximation", "1"),
+                ("optimization.enable_cast_chain_elimination", "1"),
+            ] {
+                if let Ok(next) = builder.with_config_entry(k, v) {
+                    builder = next;
+                } else {
+                    // `with_config_entry` consumes `builder` on error; should never fail for valid ASCII.
+                    return None;
+                }
+            }
+            for &(dim_name, dim_val) in dim_overrides {
+                match builder.with_dimension_override(dim_name, dim_val) {
+                    Ok(next) => builder = next,
+                    Err(e) => {
+                        tracing::debug!(
+                            "Failed to set dimension override {dim_name}={dim_val} for '{}': {e}",
+                            model_path.display()
+                        );
+                        return None;
+                    }
+                }
+            }
             if let Some(dispatch) = dispatch_for_ep(ep)
                 && let Err(e) = dispatch.register(&mut builder)
             {
@@ -4318,6 +4735,146 @@ pub mod onnx_runtime {
             }
         }
         None
+    }
+
+    fn p_disp(p: &Path) -> std::path::Display<'_> {
+        p.display()
+    }
+
+    const MAX_STATIC_SHAPE_SESSIONS_PER_MODEL: usize = 4;
+
+    struct StaticShapeBucket {
+        fingerprint: ArtifactFileFingerprint,
+        /// Ordered `(input_h, input_w, session)` list; most recently used at the back.
+        entries: Vec<(u32, u32, Arc<Mutex<Session>>)>,
+    }
+
+    type StaticShapeCacheMap = HashMap<PathBuf, StaticShapeBucket>;
+
+    fn static_shape_session_cache() -> &'static Mutex<StaticShapeCacheMap> {
+        static CACHE: OnceLock<Mutex<StaticShapeCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Return a static-shape specialized `Session` for a dynamic-H/W ONNX model (such as
+    /// AetherUI v6 `[1, 3, height, width]`) by binding its symbolic spatial dims via
+    /// `AddFreeDimensionOverrideByName`. This allows ORT L3 to constant-fold all `Shape`/anchor/
+    /// pos-embed subgraphs (`~173` fewer nodes on `v6-s`) and run with a static `memory_pattern`
+    /// arena. Falls back seamlessly to `base_sess` if the model is already static or override fails.
+    pub(crate) fn cached_ort_session_for_hw(
+        path: &Path,
+        base_sess: &Arc<Mutex<Session>>,
+        target_h: u32,
+        target_w: u32,
+    ) -> VisionResult<Arc<Mutex<Session>>> {
+        let dyn_syms = {
+            let guard = base_sess
+                .lock()
+                .map_err(|_| VisionError::Execution("ONNX session mutex poisoned".into()))?;
+            extract_dynamic_hw_symbols(&guard)
+        };
+        let Some(syms) = dyn_syms else {
+            return Ok(Arc::clone(base_sess));
+        };
+        let Some(fp) = fingerprint_artifact_file(path) else {
+            return Ok(Arc::clone(base_sess));
+        };
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+        // Fast path: check LRU static-shape cache.
+        {
+            let mut guard = static_shape_session_cache().lock().map_err(|_| {
+                VisionError::Execution("ONNX static-shape session cache mutex poisoned".into())
+            })?;
+            if let Some(bucket) = guard.get_mut(&canonical)
+                && bucket.fingerprint == fp
+                && let Some(pos) = bucket
+                    .entries
+                    .iter()
+                    .position(|(h, w, _)| *h == target_h && *w == target_w)
+            {
+                let entry = bucket.entries.remove(pos);
+                let sess = Arc::clone(&entry.2);
+                bucket.entries.push(entry);
+                return Ok(sess);
+            }
+        }
+
+        // Slow path: compile static-shape session specialized for (target_h, target_w).
+        let env = shared_ort_env()?;
+        let mut overrides: Vec<(&str, i64)> = Vec::with_capacity(3);
+        if let Some(ref b_sym) = syms.batch {
+            overrides.push((b_sym.as_str(), 1));
+        }
+        overrides.push((syms.height.as_str(), i64::from(target_h)));
+        overrides.push((syms.width.as_str(), i64::from(target_w)));
+
+        let Some(specialized) = load_ort_session_with_overrides(env, &canonical, &overrides) else {
+            return Ok(Arc::clone(base_sess));
+        };
+        let shared = Arc::new(Mutex::new(specialized));
+        let mut guard = static_shape_session_cache().lock().map_err(|_| {
+            VisionError::Execution("ONNX static-shape session cache mutex poisoned".into())
+        })?;
+        let bucket = guard.entry(canonical).or_insert_with(|| StaticShapeBucket {
+            fingerprint: fp.clone(),
+            entries: Vec::new(),
+        });
+        if bucket.fingerprint != fp {
+            bucket.fingerprint = fp;
+            bucket.entries.clear();
+        }
+        if let Some(pos) = bucket
+            .entries
+            .iter()
+            .position(|(h, w, _)| *h == target_h && *w == target_w)
+        {
+            let entry = bucket.entries.remove(pos);
+            let existing = Arc::clone(&entry.2);
+            bucket.entries.push(entry);
+            return Ok(existing);
+        }
+        if bucket.entries.len() >= MAX_STATIC_SHAPE_SESSIONS_PER_MODEL {
+            bucket.entries.remove(0);
+        }
+        bucket
+            .entries
+            .push((target_h, target_w, Arc::clone(&shared)));
+        Ok(shared)
+    }
+
+    /// Upgrade a dynamic-H/W detector session to a static-shape specialized session for `rgb`
+    /// using AetherUI v6's stride-32 aspect-preserving canvas. Static-shape models pass through
+    /// untouched with zero overhead.
+    fn specialize_detector_session_for_rgb(
+        base_sess: Arc<Mutex<Session>>,
+        kind: DetectorKind,
+        model_path: &Path,
+        rgb: &image::RgbImage,
+    ) -> VisionResult<Arc<Mutex<Session>>> {
+        if !matches!(
+            kind,
+            DetectorKind::AetherPrimary | DetectorKind::AetherOmega | DetectorKind::Dfine
+        ) {
+            return Ok(base_sess);
+        }
+        let has_dyn = base_sess
+            .lock()
+            .map_err(|_| VisionError::Execution("ONNX session mutex poisoned".into()))
+            .map(|s| extract_dynamic_hw_symbols(&s).is_some())?;
+        if !has_dyn {
+            return Ok(base_sess);
+        }
+        let max_side = cached_detector_meta(model_path, kind).max_side_hint;
+        let (orig_w, orig_h) = rgb.dimensions();
+        let (target_h, target_w) = compute_dynamic_canvas(
+            orig_w,
+            orig_h,
+            max_side,
+            AETHER_DYNAMIC_STRIDE,
+            AETHER_DYNAMIC_MIN_SIDE,
+        );
+        cached_ort_session_for_hw(model_path, &base_sess, target_h, target_w)
     }
 
     type SessionCacheMap = HashMap<PathBuf, (ArtifactFileFingerprint, Arc<Mutex<Session>>)>;
@@ -4554,16 +5111,6 @@ pub mod onnx_runtime {
         Ok(None)
     }
 
-    fn resolve_detector_session(
-        cache_dir: &Path,
-        prefer_semantic_roles: bool,
-    ) -> VisionResult<Option<(Arc<Mutex<Session>>, DetectorKind)>> {
-        Ok(
-            resolve_detector_session_with_path(cache_dir, prefer_semantic_roles)?
-                .map(|(sess, kind, _)| (sess, kind)),
-        )
-    }
-
     /// Run DBNet (`ocr_det.onnx`) to find text-line bounding boxes in image pixel space.
     fn run_dbnet_det(
         session: &mut Session,
@@ -4573,33 +5120,26 @@ pub mod onnx_runtime {
         let (full_w, full_h) = img.dimensions();
         let gamma_lift = auto_invert_dark && should_gamma_lift_dark_mode(img);
         let (nw, nh) = compute_dbnet_resize_dims(full_w, full_h, None);
-        let resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
-
         let hw = (nh as usize) * (nw as usize);
-        let mut input_data = vec![0.0f32; 3 * hw];
-        const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-        const STD: [f32; 3] = [0.229, 0.224, 0.225];
-        let lut = &*DARK_MODE_GAMMA_LUT;
-        let raw = resized.as_raw();
-        for (idx, px) in raw.as_chunks::<3>().0.iter().enumerate() {
-            let (r, g, b) = if gamma_lift {
-                (
-                    lut[usize::from(px[0])],
-                    lut[usize::from(px[1])],
-                    lut[usize::from(px[2])],
-                )
-            } else {
-                (px[0], px[1], px[2])
-            };
-            // BGR order matching OpenCV/PaddleOCR
-            input_data[idx] = (f32::from(b) / 255.0 - MEAN[0]) / STD[0];
-            input_data[hw + idx] = (f32::from(g) / 255.0 - MEAN[1]) / STD[1];
-            input_data[2 * hw + idx] = (f32::from(r) / 255.0 - MEAN[2]) / STD[2];
-        }
+
+        let mut scratch = ScratchGuard::checkout();
+        let scratch = &mut *scratch;
+        resize_rgb_bilinear_into(
+            &mut scratch.resizer,
+            img,
+            nw,
+            nh,
+            None,
+            &mut scratch.rgb_buf,
+        )?;
+        pack_dbnet_bgr_nchw_f32(&scratch.rgb_buf, hw, gamma_lift, &mut scratch.tensor_buf);
 
         let input_name = session.inputs()[0].name().to_string();
-        let tensor = Tensor::from_array(([1usize, 3, nh as usize, nw as usize], input_data))
-            .map_err(|e| VisionError::Execution(e.to_string()))?;
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, nh as usize, nw as usize],
+            &scratch.tensor_buf[..3 * hw],
+        ))
+        .map_err(|e| VisionError::Execution(e.to_string()))?;
         let outputs = session
             .run(ort::inputs![input_name => tensor])
             .map_err(|e| VisionError::Execution(e.to_string()))?;
@@ -4637,9 +5177,13 @@ pub mod onnx_runtime {
             orig_idx: usize,
             bounds: Bounds,
             rec_w: u32,
-            resized: image::RgbImage,
+            /// Byte range inside `crop_arena` storing tightly-packed `rec_w * rec_h * 3` RGB bytes.
+            buf_range: std::ops::Range<usize>,
         }
 
+        let mut scratch = ScratchGuard::checkout();
+        let scratch = &mut *scratch;
+        let mut crop_arena: Vec<u8> = Vec::new();
         let mut prepared = Vec::with_capacity(boxes.len());
         for (orig_idx, bounds) in boxes.iter().enumerate() {
             let x1 = bounds.x.clamp(0, full_w.saturating_sub(1) as i32) as u32;
@@ -4651,16 +5195,26 @@ pub mod onnx_runtime {
             }
             let crop_w = x2 - x1;
             let crop_h = y2 - y1;
-            let crop = image::imageops::crop_imm(img, x1, y1, crop_w, crop_h).to_image();
             let rec_w: u32 = ((crop_w as f32 / crop_h as f32) * rec_h as f32)
                 .ceil()
                 .clamp(16.0, 1280.0) as u32;
-            let resized = image::imageops::resize(&crop, rec_w, rec_h, FilterType::Triangle);
+            // Single-pass SIMD crop + bilinear resize directly from `&img` (zero intermediate crop copy).
+            resize_rgb_bilinear_into(
+                &mut scratch.resizer,
+                img,
+                rec_w,
+                rec_h,
+                Some((x1, y1, crop_w, crop_h)),
+                &mut scratch.rgb_buf,
+            )?;
+            let start = crop_arena.len();
+            crop_arena.extend_from_slice(&scratch.rgb_buf);
+            let end = crop_arena.len();
             prepared.push(PreparedCrop {
                 orig_idx,
                 bounds: *bounds,
                 rec_w,
-                resized,
+                buf_range: start..end,
             });
         }
 
@@ -4686,11 +5240,18 @@ pub mod onnx_runtime {
                 .unwrap_or(16)
                 .next_multiple_of(8) as usize;
             let h = rec_h as usize;
-            let crop_refs: Vec<&image::RgbImage> = chunk.iter().map(|c| &c.resized).collect();
-            let input_data = fill_rec_batch_tensor(&crop_refs, h, max_w);
+            let crop_slices: Vec<(&[u8], usize, usize)> = chunk
+                .iter()
+                .map(|c| (&crop_arena[c.buf_range.clone()], c.rec_w as usize, h))
+                .collect();
+            fill_rec_batch_tensor_slices_into(&crop_slices, h, max_w, &mut scratch.tensor_buf);
+            let tensor_len = batch_size * 3 * h * max_w;
 
-            let tensor = Tensor::from_array(([batch_size, 3, h, max_w], input_data))
-                .map_err(|e| VisionError::Execution(e.to_string()))?;
+            let tensor = TensorRef::from_array_view((
+                [batch_size, 3, h, max_w],
+                &scratch.tensor_buf[..tensor_len],
+            ))
+            .map_err(|e| VisionError::Execution(e.to_string()))?;
             let outputs = session
                 .run(ort::inputs![input_name.as_str() => tensor])
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
@@ -4758,29 +5319,26 @@ pub mod onnx_runtime {
             let nw = (((full_w as f32 * scale / 32.0).round() as u32) * 32).max(32);
             let nh = (((full_h as f32 * scale / 32.0).round() as u32) * 32).max(32);
             let gamma_lift = should_gamma_lift_dark_mode(img);
-            let resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
-
             let hw = (nh as usize) * (nw as usize);
-            let mut input_data = vec![0.0f32; 3 * hw];
-            let lut = &*DARK_MODE_GAMMA_LUT;
-            for (idx, px) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
-                let (r, g, b) = if gamma_lift {
-                    (
-                        lut[usize::from(px[0])],
-                        lut[usize::from(px[1])],
-                        lut[usize::from(px[2])],
-                    )
-                } else {
-                    (px[0], px[1], px[2])
-                };
-                input_data[idx] = f32::from(r) / 255.0;
-                input_data[hw + idx] = f32::from(g) / 255.0;
-                input_data[2 * hw + idx] = f32::from(b) / 255.0;
-            }
+
+            let mut scratch = ScratchGuard::checkout();
+            let scratch = &mut *scratch;
+            resize_rgb_bilinear_into(
+                &mut scratch.resizer,
+                img,
+                nw,
+                nh,
+                None,
+                &mut scratch.rgb_buf,
+            )?;
+            pack_rgb_nchw_f32(&scratch.rgb_buf, hw, gamma_lift, &mut scratch.tensor_buf);
 
             let input_name = session.inputs()[0].name().to_string();
-            let tensor = Tensor::from_array(([1usize, 3, nh as usize, nw as usize], input_data))
-                .map_err(|e| VisionError::Execution(e.to_string()))?;
+            let tensor = TensorRef::from_array_view((
+                [1usize, 3, nh as usize, nw as usize],
+                &scratch.tensor_buf[..3 * hw],
+            ))
+            .map_err(|e| VisionError::Execution(e.to_string()))?;
             let outputs = session
                 .run(ort::inputs![input_name => tensor])
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
@@ -4909,7 +5467,7 @@ pub mod onnx_runtime {
                     .is_some_and(|dims| dims.len() == 4 && dims[1] == 5);
 
             let gamma_lut_opt = if auto_invert_dark {
-                dark_mode_gamma_lut_for_image(rgb)
+                dark_mode_gamma_f32_lut_for_image(rgb)
             } else {
                 None
             };
@@ -4922,36 +5480,36 @@ pub mod onnx_runtime {
             let pad_y = (input_h - new_h) / 2;
             let scale_x = new_w as f32 / orig_w.max(1) as f32;
             let scale_y = new_h as f32 / orig_h.max(1) as f32;
-            let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Triangle);
-
             let hw = (input_h as usize) * (input_w as usize);
-            let mut input_data = vec![114.0f32 / 255.0; 3 * hw];
-            let raw = resized.as_raw();
-            let stride = (new_w as usize) * 3;
-            for y in 0..new_h as usize {
-                let dst_y = y + pad_y as usize;
-                let row = &raw[y * stride..(y + 1) * stride];
-                let dst_row = dst_y * (input_w as usize) + pad_x as usize;
-                for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
-                    let idx = dst_row + x;
-                    let (r, g, b) = if let Some(ref lut) = gamma_lut_opt {
-                        (
-                            lut[usize::from(px[0])],
-                            lut[usize::from(px[1])],
-                            lut[usize::from(px[2])],
-                        )
-                    } else {
-                        (px[0], px[1], px[2])
-                    };
-                    input_data[idx] = f32::from(r) / 255.0;
-                    input_data[hw + idx] = f32::from(g) / 255.0;
-                    input_data[2 * hw + idx] = f32::from(b) / 255.0;
-                }
-            }
 
-            let tensor =
-                Tensor::from_array(([1usize, 3, input_h as usize, input_w as usize], input_data))
-                    .map_err(|e| VisionError::Execution(e.to_string()))?;
+            let mut scratch = ScratchGuard::checkout();
+            let scratch = &mut *scratch;
+            resize_rgb_bilinear_into(
+                &mut scratch.resizer,
+                rgb,
+                new_w,
+                new_h,
+                None,
+                &mut scratch.rgb_buf,
+            )?;
+            let lut = gamma_lut_opt.as_ref().unwrap_or(&UNIT_F32_LUT);
+            pack_letterbox_nchw_f32_with_lut(
+                &scratch.rgb_buf,
+                new_w as usize,
+                new_h as usize,
+                input_w as usize,
+                input_h as usize,
+                pad_x as usize,
+                pad_y as usize,
+                lut,
+                &mut scratch.tensor_buf,
+            );
+
+            let tensor = TensorRef::from_array_view((
+                [1usize, 3, input_h as usize, input_w as usize],
+                &scratch.tensor_buf[..3 * hw],
+            ))
+            .map_err(|e| VisionError::Execution(e.to_string()))?;
             let outputs = session
                 .run(ort::inputs![input_name.as_str() => tensor])
                 .map_err(|e| VisionError::Execution(e.to_string()))?;
@@ -5082,11 +5640,12 @@ pub mod onnx_runtime {
             prefer_semantic_roles: bool,
             auto_invert_dark: bool,
         ) -> VisionResult<Option<VisionRawSnapshot>> {
-            let Some((sess_arc, kind, model_path)) =
+            let Some((base_sess, kind, model_path)) =
                 resolve_detector_session_with_path(&self.cache_dir, prefer_semantic_roles)?
             else {
                 return Ok(None);
             };
+            let sess_arc = specialize_detector_session_for_rgb(base_sess, kind, &model_path, rgb)?;
             let meta = cached_detector_meta(&model_path, kind);
             let mut session = sess_arc
                 .lock()
@@ -5159,21 +5718,39 @@ pub mod onnx_runtime {
             min_conf_override: Option<f32>,
             prefer_semantic_roles: bool,
         ) -> VisionResult<Vec<(Bounds, f64, &'static str)>> {
-            let Some((sess_arc, kind)) =
-                resolve_detector_session(&self.cache_dir, prefer_semantic_roles)?
+            let Some((base_sess, kind, model_path)) =
+                resolve_detector_session_with_path(&self.cache_dir, prefer_semantic_roles)?
             else {
                 return Ok(Vec::new());
             };
+            let meta = cached_detector_meta(&model_path, kind);
+            let sess_arc = specialize_detector_session_for_rgb(base_sess, kind, &model_path, rgb)?;
             let mut session = sess_arc
                 .lock()
                 .map_err(|_| VisionError::Execution("ONNX detector mutex poisoned".into()))?;
             match kind {
                 DetectorKind::AetherOmega | DetectorKind::AetherPrimary => {
-                    Self::detect_icons_with_dfine_roles(&mut session, rgb, min_conf_override, true)
+                    Self::detect_icons_with_dfine_roles_opts_raw(
+                        &mut session,
+                        rgb,
+                        min_conf_override,
+                        true,
+                        true,
+                        false,
+                        Some(meta.max_side_hint),
+                    )
+                    .map(|(boxes, _)| boxes)
                 }
-                DetectorKind::Dfine => {
-                    Self::detect_icons_with_dfine_roles(&mut session, rgb, min_conf_override, false)
-                }
+                DetectorKind::Dfine => Self::detect_icons_with_dfine_roles_opts_raw(
+                    &mut session,
+                    rgb,
+                    min_conf_override,
+                    false,
+                    true,
+                    false,
+                    Some(meta.max_side_hint),
+                )
+                .map(|(boxes, _)| boxes),
                 DetectorKind::OmniParser => Ok(Self::detect_icons_with_session(
                     &mut session,
                     rgb,
@@ -5300,12 +5877,20 @@ pub mod onnx_runtime {
                 Option<(DetectorMeta, DetectorRawOutput)>,
             );
             let run_detector = || -> DetRunOut {
-                let Some((sess_arc, kind, model_path)) = detector_triple else {
+                let Some((base_sess, kind, model_path)) = detector_triple else {
                     return (Vec::new(), "omniparser", None);
                 };
                 let meta = cached_detector_meta(&model_path, kind);
                 let max_side_hint = Some(meta.max_side_hint);
                 let meta_opt = capture_raw.then_some(meta);
+                let sess_arc =
+                    match specialize_detector_session_for_rgb(base_sess, kind, &model_path, rgb) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::warn!("ONNX static-shape specialization failed ({err})");
+                            return (Vec::new(), "omniparser", None);
+                        }
+                    };
                 let Ok(mut session) = sess_arc.lock() else {
                     tracing::warn!("ONNX detector session mutex poisoned");
                     return (Vec::new(), "omniparser", None);
@@ -7825,5 +8410,197 @@ mod tests {
         let light = image::RgbImage::from_pixel(32, 32, image::Rgb([238, 240, 244]));
         assert_eq!(appearance_from_luma(compute_mean_luma_rgb(&dark)), "dark");
         assert_eq!(appearance_from_luma(compute_mean_luma_rgb(&light)), "light");
+    }
+
+    #[test]
+    fn compute_dynamic_canvas_hw_matches_aether_v6_contract() {
+        // iPhone 15 Pro (1179x2556) @768 -> 768x384 (H, W) stride-32 aligned
+        assert_eq!(
+            compute_dynamic_canvas_hw(1179, 2556, 768, 32, 160),
+            (768, 384)
+        );
+        // Android 9:20 (1080x2400) @768 -> 768x352
+        assert_eq!(
+            compute_dynamic_canvas_hw(1080, 2400, 768, 32, 160),
+            (768, 352)
+        );
+        // Desktop 16:9 (1920x1080) @768 -> 448x768
+        assert_eq!(
+            compute_dynamic_canvas_hw(1920, 1080, 768, 32, 160),
+            (448, 768)
+        );
+        // iPhone 15 Pro Max (1290x2796) @640 -> 640x320
+        assert_eq!(
+            compute_dynamic_canvas_hw(1290, 2796, 640, 32, 160),
+            (640, 320)
+        );
+        // Extreme narrow aspect clamps short side to min_side=160
+        assert_eq!(
+            compute_dynamic_canvas_hw(2000, 100, 768, 32, 160),
+            (160, 768)
+        );
+    }
+
+    #[test]
+    fn lut_packers_match_scalar_reference_normal_and_dark() {
+        let w = 7usize;
+        let h = 5usize;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 37 + y * 19) % 256) as u8);
+                rgb.push(((x * 13 + y * 53 + 7) % 256) as u8);
+                rgb.push(((x * 71 + y * 29 + 11) % 256) as u8);
+            }
+        }
+        let gamma_lut = &*DARK_MODE_GAMMA_LUT;
+
+        for gamma_lift in [false, true] {
+            // 1. Letterbox packer (new_w=7, new_h=5 into 11x9 with pad_x=2, pad_y=2)
+            let mut lb = Vec::new();
+            pack_letterbox_nchw_f32(&rgb, w, h, 11, 9, 2, 2, gamma_lift, &mut lb);
+            let hw = 11 * 9;
+            assert_eq!(lb.len(), 3 * hw);
+            let pad_val = 114.0f32 / 255.0;
+            // Corner pixel is gray padding
+            assert!((lb[0] - pad_val).abs() < 1e-6);
+            assert!((lb[hw] - pad_val).abs() < 1e-6);
+            assert!((lb[2 * hw] - pad_val).abs() < 1e-6);
+            // Interior pixels match scalar reference
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * 3;
+                    let d = (y + 2) * 11 + (x + 2);
+                    let r = if gamma_lift {
+                        gamma_lut[usize::from(rgb[s])]
+                    } else {
+                        rgb[s]
+                    };
+                    let g = if gamma_lift {
+                        gamma_lut[usize::from(rgb[s + 1])]
+                    } else {
+                        rgb[s + 1]
+                    };
+                    let b = if gamma_lift {
+                        gamma_lut[usize::from(rgb[s + 2])]
+                    } else {
+                        rgb[s + 2]
+                    };
+                    assert!((lb[d] - f32::from(r) / 255.0).abs() < 1e-6);
+                    assert!((lb[hw + d] - f32::from(g) / 255.0).abs() < 1e-6);
+                    assert!((lb[2 * hw + d] - f32::from(b) / 255.0).abs() < 1e-6);
+                }
+            }
+
+            // 2. Direct RGB packer
+            let mut flat = Vec::new();
+            pack_rgb_nchw_f32(&rgb, w * h, gamma_lift, &mut flat);
+            assert_eq!(flat.len(), 3 * w * h);
+            for i in 0..(w * h) {
+                let r = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3])]
+                } else {
+                    rgb[i * 3]
+                };
+                let g = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3 + 1])]
+                } else {
+                    rgb[i * 3 + 1]
+                };
+                let b = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3 + 2])]
+                } else {
+                    rgb[i * 3 + 2]
+                };
+                assert!((flat[i] - f32::from(r) / 255.0).abs() < 1e-6);
+                assert!((flat[w * h + i] - f32::from(g) / 255.0).abs() < 1e-6);
+                assert!((flat[2 * w * h + i] - f32::from(b) / 255.0).abs() < 1e-6);
+            }
+
+            // 3. DBNet BGR packer
+            let mut db = Vec::new();
+            pack_dbnet_bgr_nchw_f32(&rgb, w * h, gamma_lift, &mut db);
+            assert_eq!(db.len(), 3 * w * h);
+            for i in 0..(w * h) {
+                let r = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3])]
+                } else {
+                    rgb[i * 3]
+                };
+                let g = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3 + 1])]
+                } else {
+                    rgb[i * 3 + 1]
+                };
+                let b = if gamma_lift {
+                    gamma_lut[usize::from(rgb[i * 3 + 2])]
+                } else {
+                    rgb[i * 3 + 2]
+                };
+                let eb = (f32::from(b) / 255.0 - DBNET_MEAN[0]) / DBNET_STD[0];
+                let eg = (f32::from(g) / 255.0 - DBNET_MEAN[1]) / DBNET_STD[1];
+                let er = (f32::from(r) / 255.0 - DBNET_MEAN[2]) / DBNET_STD[2];
+                assert!((db[i] - eb).abs() < 1e-6);
+                assert!((db[w * h + i] - eg).abs() < 1e-6);
+                assert!((db[2 * w * h + i] - er).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn simd_resize_and_crop_match_image_triangle_filter() {
+        use image::imageops::FilterType;
+
+        let mut img = image::RgbImage::new(240, 360);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = ((x * 255) / 240) as u8;
+            let g = ((y * 255) / 360) as u8;
+            let b = (((x + y) * 127) / 600) as u8;
+            *px = image::Rgb([r, g, b]);
+        }
+
+        let mut resizer = fast_image_resize::Resizer::new();
+        let mut buf = Vec::new();
+
+        // Full-frame resize parity
+        resize_rgb_bilinear_into(&mut resizer, &img, 80, 120, None, &mut buf).unwrap();
+        let ref_img = image::imageops::resize(&img, 80, 120, FilterType::Triangle);
+        assert_eq!(buf.len(), ref_img.as_raw().len());
+        let max_diff_full = buf
+            .iter()
+            .zip(ref_img.as_raw().iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff_full <= 2,
+            "full SIMD resize max pixel diff {max_diff_full} exceeded tolerance"
+        );
+
+        // Single-pass crop+resize parity (PP-OCRv5 Rec path)
+        let (cx, cy, cw, ch) = (32, 80, 160, 44);
+        resize_rgb_bilinear_into(
+            &mut resizer,
+            &img,
+            174,
+            48,
+            Some((cx, cy, cw, ch)),
+            &mut buf,
+        )
+        .unwrap();
+        let ref_crop = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
+        let ref_crop_resized = image::imageops::resize(&ref_crop, 174, 48, FilterType::Triangle);
+        assert_eq!(buf.len(), ref_crop_resized.as_raw().len());
+        let max_diff_crop = buf
+            .iter()
+            .zip(ref_crop_resized.as_raw().iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff_crop <= 2,
+            "crop+resize SIMD max pixel diff {max_diff_crop} exceeded tolerance"
+        );
     }
 }

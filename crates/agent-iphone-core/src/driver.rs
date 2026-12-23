@@ -5632,6 +5632,7 @@ pub struct X86SimDriver {
     temp_seq: AtomicU64,
     launch_timeout: Option<Duration>,
     cmd_timeout: Option<Duration>,
+    #[cfg(unix)]
     simhid_socket_override: Option<PathBuf>,
 }
 
@@ -5673,6 +5674,7 @@ impl X86SimDriver {
             temp_seq: AtomicU64::new(1),
             launch_timeout: None,
             cmd_timeout: None,
+            #[cfg(unix)]
             simhid_socket_override: None,
         }
     }
@@ -5689,7 +5691,7 @@ impl X86SimDriver {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn with_simhid_socket(mut self, path: PathBuf) -> Self {
         self.simhid_socket_override = Some(path);
         self
@@ -5699,6 +5701,7 @@ impl X86SimDriver {
         self.cmd_timeout.unwrap_or_else(x86sim_cmd_timeout)
     }
 
+    #[cfg(unix)]
     fn resolve_simhid_socket(&self) -> Option<PathBuf> {
         if let Some(ref custom) = self.simhid_socket_override {
             return custom.exists().then(|| custom.clone());
@@ -5734,6 +5737,7 @@ impl X86SimDriver {
 
     /// Resample a 16-bit HID polyline to `target_samples` evenly spaced waypoints when requested,
     /// always preserving the exact start and end coordinates.
+    #[cfg(unix)]
     fn resample_hid_polyline(points: &[(u16, u16)], samples: Option<usize>) -> Vec<(u16, u16)> {
         let Some(target) = samples else {
             return points.to_vec();
@@ -9125,7 +9129,19 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         std::fs::write(&raw_bin, b"#!/bin/sh\n").unwrap();
         std::fs::write(&wrapper_bin, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
+        let expected_app_bin = {
+            std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
+            std::fs::canonicalize(&app_bin).unwrap_or(app_bin)
+        };
+        #[cfg(not(unix))]
+        let expected_app_bin = {
+            let cli_dir = home.join(".local/share/x86sim/cli");
+            let fallback_bin = home.join(".local/share/x86sim/bin");
+            std::fs::create_dir_all(&cli_dir).unwrap();
+            std::fs::create_dir_all(&fallback_bin).unwrap();
+            std::fs::write(cli_dir.join("x86sim"), b"#!/bin/sh\n").unwrap();
+            std::fs::canonicalize(&fallback_bin).unwrap_or(fallback_bin)
+        };
 
         // 1. Raw launcher is preferred over `~/.local/bin/x86sim` AppImage wrapper and injects
         //    `X86SIM_ROOT`, `X86SIM_SCRATCH`, and `<app>/bin` on `PATH`.
@@ -9150,7 +9166,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert!(
             env_map
                 .get("PATH")
-                .is_some_and(|p| p.contains(&app_bin.to_string_lossy().into_owned())),
+                .is_some_and(|p| p.contains(&expected_app_bin.to_string_lossy().into_owned())),
             "resolved PATH should prepend <app>/bin: {env_map:?}"
         );
 

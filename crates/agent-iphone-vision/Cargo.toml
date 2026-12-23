@@ -12,12 +12,13 @@ description = "OCR engine trait (macOS Apple Vision, Tesseract, optional ONNX), 
 
 [features]
 default = ["onnx"]
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "dep:fast_image_resize"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
+fast_image_resize = { workspace = true, optional = true }
 ab_glyph.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

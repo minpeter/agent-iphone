@@ -2501,6 +2501,13 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
                     out.insert(k.clone(), Value::String(format!("<redacted:{k}>")));
                     continue;
                 }
+                if is_non_sensitive_hash_or_id_key(&lower)
+                    && let Some(s) = v.as_str()
+                    && s.len() <= 128
+                {
+                    out.insert(k.clone(), Value::String(s.to_string()));
+                    continue;
+                }
                 if is_cred_node
                     && matches!(
                         lower.as_str(),
@@ -2655,6 +2662,24 @@ fn is_credential_ui_object(map: &Map<String, Value>) -> bool {
         }
     }
     false
+}
+
+fn is_non_sensitive_hash_or_id_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "frame_dhash"
+            | "sha256"
+            | "image_sha256"
+            | "screenshot_sha256"
+            | "clean_screenshot_sha256"
+            | "owner_hash"
+            | "observation_id"
+            | "pre_observation_id"
+            | "post_observation_id"
+            | "session_id"
+            | "step_id"
+            | "artifact_id"
+    )
 }
 
 fn is_sensitive_trajectory_key(lower: &str) -> bool {
@@ -5812,5 +5837,42 @@ mod tests {
         let h_rl = compute_dhash64_rgb(&grad_rl);
         assert_eq!(h_lr, h_lr_2);
         assert_eq!((h_lr ^ h_rl).count_ones(), 64);
+    }
+
+    #[test]
+    fn redact_trajectory_value_preserves_numeric_frame_dhash_and_hashes() {
+        let input = serde_json::json!({
+            "ax_sync": {
+                "frame_dhash": "0000000000000000",
+                "image_sha256": "1234567890123456",
+                "observation_id": "obs-0001-1234567890123456"
+            },
+            "note": "card 4111111111111111 should still redact"
+        });
+        let redacted = redact_trajectory_value(&input);
+        assert_eq!(
+            redacted
+                .pointer("/ax_sync/frame_dhash")
+                .and_then(Value::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            redacted
+                .pointer("/ax_sync/image_sha256")
+                .and_then(Value::as_str),
+            Some("1234567890123456")
+        );
+        assert_eq!(
+            redacted
+                .pointer("/ax_sync/observation_id")
+                .and_then(Value::as_str),
+            Some("obs-0001-1234567890123456")
+        );
+        assert!(
+            redacted
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("<redacted:card>"))
+        );
     }
 }

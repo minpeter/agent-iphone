@@ -62,6 +62,13 @@ pub trait PhoneBackend: Send + Sync {
         matches!(self.platform(), "ios" | "mock")
     }
 
+    /// Default bounded timeout for the opportunistic AX probe during `observe()`.
+    /// Backends that query out-of-process simulator AX servers (`x86sim`) override this with a
+    /// larger budget so multi-device load does not silently drop AX trees to zero elements.
+    fn default_ax_probe_timeout(&self) -> Duration {
+        Duration::from_millis(2500)
+    }
+
     async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>>;
     async fn list_devices_with_mdns(
         &self,
@@ -1994,11 +2001,28 @@ impl PhoneBackend for IosCoreDeviceBackend {
         })?;
         let answer = ios_call!(self, "ax_perform_action", |s| s
             .ax_perform_action(key, action, None))?;
-        Ok(serde_json::json!({
-            "method": "remote_ax",
-            "action": format!("{action:?}"),
-            "answer": answer.map(|v| format!("{v:?}")),
-        }))
+        match answer {
+            None => Err(CoreError::with_hint(
+                "AX_ACTION_TIMEOUT",
+                format!(
+                    "RemoteAX action {action:?} received no answer from iOS before timeout; the UI may not have responded."
+                ),
+                "Re-read the screen to check state, or fall back to coordinate `tap`.",
+            )),
+            Some(agent_iphone_protocol::KaValue::Bool(false)) => Err(CoreError::with_hint(
+                "AX_ACTION_REJECTED",
+                format!(
+                    "Target accessibility element rejected native AX action {action:?} (iOS returned false)."
+                ),
+                "Use HID `tap` or inspect the element's traits/actions.",
+            )),
+            Some(val) => Ok(serde_json::json!({
+                "method": "remote_ax",
+                "action": format!("{action:?}"),
+                "accepted": true,
+                "answer": format!("{val:?}"),
+            })),
+        }
     }
 }
 

@@ -81,8 +81,8 @@ use crate::hid_keys::{
 use crate::live_activity::{LiveActivityInfo, extract_live_activities};
 use crate::lockstate::{
     AxProbeSignal, EffectiveLockClassification, EffectiveLockInputs, LockStateResult,
-    classify_effective_lock_state, classify_lock_from_ax, fallback_on_lockstate_error,
-    parse_lockstate_response,
+    classify_effective_lock_state, classify_lock_from_ax, evaluate_effective_lock_state,
+    fallback_on_lockstate_error, parse_lockstate_response,
 };
 use crate::pairing::{
     DEFAULT_WIFI_PAIRING_PORT, SavedWifiEndpoint, discover_cached_remote_pairings,
@@ -1703,6 +1703,49 @@ impl ProcessBundleCache {
     }
 }
 
+/// Normalize an iOS bundle or executable path for reliable prefix matching across
+/// `file://` URLs and `/private/var/...` vs `/var/...` aliases.
+fn normalize_ios_app_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let without_private = without_scheme
+        .strip_prefix("/private")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(without_scheme);
+    without_private.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Returns `true` if a running process executable path belongs to `bundle_id`, preferring
+/// exact installed `.app` bundle paths from `stream_apps` and falling back to `<leaf>.app`
+/// only when no installed bundle paths are known for `bundle_id`.
+fn process_exe_matches_bundle(
+    exe_path: &str,
+    bundle_id: &str,
+    installed_bundle_paths: &[String],
+) -> bool {
+    let norm_exe = normalize_ios_app_path(exe_path);
+    if norm_exe.is_empty() {
+        return false;
+    }
+    if !installed_bundle_paths.is_empty() {
+        return installed_bundle_paths.iter().any(|raw_path| {
+            let norm_app = normalize_ios_app_path(raw_path);
+            !norm_app.is_empty()
+                && (norm_exe == norm_app
+                    || norm_exe
+                        .strip_prefix(norm_app.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+        });
+    }
+    let app_leaf = format!("{}.app", bundle_id.rsplit('.').next().unwrap_or(bundle_id));
+    let app_leaf_lower = app_leaf.to_ascii_lowercase();
+    let bundle_lower = bundle_id.to_ascii_lowercase();
+    norm_exe.contains(&format!("/{app_leaf_lower}/"))
+        || norm_exe.ends_with(&format!("/{app_leaf_lower}"))
+        || norm_exe == app_leaf_lower
+        || norm_exe.contains(&bundle_lower)
+}
+
 /// Resolve an executable path against `(app_bundle_path, bundle_id)` entries using the
 /// deepest (longest) matching path prefix.
 fn resolve_bundle_id_from_exe_path(
@@ -1716,10 +1759,21 @@ fn resolve_bundle_id_from_exe_path(
     if trimmed.contains("/SpringBoard.app/") || trimmed.ends_with("/SpringBoard") {
         return Some("com.apple.springboard".to_owned());
     }
+    let norm_exe = normalize_ios_app_path(trimmed);
     app_paths
         .iter()
-        .filter(|(prefix, _)| !prefix.is_empty() && trimmed.starts_with(prefix.as_str()))
-        .max_by_key(|(prefix, _)| prefix.len())
+        .filter_map(|(prefix, bundle_id)| {
+            let norm_prefix = normalize_ios_app_path(prefix);
+            if norm_prefix.is_empty() {
+                return None;
+            }
+            let matched = norm_exe == norm_prefix
+                || norm_exe
+                    .strip_prefix(norm_prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'));
+            matched.then_some((norm_prefix.len(), bundle_id))
+        })
+        .max_by_key(|(len, _)| *len)
         .map(|(_, bundle_id)| bundle_id.clone())
 }
 
@@ -3000,9 +3054,13 @@ impl ProtocolSession {
 
     /// One bounded AX read, reduced to a lock signal.
     async fn probe_ax_lock_signal(&mut self) -> AxProbeSignal {
+        self.probe_ax_lock_signal_with_budget(Duration::from_secs(3))
+            .await
+    }
+
+    async fn probe_ax_lock_signal_with_budget(&mut self, budget: Duration) -> AxProbeSignal {
         // AX is normally the fastest service on a healthy device; bound it tightly and respect
         // `ax_unhealthy_until` so an AX-unresponsive build does not stall every `launch_app` by 8s.
-        let budget = Duration::from_secs(3);
         match self
             .read_ax_screen_probe(Some(Duration::from_secs(5)), budget)
             .await
@@ -3165,6 +3223,38 @@ impl ProtocolSession {
             }
         } else {
             lock_res = fallback_on_lockstate_error("deviceinfo service unavailable", None);
+        }
+
+        if lock_res.locked.is_none() {
+            // When `getlockstate` is unimplemented (e.g. iOS 27.2.1/27.3) and Darwin push has not
+            // observed a lock transition yet, combine the already-fetched `backlightState` with a
+            // tightly bounded RemoteAX probe so `status` and `home` escape accurately distinguish
+            // unlocked apps, CoverSheet lock screens, and sleeping displays within <2s.
+            let aod_state = disp_json
+                .get("backlightState")
+                .and_then(|v| v.as_str())
+                .map_or(DisplayAodState::Unknown, DisplayAodState::from_wire);
+            if aod_state != DisplayAodState::Unknown {
+                self.darwin_push.update_aod_state(aod_state).await;
+                self.last_backlight_probe = Some((std::time::Instant::now(), aod_state));
+            }
+            let ax_probe = if aod_state.is_non_interactive() {
+                AxProbeSignal::Unavailable
+            } else {
+                self.probe_ax_lock_signal_with_budget(Duration::from_millis(1800))
+                    .await
+            };
+            let snap = self.darwin_push.snapshot().await;
+            let evaluated = evaluate_effective_lock_state(&EffectiveLockInputs {
+                getlockstate: None,
+                darwin_push: Some(snap),
+                aod_state,
+                ax_probe,
+                ..EffectiveLockInputs::default()
+            });
+            if evaluated.locked.is_some() {
+                lock_res = evaluated;
+            }
         }
 
         if let Some(w) = lock_res.warning.take() {
@@ -3645,18 +3735,58 @@ impl ProtocolSession {
     pub async fn terminate_app(&mut self, bundle_id: &str) -> ProtocolResult<Vec<u32>> {
         self.ensure_unlocked("terminate_app").await?;
         let timeout = self.io_timeout;
+        // Resolve `bundle_id` -> exact installed `.app` path(s) via cached `stream_apps` first.
+        // Many iOS apps have bundle directory names that do not match the last dot-segment of
+        // their bundle identifier (e.g. `com.vivarepublica.cash` -> `Toss.app`, not `cash.app`).
+        let now = std::time::Instant::now();
+        let mut installed_bundle_paths: Vec<String> = self
+            .process_bundle_cache
+            .get_app_paths(now)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, bid)| bid.eq_ignore_ascii_case(bundle_id))
+                    .map(|(path, _)| path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if installed_bundle_paths.is_empty()
+            && self.process_bundle_cache.get_app_paths(now).is_none()
+        {
+            let lookup_timeout = timeout.min(Duration::from_secs(4));
+            if let Ok(mut app_client) = self
+                .tunnel
+                .connect_service_with_timeout::<AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>>(
+                    &mut self.handshake,
+                    lookup_timeout,
+                )
+                .await
+                && let Ok(StreamCollectOutcome::Complete(apps)) = collect_stream_with_timeouts(
+                    app_client.stream_apps(false, true, true, true, true),
+                    lookup_timeout,
+                    lookup_timeout,
+                    "terminate_app(stream_apps)",
+                )
+                .await
+            {
+                let paths: Vec<(String, String)> = apps
+                    .into_iter()
+                    .filter(|a| !a.path.is_empty() && !a.bundle_identifier.is_empty())
+                    .map(|a| (a.path, a.bundle_identifier))
+                    .collect();
+                installed_bundle_paths = paths
+                    .iter()
+                    .filter(|(_, bid)| bid.eq_ignore_ascii_case(bundle_id))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                self.process_bundle_cache.set_app_paths(paths, now);
+            }
+        }
+
         let res = with_io_timeout(timeout, "terminate_app", async {
             let client = self.ensure_app_service_client(timeout).await?;
-            // `list_apps` (application_listing) never answers on iOS 27.2.1 --
-            // the XPC reply stream stays open with an empty body until the I/O
-            // timeout, which is what made `terminate` look like a hang. Process
-            // tokens already carry the executable path, so resolve by bundle
-            // leaf instead: `com.apple.Preferences` -> `Preferences.app`.
-            let app_leaf = format!("{}.app", bundle_id.rsplit('.').next().unwrap_or(bundle_id));
-            let app_leaf_lower = app_leaf.to_ascii_lowercase();
-            let bundle_lower = bundle_id.to_ascii_lowercase();
             // `listprocesses` answers in milliseconds on a healthy build, and
-            // on iOS 27.2.1 it does not answer at all. Bound it separately so a
+            // on iOS builds where it is absent it stalls. Bound it separately so a
             // missing feature becomes a named 5s failure instead of a 20s hang
             // that looks like the tool is stuck.
             let procs = match with_io_timeout(PROCESS_LIST_TIMEOUT, "listprocesses", async {
@@ -3681,10 +3811,9 @@ impl ProtocolSession {
                     .as_ref()
                     .map(|u| u.relative.as_str())
                     .unwrap_or("");
-                let exe_lower = exe.to_ascii_lowercase();
-                let matches =
-                    exe_lower.contains(&app_leaf_lower) || exe_lower.contains(&bundle_lower);
-                if matches && client.send_signal(proc_tok.pid, 9).await.is_ok() {
+                if process_exe_matches_bundle(exe, bundle_id, &installed_bundle_paths)
+                    && client.send_signal(proc_tok.pid, 9).await.is_ok()
+                {
                     killed.push(proc_tok.pid);
                 }
             }
@@ -10352,5 +10481,41 @@ mod tests {
         assert_eq!(breaker.note_timeout_at(t0), Duration::from_secs(300));
         breaker.reset_transient();
         assert!(breaker.is_unhealthy_at(t0 + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn process_exe_matches_bundle_handles_mismatched_app_name_like_toss() {
+        let toss_bundle = "/private/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Toss.app";
+        let toss_exe = "file:///var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Toss.app/Toss";
+        let kb_exe = "/private/var/containers/Bundle/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/KBBank.app/KBBank";
+
+        // Exact installed path matches Toss even though bundle ID ends in `.cash` (not `Toss`).
+        assert!(process_exe_matches_bundle(
+            toss_exe,
+            "com.vivarepublica.cash",
+            &[toss_bundle.to_string()]
+        ));
+        assert!(!process_exe_matches_bundle(
+            kb_exe,
+            "com.vivarepublica.cash",
+            &[toss_bundle.to_string()]
+        ));
+
+        // Fallback when no installed path is known still matches standard `<leaf>.app` apps.
+        assert!(process_exe_matches_bundle(
+            "/Applications/Preferences.app/Preferences",
+            "com.apple.Preferences",
+            &[]
+        ));
+
+        // `resolve_bundle_id_from_exe_path` normalizes `file://` and `/private` consistently.
+        let app_paths = vec![(
+            toss_bundle.to_string(),
+            "com.vivarepublica.cash".to_string(),
+        )];
+        assert_eq!(
+            resolve_bundle_id_from_exe_path(toss_exe, &app_paths).as_deref(),
+            Some("com.vivarepublica.cash")
+        );
     }
 }

@@ -5632,6 +5632,7 @@ pub struct X86SimDriver {
     temp_seq: AtomicU64,
     launch_timeout: Option<Duration>,
     cmd_timeout: Option<Duration>,
+    simhid_socket_override: Option<PathBuf>,
 }
 
 impl X86SimDriver {
@@ -5672,6 +5673,7 @@ impl X86SimDriver {
             temp_seq: AtomicU64::new(1),
             launch_timeout: None,
             cmd_timeout: None,
+            simhid_socket_override: None,
         }
     }
 
@@ -5687,8 +5689,203 @@ impl X86SimDriver {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_simhid_socket(mut self, path: PathBuf) -> Self {
+        self.simhid_socket_override = Some(path);
+        self
+    }
+
     fn effective_cmd_timeout(&self) -> Duration {
         self.cmd_timeout.unwrap_or_else(x86sim_cmd_timeout)
+    }
+
+    fn resolve_simhid_socket(&self) -> Option<PathBuf> {
+        if let Some(ref custom) = self.simhid_socket_override {
+            return custom.exists().then(|| custom.clone());
+        }
+        let phone = self.phone.as_deref()?;
+        let root = self
+            .env
+            .iter()
+            .find(|(k, _)| k == "X86SIM_ROOT")
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| {
+                std::env::var_os("X86SIM_ROOT")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share/x86sim"))
+            })?;
+        for prefix in ["device-a64-", "device-"] {
+            let candidate = root
+                .join("var")
+                .join(format!("{prefix}{phone}"))
+                .join("data")
+                .join("simhid.sock");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Resample a 16-bit HID polyline to `target_samples` evenly spaced waypoints when requested,
+    /// always preserving the exact start and end coordinates.
+    fn resample_hid_polyline(points: &[(u16, u16)], samples: Option<usize>) -> Vec<(u16, u16)> {
+        let Some(target) = samples else {
+            return points.to_vec();
+        };
+        if target <= 2 || points.len() < 2 || target == points.len() {
+            return points.to_vec();
+        }
+        let mut cum = Vec::with_capacity(points.len());
+        cum.push(0.0f64);
+        let mut total = 0.0f64;
+        for pair in points.windows(2) {
+            let dx = f64::from(pair[1].0) - f64::from(pair[0].0);
+            let dy = f64::from(pair[1].1) - f64::from(pair[0].1);
+            total += (dx * dx + dy * dy).sqrt();
+            cum.push(total);
+        }
+        if total <= 1e-6 {
+            return vec![points[0], *points.last().unwrap_or(&points[0])];
+        }
+        let mut out = Vec::with_capacity(target);
+        let mut seg_idx = 0usize;
+        for i in 0..target {
+            let d = if i + 1 == target {
+                total
+            } else {
+                total * (i as f64) / ((target - 1) as f64)
+            };
+            while seg_idx + 1 < cum.len() - 1 && cum[seg_idx + 1] < d {
+                seg_idx += 1;
+            }
+            let seg_len = (cum[seg_idx + 1] - cum[seg_idx]).max(1e-9);
+            let t = ((d - cum[seg_idx]) / seg_len).clamp(0.0, 1.0);
+            let (x0, y0) = points[seg_idx];
+            let (x1, y1) = points[seg_idx + 1];
+            let x = (f64::from(x0) + (f64::from(x1) - f64::from(x0)) * t)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            let y = (f64::from(y0) + (f64::from(y1) - f64::from(y0)) * t)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            out.push((x, y));
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    async fn send_simhid_strokes(
+        sock_path: &Path,
+        strokes: &[agent_iphone_protocol::StrokeSegment],
+        gap_ms: u64,
+    ) -> CoreResult<()> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        // `indigohid` drops `touch move` events that arrive within 16ms of the prior message
+        // (matching SimulatorKit's 60Hz digitizer dedup). Keep every step >= 18ms so zero
+        // polyline vertices are silently discarded while still tracing 10-30x faster than
+        // spawning per-segment `x86sim swipe` subprocesses.
+        const MIN_MOVE_STEP_MS: u64 = 18;
+
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(sock_path))
+                .await
+                .map_err(|_| {
+                    CoreError::coded(
+                        "X86SIM_HID_TIMEOUT",
+                        format!(
+                            "Timed out connecting to x86sim simhid socket {}",
+                            sock_path.display()
+                        ),
+                    )
+                })?
+                .map_err(|e| {
+                    CoreError::coded(
+                        "X86SIM_HID_ERROR",
+                        format!(
+                            "Failed connecting to x86sim simhid socket {}: {e}",
+                            sock_path.display()
+                        ),
+                    )
+                })?;
+
+        let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+        for (stroke_idx, seg) in strokes.iter().enumerate() {
+            if seg.points.len() < 2 {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    "stroke requires at least 2 waypoints",
+                ));
+            }
+            let pts = Self::resample_hid_polyline(&seg.points, seg.samples);
+            let move_steps = (pts.len() - 1).max(1);
+            let dur_ms = (seg.duration_secs.clamp(0.05, 30.0) * 1000.0).round() as u64;
+            let step_ms = (dur_ms / move_steps as u64).max(MIN_MOVE_STEP_MS);
+
+            let (x0, y0) = pts[0];
+            let down_line = format!(
+                "touch down {:.6} {:.6}\n",
+                f64::from(x0) / 65535.0,
+                f64::from(y0) / 65535.0
+            );
+            stream.write_all(down_line.as_bytes()).await.map_err(|e| {
+                CoreError::coded("X86SIM_HID_ERROR", format!("simhid write failed: {e}"))
+            })?;
+            stream.flush().await.map_err(|e| {
+                CoreError::coded("X86SIM_HID_ERROR", format!("simhid flush failed: {e}"))
+            })?;
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+
+            for &(hx, hy) in pts.iter().skip(1) {
+                let move_line = format!(
+                    "touch move {:.6} {:.6}\n",
+                    f64::from(hx) / 65535.0,
+                    f64::from(hy) / 65535.0
+                );
+                stream.write_all(move_line.as_bytes()).await.map_err(|e| {
+                    CoreError::coded("X86SIM_HID_ERROR", format!("simhid write failed: {e}"))
+                })?;
+                stream.flush().await.map_err(|e| {
+                    CoreError::coded("X86SIM_HID_ERROR", format!("simhid flush failed: {e}"))
+                })?;
+                tokio::time::sleep(Duration::from_millis(step_ms)).await;
+            }
+
+            let &(lx, ly) = pts.last().unwrap_or(&pts[0]);
+            let up_line = format!(
+                "touch up {:.6} {:.6}\n",
+                f64::from(lx) / 65535.0,
+                f64::from(ly) / 65535.0
+            );
+            stream.write_all(up_line.as_bytes()).await.map_err(|e| {
+                CoreError::coded("X86SIM_HID_ERROR", format!("simhid write failed: {e}"))
+            })?;
+            stream.flush().await.map_err(|e| {
+                CoreError::coded("X86SIM_HID_ERROR", format!("simhid flush failed: {e}"))
+            })?;
+
+            if stroke_idx + 1 < strokes.len() {
+                let wait_ms = seg.after_ms.map(|ms| ms.clamp(10, 5000));
+                tokio::time::sleep(wait_ms.map(Duration::from_millis).unwrap_or(gap)).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_transient_openurl_timeout(err: &CoreError) -> bool {
+        let msg = err.to_string().to_ascii_lowercase();
+        err.code() == "TIMEOUT"
+            || msg.contains("exit 60")
+            || msg.contains("nsposixerrordomain")
+            || msg.contains("code=60")
+            || msg.contains("timed out")
     }
 
     fn build_args(&self, args: &[&str]) -> Vec<String> {
@@ -6033,6 +6230,10 @@ impl PhoneBackend for X86SimDriver {
 
     fn known_udid(&self) -> Option<String> {
         self.phone.clone()
+    }
+
+    fn default_ax_probe_timeout(&self) -> Duration {
+        Duration::from_millis(8000)
     }
 
     async fn list_devices(&self) -> CoreResult<Vec<DiscoveredDevice>> {
@@ -6396,6 +6597,79 @@ impl PhoneBackend for X86SimDriver {
         Ok(())
     }
 
+    async fn stroke(
+        &self,
+        points: &[(u16, u16)],
+        duration_secs: f64,
+        samples: Option<usize>,
+    ) -> CoreResult<()> {
+        if points.len() < 2 {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "stroke requires at least 2 waypoints",
+            ));
+        }
+        let seg = agent_iphone_protocol::StrokeSegment {
+            points: points.to_vec(),
+            duration_secs,
+            samples,
+            after_ms: None,
+        };
+        let _ = PhoneBackend::strokes(self, &[seg], 40).await?;
+        Ok(())
+    }
+
+    async fn strokes(
+        &self,
+        strokes: &[agent_iphone_protocol::StrokeSegment],
+        gap_ms: u64,
+    ) -> CoreResult<usize> {
+        if strokes.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "strokes requires at least 1 stroke",
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(sock) = self.resolve_simhid_socket() {
+            match Self::send_simhid_strokes(&sock, strokes, gap_ms).await {
+                Ok(()) => return Ok(strokes.len()),
+                Err(err) if err.code() == "INVALID_PARAMS" => return Err(err),
+                Err(_) => {
+                    // Fall through to subprocess `drag` fallback if simhid socket is unavailable.
+                }
+            }
+        }
+        let gap = Duration::from_millis(gap_ms.clamp(10, 2000));
+        for (idx, seg) in strokes.iter().enumerate() {
+            if seg.points.len() < 2 {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    "stroke requires at least 2 waypoints",
+                ));
+            }
+            let segs = seg.points.len() - 1;
+            let per_seg_dur = (seg.duration_secs / segs as f64).max(0.05);
+            let per_seg_steps = seg.samples.map(|s| (s / segs).max(2)).unwrap_or(6);
+            for pair in seg.points.windows(2) {
+                PhoneBackend::drag(
+                    self,
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1,
+                    per_seg_dur,
+                    per_seg_steps,
+                )
+                .await?;
+            }
+            if idx + 1 < strokes.len() {
+                tokio::time::sleep(gap).await;
+            }
+        }
+        Ok(strokes.len())
+    }
+
     async fn pinch(
         &self,
         cx: u16,
@@ -6609,7 +6883,39 @@ impl PhoneBackend for X86SimDriver {
     }
 
     async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
-        let _ = self.run_cmd(&["openurl", url]).await?;
+        let timeout = self.launch_timeout.unwrap_or_else(x86sim_launch_timeout);
+        let first = self
+            .run_cmd_with_timeout(&["openurl", url], timeout, X86SIM_LAUNCH_TIMEOUT_ENV)
+            .await;
+        if let Err(err) = first {
+            if Self::is_transient_openurl_timeout(&err) {
+                // On cold-started x86sim instances under multi-device load, `openurl` to HTTP(S)
+                // URLs can fail with POSIX exit 60 (ETIMEDOUT) while MobileSafari finishes booting.
+                // Pre-warm Safari (when appropriate) and retry `openurl` once.
+                let is_http = url.starts_with("http://") || url.starts_with("https://");
+                let target_bundle = bundle_id.unwrap_or("com.apple.mobilesafari");
+                if is_http && target_bundle == "com.apple.mobilesafari" {
+                    let _ = self
+                        .run_cmd_with_timeout(
+                            &["launch", "com.apple.mobilesafari"],
+                            timeout,
+                            X86SIM_LAUNCH_TIMEOUT_ENV,
+                        )
+                        .await;
+                }
+                let retry_backoff = if cfg!(test) {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_millis(1000)
+                };
+                tokio::time::sleep(retry_backoff).await;
+                let _ = self
+                    .run_cmd_with_timeout(&["openurl", url], timeout, X86SIM_LAUNCH_TIMEOUT_ENV)
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
         Ok((bundle_id.unwrap_or("com.apple.mobilesafari").to_string(), 0))
     }
 
@@ -8985,5 +9291,132 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             crate::canvas::CanvasPlatform::parse("x86sim"),
             Some(crate::canvas::CanvasPlatform::X86Sim)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn x86sim_strokes_stream_continuous_touch_events_over_simhid_sock() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "agent-iphone-simhid-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sock_path = tmp_dir.join("simhid.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = String::new();
+            let _ = conn.read_to_string(&mut buf).await;
+            buf
+        });
+
+        struct PanicRunner;
+        #[async_trait]
+        impl SubprocessRunner for PanicRunner {
+            async fn run(&self, _program: &str, _args: &[String]) -> CoreResult<SubprocessOutput> {
+                panic!("subprocess swipe fallback must not be called when simhid.sock is present");
+            }
+        }
+
+        let drv = X86SimDriver::with_runner(
+            Some("qa12-1".into()),
+            "/raw/x86sim".into(),
+            Arc::new(PanicRunner),
+        )
+        .with_simhid_socket(sock_path.clone());
+
+        let strokes = vec![
+            agent_iphone_protocol::StrokeSegment {
+                points: vec![(0, 0), (32768, 32768), (65535, 65535)],
+                duration_secs: 0.06,
+                samples: None,
+                after_ms: None,
+            },
+            agent_iphone_protocol::StrokeSegment {
+                points: vec![(65535, 0), (0, 65535)],
+                duration_secs: 0.05,
+                samples: None,
+                after_ms: None,
+            },
+        ];
+        let count = PhoneBackend::strokes(&drv, &strokes, 20).await.unwrap();
+        assert_eq!(count, 2);
+
+        let received = server_task.await.unwrap();
+        let lines: Vec<&str> = received.lines().collect();
+        // Stroke 1: down + 2 moves + up; Stroke 2: down + 1 move + up => 7 lines total on 1 conn.
+        assert_eq!(lines.len(), 7, "unexpected simhid lines: {lines:?}");
+        assert!(lines[0].starts_with("touch down 0.000000 0.000000"));
+        assert!(lines[1].starts_with("touch move 0.500008 0.500008"));
+        assert!(lines[2].starts_with("touch move 1.000000 1.000000"));
+        assert!(lines[3].starts_with("touch up 1.000000 1.000000"));
+        assert!(lines[4].starts_with("touch down 1.000000 0.000000"));
+        assert!(lines[5].starts_with("touch move 0.000000 1.000000"));
+        assert!(lines[6].starts_with("touch up 0.000000 1.000000"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn x86sim_open_url_retries_once_after_posix_exit_60_cold_start() {
+        struct ColdOpenUrlRunner {
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+        #[async_trait]
+        impl SubprocessRunner for ColdOpenUrlRunner {
+            async fn run(&self, _program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
+                self.run_with_env(_program, args, &[]).await
+            }
+            async fn run_with_env(
+                &self,
+                _program: &str,
+                args: &[String],
+                _env: &[(String, String)],
+            ) -> CoreResult<SubprocessOutput> {
+                let mut calls = self.calls.lock().await;
+                let openurl_attempts = calls
+                    .iter()
+                    .filter(|c| c.iter().any(|a| a == "openurl"))
+                    .count();
+                calls.push(args.to_vec());
+                if args.iter().any(|a| a == "openurl") && openurl_attempts == 0 {
+                    return Ok(SubprocessOutput {
+                        status_code: 60,
+                        stdout: Vec::new(),
+                        stderr: b"NSPOSIXErrorDomain, code=60".to_vec(),
+                    });
+                }
+                Ok(SubprocessOutput::ok(Vec::new()))
+            }
+        }
+
+        let runner = Arc::new(ColdOpenUrlRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let drv =
+            X86SimDriver::with_runner(Some("qa12-1".into()), "/raw/x86sim".into(), runner.clone())
+                .with_launch_timeout(Duration::from_secs(5));
+
+        let (bundle, _) = PhoneBackend::open_url(&drv, "http://127.0.0.1:8765/draw.html", None)
+            .await
+            .unwrap();
+        assert_eq!(bundle, "com.apple.mobilesafari");
+        let calls = runner.calls.lock().await;
+        assert_eq!(
+            calls.len(),
+            3,
+            "expected openurl -> launch safari -> openurl retry: {calls:?}"
+        );
+        assert!(calls[0].iter().any(|a| a == "openurl"));
+        assert!(calls[1].iter().any(|a| a == "launch"));
+        assert!(calls[2].iter().any(|a| a == "openurl"));
     }
 }

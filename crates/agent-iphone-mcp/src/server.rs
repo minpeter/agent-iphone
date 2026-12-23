@@ -6162,13 +6162,15 @@ mod tests {
         mem.insert("PIN", b"9999".to_vec());
 
         // Daemon is started WITHOUT `--require-human-approval`
-        let daemon_client = Arc::new(
-            PhoneClient::mock(true, false)
-                .with_runtime_dir(tmp.path().to_path_buf())
-                .with_secret_provider(
-                    Arc::clone(&mem) as Arc<dyn agent_iphone_core::SecretProvider>
-                ),
-        );
+        let daemon_client =
+            Arc::new(
+                PhoneClient::mock(true, false)
+                    .with_runtime_dir(tmp.path().to_path_buf())
+                    .with_secret_provider(
+                        Arc::clone(&mem) as Arc<dyn agent_iphone_core::SecretProvider>
+                    )
+                    .with_skip_ambient_harness_check_for_test(true),
+            );
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let sock_bg = sock_path.clone();
         let disp: Arc<dyn agent_iphone_core::RpcDispatcher> = daemon_client.clone();

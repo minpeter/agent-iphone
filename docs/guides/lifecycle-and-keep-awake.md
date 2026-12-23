@@ -30,8 +30,8 @@ flowchart TD
     subgraph Operation["Phase C. Multi-Turn Work, Proactive Lock Release, and Explicit End"]
         Engaged --> ReadLoop["10A. Read-Only (read / find / observe: Camera and Keyboard untouched)"]
         Engaged --> ActLoop["10B. Input (act / batch / script: DisplayService + Virtual HID ON)"]
-        ActLoop --> PauseAuth["11. Human Handoff (wait-auth or pause: Keyboard and Face ID restored, 12s keep-awake stays ON)"]
-        PauseAuth -->|"Auth settled or CLI resume"| Engaged
+        ActLoop --> PauseAuth["11. Human Handoff (wait-auth or MCP phone_pause: Keyboard and Face ID restored, 12s keep-awake stays ON)"]
+        PauseAuth -->|"Auth settled (or CLI resume if human ran stop)"| Engaged
         ReadLoop --> TaskDone["12. Task Finished (Agent Proactive): Stop record/syslog/dnd -> lock release"]
         ActLoop --> TaskDone
         TaskDone --> BetweenTurns["13. Between Turns: Lock Free, Keyboard/Camera Restored, Keep-Awake STILL ON"]
@@ -263,7 +263,7 @@ AGENT_IPHONE_SOCKET="$XDG_RUNTIME_DIR/agent-iphone-ipad/daemon.sock"   agent-iph
 | --- | --- | --- |
 | Software keyboard missing / Camera blocked after an agent finishes | Agent did not release lock or ran ad-hoc commands without `lock` | Call `agent-iphone lock release` (restores keyboard/Camera immediately while keeping screen awake) or `agent-iphone daemon sleep` |
 | Screen stays on after you explicitly finished with the device | Only proactive `lock release` ran (which preserves keep-awake for follow-up turns) | Run `agent-iphone daemon sleep` or `agent-iphone lock release --end-keep-awake` (MCP: `phone_control_lock(operation="release", end_keep_awake=True)`) |
-| `PAUSED_BY_HUMAN` on next task | `phone_pause` / `agent-iphone pause` was used instead of `lock release` / `daemon sleep` | Operator runs `agent-iphone resume` from terminal; use `lock release` or `daemon sleep` for normal task completion |
+| `PAUSED_BY_HUMAN` on next task | `agent-iphone stop` (or legacy CLI alias `agent-iphone pause`) was used instead of `lock release` / `daemon sleep` (note: MCP `phone_pause` only releases virtual HID and does not latch `PAUSED_BY_HUMAN`) | Operator runs `agent-iphone resume` from terminal; use `lock release` or `daemon sleep` for normal task completion |
 | `CONTROL_LOCKED` | Another session holds the device lock | Run `agent-iphone lock status` to see owner/reason/expiry, or wait automatically with `agent-iphone --allow-control lock wait --auto-acquire --reason "..."` / `agent-iphone --allow-control wait-ready --auto-acquire --reason "..."` (MCP: `phone_control_lock(operation="wait", auto_acquire=True, ...)` or `phone_wait_ready(auto_acquire=True, ...)`) |
 | Device locked (`locked: true`) | Screen locked before session started or after idle sleep | Ask human to unlock and wait via `agent-iphone wait-auth --until-unlocked` |
 | CoreDevice error `9022` (media in use) | Camera/Voice Memos active or stale `DisplayService` stream | Close Camera/Voice Memos on device or run `agent-iphone doctor --reset-stream` |

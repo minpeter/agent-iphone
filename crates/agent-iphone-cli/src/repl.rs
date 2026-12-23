@@ -1,8 +1,13 @@
 //! Interactive REPL shell (`agent-iphone repl`) for rapid device inspection and control.
 
+use std::io::IsTerminal;
 use std::sync::Arc;
 
-use agent_iphone_core::{ObserveOptions, PhoneAction, PhoneClient};
+use agent_iphone_core::{
+    AgentCallerDetection, DANGEROUSLY_ALLOW_AGENT_STOP_FLAG, ObserveOptions, PhoneAction,
+    PhoneClient, build_agent_stop_confirmation_error, build_agent_stop_reason_required_error,
+    detect_agent_caller,
+};
 use anyhow::Result;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -61,7 +66,12 @@ where
                 let rendered = match output {
                     Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
                     Err(err) => {
-                        serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()
+                        if let Some(core_err) = err.downcast_ref::<agent_iphone_core::CoreError>() {
+                            serde_json::to_string_pretty(&core_err.to_json_envelope())
+                                .unwrap_or_else(|_| "{}".into())
+                        } else {
+                            serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()
+                        }
                     }
                 };
                 writer.write_all(rendered.as_bytes()).await?;
@@ -74,7 +84,126 @@ where
 }
 
 async fn execute_repl_command(client: &PhoneClient, cmd: &str, rest: &str) -> Result<Value> {
-    execute_repl_command_with_tty(client, cmd, rest, agent_iphone_core::has_controlling_tty()).await
+    let has_tty = agent_iphone_core::has_controlling_tty();
+    let detected_agent = if cmd == "estop" {
+        detect_agent_caller(std::io::stdin().is_terminal(), has_tty)
+    } else {
+        None
+    };
+    execute_repl_command_with_env(client, cmd, rest, has_tty, detected_agent.as_ref()).await
+}
+
+fn split_repl_words(tail: &str) -> Result<Vec<(String, bool)>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut was_quoted = false;
+    let mut has_token = false;
+
+    for ch in tail.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            has_token = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '"' => {
+                if !has_token {
+                    was_quoted = true;
+                }
+                quote = Some('"');
+                has_token = true;
+            }
+            '\'' if !has_token => {
+                was_quoted = true;
+                quote = Some('\'');
+                has_token = true;
+            }
+            '\\' => {
+                escape = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    tokens.push((std::mem::take(&mut cur), was_quoted));
+                    was_quoted = false;
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if escape || quote.is_some() {
+        return Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            "Unterminated quote or escape in REPL `estop trigger` arguments.",
+        )
+        .into());
+    }
+    if has_token {
+        tokens.push((cur, was_quoted));
+    }
+    Ok(tokens)
+}
+
+fn parse_repl_estop_trigger_args(tail: &str) -> Result<(bool, Option<String>)> {
+    let mut confirmed = false;
+    let mut reason_parts: Vec<String> = Vec::new();
+    let tokens = split_repl_words(tail)?;
+    let mut i = 0;
+    while i < tokens.len() {
+        let (ref tok, was_quoted) = tokens[i];
+        if !was_quoted && tok == DANGEROUSLY_ALLOW_AGENT_STOP_FLAG {
+            confirmed = true;
+        } else if !was_quoted && let Some(val) = tok.strip_prefix("--reason=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                reason_parts.push(trimmed.to_string());
+            }
+        } else if !was_quoted && tok == "--reason" {
+            while let Some((next, next_quoted)) = tokens.get(i + 1) {
+                if !next_quoted && next.starts_with('-') {
+                    break;
+                }
+                let trimmed = next.trim();
+                if !trimmed.is_empty() {
+                    reason_parts.push(trimmed.to_string());
+                }
+                i += 1;
+            }
+        } else if !was_quoted && tok.starts_with('-') {
+            return Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Unknown flag '{tok}' for REPL `estop trigger`."),
+            )
+            .into());
+        } else {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                reason_parts.push(trimmed.to_string());
+            }
+        }
+        i += 1;
+    }
+    let joined = reason_parts.join(" ");
+    let reason = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
+    Ok((confirmed, reason))
 }
 
 pub(crate) fn parse_repl_action(rest: &str) -> Result<PhoneAction> {
@@ -133,11 +262,22 @@ pub(crate) fn parse_repl_action(rest: &str) -> Result<PhoneAction> {
     Ok(act)
 }
 
+#[cfg(test)]
 async fn execute_repl_command_with_tty(
     client: &PhoneClient,
     cmd: &str,
     rest: &str,
     has_tty: bool,
+) -> Result<Value> {
+    execute_repl_command_with_env(client, cmd, rest, has_tty, None).await
+}
+
+async fn execute_repl_command_with_env(
+    client: &PhoneClient,
+    cmd: &str,
+    rest: &str,
+    has_tty: bool,
+    detected_agent: Option<&AgentCallerDetection>,
 ) -> Result<Value> {
     match cmd {
         "status" => Ok(client.status().await?),
@@ -161,18 +301,41 @@ async fn execute_repl_command_with_tty(
             Ok(client.act(&action).await?)
         }
         "estop" => {
-            let sub = if rest.is_empty() {
-                "status"
-            } else {
-                rest.split_whitespace().next().unwrap_or("status")
-            };
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let sub = parts.next().filter(|s| !s.is_empty()).unwrap_or("status");
+            let tail = parts.next().unwrap_or_default().trim();
             let state = match sub.to_ascii_lowercase().as_str() {
-                "trigger" | "set" | "on" => client.trigger_estop("repl estop")?,
+                "trigger" | "set" | "on" => match parse_repl_estop_trigger_args(tail) {
+                    Ok((true, Some(reason_str))) => client.trigger_estop(&reason_str)?,
+                    Ok((true, None)) => {
+                        return Err(build_agent_stop_reason_required_error("estop").into());
+                    }
+                    Ok((false, reason)) => {
+                        if let Some(detection) = detected_agent {
+                            return Err(
+                                build_agent_stop_confirmation_error("estop", detection).into()
+                            );
+                        }
+                        client.trigger_estop(reason.as_deref().unwrap_or("repl estop"))?
+                    }
+                    Err(err) => {
+                        let has_bypass_flag = tail
+                            .split_whitespace()
+                            .any(|t| t == DANGEROUSLY_ALLOW_AGENT_STOP_FLAG);
+                        if has_bypass_flag {
+                            return Err(err);
+                        }
+                        if let Some(detection) = detected_agent {
+                            return Err(
+                                build_agent_stop_confirmation_error("estop", detection).into()
+                            );
+                        }
+                        let fallback = (!tail.trim().is_empty()).then_some(tail.trim());
+                        client.trigger_estop(fallback.unwrap_or("repl estop"))?
+                    }
+                },
                 "clear" | "reset" | "off" => {
-                    agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                        None,
-                        Some(client.base_runtime_dir()),
-                    )?;
+                    client.verify_operator_lineage()?;
                     agent_iphone_core::verify_interactive_operator_tty_with(false, has_tty)?;
                     client.clear_estop_operator()?
                 }
@@ -238,7 +401,9 @@ mod tests {
     #[tokio::test]
     async fn repl_estop_clear_requires_controlling_tty() {
         let tmp = tempfile::tempdir().unwrap();
-        let client = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+        let client = PhoneClient::mock(true, false)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
         client.trigger_estop("test repl halt").unwrap();
         assert!(client.estop_status().unwrap().active);
 
@@ -279,6 +444,127 @@ mod tests {
             .expect("expected CoreError");
         assert_eq!(core_err.code(), "SELF_APPROVAL_BLOCKED");
         assert!(client.estop_status().unwrap().active);
+    }
+
+    #[tokio::test]
+    async fn repl_estop_trigger_blocks_agent_without_flag_and_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::mock(true, false)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
+        let det = AgentCallerDetection {
+            signal: "ancestor_process".into(),
+            reason: "AI agent / MCP ancestor process detected: hermes".into(),
+            detail: Some("hermes".into()),
+        };
+
+        // Agent without flag is blocked and does not latch E-stop.
+        let err = execute_repl_command_with_env(&client, "estop", "trigger", true, Some(&det))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<agent_iphone_core::CoreError>()
+                .unwrap()
+                .code(),
+            "AGENT_STOP_CONFIRMATION_REQUIRED"
+        );
+        assert!(!client.estop_status().unwrap().active);
+
+        // Agent with flag but no reason is blocked.
+        let err = execute_repl_command_with_env(
+            &client,
+            "estop",
+            "trigger --dangerously-allow-agent-stop",
+            true,
+            Some(&det),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<agent_iphone_core::CoreError>()
+                .unwrap()
+                .code(),
+            "AGENT_STOP_CONFIRMATION_REQUIRED"
+        );
+        assert!(!client.estop_status().unwrap().active);
+
+        // Agent with flag + unknown flag is rejected instead of counting the flag as `--reason`.
+        let err = execute_repl_command_with_env(
+            &client,
+            "estop",
+            "trigger --dangerously-allow-agent-stop --bogus",
+            true,
+            Some(&det),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<agent_iphone_core::CoreError>()
+                .unwrap()
+                .code(),
+            "INVALID_PARAMS"
+        );
+        assert!(!client.estop_status().unwrap().active);
+
+        // Human operator emergency halt accepts free-form punctuation (apostrophes, hyphens).
+        let human_res = execute_repl_command_with_env(
+            &client,
+            "estop",
+            "trigger don't touch it - urgent",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(human_res["active"], true);
+        assert_eq!(human_res["reason"], "don't touch it - urgent");
+        client.clear_estop_operator().unwrap();
+
+        // Balanced mid-word apostrophes remain literal rather than opening/closing single quotes.
+        let apostrophe_res = execute_repl_command_with_env(
+            &client,
+            "estop",
+            "trigger it's hot, don't touch",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(apostrophe_res["active"], true);
+        assert_eq!(apostrophe_res["reason"], "it's hot, don't touch");
+        client.clear_estop_operator().unwrap();
+
+        // Agent with flag + quoted reason (including escaped quotes & hyphen) succeeds.
+        let res = execute_repl_command_with_env(
+            &client,
+            "estop",
+            r#"trigger --dangerously-allow-agent-stop --reason "user said \"stop\" - urgent""#,
+            true,
+            Some(&det),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["active"], true);
+        assert_eq!(res["reason"], "user said \"stop\" - urgent");
+        assert!(client.estop_status().unwrap().active);
+
+        // `run_repl_io` deterministically preserves structured `CoreError` hint & details in
+        // JSON output regardless of host terminal environment (human or agent).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let client2 =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp2.path().to_path_buf()));
+        let mut out = Vec::new();
+        run_repl_io(
+            client2,
+            &b"estop trigger --dangerously-allow-agent-stop\nquit\n"[..],
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("\"AGENT_STOP_CONFIRMATION_REQUIRED\""));
+        assert!(rendered.contains("\"hint\""));
+        assert!(rendered.contains("agent-iphone lock release"));
     }
 
     #[test]

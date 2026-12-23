@@ -82,18 +82,25 @@ pub use agent_iphone_vision::{
 };
 
 pub use anti_self_approval::{
-    ACTIVE_AGENT_PIDS_FILENAME, AGENT_PID_ENV, AGENT_PROCESS_MARKER_ENV, ProcessLineage,
+    ACTIVE_AGENT_PIDS_FILENAME, AGENT_ANCESTOR_PATTERNS, AGENT_ENV_MARKERS, AGENT_PID_ENV,
+    AGENT_PROCESS_MARKER_ENV, AGENT_STOP_CONFIRMATION_REQUIRED_CODE, AgentCallerDetection,
+    DANGEROUSLY_ALLOW_AGENT_STOP_FLAG, ProcessLineage, build_agent_stop_confirmation_error,
+    build_agent_stop_reason_required_error, check_ancestor_cmdlines, check_env_for_agent_markers,
     collect_creator_agent_ancestors, collect_process_lineage, collect_process_lineage_with,
-    env_agent_pid, env_agent_process_marker, has_controlling_tty, load_active_agent_pids_in_dir,
-    parse_linux_proc_stat_ppid, parse_macos_ps_row, read_current_effective_uid, read_parent_pid,
-    read_process_comm, read_process_session_id, register_active_agent_pids_in_dir,
+    detect_agent_caller, detect_agent_caller_from_inputs, env_agent_pid, env_agent_process_marker,
+    has_controlling_tty, load_active_agent_pids_in_dir, parse_linux_proc_stat_ppid,
+    parse_macos_ps_row, parse_ps_ppid_command, parse_ps_table, parse_windows_cim_line,
+    parse_windows_cim_table, read_current_effective_uid, read_parent_pid, read_process_comm,
+    read_process_session_id, register_active_agent_pids_in_dir,
     register_cli_agent_invocation_in_dir, try_load_active_agent_pids_in_dir,
     verify_current_process_not_agent_descendant,
-    verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
-    verify_interactive_operator_tty_with, verify_not_agent_descendant,
-    verify_not_agent_descendant_in_dir, verify_not_agent_descendant_with_lookup,
+    verify_current_process_not_agent_descendant_in_dir,
+    verify_current_process_not_agent_descendant_in_dir_for_test,
+    verify_interactive_operator_tty_or_passkey, verify_interactive_operator_tty_with,
+    verify_not_agent_descendant, verify_not_agent_descendant_in_dir,
+    verify_not_agent_descendant_with_lookup, verify_not_agent_harness_from_inputs,
     verify_not_creator_lineage, verify_not_creator_lineage_with_lookup, verify_operator_auth,
-    verify_operator_auth_with,
+    verify_operator_auth_with, verify_pid_not_agent_harness, walk_ancestor_table,
 };
 pub use approval::{
     APPROVAL_SOCKET_ENV, APPROVALS_FILENAME, ApprovalBinding, ApprovalBroker, ApprovalCard,

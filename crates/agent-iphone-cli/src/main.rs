@@ -9,14 +9,15 @@ mod mirror;
 mod repl;
 mod replay_report;
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use agent_iphone_core::{
-    AndroidAdbDriver, ApprovalBroker, ApprovalDecisionKind, CanvasActRequest, CanvasActionItem,
-    CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
+    AgentCallerDetection, AndroidAdbDriver, ApprovalBroker, ApprovalDecisionKind, CanvasActRequest,
+    CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
     CompositeSecretProvider, ConnectionConfig, ControlLock, ControlPolicy, DaemonConfig,
     DeviceFleetRouter, ExploreOptions, ExternalApprovalBrokerServer, FileDomain, FileTransport,
     FillSecretRequest, FlowRunOptions, IosCoreDeviceBackend, IosOsVersion, IosSimulatorDriver,
@@ -24,7 +25,8 @@ use agent_iphone_core::{
     PasskeyAssertion, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
     PreflightReport, ScriptRunOptions, SecretHandle, SecretProvider, SyslogFilter, TargetPlatform,
     UnlockRequest, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, WdaHttpBackend,
-    X86SimDriver, call_ipc, default_ipc_endpoint, device_runtime_dir_for, find_script,
+    X86SimDriver, build_agent_stop_confirmation_error, build_agent_stop_reason_required_error,
+    call_ipc, default_ipc_endpoint, detect_agent_caller, device_runtime_dir_for, find_script,
     has_controlling_tty, is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
     register_cli_agent_invocation_in_dir, run_script, serve_ipc,
     verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
@@ -309,17 +311,24 @@ enum Commands {
     Lock(Box<LockArgs>),
     /// Manually stop AI control mutations and release virtual HID (run `agent-iphone resume` or `stop --clear` to resume).
     Stop {
-        /// Optional reason recorded with the manual stop.
+        /// Reason recorded with the manual stop (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
         /// Clear an active manual stop (and any legacy locks), equivalent to `agent-iphone resume`.
         #[arg(long)]
         clear: bool,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally latches a persistent human-only stop (cannot be self-resumed).
+        #[arg(long, conflicts_with = "clear")]
+        dangerously_allow_agent_stop: bool,
     },
-    /// Pause AI mutations and release virtual HID for human takeover (alias for `stop`).
+    /// Legacy alias for `stop`: pause AI mutations and release virtual HID for human takeover.
     Pause {
+        /// Reason recorded with the manual stop (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally latches a persistent human-only stop (cannot be self-resumed).
+        #[arg(long)]
+        dangerously_allow_agent_stop: bool,
     },
     /// Resume AI control mutations (clears manual stop and any legacy locks).
     Resume,
@@ -474,9 +483,12 @@ enum Commands {
         /// Clear an active E-stop instead of triggering/inspecting.
         #[arg(long)]
         clear: bool,
-        /// Optional reason when triggering E-stop.
+        /// Reason when triggering E-stop (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally triggers a persistent human-only E-stop (cannot be self-cleared).
+        #[arg(long, conflicts_with = "clear")]
+        dangerously_allow_agent_stop: bool,
     },
     /// Clear session taint as a local human operator (enforces anti-self-approval).
     ClearTaint {
@@ -1965,7 +1977,7 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
             | Commands::Resume
             | Commands::ServeMirror { .. }
             | Commands::Passkey { .. }
-            | Commands::Estop { clear: true, .. }
+            | Commands::Estop { .. }
             | Commands::KillSwitch { reset: true, .. }
             | Commands::ClearTaint { .. }
             | Commands::QuarantineClear { .. }
@@ -2014,6 +2026,7 @@ fn exit_code_for_error_code(code: &str) -> i32 {
         | "APPROVAL_REQUIRED"
         | "HUMAN_APPROVAL_REQUIRED"
         | "RISKY_ACTION_CONFIRMATION_REQUIRED"
+        | "AGENT_STOP_CONFIRMATION_REQUIRED"
         | "SELF_APPROVAL_BLOCKED"
         | "OPERATOR_TTY_OR_PASSKEY_REQUIRED"
         | "OPERATOR_ONLY"
@@ -2144,17 +2157,21 @@ fn print_cli_error(
     Ok(())
 }
 
-fn enforce_cli_operator_security_gate(
+fn enforce_cli_operator_security_gate_with_lineage<F>(
     cmd: &Commands,
     base_runtime_dir: &std::path::Path,
     has_tty: bool,
-) -> agent_iphone_core::CoreResult<()> {
+    mut verify_lineage: F,
+) -> agent_iphone_core::CoreResult<()>
+where
+    F: FnMut(&std::path::Path) -> agent_iphone_core::CoreResult<()>,
+{
     match cmd {
         Commands::Approve {
             passkey_assertion_json,
             ..
         } => {
-            verify_current_process_not_agent_descendant_in_dir(None, Some(base_runtime_dir))?;
+            verify_lineage(base_runtime_dir)?;
             let has_passkey = passkey_assertion_json
                 .as_deref()
                 .is_some_and(|raw| !raw.trim().is_empty());
@@ -2166,19 +2183,19 @@ fn enforce_cli_operator_security_gate(
         | Commands::KillSwitch { reset: true, .. }
         | Commands::ClearTaint { .. }
         | Commands::QuarantineClear { .. } => {
-            verify_current_process_not_agent_descendant_in_dir(None, Some(base_runtime_dir))?;
+            verify_lineage(base_runtime_dir)?;
             verify_interactive_operator_tty_with(false, has_tty)?;
         }
         Commands::Lock(lock_args)
             if lock_args.force && lock_args.operation.trim().eq_ignore_ascii_case("release") =>
         {
-            verify_current_process_not_agent_descendant_in_dir(None, Some(base_runtime_dir))?;
+            verify_lineage(base_runtime_dir)?;
             verify_interactive_operator_tty_with(false, has_tty)?;
         }
         Commands::Passkey {
             action: Some(PasskeyCommand::Revoke { .. } | PasskeyCommand::Invite { .. }),
         } => {
-            verify_current_process_not_agent_descendant_in_dir(None, Some(base_runtime_dir))?;
+            verify_lineage(base_runtime_dir)?;
             verify_interactive_operator_tty_with(false, has_tty)?;
         }
         Commands::Approvals(args)
@@ -2191,12 +2208,99 @@ fn enforce_cli_operator_security_gate(
                 )
             ) =>
         {
-            verify_current_process_not_agent_descendant_in_dir(None, Some(base_runtime_dir))?;
+            verify_lineage(base_runtime_dir)?;
             verify_interactive_operator_tty_with(false, has_tty)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+fn enforce_cli_operator_security_gate(
+    cmd: &Commands,
+    base_runtime_dir: &std::path::Path,
+    has_tty: bool,
+) -> agent_iphone_core::CoreResult<()> {
+    enforce_cli_operator_security_gate_with_lineage(cmd, base_runtime_dir, has_tty, |dir| {
+        verify_current_process_not_agent_descendant_in_dir(None, Some(dir)).map(|_| ())
+    })
+}
+
+#[cfg(test)]
+fn enforce_cli_operator_security_gate_for_test(
+    cmd: &Commands,
+    base_runtime_dir: &std::path::Path,
+    has_tty: bool,
+) -> agent_iphone_core::CoreResult<()> {
+    enforce_cli_operator_security_gate_with_lineage(cmd, base_runtime_dir, has_tty, |dir| {
+        agent_iphone_core::verify_current_process_not_agent_descendant_in_dir_for_test(
+            None,
+            Some(dir),
+        )
+        .map(|_| ())
+    })
+}
+
+fn agent_stop_target(cmd: &Commands) -> Option<(&'static str, bool, Option<&str>)> {
+    match cmd {
+        Commands::Stop {
+            clear: false,
+            reason,
+            dangerously_allow_agent_stop,
+        } => Some(("stop", *dangerously_allow_agent_stop, reason.as_deref())),
+        Commands::Pause {
+            reason,
+            dangerously_allow_agent_stop,
+        } => Some(("pause", *dangerously_allow_agent_stop, reason.as_deref())),
+        Commands::Estop {
+            clear: false,
+            device,
+            reason,
+            dangerously_allow_agent_stop,
+        } if device.is_some() || reason.is_some() || *dangerously_allow_agent_stop => {
+            Some(("estop", *dangerously_allow_agent_stop, reason.as_deref()))
+        }
+        _ => None,
+    }
+}
+
+/// Guard against accidental AI-agent self-lockout via `stop`, `pause`, or triggering `estop`.
+///
+/// Interactive local human operators pass immediately with zero extra flags. When an AI agent
+/// or non-interactive shell is detected, the command refuses with a warning explaining that
+/// only a human operator in a local terminal can `resume`, requiring BOTH
+/// `--dangerously-allow-agent-stop` and a non-empty `--reason`.
+fn enforce_agent_stop_confirmation_gate_lazy(
+    cmd: &Commands,
+    detect: impl FnOnce() -> Option<AgentCallerDetection>,
+) -> agent_iphone_core::CoreResult<()> {
+    let Some((cmd_name, confirmed, reason)) = agent_stop_target(cmd) else {
+        return Ok(());
+    };
+    if confirmed {
+        if reason.map(str::trim).filter(|r| !r.is_empty()).is_none() {
+            return Err(build_agent_stop_reason_required_error(cmd_name));
+        }
+        return Ok(());
+    }
+    if let Some(detection) = detect() {
+        return Err(build_agent_stop_confirmation_error(cmd_name, &detection));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn enforce_agent_stop_confirmation_gate_with(
+    cmd: &Commands,
+    detected_agent: Option<&AgentCallerDetection>,
+) -> agent_iphone_core::CoreResult<()> {
+    enforce_agent_stop_confirmation_gate_lazy(cmd, || detected_agent.cloned())
+}
+
+fn enforce_agent_stop_confirmation_gate(cmd: &Commands) -> agent_iphone_core::CoreResult<()> {
+    enforce_agent_stop_confirmation_gate_lazy(cmd, || {
+        detect_agent_caller(std::io::stdin().is_terminal(), has_controlling_tty())
+    })
 }
 
 async fn async_main() -> Result<()> {
@@ -2284,6 +2388,14 @@ async fn async_main() -> Result<()> {
         client.base_runtime_dir(),
         has_controlling_tty(),
     ) {
+        print_cli_error(&err, human_mode, effective_lang)?;
+        std::process::exit(exit_code_for_error(&err));
+    }
+
+    // Prevent AI agents / non-interactive callers from accidentally latching a persistent
+    // human-takeover stop (`stop` / `pause` / triggering `estop`) without explicit
+    // `--dangerously-allow-agent-stop --reason "..."` confirmation.
+    if let Err(err) = enforce_agent_stop_confirmation_gate(&cli.command) {
         print_cli_error(&err, human_mode, effective_lang)?;
         std::process::exit(exit_code_for_error(&err));
     }
@@ -3421,8 +3533,9 @@ async fn async_main() -> Result<()> {
                 Commands::Stop {
                     clear: false,
                     reason,
+                    ..
                 }
-                | Commands::Pause { reason }
+                | Commands::Pause { reason, .. }
                     if !cli.no_daemon && !cli.mock =>
                 {
                     Some(reason.clone())
@@ -4580,12 +4693,9 @@ async fn run_subcommand_inner(
                 Ok(serde_json::to_value(resp)?)
             }
         }
-        Commands::Stop { reason, clear } => {
+        Commands::Stop { reason, clear, .. } => {
             if clear {
-                verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(client.base_runtime_dir()),
-                )?;
+                client.verify_operator_lineage()?;
                 let res = if let Some(ref target_udid) = udid {
                     let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), target_udid)?;
                     let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
@@ -4599,12 +4709,9 @@ async fn run_subcommand_inner(
                 client.pause(r).await
             }
         }
-        Commands::Pause { reason } => client.pause(reason).await,
+        Commands::Pause { reason, .. } => client.pause(reason).await,
         Commands::Resume => {
-            verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(client.base_runtime_dir()),
-            )?;
+            client.verify_operator_lineage()?;
             let res = if let Some(ref target_udid) = udid {
                 let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), target_udid)?;
                 let dev_client = client.for_fleet_device(client.backend().clone(), dev_dir);
@@ -4924,10 +5031,7 @@ async fn run_subcommand_inner(
                 }))
             }
             Some(ApprovalsCommand::Migrate) => {
-                verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(client.base_runtime_dir()),
-                )?;
+                client.verify_operator_lineage()?;
                 let count = client.approval_broker().migrate_legacy_unsigned_store()?;
                 Ok(serde_json::json!({
                     "ok": true,
@@ -4936,10 +5040,7 @@ async fn run_subcommand_inner(
                 }))
             }
             Some(ApprovalsCommand::Reset) => {
-                verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(client.base_runtime_dir()),
-                )?;
+                client.verify_operator_lineage()?;
                 client.approval_broker().reset_store()?;
                 Ok(serde_json::json!({
                     "ok": true,
@@ -4956,10 +5057,7 @@ async fn run_subcommand_inner(
             passkey_assertion_json,
             require_tty,
         } => {
-            verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(client.base_runtime_dir()),
-            )?;
+            client.verify_operator_lineage()?;
             let passkey_assertion: Option<PasskeyAssertion> = match passkey_assertion_json {
                 Some(raw) if !raw.trim().is_empty() => {
                     Some(serde_json::from_str(&raw).map_err(|e| {
@@ -5002,10 +5100,7 @@ async fn run_subcommand_inner(
             }))
         }
         Commands::Passkey { action } => {
-            verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(client.base_runtime_dir()),
-            )?;
+            client.verify_operator_lineage()?;
             match action.unwrap_or(PasskeyCommand::List) {
                 PasskeyCommand::List => {
                     let passkeys = client.approval_broker().list_passkeys();
@@ -5045,12 +5140,10 @@ async fn run_subcommand_inner(
             device,
             clear,
             reason,
+            ..
         } => {
             if clear {
-                verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(client.base_runtime_dir()),
-                )?;
+                client.verify_operator_lineage()?;
             }
             if let Some(ref udid) = device {
                 let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), udid)?;
@@ -5086,10 +5179,7 @@ async fn run_subcommand_inner(
             }
         }
         Commands::ClearTaint { force } => {
-            verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(client.base_runtime_dir()),
-            )?;
+            client.verify_operator_lineage()?;
             let state = if let Some(ref target_udid) = udid {
                 let dev_dir = device_runtime_dir_for(client.base_runtime_dir(), target_udid)?;
                 let dev_taint = agent_iphone_core::TaintTracker::new()
@@ -5114,10 +5204,7 @@ async fn run_subcommand_inner(
         }
         Commands::KillSwitch { reset, trip } => {
             let ks = if reset {
-                verify_current_process_not_agent_descendant_in_dir(
-                    None,
-                    Some(client.base_runtime_dir()),
-                )?;
+                client.verify_operator_lineage()?;
                 client.reset_kill_switch_operator()?
             } else if trip.is_some() {
                 serde_json::json!({
@@ -6493,6 +6580,8 @@ struct DaemonDispatchCtx {
     tailnet_ip: Option<String>,
     runtime_dir: Option<PathBuf>,
     trajectory_dir: Option<PathBuf>,
+    #[cfg(test)]
+    skip_ambient_harness_check: bool,
 }
 
 impl DaemonDispatchCtx {
@@ -6526,7 +6615,24 @@ impl DaemonDispatchCtx {
             tailnet_ip: cli.tailnet_ip.clone(),
             runtime_dir: None,
             trajectory_dir,
+            #[cfg(test)]
+            skip_ambient_harness_check: false,
         }
+    }
+
+    fn verify_operator_lineage(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> agent_iphone_core::CoreResult<()> {
+        #[cfg(test)]
+        if self.skip_ambient_harness_check {
+            return agent_iphone_core::verify_current_process_not_agent_descendant_in_dir_for_test(
+                None,
+                Some(runtime_dir),
+            )
+            .map(|_| ());
+        }
+        verify_current_process_not_agent_descendant_in_dir(None, Some(runtime_dir)).map(|_| ())
     }
 
     fn effective_runtime_dir(&self) -> PathBuf {
@@ -7799,9 +7905,7 @@ async fn try_dispatch_via_daemon_at(
         Commands::KillSwitch { reset, trip } => {
             if *reset {
                 let runtime_dir = cli.effective_runtime_dir();
-                if let Err(err) =
-                    verify_current_process_not_agent_descendant_in_dir(None, Some(&runtime_dir))
-                {
+                if let Err(err) = cli.verify_operator_lineage(&runtime_dir) {
                     return Some(Err(err));
                 }
                 ("kill_switch", serde_json::json!({ "action": "reset" }))
@@ -7816,9 +7920,7 @@ async fn try_dispatch_via_daemon_at(
         }
         Commands::ClearTaint { force } => {
             let runtime_dir = cli.effective_runtime_dir();
-            if let Err(err) =
-                verify_current_process_not_agent_descendant_in_dir(None, Some(&runtime_dir))
-            {
+            if let Err(err) = cli.verify_operator_lineage(&runtime_dir) {
                 return Some(Err(err));
             }
             ("clear_taint", serde_json::json!({ "force": force }))
@@ -8742,6 +8844,7 @@ mod cli_tests {
             tailnet_ip: None,
             runtime_dir: None,
             trajectory_dir: None,
+            skip_ambient_harness_check: false,
         };
 
         // Read-only CLI must reject mutating commands immediately with CONTROL_DISABLED
@@ -9156,8 +9259,11 @@ mod cli_tests {
 
         // Verify mock subcommand execution for `devices --mdns`, `kill-switch`, and read-only `webview eval` rejection
         let tmp = tempfile::tempdir().unwrap();
-        let ro_client =
-            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let ro_client = Arc::new(
+            PhoneClient::mock(false, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
 
         let devs_out = run_subcommand(
             Arc::clone(&ro_client),
@@ -9651,8 +9757,11 @@ mod cli_tests {
     #[tokio::test]
     async fn cli_anti_self_approval_blocks_registered_agent_and_fails_closed_on_corrupt_store() {
         let tmp = tempfile::tempdir().unwrap();
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
 
         // Create a pending approval card
         let card = client.approval_broker().request_approval(
@@ -9907,16 +10016,32 @@ mod cli_tests {
         ];
         for argv in privileged_argvs {
             let cmd = Cli::try_parse_from(argv).unwrap().command;
-            let err = enforce_cli_operator_security_gate(&cmd, tmp.path(), false).unwrap_err();
+            let err =
+                enforce_cli_operator_security_gate_for_test(&cmd, tmp.path(), false).unwrap_err();
             assert_eq!(
                 err.code(),
                 "OPERATOR_TTY_OR_PASSKEY_REQUIRED",
                 "expected unconditional TTY rejection for {cmd:?}"
             );
             assert!(
-                enforce_cli_operator_security_gate(&cmd, tmp.path(), true).is_ok(),
+                enforce_cli_operator_security_gate_for_test(&cmd, tmp.path(), true).is_ok(),
                 "expected interactive TTY acceptance for {cmd:?}"
             );
+            // Harness-level anti-self-approval blocks even with a controlling TTY.
+            let blocked_env = std::collections::HashMap::from([(
+                "HERMES_SESSION_ID".to_string(),
+                "sess-1".to_string(),
+            )]);
+            let lineage_err =
+                enforce_cli_operator_security_gate_with_lineage(&cmd, tmp.path(), true, |_| {
+                    agent_iphone_core::verify_not_agent_harness_from_inputs(
+                        9999,
+                        &blocked_env,
+                        &[(1, "/sbin/init".to_string())],
+                    )
+                })
+                .unwrap_err();
+            assert_eq!(lineage_err.code(), "SELF_APPROVAL_BLOCKED");
         }
         // `approve` with a passkey assertion JSON satisfies TTY-or-passkey even without a TTY.
         let approve_with_pk = Cli::try_parse_from([
@@ -9928,12 +10053,15 @@ mod cli_tests {
         ])
         .unwrap()
         .command;
-        assert!(enforce_cli_operator_security_gate(&approve_with_pk, tmp.path(), false).is_ok());
+        assert!(
+            enforce_cli_operator_security_gate_for_test(&approve_with_pk, tmp.path(), false)
+                .is_ok()
+        );
         // Read-only `passkey list` does not require TTY.
         let pk_list = Cli::try_parse_from(["agent-iphone", "passkey", "list"])
             .unwrap()
             .command;
-        assert!(enforce_cli_operator_security_gate(&pk_list, tmp.path(), false).is_ok());
+        assert!(enforce_cli_operator_security_gate_for_test(&pk_list, tmp.path(), false).is_ok());
     }
 
     #[test]
@@ -9945,7 +10073,10 @@ mod cli_tests {
             Commands::Passkey { action: None }
         ));
         let tmp = tempfile::tempdir().unwrap();
-        assert!(enforce_cli_operator_security_gate(&bare_pk.command, tmp.path(), false).is_ok());
+        assert!(
+            enforce_cli_operator_security_gate_for_test(&bare_pk.command, tmp.path(), false)
+                .is_ok()
+        );
 
         // Global `--require-passkey`
         let req_pk = Cli::try_parse_from(["agent-iphone", "--require-passkey", "status"]).unwrap();
@@ -9957,14 +10088,20 @@ mod cli_tests {
             app_bare.command,
             Commands::Approvals(ref a) if a.action.is_none()
         ));
-        assert!(enforce_cli_operator_security_gate(&app_bare.command, tmp.path(), false).is_ok());
+        assert!(
+            enforce_cli_operator_security_gate_for_test(&app_bare.command, tmp.path(), false)
+                .is_ok()
+        );
 
         let app_status = Cli::try_parse_from(["agent-iphone", "approvals", "status"]).unwrap();
         assert!(matches!(
             app_status.command,
             Commands::Approvals(ref a) if matches!(a.action, Some(ApprovalsCommand::Status))
         ));
-        assert!(enforce_cli_operator_security_gate(&app_status.command, tmp.path(), false).is_ok());
+        assert!(
+            enforce_cli_operator_security_gate_for_test(&app_status.command, tmp.path(), false)
+                .is_ok()
+        );
 
         for mut_args in [
             vec!["agent-iphone", "approvals", "migrate"],
@@ -9979,12 +10116,15 @@ mod cli_tests {
         ] {
             let parsed = Cli::try_parse_from(mut_args).unwrap();
             assert_eq!(
-                enforce_cli_operator_security_gate(&parsed.command, tmp.path(), false)
+                enforce_cli_operator_security_gate_for_test(&parsed.command, tmp.path(), false)
                     .unwrap_err()
                     .code(),
                 "OPERATOR_TTY_OR_PASSKEY_REQUIRED"
             );
-            assert!(enforce_cli_operator_security_gate(&parsed.command, tmp.path(), true).is_ok());
+            assert!(
+                enforce_cli_operator_security_gate_for_test(&parsed.command, tmp.path(), true)
+                    .is_ok()
+            );
         }
 
         // C1.7: zero-config `ddi mount` (no --dir, no --manifest) and optional --base-url
@@ -10407,7 +10547,8 @@ mod cli_tests {
         let client = Arc::new(
             PhoneClient::mock(true, false)
                 .with_runtime_dir(tmp.path().to_path_buf())
-                .with_always_require_passkey(true),
+                .with_always_require_passkey(true)
+                .with_skip_ambient_harness_check_for_test(true),
         );
 
         // Bare `passkey` (action: None) lists registered passkeys
@@ -10978,7 +11119,8 @@ mod cli_tests {
                 Arc::new(MockPhoneBackend::default()) as Arc<dyn PhoneBackend>,
                 policy,
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
         daemon_client
             .taint_tracker()
@@ -11044,6 +11186,7 @@ mod cli_tests {
             tailnet_ip: None,
             runtime_dir: Some(tmp.path().to_path_buf()),
             trajectory_dir: None,
+            skip_ambient_harness_check: true,
         };
 
         // 1. Without observe and without --force -> daemon enforces TAINT_REQUIRES_OBSERVE.
@@ -11088,9 +11231,10 @@ mod cli_tests {
             end_keep_awake: true,
             force: true,
         }));
-        let err = enforce_cli_operator_security_gate(&force_cmd, tmp.path(), false).expect_err(
-            "lock release --force must fail closed without an interactive operator TTY",
-        );
+        let err = enforce_cli_operator_security_gate_for_test(&force_cmd, tmp.path(), false)
+            .expect_err(
+                "lock release --force must fail closed without an interactive operator TTY",
+            );
         assert_eq!(err.code(), "OPERATOR_TTY_OR_PASSKEY_REQUIRED");
 
         let parsed = Cli::try_parse_from([
@@ -11432,8 +11576,11 @@ mod cli_tests {
 
         // 7. `models` rejects invalid flag combos & `--skip-sha256` without mirror
         assert!(Cli::try_parse_from(["agent-iphone", "models", "status", "--omega"]).is_err());
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
         let skip_err = run_subcommand(
             Arc::clone(&client),
             None,
@@ -11529,6 +11676,7 @@ mod cli_tests {
             Commands::Stop {
                 reason: Some("manual".into()),
                 clear: false,
+                dangerously_allow_agent_stop: false,
             },
         )
         .await
@@ -11543,6 +11691,7 @@ mod cli_tests {
             Commands::Stop {
                 reason: None,
                 clear: true,
+                dangerously_allow_agent_stop: false,
             },
         )
         .await
@@ -11731,6 +11880,166 @@ mod cli_tests {
                 assert!(trajectory_session.is_none());
             }
             other => panic!("expected Trajectory::AttachTranscript, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_stop_confirmation_gate_warns_agents_and_requires_dangerously_flag_and_reason() {
+        let detected = AgentCallerDetection {
+            signal: "ancestor_process".to_string(),
+            reason: "AI agent / MCP ancestor process detected: hermes (pid=42, exe=hermes)"
+                .to_string(),
+            detail: Some("hermes".to_string()),
+        };
+
+        // 0. All Estop/Stop/Pause/Resume variants are exempt from agent PID registration so
+        //    a human's own `estop` or `stop` never pollutes `active_agent_pids.json`.
+        for argv in [
+            vec!["agent-iphone", "estop"],
+            vec!["agent-iphone", "estop", "--reason", "human halt"],
+            vec!["agent-iphone", "estop", "--device", "00008140-DEV-A"],
+            vec!["agent-iphone", "estop", "--clear"],
+            vec!["agent-iphone", "stop"],
+            vec!["agent-iphone", "pause"],
+            vec!["agent-iphone", "resume"],
+        ] {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            assert!(!is_agent_automation_command(&cmd));
+        }
+
+        // 1. Agent invoking stop, pause, or triggering estop without `--dangerously-allow-agent-stop`
+        //    is refused with AGENT_STOP_CONFIRMATION_REQUIRED (exit code 3).
+        for (argv, expected_cmd) in [
+            (vec!["agent-iphone", "stop"], "stop"),
+            (vec!["agent-iphone", "stop", "--reason", "done"], "stop"),
+            (vec!["agent-iphone", "pause"], "pause"),
+            (
+                vec!["agent-iphone", "estop", "--reason", "halting"],
+                "estop",
+            ),
+            (
+                vec!["agent-iphone", "estop", "--device", "00008140-DEV-A"],
+                "estop",
+            ),
+        ] {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            let err = enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).unwrap_err();
+            assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+            assert_eq!(exit_code_for_error(&err), 3);
+            let env = err.to_json_envelope();
+            assert_eq!(env["details"]["command"], expected_cmd);
+            assert_eq!(
+                env["details"]["required_flag"],
+                "--dangerously-allow-agent-stop"
+            );
+            assert_eq!(env["details"]["required_reason_flag"], "--reason");
+            assert_eq!(env["details"]["reason_missing"], false);
+            assert!(
+                env["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--dangerously-allow-agent-stop --reason")
+            );
+            // Human operator (detected == None) passes immediately without extra flags or --reason!
+            assert!(enforce_agent_stop_confirmation_gate_with(&cmd, None).is_ok());
+        }
+
+        // 2. Passing `--dangerously-allow-agent-stop` WITHOUT a non-empty `--reason` is refused.
+        for argv in [
+            vec!["agent-iphone", "stop", "--dangerously-allow-agent-stop"],
+            vec![
+                "agent-iphone",
+                "stop",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "   ",
+            ],
+            vec!["agent-iphone", "pause", "--dangerously-allow-agent-stop"],
+            vec!["agent-iphone", "estop", "--dangerously-allow-agent-stop"],
+            vec![
+                "agent-iphone",
+                "estop",
+                "--device",
+                "00008140-DEV-A",
+                "--dangerously-allow-agent-stop",
+            ],
+        ] {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            let err = enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).unwrap_err();
+            assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+            assert_eq!(err.to_json_envelope()["details"]["reason_missing"], true);
+        }
+
+        // 3. Passing BOTH `--dangerously-allow-agent-stop` AND a non-empty `--reason` succeeds.
+        for argv in [
+            vec![
+                "agent-iphone",
+                "stop",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "User asked to lock phone",
+            ],
+            vec![
+                "agent-iphone",
+                "pause",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "User asked to lock phone",
+            ],
+            vec![
+                "agent-iphone",
+                "estop",
+                "--reason",
+                "intentional",
+                "--dangerously-allow-agent-stop",
+            ],
+            vec![
+                "agent-iphone",
+                "estop",
+                "--device",
+                "00008140-DEV-A",
+                "--reason",
+                "intentional",
+                "--dangerously-allow-agent-stop",
+            ],
+        ] {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            assert!(enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).is_ok());
+        }
+
+        // 4. Read-only `estop` status check is never blocked for agents.
+        let estop_status = Cli::try_parse_from(["agent-iphone", "estop"])
+            .unwrap()
+            .command;
+        assert!(enforce_agent_stop_confirmation_gate_with(&estop_status, Some(&detected)).is_ok());
+
+        // 5. `--dangerously-allow-agent-stop` conflicts with `--clear`, and `--clear` still enforces
+        //    OPERATOR_ONLY security gate.
+        for argv in [
+            vec![
+                "agent-iphone",
+                "stop",
+                "--clear",
+                "--dangerously-allow-agent-stop",
+            ],
+            vec![
+                "agent-iphone",
+                "estop",
+                "--clear",
+                "--dangerously-allow-agent-stop",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for argv in [
+            vec!["agent-iphone", "stop", "--clear"],
+            vec!["agent-iphone", "estop", "--clear"],
+        ] {
+            let cmd = Cli::try_parse_from(argv).unwrap().command;
+            let err =
+                enforce_cli_operator_security_gate_for_test(&cmd, tmp.path(), false).unwrap_err();
+            assert_eq!(err.code(), "OPERATOR_TTY_OR_PASSKEY_REQUIRED");
         }
     }
 }

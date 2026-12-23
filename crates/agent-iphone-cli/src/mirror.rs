@@ -467,11 +467,9 @@ pub async fn serve_mirror_with_options(
     token: Option<String>,
     allow_remote_approval: bool,
 ) -> Result<()> {
-    agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-        None,
-        Some(client.base_runtime_dir()),
-    )
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    client
+        .verify_operator_lineage()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if !allow_remote_approval && !bind_addr.ip().is_loopback() {
         anyhow::bail!(
             "Refusing to bind Web Live Mirror on non-loopback address {bind_addr} without `--allow-remote-approval`."
@@ -1164,10 +1162,7 @@ async fn handle_mirror_conn(
                 .await?;
                 return Ok(());
             }
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1289,10 +1284,7 @@ async fn handle_mirror_conn(
             .await?;
         }
         ("GET", "/api/passkeys") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1327,10 +1319,7 @@ async fn handle_mirror_conn(
             .await?;
         }
         ("POST", "/api/passkeys/enroll-invite") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1410,10 +1399,7 @@ async fn handle_mirror_conn(
             }
         }
         ("POST", "/api/passkeys/register/options") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1536,10 +1522,7 @@ async fn handle_mirror_conn(
             .await?;
         }
         ("POST", "/api/passkeys/register") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1837,10 +1820,7 @@ async fn handle_mirror_conn(
             }
         }
         ("POST", "/api/passkeys/revoke") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -1916,10 +1896,7 @@ async fn handle_mirror_conn(
             }
         }
         ("POST", "/api/approvals/challenge") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -2029,10 +2006,7 @@ async fn handle_mirror_conn(
             .await?;
         }
         ("POST", "/api/input") => {
-            if let Err(err) = agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                None,
-                Some(state.client.base_runtime_dir()),
-            ) {
+            if let Err(err) = state.client.verify_operator_lineage() {
                 let payload = serde_json::json!({
                     "ok": false,
                     "code": err.code(),
@@ -2734,12 +2708,7 @@ async fn handle_mirror_conn(
             }
 
             if is_remote_request || !token_valid {
-                if let Err(err) =
-                    agent_iphone_core::verify_current_process_not_agent_descendant_in_dir(
-                        None,
-                        Some(state.client.base_runtime_dir()),
-                    )
-                {
+                if let Err(err) = state.client.verify_operator_lineage() {
                     let payload = serde_json::json!({
                         "ok": false,
                         "code": err.code(),
@@ -4414,8 +4383,11 @@ mod tests {
     #[tokio::test]
     async fn mirror_unifies_core_approval_broker_steering_and_takeover_guard() {
         let tmp = tempfile::tempdir().unwrap();
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
         let state = Arc::new(MirrorState::new(Arc::clone(&client), 2));
         let tok = state.token().to_string();
         assert!(tok.len() >= 32, "generated token must have high entropy");
@@ -4631,7 +4603,8 @@ mod tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
         let state = Arc::new(MirrorState::with_token(
             Arc::clone(&client),
@@ -4853,8 +4826,11 @@ mod tests {
         use agent_iphone_core::approval::Es256WebAuthnSigner;
 
         let tmp = tempfile::tempdir().unwrap();
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
         let state = Arc::new(MirrorState::with_options(
             Arc::clone(&client),
             5,
@@ -5227,7 +5203,8 @@ mod tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
         let state = Arc::new(MirrorState::with_token(
             Arc::clone(&client),
@@ -5322,8 +5299,11 @@ mod tests {
     #[tokio::test]
     async fn n4_malformed_public_key_does_not_burn_remote_enrollment_invite() {
         let tmp = tempfile::tempdir().unwrap();
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
         let tok = "n4-remote-secret-token";
         let state = Arc::new(MirrorState::with_options(
             Arc::clone(&client),
@@ -5516,7 +5496,8 @@ mod tests {
         let client = Arc::new(
             PhoneClient::mock(true, false)
                 .with_runtime_dir(tmp.path().to_path_buf())
-                .with_require_human_approval(true),
+                .with_require_human_approval(true)
+                .with_skip_ambient_harness_check_for_test(true),
         );
         let remote_host = "macbook.tailnet.ts.net:8765";
         let remote_rp = "macbook.tailnet.ts.net";
@@ -5824,7 +5805,8 @@ mod tests {
         let client = Arc::new(
             PhoneClient::mock(true, false)
                 .with_runtime_dir(tmp.path().to_path_buf())
-                .with_require_human_approval(true),
+                .with_require_human_approval(true)
+                .with_skip_ambient_harness_check_for_test(true),
         );
         let args = serde_json::json!({ "label": "Confirm HTTPS" });
         let card1 = client.approval_broker().request_approval(
@@ -5909,8 +5891,11 @@ mod tests {
     #[tokio::test]
     async fn mirror_refuses_non_loopback_oversized_body_excess_headers_and_bad_scroll_coords() {
         let tmp = tempfile::tempdir().unwrap();
-        let client =
-            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
 
         // 1. Non-loopback bind without allow_remote_approval is refused
         let bind_err = serve_mirror_with_options(
@@ -5939,7 +5924,9 @@ mod tests {
         // 3. Oversized Content-Length (>64 KiB) returns 413, >64 headers returns 431, bad scroll returns 400
         let tmp_http = tempfile::tempdir().unwrap();
         let http_client = Arc::new(
-            PhoneClient::mock(true, false).with_runtime_dir(tmp_http.path().to_path_buf()),
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp_http.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
         );
         let state = Arc::new(MirrorState::with_options(
             http_client,

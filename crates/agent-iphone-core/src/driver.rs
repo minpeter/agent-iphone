@@ -9125,7 +9125,19 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         std::fs::write(&raw_bin, b"#!/bin/sh\n").unwrap();
         std::fs::write(&wrapper_bin, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
+        let expected_app_bin = {
+            std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
+            app_bin
+        };
+        #[cfg(not(unix))]
+        let expected_app_bin = {
+            let cli_dir = home.join(".local/share/x86sim/cli");
+            let fallback_bin = home.join(".local/share/x86sim/bin");
+            std::fs::create_dir_all(&cli_dir).unwrap();
+            std::fs::create_dir_all(&fallback_bin).unwrap();
+            std::fs::write(cli_dir.join("x86sim"), b"#!/bin/sh\n").unwrap();
+            fallback_bin
+        };
 
         // 1. Raw launcher is preferred over `~/.local/bin/x86sim` AppImage wrapper and injects
         //    `X86SIM_ROOT`, `X86SIM_SCRATCH`, and `<app>/bin` on `PATH`.
@@ -9150,7 +9162,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         assert!(
             env_map
                 .get("PATH")
-                .is_some_and(|p| p.contains(&app_bin.to_string_lossy().into_owned())),
+                .is_some_and(|p| p.contains(&expected_app_bin.to_string_lossy().into_owned())),
             "resolved PATH should prepend <app>/bin: {env_map:?}"
         );
 

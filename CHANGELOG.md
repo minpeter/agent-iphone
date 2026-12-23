@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.31 - 2026-12-24
+
+### Zero-OCR `vision` / `hybrid` Paths (6×–9× Faster), `vision+ocr` Mode & Static-Shape DBNet Acceleration
+
+- **Zero-OCR `vision` (`aether`/`detect`) and AX-backed `hybrid` (`agent-iphone-vision`, `agent-iphone-core`)**:
+  - Removed redundant PaddleOCR execution from `ElementsMode::Vision` (runs AetherUI `aether-v6-omega-s` 10-role detector directly when cached, falling back to `aether-v6-fast` or OCR only if no detector model is installed) and from `ElementsMode::Hybrid` whenever native iOS AX already provides labeled elements (`labeled_ax_count >= 3`, combining AX text labels + AetherUI icon boxes).
+  - Added `OcrOptions::skip_ocr`, updated `fuse_text_and_icons_with_roles` to preserve wide semantic/button boxes when OCR is skipped, bypassed `ensure_ocr_models_local_only` when detector-only mode is active, and reported `elements_engine: "onnx-aether"` (detector-only) vs `"onnx-ocr"` (OCR-only) vs `"onnx-vision"` (combined).
+  - Live physical iPad (`iPad13,1`, `2360×1640`, iOS 27.2.1) E2E latency improved from `5.0–6.6 s` → **`944 ms`** (`vision`, 5.7×–7.0× faster) and `7.3–7.5 s` → **`874 ms`** (`hybrid`, 8.6×–9.1× faster).
+- **Explicit `vision+ocr` Mode & Zero-AX Text Fallback (`agent-iphone-vision`, `agent-iphone-core`)**:
+  - Added `ElementsMode::VisionOcr` (`vision+ocr` / `vision_ocr` / `vision-ocr`) for explicit combined AetherUI + PaddleOCR extraction, and routed zero-AX `read`, `find`, `scroll --until`, and selector fallbacks to `vision+ocr` so text recall on zero-AX screens is fully preserved.
+- **Static-Shape DBNet (`ocr_det.onnx`) Session Specialization (`agent-iphone-vision`)**:
+  - Upgraded `run_dbnet_det` to specialize `ocr_det.onnx` per canvas `(nh, nw)` via `cached_ort_session_for_hw`, accelerating `ocr` on live iPad `2360×1640` from `4.1–4.5 s` warm (`12.5 s` cold) → **`2.8 s` warm (`2.98 s` cold)** and `vision+ocr` to **`3.17 s`**.
+
 ## 0.4.30 - 2026-12-23
 
 ### CoreDevice IndigoHID Normalized Digitizer Touch Path (Fixes Toss & Protected iOS Apps Ignoring Raw `UniversalHID` Touch)

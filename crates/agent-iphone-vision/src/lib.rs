@@ -189,9 +189,15 @@ fn extract_elements_with_errors(
     match mode {
         ElementsMode::None => Ok((Vec::new(), "none", fallback_errors)),
         ElementsMode::Ax => Ok((Vec::new(), "ax", fallback_errors)),
-        ElementsMode::Ocr | ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
+        ElementsMode::Ocr
+        | ElementsMode::Hybrid
+        | ElementsMode::Vision
+        | ElementsMode::VisionOcr
+        | ElementsMode::Auto => {
+            let prefer_detector_only =
+                !options.skip_icon_detector && (options.skip_ocr || mode == ElementsMode::Vision);
             let apple = AppleVisionEngine::new();
-            if apple.is_available() {
+            if !prefer_detector_only && apple.is_available() {
                 match apple.extract(image_bytes, options) {
                     Ok(els) => return Ok((els, apple.name(), fallback_errors)),
                     Err(err) => {
@@ -209,6 +215,9 @@ fn extract_elements_with_errors(
                     let mut onnx_opts = options.clone();
                     if mode == ElementsMode::Ocr {
                         onnx_opts.skip_icon_detector = true;
+                        onnx_opts.skip_ocr = false;
+                    } else if prefer_detector_only {
+                        onnx_opts.skip_ocr = true;
                     }
                     match onnx.extract(image_bytes, &onnx_opts) {
                         Ok(els) => return Ok((els, onnx.name(), fallback_errors)),
@@ -218,6 +227,17 @@ fn extract_elements_with_errors(
                             );
                             fallback_errors.push((OcrBackendKind::Onnx, err.to_string()));
                         }
+                    }
+                }
+            }
+            if prefer_detector_only && apple.is_available() {
+                match apple.extract(image_bytes, options) {
+                    Ok(els) => return Ok((els, apple.name(), fallback_errors)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Apple Vision OCR fallback failed ({err}); falling back to Tesseract"
+                        );
+                        fallback_errors.push((OcrBackendKind::AppleVision, err.to_string()));
                     }
                 }
             }

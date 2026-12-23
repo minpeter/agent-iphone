@@ -62,7 +62,8 @@ use tracing::debug;
 
 use crate::anti_self_approval::{
     ACTIVE_AGENT_PIDS_FILENAME, verify_current_process_not_agent_descendant_in_dir,
-    verify_not_agent_descendant_in_dir, verify_not_creator_lineage,
+    verify_current_process_not_agent_descendant_in_dir_for_test,
+    verify_not_agent_descendant_in_dir, verify_not_creator_lineage, verify_pid_not_agent_harness,
 };
 use crate::approval::{
     APPROVALS_FILENAME, ApprovalBroker, ApprovalCard, ApprovalDecisionKind, PasskeyAssertion,
@@ -633,6 +634,7 @@ pub struct PhoneClient {
     quarantine: Arc<HIDInputQuarantine>,
     screen_history: Arc<ScreenHistory>,
     operator_uid: Option<u32>,
+    skip_ambient_harness_check_for_test: bool,
     primary_udid: Arc<std::sync::RwLock<Option<String>>>,
     trajectory: TrajectoryCollector,
 }
@@ -689,6 +691,7 @@ impl PhoneClient {
             quarantine,
             screen_history: Arc::new(ScreenHistory::default()),
             operator_uid,
+            skip_ambient_harness_check_for_test: false,
             primary_udid: Arc::new(std::sync::RwLock::new(initial_udid)),
             trajectory: TrajectoryCollector::disabled(),
         }
@@ -1372,6 +1375,7 @@ impl PhoneClient {
             quarantine: Arc::clone(&self.quarantine),
             screen_history: Arc::new(ScreenHistory::default()),
             operator_uid: self.operator_uid,
+            skip_ambient_harness_check_for_test: self.skip_ambient_harness_check_for_test,
             primary_udid: Arc::new(std::sync::RwLock::new(child_udid.clone())),
             trajectory: self
                 .trajectory
@@ -1507,6 +1511,29 @@ impl PhoneClient {
     pub fn with_operator_uid(mut self, uid: Option<u32>) -> Self {
         self.operator_uid = uid;
         self
+    }
+
+    /// Test-only escape hatch allowing deterministic operator-path unit tests when `cargo test`
+    /// runs inside an AI coding harness (skips ONLY ambient `AGENT_ENV_MARKERS` and OS process
+    /// ancestry probes while still enforcing `AGENT_IPHONE_AGENT_PROCESS`, `AGENT_IPHONE_AGENT_PID`,
+    /// `active_agent_pids.json`, and approval card creator lineage). Never exposed via CLI/env/IPC/MCP.
+    #[doc(hidden)]
+    pub fn with_skip_ambient_harness_check_for_test(mut self, skip: bool) -> Self {
+        self.skip_ambient_harness_check_for_test = skip;
+        self
+    }
+
+    /// Verify that the current process is allowed to perform operator-only recovery/approval
+    /// actions for this client's runtime directory.
+    pub fn verify_operator_lineage(&self) -> CoreResult<crate::anti_self_approval::ProcessLineage> {
+        if self.skip_ambient_harness_check_for_test {
+            verify_current_process_not_agent_descendant_in_dir_for_test(
+                None,
+                Some(&self.base_runtime_dir),
+            )
+        } else {
+            verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))
+        }
     }
 
     pub fn with_require_human_approval(mut self, enabled: bool) -> Self {
@@ -1864,19 +1891,19 @@ impl PhoneClient {
 
     /// Clear session taint after verifying the caller is NOT running inside an agent subtree.
     pub fn clear_taint_operator(&self, force: bool) -> CoreResult<TaintState> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         self.taint.clear_taint(force)
     }
 
     /// Clear persistent HID input quarantine after verifying the caller is NOT an agent descendant.
     pub fn clear_quarantine_operator(&self, udid: &str) -> CoreResult<bool> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         self.quarantine.clear_quarantine(udid)
     }
 
     /// Clear an active E-stop after verifying the caller is NOT running inside an agent subtree.
     pub fn clear_estop_operator(&self) -> CoreResult<LockEstopState> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         self.control_lock.clear_estop()
     }
 
@@ -1892,7 +1919,7 @@ impl PhoneClient {
     /// Reset the [`HardwareKillSwitch`] after verifying the caller is NOT an agent descendant.
     /// Also clears any lingering session taint so an operator never needs two separate reset commands.
     pub fn reset_kill_switch_operator(&self) -> CoreResult<Value> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         self.kill_switch.reset();
         let _ = self.taint.clear_taint(true);
         Ok(self.kill_switch_status())
@@ -1907,7 +1934,7 @@ impl PhoneClient {
         decided_by: &str,
         passkey_assertion: Option<&PasskeyAssertion>,
     ) -> CoreResult<ApprovalCard> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         if let Some(card) = self.approval_broker.get_card_checked(card_id)? {
             verify_not_creator_lineage(
                 std::process::id(),
@@ -2050,7 +2077,7 @@ impl PhoneClient {
 
     /// Local human operator CLI resume guarded by process-tree anti-self-approval.
     pub async fn resume_local_operator(&self) -> CoreResult<Value> {
-        verify_current_process_not_agent_descendant_in_dir(None, Some(&self.base_runtime_dir))?;
+        self.verify_operator_lineage()?;
         self.policy.set_paused(false, None);
         self.clear_legacy_locks();
         self.takeover_guard.on_handback();
@@ -2090,6 +2117,9 @@ impl PhoneClient {
             ));
         }
         if let Some(peer_pid) = creds.pid {
+            if !self.skip_ambient_harness_check_for_test {
+                verify_pid_not_agent_harness(peer_pid)?;
+            }
             verify_not_agent_descendant_in_dir(peer_pid, None, Some(&self.base_runtime_dir))?;
         }
         Ok(())
@@ -4421,7 +4451,7 @@ impl PhoneClient {
             "paused": false,
             "hid_released": true,
             "reason": reason,
-            "message": "Virtual HID released; human can safely type on the iPhone. Run `agent-iphone stop` to halt AI control.",
+            "message": "Virtual HID released; human can safely type on the iPhone (no persistent manual stop latched).",
         }))
     }
 
@@ -16609,7 +16639,8 @@ mod button_hold_tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
 
         let refused = client
@@ -16689,7 +16720,8 @@ mod button_hold_tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
 
         client
@@ -16757,7 +16789,8 @@ mod paste_prompt_tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
 
         let response = client
@@ -16809,7 +16842,8 @@ mod wait_ready_tests {
                 Arc::clone(&backend) as Arc<dyn PhoneBackend>,
                 ControlPolicy::new(true, false),
             )
-            .with_runtime_dir(tmp.path().to_path_buf()),
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true),
         );
 
         client
@@ -18428,7 +18462,8 @@ mod wait_ready_tests {
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
         let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
-            .with_runtime_dir(tmp.path().to_path_buf());
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         // 1. Legacy hardware kill-switch no longer blocks act() (only explicit `agent-iphone stop` / `pause` / `estop` do).
         client.kill_switch().trip("hardware unlock");
@@ -18789,7 +18824,8 @@ mod wait_ready_tests {
             Arc::new(FailingTapBackend(MockPhoneBackend::default())),
             policy,
         )
-        .with_runtime_dir(tmp.path().to_path_buf());
+        .with_runtime_dir(tmp.path().to_path_buf())
+        .with_skip_ambient_harness_check_for_test(true);
 
         let err = client
             .act(&PhoneAction {
@@ -19312,7 +19348,8 @@ mod wait_ready_tests {
         secrets.insert("demo_pw", b"S3cr3t!".to_vec());
         let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
             .with_runtime_dir(tmp.path().to_path_buf())
-            .with_secret_provider(secrets);
+            .with_secret_provider(secrets)
+            .with_skip_ambient_harness_check_for_test(true);
 
         let fill_req = FillSecretRequest {
             handle: SecretHandle::new("mem", "demo_pw"),
@@ -20185,7 +20222,8 @@ mod wait_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockPhoneBackend::default());
         let client = PhoneClient::new(mock.clone(), ControlPolicy::new(true, false))
-            .with_runtime_dir(tmp.path().to_path_buf());
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         // 1. Tailscale WAN connect_with_tailnet("tailnet_plan") validates CGNAT IP & builds LoopbackVpnDescriptor
         let plan = client
@@ -20369,8 +20407,9 @@ mod wait_ready_tests {
         policy.min_action_interval_ms = 0.0;
         policy.require_human_approval = true;
         let policy_b = policy.clone_with_require_human_approval(true);
-        let client_a =
-            PhoneClient::new(mock.clone(), policy).with_runtime_dir(tmp.path().to_path_buf());
+        let client_a = PhoneClient::new(mock.clone(), policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         // 1. All reserved runtime control subdirectories, hidden lock/gate files, sockets, and
         //    `.rtp.raw` dumps MUST be rejected by `confine_host_path_in_runtime_dir`.
@@ -20426,8 +20465,9 @@ mod wait_ready_tests {
         assert!(client_a.kill_switch().is_tripped());
 
         *mock.locked.lock().await = Some(false);
-        let client_b =
-            PhoneClient::new(mock.clone(), policy_b).with_runtime_dir(tmp.path().to_path_buf());
+        let client_b = PhoneClient::new(mock.clone(), policy_b)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
         assert!(
             client_b.kill_switch().is_tripped(),
             "fresh PhoneClient instance sharing runtime_dir must observe persisted HardwareKillSwitch trip"
@@ -21043,7 +21083,9 @@ mod wait_ready_tests {
     #[tokio::test]
     async fn r2_fix3_card_creator_lineage_and_missing_pid_store_guard() {
         let tmp = tempfile::tempdir().unwrap();
-        let client = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+        let client = PhoneClient::mock(true, false)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         // 1. Even with NO active_agent_pids.json on disk, a card created by the current process
         //    carries creator_pid and blocks self-approval!
@@ -22779,7 +22821,8 @@ mod wait_ready_tests {
         let mut policy_a = ControlPolicy::new(true, false);
         policy_a.min_action_interval_ms = 0.0;
         let mcp_or_daemon = PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy_a)
-            .with_runtime_dir(tmp.path().to_path_buf());
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         let mut policy_b = ControlPolicy::new(true, false);
         policy_b.min_action_interval_ms = 0.0;
@@ -24013,7 +24056,9 @@ mod wait_ready_tests {
         let backend = Arc::new(MockPhoneBackend::default());
         let mut policy = ControlPolicy::new(true, false);
         policy.min_action_interval_ms = 0.0;
-        let client = PhoneClient::new(backend, policy).with_runtime_dir(tmp.path().to_path_buf());
+        let client = PhoneClient::new(backend, policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true);
 
         // 1. RPC `pause` / `phone_pause` releases HID without latching `PAUSED_BY_HUMAN`.
         let paused = client

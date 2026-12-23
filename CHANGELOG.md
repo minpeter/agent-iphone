@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.29 - 2026-12-23
+
+### AI Agent Accidental Self-Lockout Guard (`stop`/`pause`/`estop`) & Hardened Operator Anti-Self-Approval Parity
+
+- **AI Agent Accidental Self-Lockout Guard (`agent-iphone-core`, `agent-iphone-cli`)**:
+  - Guarded `agent-iphone stop`, legacy alias `agent-iphone pause`, triggering `agent-iphone estop` (`--device` / `--reason`), and REPL `estop trigger` against accidental AI-agent self-lockout (`AGENT_STOP_CONFIRMATION_REQUIRED`, exit code `3`).
+  - Standalone interactive human operator terminals continue to halt immediately with zero extra flags or blocking prompts (intentionally excluding `active_agent_pids.json` from `stop` detection), while detected AI agents and non-interactive shells must pass BOTH `--dangerously-allow-agent-stop` AND a non-empty `--reason "<why>"` (with refusal hints pointing to `agent-iphone lock release` / `agent-iphone daemon sleep` and full Korean/English `--human` formatting).
+  - Implemented strict executable/launcher/interpreter-position ancestor matching (`AGENT_ENV_MARKERS` + `AGENT_ANCESTOR_PATTERNS` across Linux `/proc`, macOS `ps`, and Windows CIM) with NUL-delimited path handling, rewritten `process.title` detection (`argv[0]` only), compact `exe=` summaries without leaking ancestor argv, and zero false positives on benign arguments, paths, or interpreter scripts.
+  - Upgraded REPL `estop trigger` parsing to support quote-aware flags, escaped quotes, free-form human punctuation, and literal mid-word apostrophes while preserving structured `CoreError` JSON envelopes.
+- **Hardened Operator Anti-Self-Approval Parity (`agent-iphone-core`, `agent-iphone-cli`, `SECURITY.md`)**:
+  - Strengthened `verify_current_process_not_agent_descendant*` and IPC peer verification (`verify_ipc_peer_is_operator`) across `resume`, `stop --clear`, `estop --clear`, `approve`, `clear-taint`, `quarantine-clear`, `kill-switch --reset`, `lock release --force`, `passkey`, `approvals`, `serve-mirror`, and `repl` to enforce fail-closed `AGENT_ENV_MARKERS` + OS process-ancestry checks (`SELF_APPROVAL_BLOCKED`) in addition to `active_agent_pids.json`, approval-card creator lineage, and operator-TTY/passkey enforcement.
+- **AetherUI v6.0.1 SIMD/LUT Preprocessing & Static-Shape ORT Cache (`agent-iphone-vision`, #41)**:
+  - Upgraded pinned AetherUI models to v6.0.1 with `fast_image_resize` SIMD resizing, LUT preprocessing, and static-shape ONNX Runtime session caching; gated Unix-only `X86SimDriver` `simhid` helpers behind `#[cfg(unix)]` for clean Windows CI builds.
+
 ## 0.4.28 - 2026-12-23
 
 ### iOS 27.2.1 Lock-State/AX/Terminate/Alert Reliability Fixes, AetherUI v6.0.0 Dynamic Stride-32 Vision & `x86sim` Direct `simhid` Strokes

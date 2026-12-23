@@ -62,6 +62,33 @@ pub fn format_human_error(err: &CoreError, lang: Lang) -> String {
         .unwrap_or("unknown error");
     let hint = env.get("hint").and_then(Value::as_str);
 
+    if code == agent_iphone_core::AGENT_STOP_CONFIRMATION_REQUIRED_CODE && lang == Lang::Ko {
+        let cmd = env
+            .get("details")
+            .and_then(|d| d.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or("stop");
+        let reason_missing = env
+            .get("details")
+            .and_then(|d| d.get("reason_missing"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let flag = agent_iphone_core::DANGEROUSLY_ALLOW_AGENT_STOP_FLAG;
+        if reason_missing {
+            return format!(
+                "[오류] {code}: `agent-iphone {cmd} {flag}` 실행에는 비어 있지 않은 `--reason` 사유가 필수입니다.\n  해결 방법: 작업을 마치려는 경우 `{cmd}` 대신 `agent-iphone lock release` 또는 `agent-iphone daemon sleep`을 사용하세요. 영구 잠금이 꼭 필요하다면 `agent-iphone {cmd} {flag} --reason \"<잠금 사유>\"` 형식으로 다시 실행하세요."
+            );
+        }
+        let reason = env
+            .get("details")
+            .and_then(|d| d.get("detection_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("에이전트 또는 비대화형 셸 감지");
+        return format!(
+            "[오류] {code}: 경고 — 에이전트/비대화형 환경에서 `agent-iphone {cmd}` 실행이 감지되어 차단했습니다 (감지 사유: {reason}). `{cmd}`는 사람이 독립된 로컬 대화형 터미널에서 `agent-iphone resume`을 실행하기 전까지 모든 AI 제어를 영구 잠급니다 (anti-self-approval 및 운영자 TTY 검증 적용).\n  해결 방법: 작업을 마치거나 제어를 반납하려는 경우 `{cmd}`를 실행하지 말고 `agent-iphone lock release` 또는 `agent-iphone daemon sleep`을 사용하세요. 사용자가 명시적으로 영구 잠금을 요청한 경우에만 `agent-iphone {cmd} {flag} --reason \"<잠금 사유>\"`로 다시 실행하세요."
+        );
+    }
+
     let mut out = format!("[{}] {}: {}", lang.t("ERROR", "오류"), code, message);
     if let Some(h) = hint {
         out.push_str(&format!("\n  {}: {}", lang.t("Hint", "해결 방법"), h));
@@ -558,5 +585,26 @@ mod tests {
         let en_s = format_human_payload("status", &ipad_status, Lang::En);
         assert!(en_s.contains("iPad (iPad13,1)"), "got: {en_s}");
         assert!(en_s.contains("iPadOS 27.2.1"), "got: {en_s}");
+
+        let det = agent_iphone_core::AgentCallerDetection {
+            signal: "ancestor_process".into(),
+            reason: "AI agent / MCP ancestor process detected: hermes (pid=42, exe=hermes)".into(),
+            detail: Some("hermes".into()),
+        };
+        let stop_err = agent_iphone_core::build_agent_stop_confirmation_error("stop", &det);
+        let en_err = format_human_error(&stop_err, Lang::En);
+        let ko_err = format_human_error(&stop_err, Lang::Ko);
+        assert!(en_err.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(en_err.contains("--dangerously-allow-agent-stop"));
+        assert!(en_err.contains("agent-iphone lock release"));
+        assert!(ko_err.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(ko_err.contains("--dangerously-allow-agent-stop --reason"));
+        assert!(ko_err.contains("agent-iphone resume"));
+        assert!(ko_err.contains("agent-iphone lock release"));
+
+        let mr_err = agent_iphone_core::build_agent_stop_reason_required_error("stop");
+        let ko_mr = format_human_error(&mr_err, Lang::Ko);
+        assert!(ko_mr.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(ko_mr.contains("--reason"));
     }
 }

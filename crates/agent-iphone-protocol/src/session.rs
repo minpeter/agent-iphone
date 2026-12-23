@@ -22,11 +22,11 @@ use idevice::rsd::RsdHandshake;
 use idevice::services::afc::{AfcClient, opcode::AfcFopenMode};
 use idevice::services::core_device::{
     AppServiceClient, ButtonState, ConfigurationServiceClient, CoreDeviceServiceClient,
-    DataInclusionPolicy, DisplayServiceClient, FileServiceClient, GENERAL_PASTEBOARD, ImageFormat,
-    IndigoHidClient, KeyboardUsage, LocationServiceClient, OrientationServiceClient,
-    PasteboardServiceClient, PasteboardSnapshot, RotationDirection, ScreenCaptureServiceClient,
-    TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, TouchscreenContact,
-    UniversalHidServiceClient, UserInterfaceStyle,
+    DataInclusionPolicy, DigitizerEdge, DigitizerEventType, DigitizerTarget, DisplayServiceClient,
+    FileServiceClient, GENERAL_PASTEBOARD, ImageFormat, IndigoHidClient, KeyboardUsage,
+    LocationServiceClient, OrientationServiceClient, PasteboardServiceClient, PasteboardSnapshot,
+    RotationDirection, ScreenCaptureServiceClient, TOUCHSCREEN_STATE_CONTACT,
+    TOUCHSCREEN_STATE_RELEASE, TouchscreenContact, UniversalHidServiceClient, UserInterfaceStyle,
 };
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::crashreportcopymobile::CrashReportCopyMobileClient;
@@ -159,6 +159,83 @@ pub const PINCH_LIFT_SETTLE_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Brief hold at the destination of a drag/scroll before releasing contact to damp fling inertia.
 pub const DRAG_RELEASE_SETTLE: Duration = Duration::from_millis(20);
+
+/// Environment variable selecting the CoreDevice touch injection transport:
+/// `auto` (default: prefer `IndigoHidClient::send_digitizer` when advertised in RSD, falling back
+/// to `UniversalHidServiceClient::send_touchscreen`), `indigo`, or `universal`.
+pub const TOUCH_TRANSPORT_ENV: &str = "AGENT_IPHONE_TOUCH_TRANSPORT";
+
+/// RSD service identifier for CoreDevice Indigo HID (`IndigoDigitizerEvent` / hardware buttons).
+pub const INDIGO_HID_SERVICE_NAME: &str = "com.apple.coredevice.hid.indigo";
+
+/// Post-release flush delay for one-way `IndigoDigitizerEvent` messages so `dtuhidd` dispatches
+/// the final `End` event before a one-shot CLI process closes its TCP channel.
+pub const INDIGO_POST_RELEASE_SETTLE: Duration = Duration::from_millis(100);
+
+/// CoreDevice touch injection transport policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TouchTransport {
+    /// Prefer `IndigoHidClient::send_digitizer` (`com.apple.coredevice.hid.indigo`, normalized
+    /// `[0.0..=1.0]` coordinates) when advertised in the RSD handshake, automatically falling back
+    /// to `UniversalHidServiceClient::send_touchscreen` when Indigo is unavailable.
+    #[default]
+    Auto,
+    /// Force `IndigoHidClient::send_digitizer` (`com.apple.coredevice.hid.indigo`).
+    Indigo,
+    /// Force `UniversalHidServiceClient::send_touchscreen` (`service_id = 257`).
+    Universal,
+}
+
+/// Parse an optional `AGENT_IPHONE_TOUCH_TRANSPORT` value into a [`TouchTransport`].
+pub fn parse_touch_transport(raw: Option<&str>) -> TouchTransport {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("indigo" | "digitizer" | "indigo_digitizer" | "indigo-digitizer") => {
+            TouchTransport::Indigo
+        }
+        Some("universal" | "universalhid" | "universal_hid" | "universal-hid" | "touchscreen") => {
+            TouchTransport::Universal
+        }
+        _ => TouchTransport::Auto,
+    }
+}
+
+/// Resolve the active [`TouchTransport`] policy from `AGENT_IPHONE_TOUCH_TRANSPORT`.
+pub fn default_touch_transport() -> TouchTransport {
+    parse_touch_transport(std::env::var(TOUCH_TRANSPORT_ENV).ok().as_deref())
+}
+
+/// Resolve a requested [`TouchTransport`] against whether the device's RSD handshake advertises
+/// `com.apple.coredevice.hid.indigo`, returning a concrete transport (`Indigo` or `Universal`).
+pub const fn resolve_touch_transport_with_indigo_available(
+    requested: TouchTransport,
+    indigo_available: bool,
+) -> TouchTransport {
+    match requested {
+        TouchTransport::Indigo => TouchTransport::Indigo,
+        TouchTransport::Universal => TouchTransport::Universal,
+        TouchTransport::Auto => {
+            if indigo_available {
+                TouchTransport::Indigo
+            } else {
+                TouchTransport::Universal
+            }
+        }
+    }
+}
+
+/// Convert 16-bit physical-panel HID coordinates `(0..=65535)` into the normalized `[0.0..=1.0]`
+/// coordinate pair expected by CoreDevice `IndigoDigitizerEvent`.
+pub fn hid_u16_to_indigo_normalized(hx: u16, hy: u16) -> (f64, f64) {
+    (
+        (f64::from(hx) / 65_535.0).clamp(0.0, 1.0),
+        (f64::from(hy) / 65_535.0).clamp(0.0, 1.0),
+    )
+}
 
 /// Bounded TTL for Darwin-generation-keyed lock classification cache entries.
 const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -975,6 +1052,8 @@ pub fn plan_pinch_contacts(
 enum ActiveTouchContacts {
     Single(u16, u16),
     Multi(Vec<TouchscreenContact>),
+    IndigoSingle(f64, f64),
+    IndigoDual((f64, f64), (f64, f64)),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4155,7 +4234,34 @@ impl ProtocolSession {
     fn reset_hid_client(&mut self) {
         self.hid_client = None;
         self.touch_primed = false;
-        self.active_touch_contacts = None;
+        if matches!(
+            self.active_touch_contacts,
+            Some(ActiveTouchContacts::Single(_, _) | ActiveTouchContacts::Multi(_))
+        ) {
+            self.active_touch_contacts = None;
+        }
+    }
+
+    fn reset_indigo_hid_client(&mut self) {
+        self.indigo_hid_client = None;
+        if matches!(
+            self.active_touch_contacts,
+            Some(ActiveTouchContacts::IndigoSingle(_, _) | ActiveTouchContacts::IndigoDual(_, _))
+        ) {
+            self.active_touch_contacts = None;
+        }
+    }
+
+    fn resolved_touch_transport(&self) -> (TouchTransport, TouchTransport) {
+        let requested = default_touch_transport();
+        let indigo_available = self
+            .handshake
+            .services
+            .contains_key(INDIGO_HID_SERVICE_NAME);
+        (
+            requested,
+            resolve_touch_transport_with_indigo_available(requested, indigo_available),
+        )
     }
 
     /// Auto-lift any stale touch contacts left down by a previously interrupted or errored gesture
@@ -4164,12 +4270,12 @@ impl ProtocolSession {
         let Some(stale) = self.active_touch_contacts.take() else {
             return;
         };
-        let Some(ref mut hid) = self.hid_client else {
-            return;
-        };
         let lift_timeout = self.io_timeout.min(Duration::from_secs(2));
         match stale {
             ActiveTouchContacts::Single(x, y) => {
+                let Some(ref mut hid) = self.hid_client else {
+                    return;
+                };
                 debug!("auto-lifting stale single-touch contact at ({x}, {y})");
                 let _ = tokio::time::timeout(
                     lift_timeout,
@@ -4178,6 +4284,9 @@ impl ProtocolSession {
                 .await;
             }
             ActiveTouchContacts::Multi(mut contacts) => {
+                let Some(ref mut hid) = self.hid_client else {
+                    return;
+                };
                 debug!(
                     "auto-lifting {} stale multitouch contact(s)",
                     contacts.len()
@@ -4187,6 +4296,43 @@ impl ProtocolSession {
                 }
                 let _ =
                     tokio::time::timeout(lift_timeout, hid.send_multitouch(&contacts, None)).await;
+            }
+            ActiveTouchContacts::IndigoSingle(nx, ny) => {
+                let Some(ref mut indigo) = self.indigo_hid_client else {
+                    return;
+                };
+                debug!("auto-lifting stale Indigo digitizer contact at ({nx:.4}, {ny:.4})");
+                let _ = tokio::time::timeout(
+                    lift_timeout,
+                    indigo.send_digitizer(
+                        (nx, ny),
+                        None,
+                        DigitizerEventType::End,
+                        DigitizerEdge::None,
+                        DigitizerTarget::MainScreen,
+                    ),
+                )
+                .await;
+            }
+            ActiveTouchContacts::IndigoDual(p1, p2) => {
+                let Some(ref mut indigo) = self.indigo_hid_client else {
+                    return;
+                };
+                debug!(
+                    "auto-lifting stale Indigo dual digitizer contacts at ({:.4}, {:.4}) / ({:.4}, {:.4})",
+                    p1.0, p1.1, p2.0, p2.1
+                );
+                let _ = tokio::time::timeout(
+                    lift_timeout,
+                    indigo.send_digitizer(
+                        p1,
+                        Some(p2),
+                        DigitizerEventType::End,
+                        DigitizerEdge::None,
+                        DigitizerTarget::MainScreen,
+                    ),
+                )
+                .await;
             }
         }
     }
@@ -4231,6 +4377,73 @@ impl ProtocolSession {
         Ok(())
     }
 
+    async fn send_indigo_tap_pulse(
+        indigo: &mut IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>,
+        nx: f64,
+        ny: f64,
+        dwell: Duration,
+    ) -> ProtocolResult<()> {
+        indigo
+            .send_digitizer(
+                (nx, ny),
+                None,
+                DigitizerEventType::Start,
+                DigitizerEdge::None,
+                DigitizerTarget::MainScreen,
+            )
+            .await?;
+        tokio::time::sleep(dwell).await;
+        indigo
+            .send_digitizer(
+                (nx, ny),
+                None,
+                DigitizerEventType::End,
+                DigitizerEdge::None,
+                DigitizerTarget::MainScreen,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn hid_tap_with_hold_indigo(
+        &mut self,
+        hx: u16,
+        hy: u16,
+        dwell: Duration,
+    ) -> ProtocolResult<()> {
+        let (nx, ny) = hid_u16_to_indigo_normalized(hx, hy);
+        let timeout = self.io_timeout + dwell;
+        self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(nx, ny));
+        let first_attempt = with_io_timeout(timeout, "hid_tap(indigo)", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
+            Self::send_indigo_tap_pulse(indigo, nx, ny, dwell).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_indigo_hid_client();
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent IndigoHID tap failed ({err}); reconnecting once");
+            self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(nx, ny));
+            let retry = with_io_timeout(timeout, "hid_tap(indigo_retry)", async {
+                let indigo = self.ensure_indigo_hid_client(timeout).await?;
+                Self::send_indigo_tap_pulse(indigo, nx, ny, dwell).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_indigo_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(INDIGO_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
     /// Tap a touchscreen point in 16-bit HID coordinates `(0..65535)` with the reliable default dwell
     /// (`DEFAULT_TAP_HOLD_SECS = 0.1s` for iOS 27 Liquid Glass UI).
     pub async fn hid_tap(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
@@ -4239,9 +4452,10 @@ impl ProtocolSession {
 
     /// Tap a touchscreen point in 16-bit HID coordinates `(0..65535)` with an explicit dwell duration.
     ///
-    /// Reuses a persistent `UniversalHidServiceClient` connection (reconnecting once on stale
-    /// socket) and waits `TOUCH_POST_RELEASE_SETTLE` after releasing contact so `dtuhidd` never
-    /// drops fire-and-forget touch reports over Wi-Fi or coalesces back-to-back taps.
+    /// Uses `IndigoHidClient::send_digitizer` (normalized `[0.0..=1.0]` coordinates) by default
+    /// when advertised in RSD — ensuring compatibility with apps that filter raw external
+    /// `UniversalHID` (`service_id = 257`) reports — with automatic fallback to
+    /// `UniversalHidServiceClient` (or explicit override via `AGENT_IPHONE_TOUCH_TRANSPORT`).
     pub async fn hid_tap_with_hold(
         &mut self,
         hx: u16,
@@ -4251,6 +4465,21 @@ impl ProtocolSession {
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
         let dwell = Duration::from_secs_f64(sanitize_tap_hold_secs(Some(hold_secs)));
+        let (requested, effective) = self.resolved_touch_transport();
+        if effective == TouchTransport::Indigo {
+            match self.hid_tap_with_hold_indigo(hx, hy, dwell).await {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if requested == TouchTransport::Auto
+                        && !matches!(err, ProtocolError::Timeout(_)) =>
+                {
+                    warn!(
+                        "IndigoHID digitizer tap failed ({err}); falling back to UniversalHID touchscreen"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let timeout = self.io_timeout + dwell;
         self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
         let first_attempt = with_io_timeout(timeout, "hid_tap", async {
@@ -4283,10 +4512,63 @@ impl ProtocolSession {
         Ok(())
     }
 
+    async fn hid_double_tap_indigo(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
+        let (nx, ny) = hid_u16_to_indigo_normalized(hx, hy);
+        let timeout = self.io_timeout;
+        self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(nx, ny));
+        let first_attempt = with_io_timeout(timeout, "hid_double_tap(indigo)", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
+            Self::send_indigo_tap_pulse(indigo, nx, ny, DEFAULT_DOUBLE_TAP_HOLD).await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Self::send_indigo_tap_pulse(indigo, nx, ny, DEFAULT_DOUBLE_TAP_HOLD).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_indigo_hid_client();
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent IndigoHID double_tap failed ({err}); reconnecting once");
+            self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(nx, ny));
+            let retry = with_io_timeout(timeout, "hid_double_tap(indigo_retry)", async {
+                let indigo = self.ensure_indigo_hid_client(timeout).await?;
+                Self::send_indigo_tap_pulse(indigo, nx, ny, DEFAULT_DOUBLE_TAP_HOLD).await?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Self::send_indigo_tap_pulse(indigo, nx, ny, DEFAULT_DOUBLE_TAP_HOLD).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_indigo_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(INDIGO_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
     /// Double-tap a touchscreen point in 16-bit HID coordinates.
     pub async fn hid_double_tap(&mut self, hx: u16, hy: u16) -> ProtocolResult<()> {
         self.ensure_hid_gate().await;
         self.auto_lift_stale_contacts().await;
+        let (requested, effective) = self.resolved_touch_transport();
+        if effective == TouchTransport::Indigo {
+            match self.hid_double_tap_indigo(hx, hy).await {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if requested == TouchTransport::Auto
+                        && !matches!(err, ProtocolError::Timeout(_)) =>
+                {
+                    warn!(
+                        "IndigoHID digitizer double_tap failed ({err}); falling back to UniversalHID touchscreen"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let timeout = self.io_timeout;
         self.active_touch_contacts = Some(ActiveTouchContacts::Single(hx, hy));
         let first_attempt = with_io_timeout(timeout, "hid_double_tap", async {
@@ -4358,6 +4640,94 @@ impl ProtocolSession {
         Ok(())
     }
 
+    async fn send_indigo_drag_frames(
+        indigo: &mut IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_secs: f64,
+        steps: usize,
+    ) -> ProtocolResult<()> {
+        let trajectory = plan_drag_trajectory(x1, y1, x2, y2, steps);
+        let step_count = trajectory.len().saturating_sub(1).max(1);
+        let delay_ms = ((duration_secs.max(0.05) * 1000.0) / step_count as f64).round() as u64;
+        for (idx, &(cx, cy)) in trajectory.iter().enumerate() {
+            let pt = hid_u16_to_indigo_normalized(cx, cy);
+            let ev = if idx == 0 {
+                DigitizerEventType::Start
+            } else {
+                DigitizerEventType::Position
+            };
+            indigo
+                .send_digitizer(
+                    pt,
+                    None,
+                    ev,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(delay_ms.max(4))).await;
+        }
+        tokio::time::sleep(DRAG_RELEASE_SETTLE).await;
+        let end_pt = hid_u16_to_indigo_normalized(x2, y2);
+        indigo
+            .send_digitizer(
+                end_pt,
+                None,
+                DigitizerEventType::End,
+                DigitizerEdge::None,
+                DigitizerTarget::MainScreen,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn hid_drag_indigo(
+        &mut self,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        clamped_duration: f64,
+        steps: usize,
+    ) -> ProtocolResult<()> {
+        let end_pt = hid_u16_to_indigo_normalized(x2, y2);
+        let extra = Duration::from_secs_f64(clamped_duration);
+        let timeout = self.io_timeout + extra;
+        self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(end_pt.0, end_pt.1));
+        let first_attempt = with_io_timeout(timeout, "hid_drag(indigo)", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
+            Self::send_indigo_drag_frames(indigo, x1, y1, x2, y2, clamped_duration, steps).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_indigo_hid_client();
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent IndigoHID drag failed ({err}); reconnecting once");
+            self.active_touch_contacts =
+                Some(ActiveTouchContacts::IndigoSingle(end_pt.0, end_pt.1));
+            let retry = with_io_timeout(timeout, "hid_drag(indigo_retry)", async {
+                let indigo = self.ensure_indigo_hid_client(timeout).await?;
+                Self::send_indigo_drag_frames(indigo, x1, y1, x2, y2, clamped_duration, steps).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_indigo_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(INDIGO_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
     /// Drag/swipe from `(x1, y1)` to `(x2, y2)` in 16-bit HID coordinates.
     pub async fn hid_drag(
         &mut self,
@@ -4375,6 +4745,24 @@ impl ProtocolSession {
         } else {
             0.3
         };
+        let (requested, effective) = self.resolved_touch_transport();
+        if effective == TouchTransport::Indigo {
+            match self
+                .hid_drag_indigo(x1, y1, x2, y2, clamped_duration, steps)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if requested == TouchTransport::Auto
+                        && !matches!(err, ProtocolError::Timeout(_)) =>
+                {
+                    warn!(
+                        "IndigoHID digitizer drag failed ({err}); falling back to UniversalHID touchscreen"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let extra = Duration::from_secs_f64(clamped_duration);
         let timeout = self.io_timeout + extra;
         self.active_touch_contacts = Some(ActiveTouchContacts::Single(x2, y2));
@@ -4730,10 +5118,118 @@ impl ProtocolSession {
         Ok(())
     }
 
+    async fn send_indigo_pinch_frames(
+        indigo: &mut IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>,
+        frames: &[[TouchscreenContact; 2]],
+        duration_secs: f64,
+    ) -> ProtocolResult<()> {
+        let Some((first_frame, rest)) = frames.split_first() else {
+            return Ok(());
+        };
+        let motion_frames = rest.len().saturating_sub(PINCH_LIFT_SETTLE_FRAMES).max(1);
+        let delay_ms = ((duration_secs.max(0.1) * 1000.0) / motion_frames as f64).round() as u64;
+
+        let p1 = hid_u16_to_indigo_normalized(first_frame[0].x, first_frame[0].y);
+        let p2 = hid_u16_to_indigo_normalized(first_frame[1].x, first_frame[1].y);
+        indigo
+            .send_digitizer(
+                p1,
+                Some(p2),
+                DigitizerEventType::Start,
+                DigitizerEdge::None,
+                DigitizerTarget::MainScreen,
+            )
+            .await?;
+        tokio::time::sleep(PINCH_INITIAL_HOLD).await;
+
+        let settle_start = rest.len().saturating_sub(PINCH_LIFT_SETTLE_FRAMES);
+        for (idx, frame) in rest.iter().enumerate() {
+            let fp1 = hid_u16_to_indigo_normalized(frame[0].x, frame[0].y);
+            let fp2 = hid_u16_to_indigo_normalized(frame[1].x, frame[1].y);
+            indigo
+                .send_digitizer(
+                    fp1,
+                    Some(fp2),
+                    DigitizerEventType::Position,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await?;
+            let wait = if idx >= settle_start {
+                PINCH_LIFT_SETTLE_INTERVAL
+            } else {
+                Duration::from_millis(delay_ms.max(8))
+            };
+            tokio::time::sleep(wait).await;
+        }
+
+        if let Some(last) = frames.last() {
+            let lp1 = hid_u16_to_indigo_normalized(last[0].x, last[0].y);
+            let lp2 = hid_u16_to_indigo_normalized(last[1].x, last[1].y);
+            indigo
+                .send_digitizer(
+                    lp1,
+                    Some(lp2),
+                    DigitizerEventType::End,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn hid_pinch_indigo(
+        &mut self,
+        frames: &[[TouchscreenContact; 2]],
+        clamped_duration: f64,
+        timeout: Duration,
+    ) -> ProtocolResult<()> {
+        let last_pair = frames.last().map(|f| {
+            (
+                hid_u16_to_indigo_normalized(f[0].x, f[0].y),
+                hid_u16_to_indigo_normalized(f[1].x, f[1].y),
+            )
+        });
+        self.active_touch_contacts =
+            last_pair.map(|(p1, p2)| ActiveTouchContacts::IndigoDual(p1, p2));
+        let first_attempt = with_io_timeout(timeout, "hid_pinch(indigo)", async {
+            let indigo = self.ensure_indigo_hid_client(timeout).await?;
+            Self::send_indigo_pinch_frames(indigo, frames, clamped_duration).await
+        })
+        .await;
+        if let Err(err) = first_attempt {
+            self.auto_lift_stale_contacts().await;
+            self.reset_indigo_hid_client();
+            if matches!(err, ProtocolError::Timeout(_)) {
+                return Err(err);
+            }
+            debug!("persistent IndigoHID pinch failed ({err}); reconnecting once");
+            self.active_touch_contacts =
+                last_pair.map(|(p1, p2)| ActiveTouchContacts::IndigoDual(p1, p2));
+            let retry = with_io_timeout(timeout, "hid_pinch(indigo_retry)", async {
+                let indigo = self.ensure_indigo_hid_client(timeout).await?;
+                Self::send_indigo_pinch_frames(indigo, frames, clamped_duration).await
+            })
+            .await;
+            if let Err(retry_err) = retry {
+                self.auto_lift_stale_contacts().await;
+                self.reset_indigo_hid_client();
+                return Err(retry_err);
+            }
+        }
+        self.active_touch_contacts = None;
+        tokio::time::sleep(INDIGO_POST_RELEASE_SETTLE).await;
+        self.invalidate_ax_cache().await;
+        Ok(())
+    }
+
     /// Two-finger pinch/zoom centered at `(cx, cy)` in 16-bit HID coordinates.
     ///
-    /// Uses iOS-canonical contact IDs `[0, 1]`, smoothstep easing, a 40 ms initial hold, and
-    /// 4×30 ms lift-settle frames before releasing contact.
+    /// Uses `IndigoHidClient::send_digitizer` (`pointOne` + `pointTwo`) by default when advertised
+    /// in RSD, falling back to `UniversalHidServiceClient::send_multitouch` with iOS-canonical
+    /// contact IDs `[0, 1]`, smoothstep easing, a 40 ms initial hold, and 4×30 ms lift-settle
+    /// frames before releasing contact.
     pub async fn hid_pinch(
         &mut self,
         cx: u16,
@@ -4756,6 +5252,24 @@ impl ProtocolSession {
             + PINCH_INITIAL_HOLD
             + PINCH_LIFT_SETTLE_INTERVAL * (PINCH_LIFT_SETTLE_FRAMES as u32);
         let timeout = self.io_timeout + extra;
+        let (requested, effective) = self.resolved_touch_transport();
+        if effective == TouchTransport::Indigo {
+            match self
+                .hid_pinch_indigo(&frames, clamped_duration, timeout)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if requested == TouchTransport::Auto
+                        && !matches!(err, ProtocolError::Timeout(_)) =>
+                {
+                    warn!(
+                        "IndigoHID digitizer pinch failed ({err}); falling back to UniversalHID multitouch"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         self.active_touch_contacts = Some(ActiveTouchContacts::Multi(last_contacts.clone()));
         let first_attempt = with_io_timeout(timeout, "hid_pinch", async {
             let hid = self.ensure_hid_client().await?;
@@ -10517,5 +11031,55 @@ mod tests {
             resolve_bundle_id_from_exe_path(toss_exe, &app_paths).as_deref(),
             Some("com.vivarepublica.cash")
         );
+    }
+
+    #[test]
+    fn touch_transport_parsing_resolution_and_indigo_normalization() {
+        assert_eq!(parse_touch_transport(None), TouchTransport::Auto);
+        assert_eq!(parse_touch_transport(Some("")), TouchTransport::Auto);
+        assert_eq!(parse_touch_transport(Some("auto")), TouchTransport::Auto);
+        assert_eq!(
+            parse_touch_transport(Some("INDIGO")),
+            TouchTransport::Indigo
+        );
+        assert_eq!(
+            parse_touch_transport(Some("indigo-digitizer")),
+            TouchTransport::Indigo
+        );
+        assert_eq!(
+            parse_touch_transport(Some("universal")),
+            TouchTransport::Universal
+        );
+        assert_eq!(
+            parse_touch_transport(Some("touchscreen")),
+            TouchTransport::Universal
+        );
+        assert_eq!(
+            parse_touch_transport(Some("unknown-mode")),
+            TouchTransport::Auto
+        );
+
+        assert_eq!(
+            resolve_touch_transport_with_indigo_available(TouchTransport::Auto, true),
+            TouchTransport::Indigo
+        );
+        assert_eq!(
+            resolve_touch_transport_with_indigo_available(TouchTransport::Auto, false),
+            TouchTransport::Universal
+        );
+        assert_eq!(
+            resolve_touch_transport_with_indigo_available(TouchTransport::Indigo, false),
+            TouchTransport::Indigo
+        );
+        assert_eq!(
+            resolve_touch_transport_with_indigo_available(TouchTransport::Universal, true),
+            TouchTransport::Universal
+        );
+
+        assert_eq!(hid_u16_to_indigo_normalized(0, 0), (0.0, 0.0));
+        assert_eq!(hid_u16_to_indigo_normalized(65_535, 65_535), (1.0, 1.0));
+        let (nx, ny) = hid_u16_to_indigo_normalized(55_243, 61_559);
+        assert!((nx - 0.84295).abs() < 1e-4, "nx={nx}");
+        assert!((ny - 0.93933).abs() < 1e-4, "ny={ny}");
     }
 }

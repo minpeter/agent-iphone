@@ -9315,13 +9315,15 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         use tokio::io::AsyncReadExt;
         use tokio::net::UnixListener;
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "agent-iphone-simhid-test-{}-{}",
+        // macOS `SUN_LEN` is 104 bytes and `std::env::temp_dir()` can be ~50 bytes
+        // (`/var/folders/.../T/`), so keep the Unix socket path compact under `/tmp`.
+        let tmp_dir = std::path::PathBuf::from("/tmp").join(format!(
+            "ai-sh-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .subsec_nanos()
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let sock_path = tmp_dir.join("simhid.sock");

@@ -9131,7 +9131,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
         #[cfg(unix)]
         let expected_app_bin = {
             std::os::unix::fs::symlink(&app_cli, home.join(".local/share/x86sim/cli")).unwrap();
-            app_bin
+            std::fs::canonicalize(&app_bin).unwrap_or(app_bin)
         };
         #[cfg(not(unix))]
         let expected_app_bin = {
@@ -9140,7 +9140,7 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             std::fs::create_dir_all(&cli_dir).unwrap();
             std::fs::create_dir_all(&fallback_bin).unwrap();
             std::fs::write(cli_dir.join("x86sim"), b"#!/bin/sh\n").unwrap();
-            fallback_bin
+            std::fs::canonicalize(&fallback_bin).unwrap_or(fallback_bin)
         };
 
         // 1. Raw launcher is preferred over `~/.local/bin/x86sim` AppImage wrapper and injects

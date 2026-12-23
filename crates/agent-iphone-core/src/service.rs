@@ -4504,7 +4504,7 @@ impl PhoneClient {
         let max_age = max_age_ms.map(Duration::from_millis);
         let allow_vision_fallback = matches!(
             fallback.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-            Some("vision" | "auto" | "ocr")
+            Some("vision" | "vision+ocr" | "auto" | "ocr")
         );
         let read_res = self
             .read_ax_normalized(max_age, full, include_offscreen, raw)
@@ -4515,7 +4515,7 @@ impl PhoneClient {
                 let elements_mode = if fallback.is_some_and(|s| s.eq_ignore_ascii_case("ocr")) {
                     "ocr"
                 } else {
-                    "vision"
+                    "vision+ocr"
                 };
                 let obs = Box::pin(self.observe(&ObserveOptions {
                     elements_mode: Some(elements_mode.to_string()),
@@ -4625,7 +4625,11 @@ impl PhoneClient {
                 Ok(resp)
             }
             Err(err) if is_ax_unavailable_error(&err) => {
-                let fallback_mode = if sel.role.is_none() { "ocr" } else { "vision" };
+                let fallback_mode = if sel.role.is_none() {
+                    "ocr"
+                } else {
+                    "vision+ocr"
+                };
                 let obs = Box::pin(self.observe(&ObserveOptions {
                     elements_mode: Some(fallback_mode.to_string()),
                     include_image: false,
@@ -5570,7 +5574,10 @@ impl PhoneClient {
                 let ax_fut = async {
                     if matches!(
                         mode,
-                        ElementsMode::None | ElementsMode::Vision | ElementsMode::Ocr
+                        ElementsMode::None
+                            | ElementsMode::Vision
+                            | ElementsMode::VisionOcr
+                            | ElementsMode::Ocr
                     ) {
                         return (None, None);
                     }
@@ -5761,8 +5768,19 @@ impl PhoneClient {
                     maybe_prefetch_onnx_ocr_models_nonblocking(mode);
 
                     let prefer_semantic_roles =
-                        mode == ElementsMode::Vision || labeled_ax_count < 3;
+                        matches!(mode, ElementsMode::Vision | ElementsMode::VisionOcr)
+                            || labeled_ax_count < 3;
                     let skip_icon_detector = opts.skip_icon_detector || mode == ElementsMode::Ocr;
+                    // Default zero-OCR fast path:
+                    // - `ElementsMode::Vision` runs AetherUI (omega-s / fast) without PaddleOCR
+                    //   (falling back cleanly to OCR inside `OnnxVisionEngine` if no detector is cached).
+                    // - `ElementsMode::Hybrid` skips PaddleOCR whenever the native AX tree already
+                    //   provides text labels (`labeled_ax_count >= 3`), combining AX text + AetherUI icons.
+                    // - Use `ElementsMode::VisionOcr` (`vision+ocr`) or `ElementsMode::Ocr` when
+                    //   explicit text OCR is needed on zero-AX screens.
+                    let skip_ocr = !skip_icon_detector
+                        && (mode == ElementsMode::Vision
+                            || (mode == ElementsMode::Hybrid && labeled_ax_count >= 3));
                     let capture_raw = traj_enabled;
                     let (
                         work_rgb,
@@ -5779,6 +5797,7 @@ impl PhoneClient {
                             offset_y,
                             prefer_semantic_roles,
                             skip_icon_detector,
+                            skip_ocr,
                             ..Default::default()
                         };
                         let (els, eng, needs_prefetch, raw_snap) =
@@ -7819,7 +7838,11 @@ impl PhoneClient {
                             {
                                 Ok((_, scr)) => scr,
                                 Err(err) if is_ax_unavailable_error(&err) => {
-                                    let fallback_mode = if sel.role.is_none() { "ocr" } else { "vision" };
+                                    let fallback_mode = if sel.role.is_none() {
+                                        "ocr"
+                                    } else {
+                                        "vision+ocr"
+                                    };
                                     let obs = Box::pin(self.observe(&ObserveOptions {
                                         elements_mode: Some(fallback_mode.to_string()),
                                         include_image: false,
@@ -12154,7 +12177,11 @@ impl PhoneClient {
                 return Self::vision_frame_to_hid(frame, el.label.clone(), &obs.geometry);
             }
         }
-        let fallback_mode = if sel.role.is_none() { "ocr" } else { "vision" };
+        let fallback_mode = if sel.role.is_none() {
+            "ocr"
+        } else {
+            "vision+ocr"
+        };
         let obs = Box::pin(self.observe(&ObserveOptions {
             elements_mode: Some(fallback_mode.to_string()),
             include_image: false,
@@ -13493,7 +13520,7 @@ fn should_auto_fetch_onnx_ocr_models(
     }
     match mode {
         ElementsMode::None | ElementsMode::Ax | ElementsMode::Ocr => false,
-        ElementsMode::Vision => true,
+        ElementsMode::Vision | ElementsMode::VisionOcr => true,
         ElementsMode::Auto | ElementsMode::Hybrid => !apple_vision_available,
     }
 }
@@ -13777,17 +13804,24 @@ fn extract_elements_nonblocking_local_rgb_with_raw(
     match mode {
         ElementsMode::None => Ok((Vec::new(), "none", false, None)),
         ElementsMode::Ax => Ok((Vec::new(), "ax", false, None)),
-        ElementsMode::Ocr | ElementsMode::Hybrid | ElementsMode::Vision | ElementsMode::Auto => {
+        ElementsMode::Ocr
+        | ElementsMode::Hybrid
+        | ElementsMode::Vision
+        | ElementsMode::VisionOcr
+        | ElementsMode::Auto => {
             let effective_opts = if mode == ElementsMode::Ocr && !options.skip_icon_detector {
                 let mut o = options.clone();
                 o.skip_icon_detector = true;
+                o.skip_ocr = false;
                 std::borrow::Cow::Owned(o)
             } else {
                 std::borrow::Cow::Borrowed(options)
             };
+            let prefer_detector_only =
+                effective_opts.skip_ocr && !effective_opts.skip_icon_detector;
             let apple = AppleVisionEngine::new();
             let mut encoded_fallback: Option<Vec<u8>> = None;
-            if apple.is_available() {
+            if !prefer_detector_only && apple.is_available() {
                 let bytes = match encoded_hint {
                     Some(b) => b,
                     None => {
@@ -13841,6 +13875,8 @@ fn extract_elements_nonblocking_local_rgb_with_raw(
                     Ok((els, raw_snap)) => {
                         let eng = if effective_opts.skip_icon_detector {
                             "onnx-ocr"
+                        } else if prefer_detector_only {
+                            "onnx-aether"
                         } else {
                             "onnx-vision"
                         };
@@ -13857,6 +13893,18 @@ fn extract_elements_nonblocking_local_rgb_with_raw(
                             "Local ONNX OCR inference failed ({err}); falling back to Tesseract"
                         );
                     }
+                }
+            }
+            if prefer_detector_only && apple.is_available() {
+                let bytes = match encoded_hint {
+                    Some(b) => b,
+                    None => {
+                        encoded_fallback = Some(encode_once()?);
+                        encoded_fallback.as_deref().unwrap_or(&[])
+                    }
+                };
+                if let Ok(els) = apple.extract(bytes, &effective_opts) {
+                    return Ok((els, apple.name(), needs_bg_prefetch, None));
                 }
             }
             let bytes = match encoded_hint {

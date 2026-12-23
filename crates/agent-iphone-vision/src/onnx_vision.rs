@@ -1790,14 +1790,17 @@ pub fn recognize_with_onnx_local_only_rgb_with_raw(
     cache_dir: Option<&Path>,
     capture_raw: bool,
 ) -> VisionResult<(Vec<UiElement>, Option<VisionRawSnapshot>)> {
-    // Allow local icon-only caches to keep running ONNX icon detection (with Tesseract
-    // text fallback inside `OnnxVisionEngine::extract_rgb`) without performing any network I/O.
-    let ocr_check = ensure_ocr_models_local_only(cache_dir);
+    // Allow local icon-only caches to keep running ONNX icon detection without performing any
+    // network I/O; when `skip_ocr` is requested and a local AetherUI detector is already cached,
+    // bypass OCR weight verification entirely.
     let icon_ready = detect_vision_info(cache_dir).omniparser_cached;
-    if let Err(err) = ocr_check
-        && !icon_ready
-    {
-        return Err(err);
+    if !(options.skip_ocr && icon_ready) {
+        let ocr_check = ensure_ocr_models_local_only(cache_dir);
+        if let Err(err) = ocr_check
+            && !icon_ready
+        {
+            return Err(err);
+        }
     }
     #[cfg(feature = "onnx")]
     {
@@ -1843,14 +1846,17 @@ pub fn recognize_with_onnx_local_only(
     options: &crate::ocr::OcrOptions,
     cache_dir: Option<&Path>,
 ) -> VisionResult<Vec<UiElement>> {
-    // Allow local icon-only caches to keep running ONNX icon detection (with Tesseract
-    // text fallback inside `OnnxVisionEngine::extract`) without performing any network I/O.
-    let ocr_check = ensure_ocr_models_local_only(cache_dir);
+    // Allow local icon-only caches to keep running ONNX icon detection without performing any
+    // network I/O; when `skip_ocr` is requested and a local AetherUI detector is already cached,
+    // bypass OCR weight verification entirely.
     let icon_ready = detect_vision_info(cache_dir).omniparser_cached;
-    if let Err(err) = ocr_check
-        && !icon_ready
-    {
-        return Err(err);
+    if !(options.skip_ocr && icon_ready) {
+        let ocr_check = ensure_ocr_models_local_only(cache_dir);
+        if let Err(err) = ocr_check
+            && !icon_ready
+        {
+            return Err(err);
+        }
     }
     #[cfg(feature = "onnx")]
     {
@@ -3198,9 +3204,11 @@ pub fn fuse_text_and_icons_with_roles(
             }
             continue;
         }
-        // Avoid emitting unlabeled full-width generic boxes as "ICON" unless they carry a
-        // specific non-button semantic role (e.g., search_field / switch / media_map_control).
-        if ibounds.width > max_icon_w && !is_wide_semantic_role(role) {
+        // When OCR text items are present, avoid emitting unlabeled full-width generic boxes as
+        // "ICON" unless they carry a specific non-button semantic role. When OCR was intentionally
+        // skipped (`cleaned_texts.is_empty()`), keep wide AetherUI controls so buttons/pills stay
+        // selectable for VLM/SoM workflows and AX enrichment.
+        if !cleaned_texts.is_empty() && ibounds.width > max_icon_w && !is_wide_semantic_role(role) {
             continue;
         }
         pure_icon_candidates.push((*ibounds, *icon_conf, role));
@@ -5112,8 +5120,13 @@ pub mod onnx_runtime {
     }
 
     /// Run DBNet (`ocr_det.onnx`) to find text-line bounding boxes in image pixel space.
+    ///
+    /// Specializes dynamic-H/W DBNet sessions into a static-shape ORT session keyed by
+    /// `(nh, nw)` via `cached_ort_session_for_hw` so repeated frames skip dynamic-shape kernel
+    /// dispatch overhead.
     fn run_dbnet_det(
-        session: &mut Session,
+        det_path: &Path,
+        det_base: &Arc<Mutex<Session>>,
         img: &image::RgbImage,
         auto_invert_dark: bool,
     ) -> VisionResult<Vec<Bounds>> {
@@ -5121,6 +5134,7 @@ pub mod onnx_runtime {
         let gamma_lift = auto_invert_dark && should_gamma_lift_dark_mode(img);
         let (nw, nh) = compute_dbnet_resize_dims(full_w, full_h, None);
         let hw = (nh as usize) * (nw as usize);
+        let det_sess = cached_ort_session_for_hw(det_path, det_base, nh, nw)?;
 
         let mut scratch = ScratchGuard::checkout();
         let scratch = &mut *scratch;
@@ -5134,6 +5148,9 @@ pub mod onnx_runtime {
         )?;
         pack_dbnet_bgr_nchw_f32(&scratch.rgb_buf, hw, gamma_lift, &mut scratch.tensor_buf);
 
+        let mut session = det_sess
+            .lock()
+            .map_err(|_| VisionError::Execution("ONNX det session mutex poisoned".into()))?;
         let input_name = session.inputs()[0].name().to_string();
         let tensor = TensorRef::from_array_view((
             [1usize, 3, nh as usize, nw as usize],
@@ -5809,17 +5826,28 @@ pub mod onnx_runtime {
             let (w, h) = rgb.dimensions();
 
             // Acquire per-model session handles without holding any global inference mutex.
-            let det_sess = cached_ort_session(&self.cache_dir.join(OCR_DET_FILENAME))?;
-            let rec_sess = cached_ort_session(&self.cache_dir.join(KOREAN_REC_FILENAME))?;
-            let dict = cached_dict(&self.cache_dir);
             let detector_triple = if options.skip_icon_detector {
                 None
             } else {
                 resolve_detector_session_with_path(&self.cache_dir, options.prefer_semantic_roles)?
             };
             let has_detector = detector_triple.is_some();
-            let ocr_backend_label = if det_sess.is_some() && rec_sess.is_some() && !dict.is_empty()
-            {
+            // Skip PaddleOCR completely when `options.skip_ocr` is requested and a local UI
+            // detector is available (falling back cleanly to OCR if no detector is cached).
+            let skip_ocr_effective = options.skip_ocr && has_detector;
+            let det_path = self.cache_dir.join(OCR_DET_FILENAME);
+            let (det_sess, rec_sess, dict) = if skip_ocr_effective {
+                (None, None, Arc::new(Vec::new()))
+            } else {
+                (
+                    cached_ort_session(&det_path)?,
+                    cached_ort_session(&self.cache_dir.join(KOREAN_REC_FILENAME))?,
+                    cached_dict(&self.cache_dir),
+                )
+            };
+            let ocr_backend_label = if skip_ocr_effective {
+                "skipped"
+            } else if det_sess.is_some() && rec_sess.is_some() && !dict.is_empty() {
                 "ppocr-v5-onnx"
             } else {
                 "tesseract"
@@ -5829,12 +5857,7 @@ pub mod onnx_runtime {
                 if let (Some(det_arc), Some(rec_arc)) = (det_sess, rec_sess)
                     && !dict.is_empty()
                 {
-                    let boxes = {
-                        let mut det = det_arc.lock().map_err(|_| {
-                            VisionError::Execution("ONNX det session mutex poisoned".into())
-                        })?;
-                        run_dbnet_det(&mut det, rgb, options.auto_invert_dark)?
-                    };
+                    let boxes = run_dbnet_det(&det_path, &det_arc, rgb, options.auto_invert_dark)?;
                     let mut rec = rec_arc.lock().map_err(|_| {
                         VisionError::Execution("ONNX rec session mutex poisoned".into())
                     })?;
@@ -5998,9 +6021,11 @@ pub mod onnx_runtime {
                 }
             };
 
-            // Run OCR directly when icon detection is skipped (text-only fast path), or run OCR
-            // and UI box detection in parallel on separate per-model session locks.
-            let (text_items_res, (icon_items, icon_source, det_raw_pair)) = if !has_detector {
+            // Run detector-only directly when OCR is skipped (`skip_ocr_effective`), OCR-only when
+            // icon detection is skipped, or both in parallel on separate per-model session locks.
+            let (text_items_res, (icon_items, icon_source, det_raw_pair)) = if skip_ocr_effective {
+                (Ok(Vec::new()), run_detector())
+            } else if !has_detector {
                 (run_ocr(), (Vec::new(), "ocr_only", None))
             } else {
                 std::thread::scope(|s| {
@@ -7365,6 +7390,42 @@ mod tests {
                 .iter()
                 .any(|el| el.label == "ICON" && el.role == "switch" && el.source == "aether-ui")
         );
+    }
+
+    #[test]
+    fn fuse_text_and_icons_with_roles_preserves_wide_buttons_when_ocr_skipped() {
+        // When OCR is intentionally skipped (`text_items` is empty), wide AetherUI buttons
+        // and pills must remain selectable instead of being filtered by `max_icon_w`.
+        let icons = vec![
+            (
+                Bounds {
+                    x: 80,
+                    y: 420,
+                    width: 1020,
+                    height: 96,
+                },
+                82.0,
+                "button",
+            ),
+            (
+                Bounds {
+                    x: 40,
+                    y: 160,
+                    width: 64,
+                    height: 64,
+                },
+                78.0,
+                "nav_back_close",
+            ),
+        ];
+        let fused = fuse_text_and_icons_with_roles(&[], &icons, 1179, 2556, false, "aether-ui");
+        assert_eq!(fused.len(), 2);
+        assert!(
+            fused
+                .iter()
+                .any(|el| el.role == "button" && el.bounds.width == 1020)
+        );
+        assert!(fused.iter().any(|el| el.role == "nav_back_close"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub enum ElementsMode {
     Ax,
     Hybrid,
     Vision,
+    VisionOcr,
     Ocr,
     None,
 }
@@ -32,11 +33,12 @@ impl ElementsMode {
             "auto" => Ok(Self::Auto),
             "ax" | "tree" => Ok(Self::Ax),
             "hybrid" | "ax+ocr" | "fused" => Ok(Self::Hybrid),
-            "vision" => Ok(Self::Vision),
+            "vision" | "aether" | "detect" => Ok(Self::Vision),
+            "vision+ocr" | "vision_ocr" | "vision-ocr" => Ok(Self::VisionOcr),
             "ocr" => Ok(Self::Ocr),
             "none" | "off" => Ok(Self::None),
             other => Err(VisionError::InvalidParams(format!(
-                "unsupported elements_mode {other:?}; expected auto, ax, hybrid, vision, ocr, or none"
+                "unsupported elements_mode {other:?}; expected auto, ax, hybrid, vision, vision+ocr, ocr, or none"
             ))),
         }
     }
@@ -873,6 +875,11 @@ pub struct OcrOptions {
     /// When `true` (e.g., `ElementsMode::Ocr`, `wait --text`, text-only `find`/`scroll --until`),
     /// run text OCR only and skip the heavy AetherUI / D-FINE icon detector model.
     pub skip_icon_detector: bool,
+    /// When `true` (e.g., `ElementsMode::Vision` default fast path or `ElementsMode::Hybrid`
+    /// when the native AX tree already provides text labels), run the AetherUI UI detector only
+    /// and skip PaddleOCR (`ocr_det` + `korean_rec`). Automatically falls back to OCR when no
+    /// detector weights are cached locally.
+    pub skip_ocr: bool,
 }
 
 impl Default for OcrOptions {
@@ -886,6 +893,7 @@ impl Default for OcrOptions {
             multi_scale: true,
             prefer_semantic_roles: false,
             skip_icon_detector: false,
+            skip_ocr: false,
         }
     }
 }
@@ -1916,6 +1924,20 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(ElementsMode::parse("ax+ocr").unwrap(), ElementsMode::Hybrid);
         assert_eq!(ElementsMode::parse("fused").unwrap(), ElementsMode::Hybrid);
         assert_eq!(ElementsMode::parse("vision").unwrap(), ElementsMode::Vision);
+        assert_eq!(ElementsMode::parse("aether").unwrap(), ElementsMode::Vision);
+        assert_eq!(ElementsMode::parse("detect").unwrap(), ElementsMode::Vision);
+        assert_eq!(
+            ElementsMode::parse("vision+ocr").unwrap(),
+            ElementsMode::VisionOcr
+        );
+        assert_eq!(
+            ElementsMode::parse("vision_ocr").unwrap(),
+            ElementsMode::VisionOcr
+        );
+        assert_eq!(
+            ElementsMode::parse("vision-ocr").unwrap(),
+            ElementsMode::VisionOcr
+        );
         assert_eq!(ElementsMode::parse("ocr").unwrap(), ElementsMode::Ocr);
         assert_eq!(ElementsMode::parse("none").unwrap(), ElementsMode::None);
         assert_eq!(ElementsMode::parse("off").unwrap(), ElementsMode::None);

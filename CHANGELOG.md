@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.30 - 2026-12-23
+
+### CoreDevice IndigoHID Normalized Digitizer Touch Path (Fixes Toss & Protected iOS Apps Ignoring Raw `UniversalHID` Touch)
+
+- **IndigoHID Normalized Digitizer Touch Transport (`agent-iphone-protocol`)**:
+  - Added CoreDevice IndigoHID (`com.apple.coredevice.hid.indigo`) normalized `[0.0..=1.0]` digitizer injection (`IndigoHidClient::send_digitizer`) as the preferred touch transport in `auto` mode whenever the device advertises `com.apple.coredevice.hid.indigo` over RSD, with automatic non-timeout fallback to `UniversalHidServiceClient::send_touchscreen`.
+  - Fixed synthetic touch events being silently dropped by apps that filter raw 58-byte `UniversalHID` `mainTouchscreen` reports (e.g., Toss `5.290.0` / `261218.1.13690` on iOS 27.2.1), without hardcoding any app blocklists or per-app special cases.
+  - Wired IndigoHID normalized digitizer dispatch across `hid_tap` / `hid_tap_with_hold` / `hid_long_press`, `hid_double_tap`, `hid_drag` (`swipe` / `scroll`, preserving `plan_drag_trajectory` ease-out curves and `DRAG_RELEASE_SETTLE`), and `hid_pinch` (dual-contact smoothstep), while keeping 90 Hz PencilKit `hid_stroke` / `hid_strokes` on `UniversalHidServiceClient`.
+  - Added `AGENT_IPHONE_TOUCH_TRANSPORT=auto|indigo|universal` env override (`TouchTransport`, `parse_touch_transport`, `default_touch_transport`, `resolve_touch_transport_with_indigo_available`, `hid_u16_to_indigo_normalized`), stale Indigo contact auto-lift (`ActiveTouchContacts::IndigoSingle` / `IndigoDual`), and a `100 ms` post-release settle window (`INDIGO_POST_RELEASE_SETTLE`) so one-shot CLI connections do not tear down before `dtuhidd` finishes asynchronous lift dispatch.
+  - Verified live on physical iPhone 16 (iOS 27.2.1, Toss `5.290.0`): `tap` (`전체` <-> `홈`) and `swipe up` / `swipe down` all trigger immediate native UI transitions.
+
 ## 0.4.29 - 2026-12-23
 
 ### AI Agent Accidental Self-Lockout Guard (`stop`/`pause`/`estop`) & Hardened Operator Anti-Self-Approval Parity

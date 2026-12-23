@@ -586,6 +586,7 @@ struct ClientState {
     app_name_cache_at: Option<Instant>,
     next_ref_seq: u64,
     active_mitm_proxy: Option<MitmProxyHandle>,
+    dual_capture_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Options for `PhoneClient::batch_with_options`.
@@ -4070,6 +4071,18 @@ impl PhoneClient {
         if keep_awake_active {
             self.stop_keep_awake().await;
         }
+        let pending_dual_capture: Vec<tokio::task::JoinHandle<()>> = {
+            let mut st = self.state.lock().await;
+            std::mem::take(&mut st.dual_capture_tasks)
+        };
+        if !pending_dual_capture.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(15), async move {
+                for handle in pending_dual_capture {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+        }
         if !self.backend.is_mock() {
             self.clear_display_stream_marker(false);
         }
@@ -5426,6 +5439,7 @@ impl PhoneClient {
                         frame_dhash,
                     ))
                 });
+            let ax_probe_timeout = self.observe_ax_probe_timeout(mode);
             let (
                 (
                     full_w,
@@ -5440,6 +5454,7 @@ impl PhoneClient {
                 ),
                 ax_pair_opt,
                 reused_prev_ax,
+                ax_probe_warning,
             ) = if prev_unchanged_candidate.is_some() || prev_blank_candidate.is_some() {
                 let decoded = decode_fut.await.map_err(|e| {
                     CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
@@ -5448,7 +5463,7 @@ impl PhoneClient {
                     && prev_blank_candidate.is_some_and(|(bh, bdims)| {
                         decoded.8 == bh && (decoded.0, decoded.1) == bdims
                     });
-                let (ax_opt, reused) = if let Some((prev_h, prev_dims, prev_scr)) =
+                let (ax_opt, reused, warn_opt) = if let Some((prev_h, prev_dims, prev_scr)) =
                     prev_unchanged_candidate
                     && !decoded.7
                     && decoded.8 == prev_h
@@ -5463,73 +5478,98 @@ impl PhoneClient {
                     {
                         Ok((_, screen)) if !screen.elements.is_empty() => {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                            (Some((screen, skew_ms)), false)
+                            (Some((screen, skew_ms)), false, None)
                         }
                         _ => {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                            (Some((prev_scr, skew_ms)), true)
+                            (Some((prev_scr, skew_ms)), true, None)
                         }
                     }
                 } else if repeated_blank {
                     // Repeated pixel-identical blank frame whose prior AX probe produced no
-                    // elements: use a cancel-safe 250 ms grace probe so DRM wireframe AX still
-                    // succeeds if it wakes up, without stalling 2.5 s on every empty splash frame.
+                    // elements: use a bounded grace probe so DRM wireframe AX still succeeds
+                    // if it wakes up, without stalling every empty splash frame.
+                    let blank_grace = if mode == ElementsMode::Ax && !self.backend.is_mock() {
+                        Duration::from_millis(1000)
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     match self
-                        .probe_ax_fast_normalized(
-                            Some(Duration::from_millis(1500)),
-                            Duration::from_millis(250),
-                        )
+                        .probe_ax_fast_normalized(Some(Duration::from_millis(1500)), blank_grace)
                         .await
                     {
                         Ok((_, screen)) if !screen.elements.is_empty() => {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                            (Some((screen, skew_ms)), false)
+                            (Some((screen, skew_ms)), false, None)
                         }
-                        _ => (None, false),
+                        Ok(_) => (None, false, None),
+                        Err(err) => (
+                            None,
+                            false,
+                            Some(format!(
+                                "AX probe did not complete within {}ms: {err}",
+                                blank_grace.as_millis()
+                            )),
+                        ),
                     }
                 } else {
                     match self
                         .probe_ax_fast_normalized(
                             Some(Duration::from_millis(1500)),
-                            Duration::from_millis(2500),
+                            ax_probe_timeout,
                         )
                         .await
                     {
                         Ok((_, screen)) if !screen.elements.is_empty() => {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                            (Some((screen, skew_ms)), false)
+                            (Some((screen, skew_ms)), false, None)
                         }
-                        _ => (None, false),
+                        Ok(_) => (None, false, None),
+                        Err(err) => (
+                            None,
+                            false,
+                            Some(format!(
+                                "AX probe did not complete within {}ms: {err}",
+                                ax_probe_timeout.as_millis()
+                            )),
+                        ),
                     }
                 };
-                (decoded, ax_opt, reused)
+                (decoded, ax_opt, reused, warn_opt)
             } else {
                 let ax_fut = async {
                     if matches!(
                         mode,
                         ElementsMode::None | ElementsMode::Vision | ElementsMode::Ocr
                     ) {
-                        return None;
+                        return (None, None);
                     }
                     match self
                         .probe_ax_fast_normalized(
                             Some(Duration::from_millis(1500)),
-                            Duration::from_millis(2500),
+                            ax_probe_timeout,
                         )
                         .await
                     {
                         Ok((_, screen)) if !screen.elements.is_empty() => {
                             let skew_ms = shot_done_at.elapsed().as_millis() as u64;
-                            Some((screen, skew_ms))
+                            (Some((screen, skew_ms)), None)
                         }
-                        _ => None,
+                        Ok(_) => (None, None),
+                        Err(err) => (
+                            None,
+                            Some(format!(
+                                "AX probe did not complete within {}ms: {err}",
+                                ax_probe_timeout.as_millis()
+                            )),
+                        ),
                     }
                 };
-                let (decode_res, ax_pair_opt) = tokio::join!(decode_fut, ax_fut);
+                let (decode_res, (ax_pair_opt, ax_warn)) = tokio::join!(decode_fut, ax_fut);
                 let decoded = decode_res.map_err(|e| {
                     CoreError::coded("INTERNAL", format!("Image decode task panicked: {e}"))
                 })??;
-                (decoded, ax_pair_opt, false)
+                (decoded, ax_pair_opt, false, ax_warn)
             };
             if self.trajectory.is_enabled() {
                 self.trajectory
@@ -5537,6 +5577,9 @@ impl PhoneClient {
             }
 
             let mut warnings = Vec::new();
+            if let Some(ax_warn) = ax_probe_warning {
+                warnings.push(ax_warn);
+            }
             let ax_screenshot_skew_ms = ax_pair_opt.as_ref().map(|(_, ms)| *ms);
             let screen_moving = ax_screenshot_skew_ms.is_some_and(|ms| ms > 1200);
             if let Some(ms) = ax_screenshot_skew_ms
@@ -5875,7 +5918,7 @@ impl PhoneClient {
             };
             let wants_dual_capture = traj_enabled
                 && trajectory_dual_capture_enabled()
-                && engine_name == "ax_fast"
+                && matches!(engine_name.as_str(), "ax_fast" | "ax")
                 && vision_raw_opt.is_none()
                 && !is_blank_real_frame;
             type RenderedObserveTuple = (
@@ -6334,15 +6377,17 @@ impl PhoneClient {
                 disk_stage_started.elapsed().as_millis() as u64,
             );
 
-            // P1 Opt-In Non-Blocking Dual Capture: run AetherUI ONNX in a detached background
-            // task on AX-only `ax_fast` frames and write a `0600` sidecar JSON in `artifacts/`.
+            // P1 Opt-In Non-Blocking Dual Capture: run AetherUI ONNX in a tracked background
+            // task on AX-only (`ax_fast` / `ax`) frames and write a `0600` sidecar JSON in
+            // `artifacts/`. Daemon/MCP calls remain non-blocking; one-shot CLI processes flush
+            // pending handles in `teardown_on_process_exit()` before exiting.
             if let Some(dual_rgb) = dual_capture_rgb_opt
                 && let Some(session_dir) = self.trajectory.active_session_dir()
             {
                 let obs_id_bg = obs_id.clone();
                 let dhash_bg = frame_dhash_hex.clone();
                 let fg_bg = fg_for_step.clone();
-                tokio::task::spawn_blocking(move || {
+                let handle = tokio::task::spawn_blocking(move || {
                     if let Ok(Some(vraw)) = agent_iphone_vision::detect_aether_ui_raw_only_rgb(
                         &dual_rgb, true, true, None,
                     ) {
@@ -6362,6 +6407,9 @@ impl PhoneClient {
                         );
                     }
                 });
+                let mut st = self.state.lock().await;
+                st.dual_capture_tasks.retain(|h| !h.is_finished());
+                st.dual_capture_tasks.push(handle);
             }
         }
 
@@ -6643,13 +6691,19 @@ impl PhoneClient {
             .resolve_foreground_context_with_budget(preflight_budget)
             .await;
         let (pre_obs_id_for_fb, pre_fg_for_fb, pre_ax_sig_for_fb) = if self.trajectory.is_enabled()
-        {
-            self.trajectory.stage_step_timing(
-                "preflight_ax",
-                preflight_started.elapsed().as_millis() as u64,
-            );
-            if let Some(ref fg) = foreground_bundle {
-                self.trajectory.stage_foreground_app(fg.clone());
+            || (req.observe_after
+                && matches!(
+                    action,
+                    "tap" | "double_tap" | "long_press" | "swipe" | "drag" | "ax_action"
+                )) {
+            if self.trajectory.is_enabled() {
+                self.trajectory.stage_step_timing(
+                    "preflight_ax",
+                    preflight_started.elapsed().as_millis() as u64,
+                );
+                if let Some(ref fg) = foreground_bundle {
+                    self.trajectory.stage_foreground_app(fg.clone());
+                }
             }
             let st = self.state.lock().await;
             let pre_obs = st
@@ -6661,7 +6715,9 @@ impl PhoneClient {
                 .or_else(|| st.last_foreground_bundle.clone());
             let pre_sig = st.last_ax_screen.as_ref().map(ax_screen_signature);
             drop(st);
-            if let Some(ref pre_id) = pre_obs {
+            if self.trajectory.is_enabled()
+                && let Some(ref pre_id) = pre_obs
+            {
                 self.trajectory.stage_pre_observation_id(pre_id.clone());
             }
             (pre_obs, pre_fg, pre_sig)
@@ -8800,6 +8856,32 @@ impl PhoneClient {
                             .to_string(),
                     ),
                 );
+            }
+            if !decision.dry_run
+                && matches!(
+                    action,
+                    "tap" | "double_tap" | "long_press" | "swipe" | "drag" | "ax_action"
+                )
+                && !extra.contains_key("screen_changed")
+                && let Some(ref pre_sig) = pre_ax_sig_for_fb
+            {
+                let post_sig = {
+                    let st = self.state.lock().await;
+                    st.last_ax_screen.as_ref().map(ax_screen_signature)
+                };
+                if let Some(ref post_sig) = post_sig {
+                    let changed = pre_sig != post_sig;
+                    extra.insert("screen_changed".into(), Value::Bool(changed));
+                    if !changed {
+                        extra.insert(
+                            "ui_unchanged_warning".into(),
+                            Value::String(
+                                "The foreground app's accessibility tree did not change after the action. Some protected/financial iOS apps filter synthetic HID touch events in UIApplication.sendEvent: even when dtuhidd/backboardd delivers them."
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
             }
             Some(obs)
         } else {
@@ -11362,6 +11444,21 @@ impl PhoneClient {
             .await?;
         self.normalize_ax_screen(&mut screen).await;
         Ok((seq, screen))
+    }
+
+    fn observe_ax_probe_timeout(&self, mode: ElementsMode) -> Duration {
+        if let Ok(raw) = std::env::var("AGENT_IPHONE_AX_PROBE_TIMEOUT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms > 0
+        {
+            return Duration::from_millis(ms.clamp(250, 30_000));
+        }
+        let base = self.backend.default_ax_probe_timeout();
+        if mode == ElementsMode::Ax && !self.backend.is_mock() {
+            base.max(Duration::from_millis(8000))
+        } else {
+            base
+        }
     }
 
     async fn probe_ax_fast_normalized(

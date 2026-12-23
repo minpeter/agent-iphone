@@ -356,6 +356,8 @@ fn classify_alert_button_kind(label: &str) -> AlertButtonKind {
             | "no thanks"
             | "skip"
             | "decline"
+            | "don't trust"
+            | "dont trust"
     ) || matches!(
         trimmed,
         "취소"
@@ -363,15 +365,20 @@ fn classify_alert_button_kind(label: &str) -> AlertButtonKind {
             | "나중에"
             | "허용 안 함"
             | "허용하지 않음"
+            | "신뢰하지 않음"
+            | "신뢰 안 함"
+            | "지금 안 함"
             | "거부"
             | "아니요"
             | "건너뛰기"
             | "キャンセル"
             | "閉じる"
             | "許可しない"
+            | "信頼しない"
             | "あとで"
             | "取消"
             | "不允许"
+            | "不信任"
             | "以后"
     ) {
         return AlertButtonKind::Cancel;
@@ -401,6 +408,9 @@ fn classify_alert_button_kind(label: &str) -> AlertButtonKind {
             | "confirm"
             | "trust"
             | "open"
+            | "try again"
+            | "try face id again"
+            | "use passcode"
     ) || matches!(
         trimmed,
         "확인"
@@ -413,6 +423,9 @@ fn classify_alert_button_kind(label: &str) -> AlertButtonKind {
             | "예"
             | "신뢰"
             | "열기"
+            | "다시 시도"
+            | "Face ID 다시 시도"
+            | "암호 입력"
             | "許可"
             | "ペーストを許可"
             | "好"
@@ -546,6 +559,62 @@ pub fn detect_active_alert(screen: &AxScreen) -> Option<ActiveAlertInfo> {
         if has_sb_alert_button && has_sb_text {
             is_system_alert = true;
             alert_elements = sb_overlay;
+        }
+    } else if !has_foreground_non_sb_app && !springboard_pids.is_empty() {
+        // 3. SpringBoard-only system modal (e.g. "Trust This Computer?" / "이 컴퓨터를 신뢰하겠습니까?",
+        // Face ID "Face Not Recognized" / "얼굴이 인식되지 않음", CFUserNotification) where iOS
+        // reports only `com.apple.springboard` in `screen.apps` and flattens the dialog without
+        // an explicit `role == "alert"` container. Guard strictly against Home Screen and Lock Screen.
+        let is_lock_screen = crate::lockstate::classify_lock_from_ax(screen) == Some(true);
+        let is_home_screen = screen.elements.iter().any(|el| {
+            el.identifier.as_deref().is_some_and(|id| {
+                let l = id.to_ascii_lowercase();
+                l.contains("homescreen")
+                    || l.contains("home_screen")
+                    || l.contains("dock")
+                    || l.contains("iconlist")
+                    || l.contains("pagecontrol")
+                    || l.contains("spotlight")
+            }) || el
+                .label
+                .as_deref()
+                .is_some_and(|lbl| matches!(lbl.trim(), "Dock" | "Spotlight"))
+        });
+        if !is_lock_screen && !is_home_screen {
+            let sb_modal: Vec<&AxElement> = screen
+                .elements
+                .iter()
+                .filter(|el| {
+                    el.on_screen
+                        && springboard_pids.contains(&el.owner_pid())
+                        && el.role != "application"
+                        && el.frame.is_none_or(|f| f.y >= 90.0)
+                })
+                .collect();
+            let button_count = sb_modal
+                .iter()
+                .filter(|el| el.enabled && el.role == "button")
+                .count();
+            let has_sb_alert_button = sb_modal.iter().any(|el| {
+                el.enabled
+                    && el.role == "button"
+                    && el.label.as_deref().is_some_and(|lbl| {
+                        matches!(
+                            classify_alert_button_kind(lbl),
+                            AlertButtonKind::Cancel | AlertButtonKind::Accept
+                        )
+                    })
+            });
+            let has_sb_text = sb_modal.iter().any(|el| {
+                matches!(
+                    el.role.as_str(),
+                    "static_text" | "text" | "heading" | "other"
+                ) && el.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+            });
+            if button_count > 0 && button_count <= 6 && has_sb_alert_button && has_sb_text {
+                is_system_alert = true;
+                alert_elements = sb_modal;
+            }
         }
     }
 
@@ -1347,5 +1416,82 @@ mod tests {
             element_count: 2,
         };
         assert!(detect_active_alert(&normal).is_none());
+
+        // 3. SpringBoard-only "이 컴퓨터를 신뢰하겠습니까?" modal (no foreground non-SB app).
+        let trust_modal = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("SpringBoard".into()),
+                pid: 37,
+                bundle_id: Some("com.apple.springboard".into()),
+            }],
+            elements: vec![
+                make_el("t1", "text", "이 컴퓨터를 신뢰하겠습니까?", 37, 360.0),
+                make_el(
+                    "t2",
+                    "text",
+                    "컴퓨터를 신뢰하면 이 기기의 설정 및 데이터에 접근할 수 있습니다.",
+                    37,
+                    400.0,
+                ),
+                make_el("t3", "button", "신뢰", 37, 480.0),
+                make_el("t4", "button", "신뢰하지 않음", 37, 480.0),
+            ],
+            element_count: 4,
+        };
+        let trust_alert =
+            detect_active_alert(&trust_modal).expect("should detect SpringBoard-only Trust modal");
+        assert!(trust_alert.is_system_alert);
+        assert_eq!(
+            trust_alert.title.as_deref(),
+            Some("이 컴퓨터를 신뢰하겠습니까?")
+        );
+        assert_eq!(trust_alert.buttons.len(), 2);
+        assert_eq!(trust_alert.buttons[0].kind, AlertButtonKind::Accept);
+        assert_eq!(trust_alert.buttons[1].kind, AlertButtonKind::Cancel);
+
+        // 4. SpringBoard-only Face ID modal ("얼굴이 인식되지 않음").
+        let face_id_modal = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("SpringBoard".into()),
+                pid: 37,
+                bundle_id: Some("com.apple.springboard".into()),
+            }],
+            elements: vec![
+                make_el("f1", "text", "얼굴이 인식되지 않음", 37, 370.0),
+                make_el("f2", "button", "다시 시도", 37, 460.0),
+                make_el("f3", "button", "취소", 37, 510.0),
+            ],
+            element_count: 3,
+        };
+        let face_alert = detect_active_alert(&face_id_modal)
+            .expect("should detect SpringBoard-only Face ID modal");
+        assert!(face_alert.is_system_alert);
+        assert_eq!(face_alert.title.as_deref(), Some("얼굴이 인식되지 않음"));
+        assert_eq!(face_alert.buttons[0].kind, AlertButtonKind::Accept);
+        assert_eq!(face_alert.buttons[1].kind, AlertButtonKind::Cancel);
+
+        // 5. SpringBoard Home Screen (Dock + app icons) must NOT false-positive as alert.
+        let mut dock = make_el("d1", "other", "Dock", 37, 740.0);
+        dock.identifier = Some("SBHomeScreenDock".into());
+        let home_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("SpringBoard".into()),
+                pid: 37,
+                bundle_id: Some("com.apple.springboard".into()),
+            }],
+            elements: vec![
+                make_el("h1", "text", "Weather", 37, 150.0),
+                make_el("h2", "button", "Settings", 37, 250.0),
+                dock,
+            ],
+            element_count: 3,
+        };
+        assert!(detect_active_alert(&home_screen).is_none());
     }
 }

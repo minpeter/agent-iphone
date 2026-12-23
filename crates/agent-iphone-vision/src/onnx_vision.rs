@@ -34,47 +34,50 @@ pub const PINNED_KOREAN_REC_SHA256: &str =
 pub const PINNED_KOREAN_DICT_URL: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt";
 pub const PINNED_KOREAN_DICT_SHA256: &str =
     "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7";
-/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, Aether v5 release).
-pub const PINNED_AETHER_COMMIT: &str = "b14d82f868f020aa9fa2e32333743f4c1ddd8ae1";
-pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-nano.onnx";
+/// Immutable Hugging Face commit for `minpeter/aether` (Apache-2.0, AetherUI v6.0.0 release).
+pub const PINNED_AETHER_COMMIT: &str = "3f1cc7a804ab9bb46f9dfc197387aee6f8af1005";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-nano.onnx";
 pub const PINNED_AETHER_NANO_SHA256: &str =
-    "86672df8233746a08fc2dcb30ad048af95bf77a298560eef41131849f16561c5";
-pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-fast.onnx";
+    "572a31466a8cb8ea4199c6bebc9a03c2b1af6939af9621a60be4ff71ccfb264e";
+pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-fast.onnx";
 pub const PINNED_AETHER_FAST_SHA256: &str =
-    "5b045a01daeb8588288e78b0db27bfee682539564bca61c6703929fd41e40d02";
-pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-m.onnx";
+    "d8615e856ce96108f0d6d3185fc3bf00b5bd4274f5fa6d9463196df06dce31c2";
+pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-m.onnx";
 pub const PINNED_AETHER_M_SHA256: &str =
-    "024ba7e39c92af39fadc72e04b71c8b1148ef9d54f63dd82e5191d8c1600bbf0";
-pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-s.onnx";
+    "78975271a7c1d547ec5174c1f4410884da30c62e65cd93effa570d50c5a7dc5e";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-s.onnx";
 pub const PINNED_AETHER_S_SHA256: &str =
-    "8bcff63b1470192e16e1662c4e9cf7763ef7dc49ea2e7a4e104e7e8ca5080e58";
-pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-omega-s.onnx";
+    "c0aef7057aa4d776a65b74ccb13a69ff6936ffbac7bf2fa237076be8d8213085";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-v6-omega-s.onnx";
 pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
-    "b97b77a105436947917dc21322b6d5270fa0ba8caed570148198e207c7f7228a";
-pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-pro-v2.onnx";
+    "a5dde88129bc195d90486ab492fa022e01e34351bc0b57e0bb199a7a45e73bbf";
+pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-pro-v2.onnx";
 pub const PINNED_AETHER_PRO_SHA256: &str =
     "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a";
-pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-omega-pro-v1.onnx";
+pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/3f1cc7a804ab9bb46f9dfc197387aee6f8af1005/aether-omega-pro-v1.onnx";
 pub const PINNED_AETHER_OMEGA_PRO_SHA256: &str =
     "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967";
 pub const ONNX_THREADS_ENV: &str = "AGENT_IPHONE_ONNX_THREADS";
 pub const DBNET_MAX_SIDE_ENV: &str = "AGENT_IPHONE_DBNET_MAX_SIDE";
+pub const AETHER_MAX_SIDE_ENV: &str = "AGENT_IPHONE_AETHER_MAX_SIDE";
+pub const AETHER_DYNAMIC_STRIDE: u32 = 32;
+pub const AETHER_DYNAMIC_MIN_SIDE: u32 = 160;
 
-/// Supported commit-pinned `minpeter/aether@b14d82f8` ONNX UI detector variants (AetherUI v5 + Pro).
+/// Supported commit-pinned `minpeter/aether@3f1cc7a8` ONNX UI detector variants (AetherUI v6.0.0 Dynamic + Pro).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AetherModelVariant {
-    /// 13.6 MiB 1-class ultra-fast mobile UI detector (`aether-v5-nano.onnx`, 640px, 58ms 4T CPU, conf 0.45).
+    /// 12.8 MiB 1-class ultra-fast dynamic mobile UI detector (`aether-v6-nano.onnx`, dyn640 s=32, conf 0.45).
     Nano,
-    /// 21.0 MiB 1-class default speed/accuracy mobile UI detector (`aether-v5-fast.onnx`, 640px, 108ms 4T CPU, conf 0.50).
+    /// 20.2 MiB 1-class default speed/accuracy dynamic mobile UI detector (`aether-v6-fast.onnx`, dyn640 s=32, conf 0.45).
     Fast,
-    /// 36.9 MiB 1-class balanced general UI detector (`aether-v5-m.onnx`, 640px, 155ms 4T CPU, conf 0.50).
+    /// 35.9 MiB 1-class balanced general dynamic UI detector (`aether-v6-m.onnx`, dyn768 s=32, conf 0.45).
     M,
-    /// 37.3 MiB 1-class high-resolution UI detector (`aether-v5-s.onnx`, 768px, 197ms 4T CPU, conf 0.50).
+    /// 37.1 MiB 1-class high-resolution dynamic UI detector (`aether-v6-s.onnx`, dyn768 s=32, conf 0.45).
     S,
     /// 160.3 MiB 1-class high-accuracy UI detector (`aether-pro-v2.onnx`, 960px, conf 0.65).
     Pro,
-    /// 38.5 MiB 10-role semantic UI detector (`aether-v5-omega-s.onnx`, 768px, 211ms 4T CPU, conf 0.50).
+    /// 38.4 MiB 10-role semantic dynamic UI detector (`aether-v6-omega-s.onnx`, dyn768 s=32, conf 0.45).
     OmegaS,
     /// 162.2 MiB 10-role high-accuracy semantic detector (`aether-omega-pro-v1.onnx`, 960px, conf 0.50).
     OmegaPro,
@@ -93,13 +96,17 @@ impl AetherModelVariant {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "nano" | "aether-nano" | "aether-v5-nano" | "aether-nano-v1" => Some(Self::Nano),
-            "fast" | "aether-fast" | "aether-v5-fast" => Some(Self::Fast),
-            "m" | "medium" | "aether-m" | "aether-v5-m" => Some(Self::M),
-            "s" | "small" | "aether-s" | "aether-v5-s" | "aether-s-v1" => Some(Self::S),
+            "nano" | "aether-nano" | "aether-v6-nano" | "aether-v5-nano" | "aether-nano-v1" => {
+                Some(Self::Nano)
+            }
+            "fast" | "aether-fast" | "aether-v6-fast" | "aether-v5-fast" => Some(Self::Fast),
+            "m" | "medium" | "aether-m" | "aether-v6-m" | "aether-v5-m" => Some(Self::M),
+            "s" | "small" | "aether-s" | "aether-v6-s" | "aether-v5-s" | "aether-s-v1" => {
+                Some(Self::S)
+            }
             "pro" | "aether-pro" | "aether-pro-v2" => Some(Self::Pro),
-            "omega" | "omega-s" | "aether-omega" | "aether-omega-s" | "aether-v5-omega-s"
-            | "aether-omega-s-v2" => Some(Self::OmegaS),
+            "omega" | "omega-s" | "aether-omega" | "aether-omega-s" | "aether-v6-omega-s"
+            | "aether-v5-omega-s" | "aether-omega-s-v2" => Some(Self::OmegaS),
             "omega-pro" | "aether-omega-pro" | "aether-omega-pro-v1" => Some(Self::OmegaPro),
             _ => None,
         }
@@ -119,14 +126,29 @@ impl AetherModelVariant {
 
     pub const fn hf_filename(self) -> &'static str {
         match self {
-            Self::Nano => "aether-v5-nano.onnx",
-            Self::Fast => "aether-v5-fast.onnx",
-            Self::M => "aether-v5-m.onnx",
-            Self::S => "aether-v5-s.onnx",
+            Self::Nano => "aether-v6-nano.onnx",
+            Self::Fast => "aether-v6-fast.onnx",
+            Self::M => "aether-v6-m.onnx",
+            Self::S => "aether-v6-s.onnx",
             Self::Pro => "aether-pro-v2.onnx",
-            Self::OmegaS => "aether-v5-omega-s.onnx",
+            Self::OmegaS => "aether-v6-omega-s.onnx",
             Self::OmegaPro => "aether-omega-pro-v1.onnx",
         }
+    }
+
+    pub const fn max_side(self) -> u32 {
+        match self {
+            Self::Nano | Self::Fast => 640,
+            Self::M | Self::S | Self::OmegaS => 768,
+            Self::Pro | Self::OmegaPro => 960,
+        }
+    }
+
+    pub const fn is_dynamic(self) -> bool {
+        matches!(
+            self,
+            Self::Nano | Self::Fast | Self::M | Self::S | Self::OmegaS
+        )
     }
 
     pub const fn slot_filename(self) -> &'static str {
@@ -166,8 +188,8 @@ impl AetherModelVariant {
 
     pub const fn recommended_conf(self) -> f32 {
         match self {
-            Self::Nano => 0.45,
-            Self::Fast | Self::M | Self::S | Self::OmegaS | Self::OmegaPro => 0.50,
+            Self::Nano | Self::Fast | Self::M | Self::S | Self::OmegaS => 0.45,
+            Self::OmegaPro => 0.50,
             Self::Pro => 0.65,
         }
     }
@@ -384,11 +406,11 @@ pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub const AETHER_UI_DETECT_FILENAME: &str = "aether_ui_detect.onnx";
 pub const AETHER_UI_OMEGA_FILENAME: &str = "aether_ui_omega_detect.onnx";
 pub const AETHER_UI_CONF_ENV: &str = "AGENT_IPHONE_AETHER_CONF";
-/// Calibrated default confidence threshold for single-class `AetherUI` v5 models
-/// (`aether-v5-fast` / `aether-v5-m` / `aether-v5-s` operating point: `0.50`).
-pub const DEFAULT_AETHER_UI_CONF: f32 = 0.50;
-/// Calibrated default confidence threshold for 10-role semantic `AetherUI-Omega` v5 models.
-pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.50;
+/// Calibrated default confidence threshold for single-class `AetherUI` v6 models
+/// (`aether-v6-nano` / `aether-v6-fast` / `aether-v6-m` / `aether-v6-s` operating point: `0.45`).
+pub const DEFAULT_AETHER_UI_CONF: f32 = 0.45;
+/// Calibrated default confidence threshold for 10-role semantic `AetherUI-Omega` v6 models.
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.45;
 /// Default IoU threshold for deduplicating overlapping Micro/Macro queries from `AetherUI` / D-FINE.
 pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50;
 /// Default containment (`inter / min_area`) threshold for suppressing concentric Micro/Macro duplicates
@@ -814,7 +836,7 @@ pub fn aether_model_spec_for_variant(
 }
 
 /// Build the ordered list of commit-pinned `minpeter/aether` UI detector download specs
-/// (`aether-v5-fast.onnx` -> `aether_ui_detect.onnx`, `aether-v5-omega-s.onnx` ->
+/// (`aether-v6-fast.onnx` -> `aether_ui_detect.onnx`, `aether-v6-omega-s.onnx` ->
 /// `aether_ui_omega_detect.onnx`) for AX-aware dual-slot automatic routing.
 pub fn aether_model_specs(
     base_url: Option<&str>,
@@ -1207,9 +1229,9 @@ const OCR_ARTIFACTS: &[ModelArtifact] = &[
     },
 ];
 
-/// Canonical commit-pinned `minpeter/aether` v5 UI detector pair (Apache-2.0):
-/// - `aether_ui_detect.onnx` (`aether-v5-fast.onnx`, 21.0 MiB, 1-class, 107.5 ms 4T CPU)
-/// - `aether_ui_omega_detect.onnx` (`aether-v5-omega-s.onnx`, 38.5 MiB, 10-role semantic for sparse/0-AX UIs)
+/// Canonical commit-pinned `minpeter/aether` v6.0.0 dynamic aspect-ratio UI detector pair (Apache-2.0):
+/// - `aether_ui_detect.onnx` (`aether-v6-fast.onnx`, 20.2 MiB, 1-class, stride-32 dyn640, ~73 ms 4T CPU on 9:19.5)
+/// - `aether_ui_omega_detect.onnx` (`aether-v6-omega-s.onnx`, 38.4 MiB, 10-role semantic, stride-32 dyn768 for sparse/0-AX UIs)
 #[allow(dead_code)]
 const AETHER_ARTIFACTS: &[ModelArtifact] = &[
     ModelArtifact {
@@ -2540,6 +2562,62 @@ pub fn decode_dfine_outputs(
     .collect()
 }
 
+/// Compute stride-aligned minimal-pad `(canvas_h, canvas_w)` preserving aspect ratio,
+/// matching `aether_ui.detector.compute_dynamic_canvas` identically:
+/// - `scale = max_side / max(orig_w, orig_h)`
+/// - `canvas_w = clamp(ceil_multiple(round(orig_w * scale), stride), min_side, max_side)`
+/// - `canvas_h = clamp(ceil_multiple(round(orig_h * scale), stride), min_side, max_side)`
+pub fn compute_dynamic_canvas(
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+    stride: u32,
+    min_side: u32,
+) -> (u32, u32) {
+    let max_side = max_side.max(min_side.max(1));
+    let max_orig = orig_w.max(orig_h).max(1) as f64;
+    let scale = f64::from(max_side) / max_orig;
+    let nw = ((f64::from(orig_w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(orig_h) * scale).round() as u32).max(1);
+    let s = stride.max(1);
+    let ceil_s = |v: u32| v.div_ceil(s).saturating_mul(s);
+    let cw = ceil_s(nw).clamp(min_side, max_side);
+    let ch = ceil_s(nh).clamp(min_side, max_side);
+    (ch, cw)
+}
+
+/// Resolve `(height, width)` for an ONNX NCHW input tensor:
+/// - Static spatial dimensions (`H > 0 && W > 0`) are returned verbatim (`v3.1 / v4 / v5 / Pro`).
+/// - Dynamic spatial dimensions (`H <= 0 || W <= 0`, e.g. `AetherUI v6`) compute a stride-32
+///   minimal-pad canvas via [`compute_dynamic_canvas`] for `(orig_w, orig_h)` up to `max_side`.
+pub fn resolve_onnx_input_hw_for_image(
+    dims: &[i64],
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+) -> (u32, u32) {
+    let static_h = dims
+        .get(2)
+        .copied()
+        .filter(|&d| d > 0 && d <= 2048)
+        .map(|d| d as u32);
+    let static_w = dims
+        .get(3)
+        .copied()
+        .filter(|&d| d > 0 && d <= 2048)
+        .map(|d| d as u32);
+    match (static_h, static_w) {
+        (Some(h), Some(w)) => (h, w),
+        _ => compute_dynamic_canvas(
+            orig_w,
+            orig_h,
+            max_side,
+            AETHER_DYNAMIC_STRIDE,
+            AETHER_DYNAMIC_MIN_SIDE,
+        ),
+    }
+}
+
 /// Resolve static `(height, width)` from an ONNX NCHW input shape (`[N, C, H, W]`),
 /// falling back to `default_size` per axis when dynamic (`<= 0`) or out of range.
 pub fn resolve_onnx_input_hw(dims: &[i64], default_size: u32) -> (u32, u32) {
@@ -3446,6 +3524,35 @@ fn compute_subsampled_mean_luma(img: &image::RgbImage) -> f32 {
     compute_mean_luma_rgb(img)
 }
 
+/// Smooth dark-mode gamma ramp matching `aether_ui.detector.compute_dark_mode_gamma(..., mode="ramp")`:
+/// `luma <= 70.0 -> 0.60`, `luma >= 100.0 -> 1.00`, linearly interpolated in `(70.0, 100.0)`.
+pub fn compute_dark_mode_gamma(luma: f32) -> f32 {
+    const LOW: f32 = 70.0;
+    const HIGH: f32 = 100.0;
+    const DARK_GAMMA: f32 = 0.60;
+    if luma <= LOW {
+        DARK_GAMMA
+    } else if luma >= HIGH {
+        1.0
+    } else {
+        let t = (luma - LOW) / (HIGH - LOW);
+        DARK_GAMMA + (1.0 - DARK_GAMMA) * t
+    }
+}
+
+#[cfg(any(feature = "onnx", test))]
+fn dark_mode_gamma_lut_for_image(img: &image::RgbImage) -> Option<[u8; 256]> {
+    let gamma = compute_dark_mode_gamma(compute_subsampled_mean_luma(img));
+    if gamma >= 0.999 {
+        return None;
+    }
+    if (gamma - 0.60).abs() < 1e-4 {
+        Some(*DARK_MODE_GAMMA_LUT)
+    } else {
+        Some(build_gamma_lut(gamma))
+    }
+}
+
 #[cfg(any(feature = "onnx", test))]
 fn should_gamma_lift_dark_mode(img: &image::RgbImage) -> bool {
     compute_subsampled_mean_luma(img) < 85.0
@@ -3453,10 +3560,7 @@ fn should_gamma_lift_dark_mode(img: &image::RgbImage) -> bool {
 
 #[cfg(test)]
 fn maybe_gamma_lift_dark_mode(img: &image::RgbImage) -> Option<image::RgbImage> {
-    if !should_gamma_lift_dark_mode(img) {
-        return None;
-    }
-    let lut = &*DARK_MODE_GAMMA_LUT;
+    let lut = dark_mode_gamma_lut_for_image(img)?;
     let (w, h) = img.dimensions();
     let lifted: Vec<u8> = img.as_raw().iter().map(|&b| lut[usize::from(b)]).collect();
     image::RgbImage::from_raw(w, h, lifted)
@@ -4024,19 +4128,21 @@ pub mod onnx_runtime {
     use crate::error::{VisionError, VisionResult};
     use crate::ocr::{Bounds, OcrEngine, OcrOptions, TesseractEngine, UiElement};
     use crate::onnx_vision::{
+        AETHER_DYNAMIC_MIN_SIDE, AETHER_DYNAMIC_STRIDE, AETHER_MAX_SIDE_ENV,
         AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant,
         ArtifactFileFingerprint, DARK_MODE_GAMMA_LUT, DEFAULT_DFINE_CONF,
         DEFAULT_VISION_RAW_MAX_BOXES, DEFAULT_VISION_RAW_TAIL_CONF, DFINE_ICON_DETECT_FILENAME,
         DFINE_ICON_DETECT_UINT8_FILENAME, KOREAN_DICT_FILENAME, KOREAN_REC_FILENAME,
         OCR_DET_FILENAME, OMNIPARSER_FILENAME, OMNIPARSER_UINT8_FILENAME, ORT_EP_ENV, RawAetherBox,
         RawOcrBox, VisionRawSnapshot, accept_rec_token_with_min_conf, annotate_switch_states,
-        compute_dbnet_resize_dims, ctc_valid_steps, decode_centernet_ui_outputs,
-        decode_ctc_sequence, decode_dfine_outputs_with_roles_xy, decode_dfine_raw_tail_xy,
-        detect_vision_info, ep_state, execution_provider_cascade, extract_dbnet_boxes,
-        fill_rec_batch_tensor, fingerprint_artifact_file, fuse_text_and_icons_with_roles,
-        nms_boxes_xyxy, partition_rec_batches, preserve_ocr_on_icon_detector_error,
+        compute_dbnet_resize_dims, compute_dynamic_canvas, ctc_valid_steps,
+        dark_mode_gamma_lut_for_image, decode_centernet_ui_outputs, decode_ctc_sequence,
+        decode_dfine_outputs_with_roles_xy, decode_dfine_raw_tail_xy, detect_vision_info, ep_state,
+        execution_provider_cascade, extract_dbnet_boxes, fill_rec_batch_tensor,
+        fingerprint_artifact_file, fuse_text_and_icons_with_roles, nms_boxes_xyxy,
+        partition_rec_batches, preserve_ocr_on_icon_detector_error,
         preserve_ocr_on_icon_detector_error_with_roles, resolve_aether_ui_min_conf,
-        resolve_onnx_input_hw, resolve_onnx_intra_threads, resolve_vision_cache_dir,
+        resolve_onnx_input_hw_for_image, resolve_onnx_intra_threads, resolve_vision_cache_dir,
         select_aether_detector_slot, sha256_file, should_gamma_lift_dark_mode,
     };
     use image::imageops::FilterType;
@@ -4311,6 +4417,7 @@ pub mod onnx_runtime {
     struct DetectorMeta {
         model_name: String,
         sha256_prefix: Option<String>,
+        max_side_hint: u32,
     }
 
     #[derive(Clone, Debug)]
@@ -4319,6 +4426,44 @@ pub mod onnx_runtime {
         raw_tail_conf: f32,
         input_canvas: [u32; 2],
         aether_boxes: Vec<RawAetherBox>,
+    }
+
+    fn resolve_dynamic_max_side_hint(
+        variant: Option<AetherModelVariant>,
+        path: &Path,
+        file_len: u64,
+        kind: DetectorKind,
+    ) -> u32 {
+        if let Ok(raw) = std::env::var(AETHER_MAX_SIDE_ENV)
+            && let Ok(v) = raw.trim().parse::<u32>()
+            && (160..=1536).contains(&v)
+        {
+            return v;
+        }
+        if let Some(v) = variant {
+            return v.max_side();
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem.contains("nano") || stem.contains("fast") || stem.contains("640") {
+            return 640;
+        }
+        if stem.contains("pro") || stem.contains("960") {
+            return 960;
+        }
+        if stem.contains("omega") || stem.contains("768") || kind == DetectorKind::AetherOmega {
+            return 768;
+        }
+        // Heuristic for generic `aether_ui_detect.onnx` when unpinned: nano (~13 MB) & fast (~21 MB)
+        // target dyn640; m (~36 MB) & s (~39 MB) target dyn768.
+        if file_len > 0 && file_len < 28_000_000 {
+            640
+        } else {
+            768
+        }
     }
 
     fn cached_detector_meta(path: &Path, kind: DetectorKind) -> DetectorMeta {
@@ -4330,13 +4475,21 @@ pub mod onnx_runtime {
             && let Some((cached_len, meta)) = guard.get(path)
             && *cached_len == file_len
         {
-            return meta.clone();
+            let mut out = meta.clone();
+            if let Ok(raw) = std::env::var(AETHER_MAX_SIDE_ENV)
+                && let Ok(v) = raw.trim().parse::<u32>()
+                && (160..=1536).contains(&v)
+            {
+                out.max_side_hint = v;
+            }
+            return out;
         }
         let sha_opt = sha256_file(path).ok();
         let sha_prefix = sha_opt.as_deref().map(|s| s.chars().take(12).collect());
-        let model_name = sha_opt
+        let variant = sha_opt
             .as_deref()
-            .and_then(AetherModelVariant::identify_by_sha256)
+            .and_then(AetherModelVariant::identify_by_sha256);
+        let model_name = variant
             .map(|v| v.hf_filename().trim_end_matches(".onnx").to_string())
             .unwrap_or_else(|| {
                 path.file_stem()
@@ -4349,9 +4502,11 @@ pub mod onnx_runtime {
                         DetectorKind::OmniParser => "omniparser".to_string(),
                     })
             });
+        let max_side_hint = resolve_dynamic_max_side_hint(variant, path, file_len, kind);
         let meta = DetectorMeta {
             model_name,
             sha256_prefix: sha_prefix,
+            max_side_hint,
         };
         if let Ok(mut guard) = cache.lock() {
             guard.insert(path.to_path_buf(), (file_len, meta.clone()));
@@ -4716,11 +4871,12 @@ pub mod onnx_runtime {
                 is_aether_ui,
                 auto_invert_dark,
                 false,
+                None,
             )
             .map(|(boxes, _)| boxes)
         }
 
-        #[allow(clippy::type_complexity)]
+        #[allow(clippy::type_complexity, clippy::too_many_arguments)]
         fn detect_icons_with_dfine_roles_opts_raw(
             session: &mut Session,
             rgb: &image::RgbImage,
@@ -4728,21 +4884,35 @@ pub mod onnx_runtime {
             is_aether_ui: bool,
             auto_invert_dark: bool,
             capture_raw: bool,
+            max_side_hint: Option<u32>,
         ) -> VisionResult<(Vec<(Bounds, f64, &'static str)>, Option<DetectorRawOutput>)> {
+            let (orig_w, orig_h) = rgb.dimensions();
             let input_name = session.inputs()[0].name().to_string();
+            let dynamic_max_side = max_side_hint.unwrap_or(768);
             let (input_h, input_w) = session.inputs()[0]
                 .dtype()
                 .tensor_shape()
-                .map(|dims| resolve_onnx_input_hw(dims, 960))
-                .unwrap_or((960, 960));
+                .map(|dims| resolve_onnx_input_hw_for_image(dims, orig_w, orig_h, dynamic_max_side))
+                .unwrap_or_else(|| {
+                    compute_dynamic_canvas(
+                        orig_w,
+                        orig_h,
+                        dynamic_max_side,
+                        AETHER_DYNAMIC_STRIDE,
+                        AETHER_DYNAMIC_MIN_SIDE,
+                    )
+                });
             let is_centernet_ui = session.outputs().len() == 1
                 && session.outputs()[0]
                     .dtype()
                     .tensor_shape()
                     .is_some_and(|dims| dims.len() == 4 && dims[1] == 5);
 
-            let (orig_w, orig_h) = rgb.dimensions();
-            let gamma_lift = auto_invert_dark && should_gamma_lift_dark_mode(rgb);
+            let gamma_lut_opt = if auto_invert_dark {
+                dark_mode_gamma_lut_for_image(rgb)
+            } else {
+                None
+            };
 
             let scale =
                 (input_w as f32 / orig_w.max(1) as f32).min(input_h as f32 / orig_h.max(1) as f32);
@@ -4756,7 +4926,6 @@ pub mod onnx_runtime {
 
             let hw = (input_h as usize) * (input_w as usize);
             let mut input_data = vec![114.0f32 / 255.0; 3 * hw];
-            let lut = &*DARK_MODE_GAMMA_LUT;
             let raw = resized.as_raw();
             let stride = (new_w as usize) * 3;
             for y in 0..new_h as usize {
@@ -4765,7 +4934,7 @@ pub mod onnx_runtime {
                 let dst_row = dst_y * (input_w as usize) + pad_x as usize;
                 for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
                     let idx = dst_row + x;
-                    let (r, g, b) = if gamma_lift {
+                    let (r, g, b) = if let Some(ref lut) = gamma_lut_opt {
                         (
                             lut[usize::from(px[0])],
                             lut[usize::from(px[1])],
@@ -4931,6 +5100,7 @@ pub mod onnx_runtime {
                         true,
                         auto_invert_dark,
                         true,
+                        Some(meta.max_side_hint),
                     )?
                     .1
                 }
@@ -4942,6 +5112,7 @@ pub mod onnx_runtime {
                         false,
                         auto_invert_dark,
                         true,
+                        Some(meta.max_side_hint),
                     )?
                     .1
                 }
@@ -5132,7 +5303,9 @@ pub mod onnx_runtime {
                 let Some((sess_arc, kind, model_path)) = detector_triple else {
                     return (Vec::new(), "omniparser", None);
                 };
-                let meta_opt = capture_raw.then(|| cached_detector_meta(&model_path, kind));
+                let meta = cached_detector_meta(&model_path, kind);
+                let max_side_hint = Some(meta.max_side_hint);
+                let meta_opt = capture_raw.then_some(meta);
                 let Ok(mut session) = sess_arc.lock() else {
                     tracing::warn!("ONNX detector session mutex poisoned");
                     return (Vec::new(), "omniparser", None);
@@ -5146,6 +5319,7 @@ pub mod onnx_runtime {
                             true,
                             options.auto_invert_dark,
                             capture_raw,
+                            max_side_hint,
                         ) {
                             Ok((items, raw_out)) => {
                                 (items, "aether-ui-omega", meta_opt.zip(raw_out))
@@ -5168,6 +5342,7 @@ pub mod onnx_runtime {
                             true,
                             options.auto_invert_dark,
                             capture_raw,
+                            max_side_hint,
                         ) {
                             Ok((items, raw_out)) => (items, "aether-ui", meta_opt.zip(raw_out)),
                             Err(err) => (
@@ -5187,6 +5362,7 @@ pub mod onnx_runtime {
                         false,
                         options.auto_invert_dark,
                         capture_raw,
+                        max_side_hint,
                     ) {
                         Ok((items, raw_out)) => (items, "dfine", meta_opt.zip(raw_out)),
                         Err(err) => (
@@ -7139,8 +7315,29 @@ mod tests {
         assert_eq!(omega_dec.len(), 1);
         assert_eq!(omega_dec[0].2, "switch");
 
-        // #025: resolve_onnx_input_hw handles rectangular inputs
+        // #025: resolve_onnx_input_hw handles rectangular inputs + v6 dynamic stride-32 canvas
         assert_eq!(resolve_onnx_input_hw(&[1, 3, 768, 512], 960), (768, 512));
+        // iPhone 9:19.5 (1206x2622) -> dyn768: 384x768, dyn640: 320x640
+        assert_eq!(compute_dynamic_canvas(1206, 2622, 768, 32, 160), (768, 384));
+        assert_eq!(compute_dynamic_canvas(1206, 2622, 640, 32, 160), (640, 320));
+        // Android 9:20 (1080x2400) -> dyn768: 352x768, dyn640: 288x640
+        assert_eq!(compute_dynamic_canvas(1080, 2400, 768, 32, 160), (768, 352));
+        assert_eq!(compute_dynamic_canvas(1080, 2400, 640, 32, 160), (640, 288));
+        // Desktop 16:9 (1920x1080) -> dyn768: 768x448
+        assert_eq!(compute_dynamic_canvas(1920, 1080, 768, 32, 160), (448, 768));
+        // Static v5 model keeps fixed square dims; dynamic v6 model uses compute_dynamic_canvas
+        assert_eq!(
+            resolve_onnx_input_hw_for_image(&[1, 3, 640, 640], 1206, 2622, 768),
+            (640, 640)
+        );
+        assert_eq!(
+            resolve_onnx_input_hw_for_image(&[1, 3, -1, -1], 1206, 2622, 768),
+            (768, 384)
+        );
+        // Dark gamma ramp: <=70 -> 0.60, 85 -> 0.80, >=100 -> 1.00
+        assert!((compute_dark_mode_gamma(50.0) - 0.60).abs() < 1e-6);
+        assert!((compute_dark_mode_gamma(85.0) - 0.80).abs() < 1e-6);
+        assert!((compute_dark_mode_gamma(120.0) - 1.00).abs() < 1e-6);
 
         // #026: role-aware dedup promotes specific role & retains nested distinct roles
         let btn = Bounds {

@@ -762,13 +762,31 @@ pub async fn reap_orphaned_display_streams(
         DEFAULT_ORPHAN_MARKER_TTL_MS,
     );
     if orphan_ssrcs.is_empty() {
+        if live_markers.len() < markers.len() {
+            save_display_stream_markers(&path, &live_markers);
+        }
         return Ok(0);
     }
     let count = orphan_ssrcs.len();
     debug!("reaping {count} orphaned DisplayService stream SSRC(s) selectively: {orphan_ssrcs:?}");
-    stop_media_streams_by_ssrc(adapter, svc.port, &orphan_ssrcs, timeout).await?;
-    save_display_stream_markers(&path, &live_markers);
-    Ok(count)
+    match stop_media_streams_by_ssrc(adapter, svc.port, &orphan_ssrcs, timeout).await {
+        Ok(()) => {
+            save_display_stream_markers(&path, &live_markers);
+            Ok(count)
+        }
+        Err(ProtocolError::Service { message, .. }) if message.contains("9009") => {
+            // CoreDevice error 9009 ("Unable to stop media stream. Invalid request sent.") means
+            // those dead-PID SSRCs are already gone on the device; prune them so stale markers do
+            // not accumulate forever across CLI invocations.
+            debug!(
+                "orphaned DisplayService SSRCs already absent on device ({message}); pruning {} stale marker(s)",
+                markers.len().saturating_sub(live_markers.len())
+            );
+            save_display_stream_markers(&path, &live_markers);
+            Ok(0)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone)]

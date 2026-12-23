@@ -435,7 +435,7 @@ impl RemoteAxConnection {
         self.send_invoke(SELECTOR_ASK, vec![AuxValue::primitive_buffer(req_bytes)])
             .await?;
         self.invalidate_cache().await;
-        self.wait_for_answer(key, asked, timeout).await
+        self.wait_for_answer(key, asked, timeout, true).await
     }
 
     /// Mutate an accessibility attribute (`requestType = 8`, `SetAttribute`) on `key` via `processDataFromHost:`.
@@ -451,7 +451,7 @@ impl RemoteAxConnection {
         self.send_invoke(SELECTOR_ASK, vec![AuxValue::primitive_buffer(req_bytes)])
             .await?;
         self.invalidate_cache().await;
-        self.wait_for_answer(key, asked, timeout).await
+        self.wait_for_answer(key, asked, timeout, true).await
     }
 
     async fn wait_for_answer(
@@ -459,14 +459,17 @@ impl RemoteAxConnection {
         key: ObjKey,
         asked: Instant,
         timeout: Duration,
+        allow_unkeyed: bool,
     ) -> ProtocolResult<Option<crate::ax_archive::KaValue>> {
         let deadline = asked + timeout;
         let val = wait_on_state(&self.state, &self.notify, deadline, |st| {
-            if let Some(pos) = st
-                .answers
-                .iter()
-                .position(|(at, ans)| *at >= asked && ans.key == Some(key))
-            {
+            // iOS 27 `AXPTranslator` omits `associatedTranslationObject` (`key == None`,
+            // `attribute == 0`) on `Action` / `SetAttribute` replies while returning `Bool(true|false)`.
+            if let Some(pos) = st.answers.iter().position(|(at, ans)| {
+                *at >= asked
+                    && (ans.key == Some(key)
+                        || (allow_unkeyed && ans.key.is_none() && ans.attribute == 0))
+            }) {
                 let (_, ans) = st.answers.remove(pos).unwrap();
                 return std::ops::ControlFlow::Break(Some(ans.value));
             }
@@ -905,5 +908,47 @@ mod tests {
             "wakeup should not stall on lost notify_waiters() (took {:?})",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn answer_matcher_accepts_unkeyed_ios27_action_reply_only_when_allowed() {
+        let target = ObjKey {
+            pid: 37093,
+            object_id: 12345,
+        };
+        let other = ObjKey {
+            pid: 37093,
+            object_id: 99999,
+        };
+        let asked = Instant::now();
+        let unkeyed_action = AxAnswer {
+            key: None,
+            attribute: 0,
+            value: KaValue::Bool(true),
+        };
+        let keyed_attr = AxAnswer {
+            key: Some(other),
+            attribute: ATTR_LABEL,
+            value: KaValue::String("other".into()),
+        };
+
+        let mut answers = VecDeque::from([
+            (asked + Duration::from_millis(5), keyed_attr),
+            (asked + Duration::from_millis(10), unkeyed_action),
+        ]);
+
+        // Unkeyed action answer matches when `allow_unkeyed = true`.
+        let matched = answers.iter().position(|(at, ans)| {
+            *at >= asked && (ans.key == Some(target) || (ans.key.is_none() && ans.attribute == 0))
+        });
+        assert_eq!(matched, Some(1));
+        let (_, ans) = answers.remove(matched.unwrap()).unwrap();
+        assert_eq!(ans.value, KaValue::Bool(true));
+
+        // Keyed answer for another element must NOT match.
+        let non_match = answers.iter().position(|(at, ans)| {
+            *at >= asked && (ans.key == Some(target) || (ans.key.is_none() && ans.attribute == 0))
+        });
+        assert_eq!(non_match, None);
     }
 }

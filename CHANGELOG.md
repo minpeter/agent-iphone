@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.28 - 2026-12-23
+
+### iOS 27.2.1 Lock-State/AX/Terminate/Alert Reliability Fixes, AetherUI v6.0.0 Dynamic Stride-32 Vision & `x86sim` Direct `simhid` Strokes
+
+- **iOS 27.2.1 Lock-State, AX Action, App Termination, Alert Detection & Unchanged-UI Diagnostics (`agent-iphone-protocol`, `agent-iphone-core`)**:
+  - **Lock-State Fallback (`session.rs`)**: Combined CoreDevice `getdisplayinfo` `backlightState` with a bounded `1.8 s` AX probe (`evaluate_effective_lock_state`) when `getlockstate` is unimplemented on iOS 27.2.1+ and Darwin push has no state yet — fixing false `status` `"UNKNOWN"` (`상태: 확인 불가`) and spurious `DEVICE_LOCK_UNKNOWN` refusals on `home`.
+  - **Installed `.app` Path Resolution in `terminate_app` (`session.rs`)**: Resolved exact installed `.app` executable paths via cached `stream_apps` (`normalize_ios_app_path` + `process_exe_matches_bundle`) so apps whose executable name differs from their bundle ID suffix (e.g. `com.vivarepublica.cash` -> `Toss.app`) terminate reliably instead of returning `killed_pids: 0`.
+  - **Unkeyed iOS 27 AX Action Replies & Strict Action Error Reporting (`remote_ax.rs`, `backend.rs`, `journal.rs`)**: Accepted unkeyed iOS 27 `AxAnswer` boolean replies on `perform_action` / `set_attribute` (eliminating `8 s` stalls), and returned explicit `AX_ACTION_TIMEOUT` / non-tainting `AX_ACTION_REJECTED` (`ActionEffect::NotSent`) instead of falsely reporting `ok: true`.
+  - **SpringBoard-Only System Modal Alert Detection (`verified_input.rs`)**: Added Branch 3 detection for SpringBoard-only system modals (e.g. `"이 컴퓨터를 신뢰하겠습니까?"`, Face ID `"얼굴이 인식되지 않음"`) with Home Screen / Lock Screen guards and expanded ko/en/ja/zh trust/retry/passcode button classification.
+  - **Orphaned Display Stream Cleanup (`display_stream.rs`)**: Pruned dead-PID display stream markers even when CoreDevice returns `9009` (stream already absent) or `orphan_ssrcs` is empty.
+  - **Post-Action UI Change Detection (`service.rs`)**: Recorded pre/post AX signatures when `observe_after: true` on `tap`/`double_tap`/`long_press`/`swipe`/`drag`/`ax_action`, emitting `screen_changed` and a `ui_unchanged_warning` explaining app-level synthetic HID filtering (`UIApplication.sendEvent:`) when the UI does not change.
+- **AetherUI v6.0.0 Native Dynamic Aspect-Ratio ONNX & Dark-Mode Gamma Ramp (`agent-iphone-vision`)**:
+  - Upgraded pinned models to `minpeter/aether@3f1cc7a804ab9bb46f9dfc197387aee6f8af1005` (`aether-v6-nano`, `aether-v6-fast`, `aether-v6-m`, `aether-v6-s`, `aether-v6-omega-s`, plus Pro variants) with default operating confidence `0.45`.
+  - Added stride-32 minimal-pad dynamic canvas sizing (`compute_dynamic_canvas`, `resolve_onnx_input_hw_for_image`, `AGENT_IPHONE_AETHER_MAX_SIDE`) preserving aspect ratio for dynamic ONNX models while keeping static models verbatim.
+  - Added smooth dark-mode gamma ramp preprocessing (`compute_dark_mode_gamma`, `luma <= 70 -> 0.60`, `luma >= 100 -> 1.00`).
+- **12-Device `x86sim` QA Trajectory & Rendering Optimizations (`agent-iphone-core`, `agent-iphone-vision`)**:
+  - Added direct `simhid` Unix-socket polyline streaming (`with_simhid_socket`, `resample_hid_polyline`, `send_simhid_strokes` with `>= 18 ms` spacing to avoid SimulatorKit 60 Hz move dedup) for `stroke`/`strokes`, with automatic subprocess fallback.
+  - Added single cold-start retry on POSIX exit 60 (`ETIMEDOUT`) in `X86SimDriver::open_url` and backend-aware `observe_ax_probe_timeout` tuning.
+  - Hardened trajectory redaction (`is_non_sensitive_hash_or_id_key`) so non-sensitive hash/ID fields aren't over-redacted, and refined `detect_drm_blank_screen` to count only onscreen labeled elements (`count_onscreen_labeled_elements`).
+
 ## 0.4.27 - 2026-12-23
 
 ### AetherUI Real-Device Self-Augmentation Trajectory v1 Extension, `x86sim` Secret Scrubbing & Canvas Routing, and Read-Only Script Clamping

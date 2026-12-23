@@ -226,11 +226,26 @@ pub fn count_labeled_elements(elements: &[UiElement]) -> usize {
         .count()
 }
 
-fn count_onscreen_labeled_elements(elements: &[UiElement], img_w: i32, img_h: i32) -> usize {
+fn count_onscreen_labeled_elements(
+    elements: &[UiElement],
+    img_w: i32,
+    img_h: i32,
+    ignore_top_ratio: f64,
+) -> usize {
+    let ignore_top_y = (img_h as f64 * ignore_top_ratio.clamp(0.0, 0.45)).round() as i32;
     elements
         .iter()
         .filter(|el| {
-            is_valid_labeled_element(el) && clamped_rect(&el.bounds, img_w, img_h).is_some()
+            if !is_valid_labeled_element(el) {
+                return false;
+            }
+            let Some((_, y1, _, y2)) = clamped_rect(&el.bounds, img_w, img_h) else {
+                return false;
+            };
+            // Exclude elements that lie entirely or centered inside the ignored top status-bar
+            // band so a black app-launch splash screen with only status-bar icons (time, Wi-Fi,
+            // battery) does not trigger a false-positive DRM wireframe overlay.
+            ignore_top_y <= 0 || ((y1 + y2) / 2) >= ignore_top_y
         })
         .count()
 }
@@ -244,8 +259,12 @@ pub fn detect_drm_blank_screen(
 ) -> VisionResult<DrmBlankStatus> {
     let blank = is_blank_frame(img, config.ignore_top_ratio)?;
     let black = is_black_frame(img, config.ignore_top_ratio)?;
-    let labeled_element_count =
-        count_onscreen_labeled_elements(elements, img.width() as i32, img.height() as i32);
+    let labeled_element_count = count_onscreen_labeled_elements(
+        elements,
+        img.width() as i32,
+        img.height() as i32,
+        config.ignore_top_ratio,
+    );
     let should_synthesize =
         config.force_synthesize || (blank && labeled_element_count >= config.min_labeled_elements);
 
@@ -1078,5 +1097,25 @@ mod tests {
         assert!(!report.synthesized);
         assert_eq!(report.drawn_elements, 0);
         assert_eq!(out_png, png);
+    }
+
+    #[test]
+    fn skips_synthesis_when_only_status_bar_elements_exist_on_blank_frame() {
+        // 1206x2622 iPhone 17 Pro black splash frame with ONLY the 4 iOS status-bar items
+        // inside the top 6% band (`y < 157`). Must NOT trigger a false-positive DRM wireframe.
+        let black = RgbImage::from_pixel(1206, 2622, Rgb([0, 0, 0]));
+        let status_bar_only = vec![
+            make_ax_el("e1", "text", "10:35 AM", 96, 62, 160, 44),
+            make_ax_el("e2", "text", "Cellular", 880, 62, 70, 44),
+            make_ax_el("e3", "text", "Wi-Fi", 960, 62, 64, 44),
+            make_ax_el("e4", "text", "100% battery power", 1040, 62, 92, 44),
+        ];
+
+        let status = detect_drm_blank_screen(&black, &status_bar_only, &WireframeConfig::default())
+            .expect("detect status-bar-only blank screen");
+        assert!(status.is_blank_frame);
+        assert!(status.is_black_frame);
+        assert_eq!(status.labeled_element_count, 0);
+        assert!(!status.should_synthesize);
     }
 }

@@ -162,6 +162,7 @@ pub fn current_call_meta() -> Option<Arc<TrajectoryCallMeta>> {
 pub enum TrajectoryEnableSource {
     CliFlag,
     EnvVars,
+    ConfigFile,
 }
 
 /// Resolved opt-in configuration for trajectory collection.
@@ -178,22 +179,56 @@ impl TrajectoryConfig {
     ///    non-empty `AGENT_IPHONE_TRAJECTORY_DIR` MUST be set.
     /// 3. In every other case returns `None` (strictly disabled).
     pub fn resolve(cli_dir: Option<&Path>) -> Option<Self> {
+        Self::resolve_with_config(cli_dir, false, None)
+    }
+
+    /// Resolve trajectory capture config with optional persistent `config.toml` defaults:
+    /// 1. Explicit CLI `--trajectory-dir <PATH>` always wins (`CliFlag`).
+    /// 2. Explicit `AGENT_IPHONE_TRAJECTORY_CAPTURE` env var (when present) wins over `config.toml`:
+    ///    - If non-true (e.g. `"0"` or `"false"`), capture is strictly disabled even if `config.toml` enabled it.
+    ///    - If `"1"` or `"true"`, requires non-empty `AGENT_IPHONE_TRAJECTORY_DIR` (or `config_dir` fallback).
+    /// 3. When env var is unset, persistent `config.toml` (`config_capture == true` AND non-empty `config_dir`) enables capture (`ConfigFile`).
+    /// 4. Otherwise returns `None` (strictly disabled).
+    pub fn resolve_with_config(
+        cli_dir: Option<&Path>,
+        config_capture: bool,
+        config_dir: Option<&Path>,
+    ) -> Option<Self> {
         if let Some(dir) = cli_dir {
             return normalize_cli_path(dir).map(|root_dir| Self {
                 root_dir,
                 source: TrajectoryEnableSource::CliFlag,
             });
         }
-        let flag_raw = std::env::var(TRAJECTORY_CAPTURE_ENV).ok()?;
-        if !is_strict_true(&flag_raw) {
+        if let Ok(flag_raw) = std::env::var(TRAJECTORY_CAPTURE_ENV) {
+            if !is_strict_true(&flag_raw) {
+                return None;
+            }
+            if let Some(dir_os) = std::env::var_os(TRAJECTORY_DIR_ENV) {
+                let dir_path = normalize_cli_path(Path::new(&dir_os))?;
+                return Some(Self {
+                    root_dir: dir_path,
+                    source: TrajectoryEnableSource::EnvVars,
+                });
+            }
+            if let Some(dir) = config_dir {
+                let dir_path = normalize_cli_path(dir)?;
+                return Some(Self {
+                    root_dir: dir_path,
+                    source: TrajectoryEnableSource::EnvVars,
+                });
+            }
             return None;
         }
-        let dir_os = std::env::var_os(TRAJECTORY_DIR_ENV)?;
-        let dir_path = normalize_cli_path(Path::new(&dir_os))?;
-        Some(Self {
-            root_dir: dir_path,
-            source: TrajectoryEnableSource::EnvVars,
-        })
+        if config_capture {
+            let dir = config_dir?;
+            let dir_path = normalize_cli_path(dir)?;
+            return Some(Self {
+                root_dir: dir_path,
+                source: TrajectoryEnableSource::ConfigFile,
+            });
+        }
+        None
     }
 
     pub fn from_env() -> Option<Self> {
@@ -211,6 +246,18 @@ impl TrajectoryConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::resolve_with_env_and_config(cli_dir, env_get, false, None)
+    }
+
+    pub fn resolve_with_env_and_config<F>(
+        cli_dir: Option<&Path>,
+        env_get: F,
+        config_capture: bool,
+        config_dir: Option<&Path>,
+    ) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         if let Some(dir) = cli_dir {
             return normalize_cli_path(dir).map(|root_dir| Self {
                 root_dir,
@@ -218,16 +265,35 @@ impl TrajectoryConfig {
             });
         }
 
-        let flag_raw = env_get(TRAJECTORY_CAPTURE_ENV)?;
-        if !is_strict_true(&flag_raw) {
+        if let Some(flag_raw) = env_get(TRAJECTORY_CAPTURE_ENV) {
+            if !is_strict_true(&flag_raw) {
+                return None;
+            }
+            if let Some(dir_raw) = env_get(TRAJECTORY_DIR_ENV) {
+                let root_dir = normalize_cli_path(Path::new(&dir_raw))?;
+                return Some(Self {
+                    root_dir,
+                    source: TrajectoryEnableSource::EnvVars,
+                });
+            }
+            if let Some(dir) = config_dir {
+                let root_dir = normalize_cli_path(dir)?;
+                return Some(Self {
+                    root_dir,
+                    source: TrajectoryEnableSource::EnvVars,
+                });
+            }
             return None;
         }
-        let dir_raw = env_get(TRAJECTORY_DIR_ENV)?;
-        let root_dir = normalize_cli_path(Path::new(&dir_raw))?;
-        Some(Self {
-            root_dir,
-            source: TrajectoryEnableSource::EnvVars,
-        })
+        if config_capture {
+            let dir = config_dir?;
+            let root_dir = normalize_cli_path(dir)?;
+            return Some(Self {
+                root_dir,
+                source: TrajectoryEnableSource::ConfigFile,
+            });
+        }
+        None
     }
 }
 
@@ -616,6 +682,7 @@ struct CollectorState {
     allow_control: bool,
     dry_run: bool,
     mock: bool,
+    dual_capture_default: bool,
     next_step_id: u64,
     active: Option<ActiveSession>,
 }
@@ -668,10 +735,39 @@ impl TrajectoryCollector {
                 allow_control,
                 dry_run,
                 mock,
+                dual_capture_default: false,
                 next_step_id: 1,
                 active: None,
             }))),
         }
+    }
+
+    /// Set the persistent config default for background dual capture (explicit env var
+    /// `AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE` still takes precedence).
+    pub fn with_dual_capture(self, enabled: bool) -> Self {
+        if let Some(ref inner) = self.inner {
+            inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dual_capture_default = enabled;
+        }
+        self
+    }
+
+    /// Whether background dual capture is active for this collector: explicit env var
+    /// `AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE` wins (including `"0"`/`"false"` to disable),
+    /// otherwise falls back to `dual_capture_default` from persistent config.
+    pub fn dual_capture_enabled(&self) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        if let Ok(raw) = std::env::var(TRAJECTORY_DUAL_CAPTURE_ENV) {
+            return is_strict_true(&raw);
+        }
+        inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dual_capture_default
     }
 
     /// Derive a per-device collector sharing the same opt-in config (never inheriting parent `device_id`).
@@ -691,6 +787,7 @@ impl TrajectoryCollector {
             guard.dry_run,
             guard.mock,
         )
+        .with_dual_capture(guard.dual_capture_default)
     }
 
     /// Derive a per-device collector with explicit device platform and mock flag (used by fleet routing).
@@ -715,6 +812,7 @@ impl TrajectoryCollector {
             guard.dry_run,
             mock,
         )
+        .with_dual_capture(guard.dual_capture_default)
     }
 
     #[inline]
@@ -5334,6 +5432,26 @@ mod tests {
             TrajectoryConfig::resolve_with_env(Some(Path::new("/tmp/cli-traj")), |_| None)
                 .expect("CLI flag should enable");
         assert_eq!(cli_cfg.source, TrajectoryEnableSource::CliFlag);
+
+        // Persistent config.toml enables capture when env var is unset, and explicit env=0 overrides it.
+        let cfg_dir = std::env::temp_dir().join("cfg-traj");
+        let from_cfg =
+            TrajectoryConfig::resolve_with_env_and_config(None, |_| None, true, Some(&cfg_dir))
+                .expect("config.toml should enable when env unset");
+        assert_eq!(from_cfg.source, TrajectoryEnableSource::ConfigFile);
+        assert_eq!(from_cfg.root_dir, cfg_dir);
+
+        let env_disabled = HashMap::from([(TRAJECTORY_CAPTURE_ENV, "0")]);
+        assert!(
+            TrajectoryConfig::resolve_with_env_and_config(
+                None,
+                |k| env_disabled.get(k).map(|v| (*v).into()),
+                true,
+                Some(&cfg_dir),
+            )
+            .is_none(),
+            "explicit env TRAJECTORY_CAPTURE=0 must disable config.toml capture"
+        );
     }
 
     #[test]

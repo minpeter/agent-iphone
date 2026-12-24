@@ -165,6 +165,281 @@ pub fn current_process_identity() -> ProcessIdentity {
     }
 }
 
+/// Stable caller identity resolved for raw CLI invocations so consecutive commands from the
+/// same terminal or AI agent harness share one sliding `LeaseMode::Auto` lock & trajectory
+/// session while remaining mutually excluded from competing callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliSessionIdentity {
+    pub session_key: String,
+    pub owner_hint: Option<String>,
+    pub owner_process: Option<ProcessIdentity>,
+    pub explicit: bool,
+}
+
+const HARNESS_SESSION_ENV_VARS: &[(&str, &str)] = &[
+    ("HERMES_SESSION_ID", "hermes"),
+    ("HERMES_UI_SESSION_ID", "hermes"),
+    ("CLAUDE_SESSION_ID", "claude"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("T3CODE_THREAD_ID", "t3"),
+    ("T3_THREAD_ID", "t3"),
+    ("AGENT_SESSION_ID", "agent"),
+    ("TERM_SESSION_ID", "term"),
+];
+
+fn sanitize_identity_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.len() <= 64 && !cleaned.is_empty() {
+        cleaned
+    } else {
+        let mut h = Sha256::new();
+        h.update(trimmed.as_bytes());
+        format!("{:x}", h.finalize())[..24].to_string()
+    }
+}
+
+fn sanitize_comm_name(comm: &str) -> String {
+    let cleaned: String = comm
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "proc".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_ephemeral_cli_wrapper(comm: &str, cmdline: &[String]) -> bool {
+    let base = comm.trim().trim_start_matches('-').to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "env"
+            | "timeout"
+            | "stdbuf"
+            | "nohup"
+            | "nice"
+            | "ionice"
+            | "setsid"
+            | "xargs"
+            | "script"
+            | "sudo"
+            | "doas"
+    ) {
+        return true;
+    }
+    if matches!(
+        base.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish"
+    ) {
+        return cmdline.iter().skip(1).any(|arg| {
+            arg == "-c"
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.len() <= 8
+                    && arg.ends_with('c'))
+        });
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat_entry(pid: u32) -> Option<(String, u32, Option<u64>)> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let open_paren = raw.find('(')?;
+    let close_paren = raw.rfind(')')?;
+    if close_paren <= open_paren {
+        return None;
+    }
+    let comm = raw[open_paren + 1..close_paren].to_string();
+    let rest = raw.get(close_paren + 1..)?.trim();
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    // After `state` (idx 0) and `ppid` (idx 1), field 22 (`starttime`) is 17 more steps ahead.
+    let start_ticks = fields.nth(17).and_then(|s| s.parse::<u64>().ok());
+    Some((comm, ppid, start_ticks))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_cmdline(pid: u32) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return Vec::new();
+    };
+    bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+/// Walk upward from `start_pid`'s parent on Linux (`/proc`, zero `unsafe`) to locate the nearest
+/// stable non-wrapper anchor process (e.g., an interactive shell or long-lived AI agent harness
+/// above ephemeral `bash -c` command wrappers). Returns `None` on non-Linux or if only PID 1 /
+/// `systemd` / `init` sits above `start_pid`.
+pub fn resolve_anchor_process_for_pid(start_pid: u32) -> Option<(ProcessIdentity, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (_, mut pid, _) = read_proc_stat_entry(start_pid)?;
+        for _ in 0..16 {
+            if pid <= 1 {
+                return None;
+            }
+            let (comm, ppid, start_ticks) = read_proc_stat_entry(pid)?;
+            let comm_lower = comm.trim().trim_start_matches('-').to_ascii_lowercase();
+            if matches!(comm_lower.as_str(), "systemd" | "init") {
+                return None;
+            }
+            let cmdline = read_proc_cmdline(pid);
+            if !is_ephemeral_cli_wrapper(&comm, &cmdline) {
+                return Some((
+                    ProcessIdentity { pid, start_ticks },
+                    sanitize_comm_name(&comm),
+                ));
+            }
+            if ppid == pid || ppid <= 1 {
+                return None;
+            }
+            pid = ppid;
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = start_pid;
+        None
+    }
+}
+
+/// Kernel-verify a `cli-proc-<pid>-<ticks>` session key against the daemon's real IPC `peer_pid`
+/// so short-lived CLI calls over IPC can safely bind liveness to their long-lived ancestor
+/// without ever trusting client-supplied PIDs.
+pub fn verify_cli_proc_owner_for_peer(peer_pid: u32, session_key: &str) -> Option<ProcessIdentity> {
+    let rest = session_key.strip_prefix("cli-proc-")?;
+    let (pid_str, ticks_str) = rest.split_once('-')?;
+    let claimed_pid = pid_str.parse::<u32>().ok()?;
+    let claimed_ticks = ticks_str.parse::<u64>().ok()?;
+    let (anchor, _) = resolve_anchor_process_for_pid(peer_pid)?;
+    if anchor.pid == claimed_pid && anchor.start_ticks.unwrap_or(0) == claimed_ticks {
+        Some(anchor)
+    } else {
+        None
+    }
+}
+
+/// Resolve a stable CLI caller identity for `LockPolicy::Auto`:
+/// 1. Explicit `--session` or `AGENT_IPHONE_SESSION` (`explicit = true`, `owner_process = None`).
+/// 2. Well-known AI agent / terminal session env vars (`HERMES_SESSION_ID`, `CLAUDE_SESSION_ID`,
+///    `CODEX_THREAD_ID`, `T3CODE_THREAD_ID`, `T3_THREAD_ID`, `AGENT_SESSION_ID`,
+///    `TERM_SESSION_ID`, `TMUX_PANE`).
+/// 3. Nearest stable ancestor process (`cli-proc-<pid>-<start_ticks>`, `owner_process = Some`).
+/// 4. Fallback `cli-pid-<current_pid>`.
+pub fn resolve_cli_session_identity(explicit: Option<&str>) -> CliSessionIdentity {
+    resolve_cli_session_identity_with_inputs(
+        explicit,
+        |k| std::env::var(k).ok(),
+        || resolve_anchor_process_for_pid(std::process::id()),
+        std::process::id(),
+    )
+}
+
+pub fn resolve_cli_session_identity_with_inputs<E, A>(
+    explicit: Option<&str>,
+    env_get: E,
+    anchor_probe: A,
+    current_pid: u32,
+) -> CliSessionIdentity
+where
+    E: Fn(&str) -> Option<String>,
+    A: FnOnce() -> Option<(ProcessIdentity, String)>,
+{
+    if let Some(sk) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return CliSessionIdentity {
+            session_key: sk.to_string(),
+            owner_hint: None,
+            owner_process: None,
+            explicit: true,
+        };
+    }
+    if let Some(sk) = env_get(SESSION_ENV)
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return CliSessionIdentity {
+            session_key: sk.to_string(),
+            owner_hint: None,
+            owner_process: None,
+            explicit: true,
+        };
+    }
+    for (var, tag) in HARNESS_SESSION_ENV_VARS {
+        if let Some(raw) = env_get(var)
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let token = sanitize_identity_token(raw);
+            return CliSessionIdentity {
+                session_key: format!("cli-{tag}-{token}"),
+                owner_hint: Some(format!("cli:{tag}")),
+                owner_process: None,
+                explicit: false,
+            };
+        }
+    }
+    if let Some(pane) = env_get("TMUX_PANE")
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let server_pid = env_get("TMUX")
+            .as_deref()
+            .and_then(|v| v.split(',').nth(1))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_identity_token);
+        let pane_tok = sanitize_identity_token(pane);
+        let session_key = match server_pid {
+            Some(spid) => format!("cli-tmux-{spid}-{pane_tok}"),
+            None => format!("cli-tmux-{pane_tok}"),
+        };
+        return CliSessionIdentity {
+            session_key,
+            owner_hint: Some("cli:tmux".to_string()),
+            owner_process: None,
+            explicit: false,
+        };
+    }
+    if let Some((anchor, comm)) = anchor_probe() {
+        let ticks = anchor.start_ticks.unwrap_or(0);
+        return CliSessionIdentity {
+            session_key: format!("cli-proc-{}-{ticks}", anchor.pid),
+            owner_hint: Some(format!("cli:{comm}-{}", anchor.pid)),
+            owner_process: Some(anchor),
+            explicit: false,
+        };
+    }
+    CliSessionIdentity {
+        session_key: format!("cli-pid-{current_pid}"),
+        owner_hint: Some(format!("cli:pid-{current_pid}")),
+        owner_process: None,
+        explicit: false,
+    }
+}
+
 /// Pure-Rust zero-`unsafe` check for whether a process-bound lease owner is provably dead.
 ///
 /// Returns `true` ONLY when the process is provably gone, zombie (`Z`/`X`), or its PID was
@@ -2466,5 +2741,120 @@ mod tests {
             lock.read_lease().unwrap().unwrap().control_epoch,
             snap.control_epoch
         );
+    }
+
+    #[test]
+    fn cli_session_identity_precedence_wrapper_skip_and_peer_verification() {
+        let anchor = ProcessIdentity {
+            pid: 4242,
+            start_ticks: Some(987654),
+        };
+
+        // 1. Explicit --session always wins with owner_process=None.
+        let id = resolve_cli_session_identity_with_inputs(
+            Some("my-explicit"),
+            |_| Some("ignored".into()),
+            || Some((anchor, "hermes".into())),
+            9999,
+        );
+        assert_eq!(id.session_key, "my-explicit");
+        assert!(id.explicit);
+        assert!(id.owner_process.is_none());
+
+        // 2. AGENT_IPHONE_SESSION env wins over harness session env vars.
+        let id = resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                SESSION_ENV => Some("env-session-1".into()),
+                "HERMES_SESSION_ID" => Some("hermes-abc".into()),
+                _ => None,
+            },
+            || Some((anchor, "hermes".into())),
+            9999,
+        );
+        assert_eq!(id.session_key, "env-session-1");
+        assert!(id.explicit);
+        assert!(id.owner_process.is_none());
+
+        // 3. Harness session env vars isolate distinct agent threads cleanly.
+        let hermes = resolve_cli_session_identity_with_inputs(
+            None,
+            |k| (k == "HERMES_SESSION_ID").then(|| "sess_42".into()),
+            || Some((anchor, "hermes".into())),
+            9999,
+        );
+        assert_eq!(hermes.session_key, "cli-hermes-sess_42");
+        assert_eq!(hermes.owner_hint.as_deref(), Some("cli:hermes"));
+        assert!(!hermes.explicit);
+        assert!(hermes.owner_process.is_none());
+
+        let t3 = resolve_cli_session_identity_with_inputs(
+            None,
+            |k| (k == "T3CODE_THREAD_ID").then(|| "thr-123".into()),
+            || Some((anchor, "node".into())),
+            9999,
+        );
+        assert_eq!(t3.session_key, "cli-t3-thr-123");
+        assert_eq!(t3.owner_hint.as_deref(), Some("cli:t3"));
+
+        let tmux = resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                "TMUX_PANE" => Some("%7".into()),
+                "TMUX" => Some("/tmp/tmux-1000/default,555,0".into()),
+                _ => None,
+            },
+            || Some((anchor, "bash".into())),
+            9999,
+        );
+        assert_eq!(tmux.session_key, "cli-tmux-555--7");
+        assert_eq!(tmux.owner_hint.as_deref(), Some("cli:tmux"));
+
+        // 4. Ancestor process fallback binds session_key AND owner_process to stable anchor.
+        let proc_id = resolve_cli_session_identity_with_inputs(
+            None,
+            |_| None,
+            || Some((anchor, "hermes".into())),
+            9999,
+        );
+        assert_eq!(proc_id.session_key, "cli-proc-4242-987654");
+        assert_eq!(proc_id.owner_hint.as_deref(), Some("cli:hermes-4242"));
+        assert_eq!(proc_id.owner_process, Some(anchor));
+
+        // 5. Ephemeral wrapper shells (`bash -c`, `sh -lc`, `timeout`, `env`) are skipped,
+        //    whereas interactive shells (`bash` with no `-c`) and agent processes (`hermes`) anchor.
+        assert!(is_ephemeral_cli_wrapper(
+            "bash",
+            &[
+                "/usr/bin/bash".into(),
+                "-c".into(),
+                "agent-iphone tap".into()
+            ]
+        ));
+        assert!(is_ephemeral_cli_wrapper(
+            "sh",
+            &["/bin/sh".into(), "-lc".into(), "echo hi".into()]
+        ));
+        assert!(is_ephemeral_cli_wrapper("env", &["env".into()]));
+        assert!(!is_ephemeral_cli_wrapper("bash", &["-bash".into()]));
+        assert!(!is_ephemeral_cli_wrapper(
+            "hermes",
+            &["python3".into(), "-I".into(), "-c".into(), "run()".into()]
+        ));
+
+        // 6. Kernel peer verification rejects spoofed PIDs and verifies our own ancestor on Linux.
+        assert!(verify_cli_proc_owner_for_peer(std::process::id(), "cli-proc-999999-1").is_none());
+        #[cfg(target_os = "linux")]
+        if let Some((self_anchor, _)) = resolve_anchor_process_for_pid(std::process::id()) {
+            let valid_key = format!(
+                "cli-proc-{}-{}",
+                self_anchor.pid,
+                self_anchor.start_ticks.unwrap_or(0)
+            );
+            assert_eq!(
+                verify_cli_proc_owner_for_peer(std::process::id(), &valid_key),
+                Some(self_anchor)
+            );
+        }
     }
 }

@@ -18,6 +18,10 @@ const ALLOWED_KEYS: &[&str] = &[
     "model_dir",
     "transport",
     "wifi_host",
+    "lock_policy",
+    "trajectory_capture",
+    "trajectory_dir",
+    "trajectory_dual_capture",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +38,26 @@ pub struct UserConfig {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_capture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_dual_capture: Option<String>,
+}
+
+fn parse_bool_config_value(key: &str, trimmed: &str) -> CoreResult<String> {
+    let low = trimmed.to_ascii_lowercase();
+    match low.as_str() {
+        "1" | "true" | "yes" | "on" => Ok("true".to_string()),
+        "0" | "false" | "no" | "off" => Ok("false".to_string()),
+        _ => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid {key} {trimmed:?}; expected true or false"),
+        )),
+    }
 }
 
 impl UserConfig {
@@ -45,6 +69,10 @@ impl UserConfig {
             "model_dir" => Ok(self.model_dir.as_deref()),
             "transport" => Ok(self.transport.as_deref()),
             "wifi_host" => Ok(self.wifi_host.as_deref()),
+            "lock_policy" => Ok(self.lock_policy.as_deref()),
+            "trajectory_capture" => Ok(self.trajectory_capture.as_deref()),
+            "trajectory_dir" => Ok(self.trajectory_dir.as_deref()),
+            "trajectory_dual_capture" => Ok(self.trajectory_dual_capture.as_deref()),
             _ => unreachable!(),
         }
     }
@@ -96,6 +124,28 @@ impl UserConfig {
                 self.transport = Some(low);
             }
             "wifi_host" => self.wifi_host = Some(trimmed),
+            "lock_policy" => {
+                let parsed = agent_iphone_core::LockPolicy::parse(&trimmed).ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!(
+                            "Invalid lock_policy {trimmed:?}; expected auto, strict, or advisory"
+                        ),
+                    )
+                })?;
+                self.lock_policy = Some(parsed.as_str().to_string());
+            }
+            "trajectory_capture" => {
+                self.trajectory_capture =
+                    Some(parse_bool_config_value("trajectory_capture", &trimmed)?);
+            }
+            "trajectory_dir" => self.trajectory_dir = Some(trimmed),
+            "trajectory_dual_capture" => {
+                self.trajectory_dual_capture = Some(parse_bool_config_value(
+                    "trajectory_dual_capture",
+                    &trimmed,
+                )?);
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -109,9 +159,39 @@ impl UserConfig {
             "model_dir" => self.model_dir = None,
             "transport" => self.transport = None,
             "wifi_host" => self.wifi_host = None,
+            "lock_policy" => self.lock_policy = None,
+            "trajectory_capture" => self.trajectory_capture = None,
+            "trajectory_dir" => self.trajectory_dir = None,
+            "trajectory_dual_capture" => self.trajectory_dual_capture = None,
             _ => unreachable!(),
         }
         Ok(())
+    }
+
+    pub fn parsed_lock_policy(&self) -> Option<agent_iphone_core::LockPolicy> {
+        self.lock_policy
+            .as_deref()
+            .and_then(agent_iphone_core::LockPolicy::parse)
+    }
+
+    pub fn trajectory_capture_enabled(&self) -> bool {
+        self.trajectory_capture
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    }
+
+    pub fn trajectory_dir_path(&self) -> Option<&Path> {
+        self.trajectory_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new)
+    }
+
+    pub fn trajectory_dual_capture_enabled(&self) -> bool {
+        self.trajectory_dual_capture
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
     }
 }
 
@@ -258,11 +338,23 @@ pub fn save_config_at(path: &Path, cfg: &UserConfig) -> CoreResult<()> {
     if let Some(ref v) = cfg.lang {
         pairs.insert("lang", v);
     }
+    if let Some(ref v) = cfg.lock_policy {
+        pairs.insert("lock_policy", v);
+    }
     if let Some(ref v) = cfg.model_dir {
         pairs.insert("model_dir", v);
     }
     if let Some(ref v) = cfg.platform {
         pairs.insert("platform", v);
+    }
+    if let Some(ref v) = cfg.trajectory_capture {
+        pairs.insert("trajectory_capture", v);
+    }
+    if let Some(ref v) = cfg.trajectory_dir {
+        pairs.insert("trajectory_dir", v);
+    }
+    if let Some(ref v) = cfg.trajectory_dual_capture {
+        pairs.insert("trajectory_dual_capture", v);
     }
     if let Some(ref v) = cfg.transport {
         pairs.insert("transport", v);
@@ -366,5 +458,32 @@ mod tests {
         assert!(bad.set("lang", "fr".into()).is_err());
         bad.unset("lang").unwrap();
         assert_eq!(bad.get("lang").unwrap(), None);
+
+        // Lock policy and persistent trajectory keys round-trip cleanly and validate inputs.
+        bad.set("lock_policy", "strict".into()).unwrap();
+        bad.set("trajectory_capture", "true".into()).unwrap();
+        bad.set("trajectory_dir", "/tmp/ios-trajectories".into())
+            .unwrap();
+        bad.set("trajectory_dual_capture", "1".into()).unwrap();
+        save_config_at(&cfg_path, &bad).unwrap();
+        let reloaded = load_config_at(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.parsed_lock_policy(),
+            Some(agent_iphone_core::LockPolicy::Strict)
+        );
+        assert!(reloaded.trajectory_capture_enabled());
+        assert_eq!(
+            reloaded.trajectory_dir_path(),
+            Some(Path::new("/tmp/ios-trajectories"))
+        );
+        assert!(reloaded.trajectory_dual_capture_enabled());
+        let mut check_bad = reloaded;
+        assert!(check_bad.set("lock_policy", "bogus".into()).is_err());
+        assert!(check_bad.set("trajectory_capture", "maybe".into()).is_err());
+        assert!(
+            check_bad
+                .set("trajectory_dual_capture", "nope".into())
+                .is_err()
+        );
     }
 }

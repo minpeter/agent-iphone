@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.32 - 2026-12-24
+
+### Raw CLI Automatic `LockPolicy::Auto` Admission, Stable Ancestor Session Identity & Persistent `config.toml` Trajectory Capture
+
+- **Automatic Raw CLI Control-Lock & Ancestor Session Identity (`agent-iphone-core`, `agent-iphone-cli`)**:
+  - Switched CLI default lock admission from `LockPolicy::Advisory` to `LockPolicy::Auto` (precedence: `--lock-policy` > `AGENT_IPHONE_LOCK_POLICY` > `config.toml` `lock_policy` > `auto`), preventing concurrent agents invoking raw CLI commands from colliding on the same device (`CONTROL_LOCKED`).
+  - Added `CliSessionIdentity`, `resolve_cli_session_identity`, `resolve_anchor_process_for_pid` (pure-Rust Linux `/proc` upward walk skipping ephemeral `bash -c`/`sh -lc`/`env`/`timeout` wrappers), and kernel-verified `verify_cli_proc_owner_for_peer` for daemon IPC so consecutive raw CLI calls from the same terminal or AI agent harness (`HERMES_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `T3_THREAD_ID`, `TMUX_PANE`, etc.) automatically share one sliding `LeaseMode::Auto` lease and one coherent trajectory session without requiring `--session`.
+  - Fixed daemon IPC `_process_bound == false` handling so short-lived CLI calls do not bind their lease liveness to the exiting CLI PID (which previously caused premature dead-process lease reclamation and 1-step trajectory fragmentation), and exempted local host/operator commands (`stop`, `pause`, `resume`, `estop`, `config`, `models`, `schema`, etc.) from device lock admission.
+- **Persistent `config.toml` Trajectory & Lock Settings Across CLI, Daemon & MCP (`agent-iphone-core`, `agent-iphone-cli`)**:
+  - Added persistent `config.toml` keys (`lock_policy`, `trajectory_capture`, `trajectory_dir`, `trajectory_dual_capture`) with `TrajectoryEnableSource::ConfigFile` and `TrajectoryConfig::resolve_with_config` (precedence: `--trajectory-dir` > explicit `AGENT_IPHONE_TRAJECTORY_CAPTURE` env including `"0"`/`"false"` force-disable > `config.toml` > disabled).
+  - Wired `config.toml` defaults uniformly into raw CLI, `agent-iphone daemon`, `agent-iphone trajectory` subcommands, and `agent-iphone-mcp`.
+
 ## 0.4.31 - 2026-12-24
 
 ### Zero-OCR `vision` / `hybrid` Paths (6×–9× Faster), `vision+ocr` Mode & Static-Shape DBNet Acceleration

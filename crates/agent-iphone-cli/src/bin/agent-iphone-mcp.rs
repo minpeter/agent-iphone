@@ -14,6 +14,10 @@ use agent_iphone_core::{
 use agent_iphone_mcp::{
     HttpMcpConfig, McpServer, SchemaProfile, ToolProfile, serve_http, validate_catalog,
 };
+
+#[allow(dead_code)]
+#[path = "../config_file.rs"]
+mod config_file;
 use agent_iphone_protocol::{
     PairingSecret, RelayMcpHandler, WanRelayBridgeConfig, WanRelayMuxBridge,
 };
@@ -192,8 +196,13 @@ async fn async_main() -> Result<()> {
         || args.tailnet_ip.is_some()
         || args.wda_url.is_some()
         || args.transport.is_some();
-    let trajectory_cfg =
-        agent_iphone_core::TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    let trajectory_cfg = agent_iphone_core::TrajectoryConfig::resolve_with_config(
+        args.trajectory_dir.as_deref(),
+        user_cfg.trajectory_capture_enabled(),
+        user_cfg.trajectory_dir_path(),
+    );
     let daemon_endpoint = if args.mock
         || args.print_tools
         || args.no_daemon
@@ -276,6 +285,7 @@ async fn async_main() -> Result<()> {
         };
         client.with_isolated_device_runtime(udid_for_isolation.as_deref())?
     };
+    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Auto);
     let lock_policy = match args.lock_policy.as_deref() {
         Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(
@@ -283,14 +293,15 @@ async fn async_main() -> Result<()> {
                 raw
             )
         })?,
-        None => LockPolicy::from_env_or(LockPolicy::Auto),
+        None => LockPolicy::from_env_or(default_lock_policy),
     };
     let client = Arc::new(
         base_client
             .with_lock_policy(lock_policy)
             .with_require_human_approval(args.require_human_approval)
             .with_always_require_passkey(args.require_passkey)
-            .with_trajectory_config(trajectory_cfg, "mcp"),
+            .with_trajectory_config(trajectory_cfg, "mcp")
+            .with_trajectory_dual_capture(user_cfg.trajectory_dual_capture_enabled()),
     );
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {

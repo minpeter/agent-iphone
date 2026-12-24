@@ -102,7 +102,7 @@ use crate::trajectory::{
     StepRecordInput, TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TrajectoryCallContext,
     TrajectoryCallMeta, TrajectoryCollector, TrajectoryConfig, TrajectoryDeviceMetadata,
     TrajectoryStatus, compute_dhash64_rgb, current_call_context, image_dimensions_from_bytes,
-    take_mcp_meta, trajectory_dual_capture_enabled,
+    take_mcp_meta,
 };
 use crate::unlock::{
     CONFIRM_TIMEOUT, DIGIT_INTERVAL, POLL_INTERVAL, PROMPT_TIMEOUT, UnlockRequest, WAKE_PRESS_MS,
@@ -789,6 +789,13 @@ impl PhoneClient {
             self.policy.dry_run,
             self.backend.is_mock(),
         );
+        self
+    }
+
+    /// Configure the persistent default for background dual capture on this client's trajectory
+    /// collector (explicit `AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE` env var still overrides).
+    pub fn with_trajectory_dual_capture(mut self, enabled: bool) -> Self {
+        self.trajectory = self.trajectory.with_dual_capture(enabled);
         self
     }
 
@@ -5966,7 +5973,7 @@ impl PhoneClient {
                 None
             };
             let wants_dual_capture = traj_enabled
-                && trajectory_dual_capture_enabled()
+                && self.trajectory.dual_capture_enabled()
                 && matches!(engine_name.as_str(), "ax_fast" | "ax")
                 && vision_raw_opt.is_none()
                 && !is_blank_real_frame;
@@ -14170,6 +14177,10 @@ impl PhoneClient {
             .as_object_mut()
             .and_then(|o| o.remove("_lock_policy"))
             .and_then(|v| v.as_str().and_then(LockPolicy::parse));
+        let explicit_owner_hint = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_hint"))
+            .and_then(|v| v.as_str().map(ToString::to_string));
         // Fail closed over real IPC (`peer.is_some()`): require callers to assert control capability
         // via `_allow_auto_acquire: true` so read-only CLI/IPC clients never auto-acquire a lock.
         let client_allow_auto_acquire = params
@@ -14177,18 +14188,32 @@ impl PhoneClient {
             .and_then(|o| o.remove("_allow_auto_acquire"))
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| peer.is_none() && self.policy.allow_control);
-        // Over real IPC (`peer.is_some()`), derive process identity strictly from kernel-verified
-        // `peer.pid` + daemon-side `/proc/<pid>/stat` start ticks; never trust caller-supplied PIDs.
-        let owner_process = if peer.is_some() {
-            peer.and_then(|p| p.pid).map(|peer_pid| ProcessIdentity {
-                pid: peer_pid,
-                start_ticks: process_start_ticks(peer_pid),
-            })
-        } else if process_bound {
-            claimed_owner_pid.map(|pid| ProcessIdentity {
-                pid,
-                start_ticks: claimed_start_ticks.or_else(|| process_start_ticks(pid)),
-            })
+        let session_key = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        // Over real IPC (`peer.is_some()`), never trust client-supplied PIDs:
+        // - `_process_bound: true` (long-lived MCP server): bind strictly to kernel-verified `peer.pid`.
+        // - `_process_bound: false` (short-lived CLI): never bind to ephemeral CLI `peer.pid`; only
+        //   bind if `session_key` is a kernel-verified `cli-proc-<anchor_pid>-<ticks>` ancestor.
+        let owner_process = if process_bound {
+            if let Some(peer_pid) = peer.and_then(|p| p.pid) {
+                Some(ProcessIdentity {
+                    pid: peer_pid,
+                    start_ticks: process_start_ticks(peer_pid),
+                })
+            } else if peer.is_none() {
+                claimed_owner_pid.map(|pid| ProcessIdentity {
+                    pid,
+                    start_ticks: claimed_start_ticks.or_else(|| process_start_ticks(pid)),
+                })
+            } else {
+                None
+            }
+        } else if let (Some(peer_pid), Some(sk)) =
+            (peer.and_then(|p| p.pid), session_key.as_deref())
+        {
+            crate::control_lock::verify_cli_proc_owner_for_peer(peer_pid, sk)
         } else {
             None
         };
@@ -14199,14 +14224,11 @@ impl PhoneClient {
         // Enforce E-STOP and adaptive/strict/advisory control-lock admission BEFORE opening a
         // trajectory step so competing denied callers never pollute an active session and
         // auto-acquired sessions capture Step #1 natively (including screenshots & AX trees).
-        let session_key = params
-            .get("session_key")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let owner_hint = params
             .get("owner")
             .and_then(Value::as_str)
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .or(explicit_owner_hint);
         let admit = self
             .ensure_admitted_for_call(
                 method,

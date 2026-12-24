@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.33 - 2026-12-24
+
+### Strict Control-Lock Default (`LockPolicy::Strict`) & Mandatory Lock Reason Guidance
+
+- **Strict Lock Policy by Default (`agent-iphone-cli`, `agent-iphone-mcp`)**:
+  - Switched the default `LockPolicy` for raw CLI, daemon IPC forwarding, and MCP server from `LockPolicy::Auto` to `LockPolicy::Strict` (precedence: `--lock-policy` > `AGENT_IPHONE_LOCK_POLICY` > `config.toml` `lock_policy` > `strict`).
+  - Interactive observation and mutating calls (`observe`, `screenshot`, `read`, `act`, `tap`, etc.) now fail closed with `CONTROL_LOCK_NOT_HELD` until a session explicitly acquires the exclusive control lock with a descriptive reason (`agent-iphone --allow-control lock acquire --reason "..."` or `phone_control_lock(operation="acquire", reason="...")`), while passive status/diagnostic reads (`devices`, `status`, `daemon status`, `lock status`, `doctor`, `capabilities`, etc.) remain callable without a lock.
+- **Actionable Mandatory Reason Validation & Hints (`agent-iphone-core`, `agent-iphone-mcp`)**:
+  - Enriched `validate_acquire_params`, `CONTROL_LOCK_NOT_HELD`, `CONTROL_LOCKED`, and MCP tool schemas (`phone_control_lock`, `phone_wait_ready`) with explicit hints explaining that a non-empty `reason` (1–512 chars) is mandatory so competing sessions can see what task holds the device and either report it to the user or wait in FIFO order.
+
 ## 0.4.32 - 2026-12-24
 
 ### Raw CLI Automatic `LockPolicy::Auto` Admission, Stable Ancestor Session Identity & Persistent `config.toml` Trajectory Capture

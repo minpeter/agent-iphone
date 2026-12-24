@@ -2358,7 +2358,7 @@ async fn async_main() -> Result<()> {
     };
     let default_lock_policy = user_cfg
         .parsed_lock_policy()
-        .unwrap_or(agent_iphone_core::LockPolicy::Auto);
+        .unwrap_or(agent_iphone_core::LockPolicy::Strict);
     let effective_lock_policy = match cli.lock_policy.as_deref() {
         Some(raw) => agent_iphone_core::LockPolicy::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(
@@ -6665,7 +6665,7 @@ impl DaemonDispatchCtx {
             .as_deref()
             .and_then(agent_iphone_core::LockPolicy::parse)
             .unwrap_or_else(|| {
-                agent_iphone_core::LockPolicy::from_env_or(agent_iphone_core::LockPolicy::Auto)
+                agent_iphone_core::LockPolicy::from_env_or(agent_iphone_core::LockPolicy::Strict)
             });
         let identity = agent_iphone_core::resolve_cli_session_identity(cli.session.as_deref());
         Self::from_cli_with_defaults(
@@ -8388,6 +8388,13 @@ async fn try_dispatch_via_daemon_at(
         );
         if let Some(ref hint) = cli.owner_hint {
             obj.insert("_owner_hint".into(), Value::String(hint.clone()));
+            if obj.contains_key("owner")
+                && obj
+                    .get("owner")
+                    .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+            {
+                obj.insert("owner".into(), Value::String(hint.clone()));
+            }
         }
     }
     if cli.require_human_approval
@@ -12156,7 +12163,7 @@ mod cli_tests {
 
     #[tokio::test]
     async fn raw_cli_auto_lock_and_config_trajectory_unify_consecutive_calls() {
-        // 1. Raw CLI without `--session` or `--lock-policy` defaults to LockPolicy::Auto
+        // 1. Raw CLI without `--session` or `--lock-policy` defaults to LockPolicy::Strict
         //    with a non-empty derived session identity.
         let parsed_tap = Cli::try_parse_from([
             "agent-iphone",
@@ -12173,7 +12180,7 @@ mod cli_tests {
             DaemonDispatchCtx::from_cli(&parsed_tap, true, TargetPlatform::PhysicalIos);
         assert_eq!(
             dispatch_ctx.lock_policy,
-            agent_iphone_core::LockPolicy::Auto
+            agent_iphone_core::LockPolicy::Strict
         );
         assert!(
             dispatch_ctx

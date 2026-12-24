@@ -41,6 +41,7 @@ pub struct ControlLockParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     pub owner: Option<String>,
+    /// Required for `acquire` and `wait(auto_acquire=true)` (1-512 chars): describe the task so competing sessions know why the device is locked.
     pub reason: Option<String>,
     pub ttl: Option<u64>,
     pub auto_acquire: Option<bool>,
@@ -421,6 +422,7 @@ pub struct WaitReadyParams {
     pub gone_apps: Option<Vec<String>>,
     pub auto_acquire: Option<bool>,
     pub owner: Option<String>,
+    /// Required for `acquire` and `wait(auto_acquire=true)` (1-512 chars): describe the task so competing sessions know why the device is locked.
     pub reason: Option<String>,
     pub ttl: Option<u64>,
     pub session_key: Option<String>,

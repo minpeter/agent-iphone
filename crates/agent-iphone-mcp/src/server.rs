@@ -4070,10 +4070,10 @@ fn default_retry_hint_for_code(code: &str) -> &'static str {
             "This server is in read-only mode. Restart with --allow-control or use read-only observation tools."
         }
         "CONTROL_LOCKED" => {
-            "Wait cleanly via phone_control_lock(operation=\"wait\", auto_acquire=true) or phone_wait_ready(auto_acquire=true)."
+            "Wait cleanly via phone_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\") or phone_wait_ready(auto_acquire=true, reason=\"...\")."
         }
         "CONTROL_LOCK_NOT_HELD" => {
-            "Acquire a control lock via phone_control_lock(operation=\"acquire\") or run phone_observe first."
+            "Acquire an exclusive control lock with a descriptive reason first: phone_control_lock(operation=\"acquire\", reason=\"...\")."
         }
         "DEVICE_LOCKED" => {
             "Unlock the iPhone (Face ID or passcode) or call phone_wait_auth before retrying."

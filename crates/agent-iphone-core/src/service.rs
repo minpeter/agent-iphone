@@ -26398,7 +26398,7 @@ mod wait_ready_tests {
             env["hint"]
                 .as_str()
                 .unwrap_or("")
-                .contains("agent-iphone lock wait --auto-acquire")
+                .contains("lock wait --auto-acquire --reason")
         );
     }
 

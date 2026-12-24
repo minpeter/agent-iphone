@@ -285,7 +285,7 @@ async fn async_main() -> Result<()> {
         };
         client.with_isolated_device_runtime(udid_for_isolation.as_deref())?
     };
-    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Auto);
+    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Strict);
     let lock_policy = match args.lock_policy.as_deref() {
         Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(

@@ -1207,7 +1207,7 @@ impl ControlLock {
             ""
         };
         let hint = format!(
-            "Wait for {} to finish (~{:.0}s remaining{mode_note}) by calling `phone_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...)` or `agent-iphone lock wait --auto-acquire` (event-driven FIFO queue; never busy-poll).",
+            "Wait for {} to finish (~{:.0}s remaining{mode_note}) by calling `phone_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")` or `agent-iphone --allow-control lock wait --auto-acquire --reason \"...\"` (event-driven FIFO queue; never busy-poll).",
             lease.owner,
             remaining_s.ceil()
         );
@@ -1231,9 +1231,9 @@ impl ControlLock {
     fn deny_not_held(method: &str) -> CoreError {
         CoreError::with_details(
             "CONTROL_LOCK_NOT_HELD",
-            format!("Active control lock required before executing '{method}'."),
+            format!("Active control lock required before executing '{method}' (lock_policy=strict)."),
             Some(
-                "Acquire the lock first with `phone_control_lock(operation=\"acquire\", owner=..., reason=...)` (or `agent-iphone lock acquire --owner ... --reason ...`), then release when finished."
+                "Acquire the lock first with a descriptive reason so competing sessions know what task is using the device: `phone_control_lock(operation=\"acquire\", reason=\"...\")` (or `agent-iphone --allow-control lock acquire --reason \"...\"`), then release when finished."
                     .into(),
             ),
             serde_json::json!({ "method": method }),
@@ -1333,9 +1333,10 @@ impl ControlLock {
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 512)
             .ok_or_else(|| {
-                CoreError::coded(
+                CoreError::with_hint(
                     "INVALID_PARAMS",
-                    "Provide a lock reason of 1-512 characters.",
+                    "Provide a non-empty lock reason (1-512 characters) describing the task so competing sessions know why the device is locked.",
+                    "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP), e.g. `agent-iphone --allow-control lock acquire --reason \"...\"`.",
                 )
             })?;
         let ttl_val = ttl.unwrap_or(DEFAULT_TTL);

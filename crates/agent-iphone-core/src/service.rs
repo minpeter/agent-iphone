@@ -76,6 +76,7 @@ use crate::anti_self_approval::{
     verify_current_process_not_agent_descendant_in_dir_for_test,
     verify_not_agent_descendant_in_dir, verify_not_creator_lineage, verify_pid_not_agent_harness,
 };
+use crate::app_guides::{AppGuideLookupResult, AppGuideRegistry};
 use crate::approval::{
     APPROVALS_FILENAME, ApprovalBroker, ApprovalCard, ApprovalDecisionKind, PasskeyAssertion,
 };
@@ -87,10 +88,12 @@ use crate::ax_dsl::{
     render_ax_dsl, render_ui_elements_dsl,
 };
 use crate::backend::{IosCoreDeviceBackend, MockPhoneBackend, PhoneBackend, WdaHttpBackend};
+use crate::capabilities::{ActionClass, CapabilityPolicy, SessionTaintGuard};
 use crate::control_lock::{
     AdmitOutcome, AutoAdmitRequest, ControlLock, ControlLockResponse, ControlLockWaitResponse,
-    DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, LockEstopState, LockOpClass, LockPolicy,
-    MAX_WAIT_TIMEOUT, ProcessIdentity, WaitLockOptions, process_start_ticks, resolve_runtime_dir,
+    DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, HumanYieldNotice, HumanYieldState, LeaseKind,
+    LockEstopState, LockOpClass, LockPolicy, MAX_WAIT_TIMEOUT, ProcessIdentity, WaitLockOptions,
+    process_start_ticks, resolve_runtime_dir,
 };
 use crate::driver::{DeviceDriver, PhoneBackendDriverAdapter};
 use crate::error::{CoreError, CoreResult};
@@ -113,6 +116,7 @@ use crate::policy::{
 };
 use crate::push_approval::PushApprovalNotifier;
 use crate::quarantine::HIDInputQuarantine;
+use crate::scripting::{ReplEvalOptions, ReplEvalResult, StickyReplManager};
 use crate::secrets::{
     CompositeSecretProvider, EphemeralSecretScrubber, FillSecretRequest, OperatorSecretBindings,
     SecretAccessScope, SecretProvider,
@@ -911,6 +915,11 @@ pub struct PhoneClient {
     kill_switch: Arc<HardwareKillSwitch>,
     quarantine: Arc<HIDInputQuarantine>,
     screen_history: Arc<ScreenHistory>,
+    capabilities: Arc<std::sync::RwLock<Option<CapabilityPolicy>>>,
+    session_taint: Arc<SessionTaintGuard>,
+    app_guides: Arc<AppGuideRegistry>,
+    human_yield: Arc<HumanYieldState>,
+    sticky_repl: Arc<StickyReplManager>,
     operator_uid: Option<u32>,
     skip_ambient_harness_check_for_test: bool,
     primary_udid: Arc<std::sync::RwLock<Option<String>>>,
@@ -949,6 +958,17 @@ impl PhoneClient {
             HardwareKillSwitch::new()
                 .with_disk_path(runtime_dir.join(crate::lifecycle::KILL_SWITCH_FILENAME)),
         );
+        let capabilities = match CapabilityPolicy::load_from_dir(Some(&runtime_dir)) {
+            Ok(policy) => policy,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to load capabilities.toml; continuing without declarative capability policy"
+                );
+                None
+            }
+        };
+        let app_guides = Arc::new(AppGuideRegistry::with_runtime_dir(Some(&runtime_dir)));
         let operator_uid = std::env::var(OPERATOR_UID_ENV)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
@@ -975,6 +995,11 @@ impl PhoneClient {
             kill_switch,
             quarantine,
             screen_history: Arc::new(ScreenHistory::default()),
+            capabilities: Arc::new(std::sync::RwLock::new(capabilities)),
+            session_taint: Arc::new(SessionTaintGuard::new()),
+            app_guides,
+            human_yield: Arc::new(HumanYieldState::default()),
+            sticky_repl: Arc::new(StickyReplManager::default()),
             operator_uid,
             skip_ambient_harness_check_for_test: false,
             primary_udid: Arc::new(std::sync::RwLock::new(initial_udid)),
@@ -1076,9 +1101,79 @@ impl PhoneClient {
                 .with_disk_path(dir.join(crate::lifecycle::KILL_SWITCH_FILENAME)),
         );
         self.taint = Arc::new(TaintTracker::new().with_disk_path(dir.join(SESSION_TAINT_FILENAME)));
+        if let Ok(cap_policy) = CapabilityPolicy::load_from_dir(Some(&dir)) {
+            *self.capabilities.write().unwrap_or_else(|e| e.into_inner()) = cap_policy;
+        }
+        self.app_guides = Arc::new(AppGuideRegistry::with_runtime_dir(Some(&dir)));
         self.base_runtime_dir = dir.clone();
         self.runtime_dir = dir;
         self
+    }
+
+    /// Override the declarative `capabilities.toml` policy active on this client.
+    pub fn with_capability_policy(self, policy: Option<CapabilityPolicy>) -> Self {
+        *self.capabilities.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        self
+    }
+
+    /// Snapshot the active declarative [`CapabilityPolicy`], if configured.
+    pub fn capability_policy(&self) -> Option<CapabilityPolicy> {
+        self.capabilities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Access the FIDES-Lite dynamic session taint guard.
+    pub fn session_taint(&self) -> &Arc<SessionTaintGuard> {
+        &self.session_taint
+    }
+
+    /// Access the lazy iOS app micro-guide registry (`appGuide()`).
+    pub fn app_guides(&self) -> &Arc<AppGuideRegistry> {
+        &self.app_guides
+    }
+
+    /// Look up a concise iOS app micro-guide (`<400` chars), returning the full guide only on
+    /// first access per session unless `force` is `true`.
+    pub fn app_guide(
+        &self,
+        session_key: Option<&str>,
+        bundle_or_name: &str,
+        force: bool,
+    ) -> AppGuideLookupResult {
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        self.app_guides.lookup_lazy(sk, bundle_or_name, force)
+    }
+
+    /// Access the non-latching cooperative human auto-yield state.
+    pub fn human_yield(&self) -> &Arc<HumanYieldState> {
+        &self.human_yield
+    }
+
+    /// Record an explicit cooperative human interaction signal (non-latching), wiping sticky
+    /// REPL sessions fail-closed without triggering a persistent manual `PAUSED_BY_HUMAN` latch.
+    pub fn signal_human_interaction(
+        &self,
+        reason: impl AsRef<str>,
+        current_foreground: Option<&str>,
+    ) -> HumanYieldNotice {
+        self.sticky_repl.wipe_all("human_yielded");
+        self.human_yield
+            .signal_human_interaction(reason.as_ref(), current_foreground, true)
+    }
+
+    /// Access the persistent sticky QuickJS REPL session manager.
+    pub fn sticky_repl(&self) -> &Arc<StickyReplManager> {
+        &self.sticky_repl
+    }
+
+    /// Evaluate JavaScript in the persistent sticky QuickJS REPL session for `opts.session_key`.
+    pub async fn eval_repl(&self, opts: ReplEvalOptions) -> CoreResult<ReplEvalResult> {
+        self.sticky_repl.eval(Arc::new(self.clone()), opts).await
     }
 
     /// Force every newly created approval card on this broker to require a cryptographic
@@ -1562,6 +1657,10 @@ impl PhoneClient {
                 | "PIN_ENTRY_BLOCKED"
                 | "SCRIPT_ASYNC_UNSUPPORTED"
                 | "SCRIPT_READ_ONLY"
+                | "CAPABILITY_DENIED"
+                | "CAPABILITY_CONFIRM_REQUIRED"
+                | "TAINT_BLOCKED"
+                | "HUMAN_YIELDED"
         )
     }
 
@@ -1712,6 +1811,11 @@ impl PhoneClient {
             kill_switch: Arc::clone(&self.kill_switch),
             quarantine: Arc::clone(&self.quarantine),
             screen_history: Arc::new(ScreenHistory::default()),
+            capabilities: Arc::clone(&self.capabilities),
+            session_taint: Arc::new(SessionTaintGuard::new()),
+            app_guides: Arc::clone(&self.app_guides),
+            human_yield: Arc::new(HumanYieldState::default()),
+            sticky_repl: Arc::new(StickyReplManager::default()),
             operator_uid: self.operator_uid,
             skip_ambient_harness_check_for_test: self.skip_ambient_harness_check_for_test,
             primary_udid: Arc::new(std::sync::RwLock::new(child_udid.clone())),
@@ -2969,6 +3073,22 @@ impl PhoneClient {
                 human_approved,
             )?;
         }
+        // Declarative `capabilities.toml` & FIDES-Lite session taint guard for `secret` class.
+        {
+            let cap_guard = self.capabilities.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cap_policy) = *cap_guard {
+                cap_policy.enforce(
+                    foreground_bundle.as_deref(),
+                    ActionClass::Secret,
+                    human_approved,
+                )?;
+            }
+        }
+        self.session_taint.check_action(
+            foreground_bundle.as_deref(),
+            ActionClass::Secret,
+            human_approved,
+        )?;
         let method = req
             .type_method
             .as_deref()
@@ -3025,6 +3145,12 @@ impl PhoneClient {
                     }
                     clipboard_restore_warning = restore_warn;
                     self.invalidate_cached_observation().await;
+                    self.session_taint.mark_confidential(
+                        foreground_bundle.as_deref(),
+                        &format!("fill_secret {}", req.handle.redacted_tag()),
+                    );
+                    self.human_yield
+                        .record_agent_foreground(foreground_bundle.as_deref());
                     self.journal.record(
                         "fill_secret",
                         None,
@@ -3588,36 +3714,68 @@ impl PhoneClient {
         end_keep_awake: bool,
         owner_process: Option<ProcessIdentity>,
     ) -> CoreResult<ControlLockResponse> {
+        self.control_lock_with_kind(
+            operation,
+            LeaseKind::Control,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            end_keep_awake,
+            owner_process,
+        )
+        .await
+    }
+
+    /// Inspect, acquire/renew, or release a `read` (shared concurrent reader) or `control`
+    /// (exclusive writer) lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn control_lock_with_kind(
+        &self,
+        operation: &str,
+        kind: LeaseKind,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        end_keep_awake: bool,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
-        if op == "acquire" && !self.policy.allow_control {
+        if op == "acquire" && kind == LeaseKind::Control && !self.policy.allow_control {
             return Err(CoreError::coded(
                 "CONTROL_DISABLED",
                 "Acquiring device control requires --allow-control.",
             ));
         }
-        let had_waiters = op == "release" && self.control_lock.has_waiters();
+        let had_waiters =
+            op == "release" && kind == LeaseKind::Control && self.control_lock.has_waiters();
         let pre_op_owned_release = op == "release"
+            && kind == LeaseKind::Control
             && self
                 .control_lock
                 .status(session_key)
                 .ok()
                 .flatten()
                 .is_some_and(|l| l.mine);
-        let pre_op_snap =
-            if matches!(op.as_str(), "acquire" | "release") && self.trajectory.is_enabled() {
-                self.control_lock.active_lease_snapshot().ok().flatten()
-            } else {
-                None
-            };
-        let mut resp = self.control_lock.change_with_process(
+        let pre_op_snap = if kind == LeaseKind::Control
+            && matches!(op.as_str(), "acquire" | "release")
+            && self.trajectory.is_enabled()
+        {
+            self.control_lock.active_lease_snapshot().ok().flatten()
+        } else {
+            None
+        };
+        let mut resp = self.control_lock.change_with_kind(
             &op,
+            kind,
             session_key,
             owner,
             reason,
             ttl,
             owner_process,
         )?;
-        if op == "acquire" {
+        if op == "acquire" && kind == LeaseKind::Control {
             self.ensure_keep_awake_running().await;
             resp.keep_awake_active = Some(true);
             if self.trajectory.is_enabled()
@@ -3627,7 +3785,7 @@ impl PhoneClient {
                 self.trajectory
                     .on_lock_acquired_with_prev(&snap, pre_op_snap.as_ref(), ctx.source);
             }
-        } else if op == "release" {
+        } else if op == "release" && kind == LeaseKind::Control {
             if let Some(ref snap) = pre_op_snap
                 && pre_op_owned_release
             {
@@ -3648,6 +3806,15 @@ impl PhoneClient {
                 let active = self.state.lock().await.keep_awake_task.is_some();
                 resp.keep_awake_active = Some(active);
             } else {
+                // Fail-closed cleanup of sticky REPL, FIDES taint, human yield, and lazy app-guide
+                // tracking on exclusive control-lock release.
+                self.sticky_repl
+                    .wipe_session(session_key, "control_lock_released");
+                self.human_yield.reset();
+                self.session_taint.reset();
+                self.app_guides
+                    .reset_session(session_key.unwrap_or("default"));
+
                 // Skip tearing down DisplayService/HID when a FIFO waiter is immediately taking over
                 // (or has already acquired the lease) so release never blocks or disrupts handoff.
                 let handoff_active =
@@ -4958,6 +5125,7 @@ impl PhoneClient {
     pub async fn pause(&self, reason: Option<String>) -> CoreResult<Value> {
         self.policy.set_paused(true, reason.clone());
         self.takeover_guard.on_takeover();
+        self.sticky_repl.wipe_all("paused_by_human");
         self.trajectory.on_lock_ended("paused", "halted");
         self.sleep_hid_and_display_and_mark().await;
         Ok(serde_json::json!({
@@ -5255,6 +5423,23 @@ impl PhoneClient {
             }
         }
         scrub_otp_in_ax_elements(&mut screen.elements);
+
+        // FIDES-Lite dynamic taint tracking for untrusted surfaces observed via AX read.
+        {
+            let fg_bundle = screen.apps.first().and_then(|a| a.bundle_id.as_deref());
+            let taint_surfaces: Vec<(&str, &str)> = screen
+                .elements
+                .iter()
+                .map(|e| (e.role.as_str(), e.label.as_deref().unwrap_or("")))
+                .collect();
+            if let Some((_, escalated)) = self
+                .session_taint
+                .observe_surface(fg_bundle, &taint_surfaces)
+                && escalated
+            {
+                self.sticky_repl.wipe_all("fides_taint_escalation");
+            }
+        }
 
         let screen_w_u32 = screen.width.round().max(1.0) as u32;
         let screen_h_u32 = screen.height.round().max(1.0) as u32;
@@ -7528,6 +7713,21 @@ impl PhoneClient {
             (d, t_opt, td_opt)
         };
 
+        // FIDES-Lite dynamic taint tracking for untrusted surfaces observed via `observe`.
+        {
+            let taint_surfaces: Vec<(&str, &str)> = elements
+                .iter()
+                .map(|e| (e.role.as_str(), e.label.as_str()))
+                .collect();
+            if let Some((_, escalated)) = self
+                .session_taint
+                .observe_surface(fg_bundle_for_history.as_deref(), &taint_surfaces)
+                && escalated
+            {
+                self.sticky_repl.wipe_all("fides_taint_escalation");
+            }
+        }
+
         self.reconcile_takeover_guard();
         self.takeover_guard.record_observe_success();
         self.taint.record_fresh_observe(&obs_id);
@@ -8207,6 +8407,71 @@ impl PhoneClient {
         } else {
             req.confirm_risky || human_approved
         };
+
+        // 8b. Non-latching cooperative human auto-yield check on mutating actions.
+        if !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+            let has_control_lease = self
+                .control_lock
+                .status(req.session_key.as_deref())
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.mine && l.kind == LeaseKind::Control);
+            let yield_notice = self.human_yield.active_notice().or_else(|| {
+                if has_control_lease {
+                    self.human_yield
+                        .detect_external_foreground_change(foreground_bundle.as_deref(), false)
+                } else {
+                    None
+                }
+            });
+            if let Some(mut notice) = yield_notice {
+                self.sticky_repl.wipe_all("human_yielded");
+                self.human_yield.mark_repl_wiped();
+                notice.repl_wiped = true;
+                return Err(CoreError::with_details(
+                    "HUMAN_YIELDED",
+                    format!(
+                        "Cooperative human auto-yield triggered ({}); yielding control without latching hard stop.",
+                        notice.reason
+                    ),
+                    Some(
+                        "Observe the updated screen (`phone_observe`/`phone_read`) and retry after the human quiet window."
+                            .into(),
+                    ),
+                    serde_json::json!({
+                        "action": action,
+                        "yielded_to_human": true,
+                        "human_yield": notice,
+                    }),
+                ));
+            }
+        }
+
+        // 8c. Declarative `capabilities.toml` + FIDES-Lite dynamic session taint enforcement.
+        if !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+            let cap_action_class =
+                ActionClass::classify(action, req.label.as_deref(), req.uri.as_deref(), req.submit);
+            let cap_target_bundle = if action == "launch_app" {
+                req.bundle_id.as_deref().or(foreground_bundle.as_deref())
+            } else {
+                foreground_bundle.as_deref()
+            };
+            {
+                let cap_guard = self.capabilities.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref cap_policy) = *cap_guard {
+                    cap_policy.enforce(
+                        cap_target_bundle,
+                        cap_action_class,
+                        effective_confirm_risky,
+                    )?;
+                }
+            }
+            self.session_taint.check_action(
+                cap_target_bundle,
+                cap_action_class,
+                effective_confirm_risky,
+            )?;
+        }
 
         // 9. Policy check with actual live/cached foreground bundle ID ONLY (never trust
         //    caller-supplied `req.bundle_id` as the foreground app).
@@ -10221,6 +10486,17 @@ impl PhoneClient {
         let mut result = Value::Object(resp);
         self.steering.attach_to_response(&mut result);
         if response_ok {
+            if !decision.dry_run && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+                match action {
+                    "launch_app" | "home" | "open_url" | "kill_app" | "terminate_app" => {
+                        self.human_yield.record_agent_foreground(None);
+                    }
+                    _ => {
+                        self.human_yield
+                            .record_agent_foreground(foreground_bundle.as_deref());
+                    }
+                }
+            }
             self.journal.record(
                 action,
                 req.request_id.clone(),
@@ -29711,5 +29987,254 @@ mod wait_ready_tests {
             .snap_point(first_center.x + 2, first_center.y + 2, Some(40.0))
             .await;
         assert!(snapped.snapped_ref.is_some());
+    }
+
+    #[tokio::test]
+    async fn wave4_capabilities_toml_enforces_deny_and_confirm_per_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(crate::capabilities::CAPABILITIES_FILENAME),
+            r#"
+[defaults]
+tier = "read_only"
+
+[apps."com.example.shop"]
+allow = ["read", "navigate", "type"]
+confirm = ["pay"]
+deny = ["delete"]
+"#,
+        )
+        .unwrap();
+
+        let mock = Arc::new(MockPhoneBackend::default());
+        *mock.ax_screen.lock().await = AxScreen {
+            width: 390.0,
+            height: 844.0,
+            apps: vec![agent_iphone_protocol::AxAppInfo {
+                pid: 42,
+                name: Some("Shop".into()),
+                bundle_id: Some("com.example.shop".into()),
+            }],
+            elements: vec![],
+            element_count: 0,
+        };
+        let client = PhoneClient::new(mock, ControlPolicy::new(true, true))
+            .with_runtime_dir(tmp.path().to_path_buf());
+        assert!(client.capability_policy().is_some());
+
+        // `delete` is explicitly denied even with confirm_risky=true
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Delete Account".into()),
+                x: Some(100.0),
+                y: Some(100.0),
+                confirm_risky: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "CAPABILITY_DENIED");
+
+        // `pay` requires confirmation
+        let err_pay = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Pay Now".into()),
+                x: Some(100.0),
+                y: Some(100.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_pay.code(), "CAPABILITY_CONFIRM_REQUIRED");
+
+        // With `confirm_risky: true`, `pay` is allowed
+        let ok_pay = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Pay Now".into()),
+                x: Some(100.0),
+                y: Some(100.0),
+                confirm_risky: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok_pay["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn wave4_fides_lite_taint_blocks_high_privilege_until_declassified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        *mock.ax_screen.lock().await = AxScreen {
+            width: 390.0,
+            height: 844.0,
+            apps: vec![agent_iphone_protocol::AxAppInfo {
+                pid: 77,
+                name: Some("Safari".into()),
+                bundle_id: Some("com.apple.mobilesafari".into()),
+            }],
+            elements: vec![],
+            element_count: 0,
+        };
+        let client = PhoneClient::new(mock.clone(), ControlPolicy::new(true, true))
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        // Reading Safari marks the session `UntrustedContent`
+        let _ = client
+            .read_with_options(&ReadOptions::default())
+            .await
+            .unwrap();
+        assert!(client.session_taint().is_untrusted());
+
+        // High-privilege action in another app is blocked with `TAINT_BLOCKED`
+        *mock.ax_screen.lock().await = AxScreen {
+            width: 390.0,
+            height: 844.0,
+            apps: vec![agent_iphone_protocol::AxAppInfo {
+                pid: 88,
+                name: Some("Wallet".into()),
+                bundle_id: Some("com.example.wallet".into()),
+            }],
+            elements: vec![],
+            element_count: 0,
+        };
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Pay Invoice".into()),
+                x: Some(120.0),
+                y: Some(200.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "TAINT_BLOCKED");
+
+        // Declassifying clears the block cleanly
+        client.session_taint().declassify("operator verified");
+        let ok = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("Pay Invoice".into()),
+                x: Some(120.0),
+                y: Some(200.0),
+                confirm_risky: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn wave4_cooperative_human_yield_returns_notice_wipes_repl_and_never_latches_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::mock(true, true).with_runtime_dir(tmp.path().to_path_buf());
+
+        // Seed sticky REPL state first
+        let r1 = client
+            .eval_repl(ReplEvalOptions {
+                code: Some("var counter = 41; counter + 1".into()),
+                timeout_s: Some(5.0),
+                session_key: Some("s-yield".into()),
+                reset: false,
+                status_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.value, serde_json::json!(42));
+
+        // Signal non-latching human interaction
+        let notice = client.signal_human_interaction("touch_detected", Some("com.apple.MobileSMS"));
+        assert!(notice.repl_wiped);
+        assert!(
+            !client.policy().is_paused().0,
+            "human yield must never latch pause"
+        );
+
+        // Mutating action yields cleanly with `HUMAN_YIELDED`
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(50.0),
+                y: Some(50.0),
+                session_key: Some("s-yield".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HUMAN_YIELDED");
+        assert!(!client.policy().is_paused().0);
+
+        // Sticky REPL state was wiped fail-closed
+        let r2 = client
+            .eval_repl(ReplEvalOptions {
+                code: Some("typeof counter".into()),
+                timeout_s: Some(5.0),
+                session_key: Some("s-yield".into()),
+                reset: false,
+                status_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.value, serde_json::json!("undefined"));
+    }
+
+    #[tokio::test]
+    async fn wave4_read_vs_control_lease_split_allows_concurrent_readers_in_read_only_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_client = PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf());
+
+        // Control acquire is blocked in read-only mode
+        let ctrl_err = ro_client
+            .control_lock_with_kind(
+                "acquire",
+                LeaseKind::Control,
+                Some("writer"),
+                Some("writer"),
+                Some("edit settings"),
+                Some(60),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(ctrl_err.code(), "CONTROL_DISABLED");
+
+        // Read leases succeed concurrently even in read-only mode
+        let r1 = ro_client
+            .control_lock_with_kind(
+                "acquire",
+                LeaseKind::Read,
+                Some("reader-a"),
+                Some("reader-a"),
+                Some("inspect UI"),
+                Some(60),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.read_leases.len(), 1);
+
+        let r2 = ro_client
+            .control_lock_with_kind(
+                "acquire",
+                LeaseKind::Read,
+                Some("reader-b"),
+                Some("reader-b"),
+                Some("parallel monitor"),
+                Some(60),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.read_leases.len(), 2);
     }
 }

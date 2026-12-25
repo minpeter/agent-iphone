@@ -50,6 +50,260 @@ pub enum LeaseMode {
     Auto,
 }
 
+/// Shared read-only observation lease vs. exclusive device mutation control lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    /// Shared non-blocking observation lease: multiple concurrent readers may hold
+    /// `LeaseKind::Read` simultaneously without blocking each other. Never authorizes
+    /// device mutations without acquiring [`LeaseKind::Control`].
+    Read,
+    /// Exclusive mutation control lease (default for backward compatibility).
+    #[default]
+    Control,
+}
+
+impl LeaseKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" | "observer" | "shared" => Some(Self::Read),
+            "control" | "write" | "exclusive" | "mutate" => Some(Self::Control),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Control => "control",
+        }
+    }
+}
+
+/// Default cooperative quiet window (ms) after detecting human physical interaction.
+pub const DEFAULT_HUMAN_YIELD_QUIET_MS: u64 = 1500;
+
+/// Structured notice emitted when an agent cooperatively yields control to a human operator.
+///
+/// Cooperative yield is strictly non-latching: it NEVER engages `HardwareKillSwitch`,
+/// `HIDInputQuarantine`, or a permanent `stop` halt latch (`stop`/`resume` remains the
+/// sole manual halt latch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanYieldNotice {
+    pub code: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_foreground: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_foreground: Option<String>,
+    pub detected_at_ms: u64,
+    pub quiet_window_ms: u64,
+    pub repl_wiped: bool,
+}
+
+/// Public snapshot of [`HumanYieldState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanYieldSnapshot {
+    pub yield_active: bool,
+    pub yield_count: u64,
+    pub quiet_window_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_foreground: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notice: Option<HumanYieldNotice>,
+}
+
+#[derive(Debug)]
+struct HumanYieldInner {
+    expected_foreground: Option<String>,
+    last_agent_action_ms: Option<u64>,
+    quiet_window_ms: u64,
+    yield_until_ms: Option<u64>,
+    last_notice: Option<HumanYieldNotice>,
+    yield_count: u64,
+}
+
+impl Default for HumanYieldInner {
+    fn default() -> Self {
+        Self {
+            expected_foreground: None,
+            last_agent_action_ms: None,
+            quiet_window_ms: DEFAULT_HUMAN_YIELD_QUIET_MS,
+            yield_until_ms: None,
+            last_notice: None,
+            yield_count: 0,
+        }
+    }
+}
+
+/// Thread-safe, non-latching cooperative human auto-yield tracker.
+///
+/// Detects unexpected external foreground switches or explicit human-touch signals
+/// during an active control lease, pauses cooperatively for a bounded quiet window,
+/// and returns structured `HUMAN_YIELDED` metadata instead of fighting the user.
+#[derive(Debug, Default)]
+pub struct HumanYieldState {
+    inner: Mutex<HumanYieldInner>,
+}
+
+impl HumanYieldState {
+    pub fn new(quiet_window_ms: u64) -> Self {
+        Self {
+            inner: Mutex::new(HumanYieldInner {
+                quiet_window_ms: quiet_window_ms.clamp(100, 30_000),
+                ..HumanYieldInner::default()
+            }),
+        }
+    }
+
+    pub fn yield_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .yield_count
+    }
+
+    /// Record the foreground bundle expected after an agent-initiated action or observation.
+    /// Passing `None` clears the expected foreground (e.g. after `home` / `open_url` transitions).
+    pub fn record_agent_foreground(&self, bundle_id: Option<&str>) {
+        let clean = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expected_foreground = clean;
+        g.last_agent_action_ms = Some(now_epoch_ms());
+    }
+
+    /// Update expected foreground without triggering a yield (e.g. after intentional observation
+    /// acknowledging the human's new screen state).
+    pub fn acknowledge_foreground(&self, bundle_id: Option<&str>) {
+        let clean = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expected_foreground = clean;
+        g.yield_until_ms = None;
+    }
+
+    /// Check whether an active cooperative yield window is currently open.
+    pub fn active_notice(&self) -> Option<HumanYieldNotice> {
+        let now = now_epoch_ms();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.yield_until_ms.is_some_and(|until| now < until) {
+            g.last_notice.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Detect an unexpected external/human foreground change during an active control lease.
+    ///
+    /// Returns `Some(HumanYieldNotice)` when `observed_foreground` differs from the agent's
+    /// last expected foreground bundle (case-insensitive), recording a bounded cooperative
+    /// quiet window and updating `expected_foreground` so the agent can safely resume once
+    /// the human finishes.
+    pub fn detect_external_foreground_change(
+        &self,
+        observed_foreground: Option<&str>,
+        repl_wiped: bool,
+    ) -> Option<HumanYieldNotice> {
+        let observed = observed_foreground
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let now = now_epoch_ms();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = g.expected_foreground.clone()?;
+        if expected.eq_ignore_ascii_case(observed) {
+            return None;
+        }
+        g.yield_count = g.yield_count.saturating_add(1);
+        g.expected_foreground = Some(observed.to_string());
+        let quiet_ms = g.quiet_window_ms;
+        g.yield_until_ms = Some(now.saturating_add(quiet_ms));
+        let notice = HumanYieldNotice {
+            code: "HUMAN_YIELDED".to_string(),
+            reason: format!(
+                "External/human foreground switch detected ({expected} -> {observed}); yielding cooperatively"
+            ),
+            previous_foreground: Some(expected),
+            observed_foreground: Some(observed.to_string()),
+            detected_at_ms: now,
+            quiet_window_ms: quiet_ms,
+            repl_wiped,
+        };
+        g.last_notice = Some(notice.clone());
+        Some(notice)
+    }
+
+    /// Record an explicit human physical touch / interaction signal during an active control lease.
+    pub fn signal_human_interaction(
+        &self,
+        reason: &str,
+        observed_foreground: Option<&str>,
+        repl_wiped: bool,
+    ) -> HumanYieldNotice {
+        let now = now_epoch_ms();
+        let observed = observed_foreground
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = g.expected_foreground.clone();
+        if let Some(ref obs) = observed {
+            g.expected_foreground = Some(obs.clone());
+        }
+        g.yield_count = g.yield_count.saturating_add(1);
+        let quiet_ms = g.quiet_window_ms;
+        g.yield_until_ms = Some(now.saturating_add(quiet_ms));
+        let clean_reason = if reason.trim().is_empty() {
+            "Human physical interaction detected; yielding cooperatively".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let notice = HumanYieldNotice {
+            code: "HUMAN_YIELDED".to_string(),
+            reason: clean_reason,
+            previous_foreground: prev,
+            observed_foreground: observed,
+            detected_at_ms: now,
+            quiet_window_ms: quiet_ms,
+            repl_wiped,
+        };
+        g.last_notice = Some(notice.clone());
+        notice
+    }
+
+    /// Mark that the sticky REPL was wiped for the most recent yield notice.
+    pub fn mark_repl_wiped(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut notice) = g.last_notice {
+            notice.repl_wiped = true;
+        }
+    }
+
+    /// Clear any active quiet window and reset expected foreground (e.g., on control-lock release).
+    pub fn reset(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expected_foreground = None;
+        g.last_agent_action_ms = None;
+        g.yield_until_ms = None;
+    }
+
+    pub fn snapshot(&self) -> HumanYieldSnapshot {
+        let now = now_epoch_ms();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        HumanYieldSnapshot {
+            yield_active: g.yield_until_ms.is_some_and(|until| now < until),
+            yield_count: g.yield_count,
+            quiet_window_ms: g.quiet_window_ms,
+            expected_foreground: g.expected_foreground.clone(),
+            last_notice: g.last_notice.clone(),
+        }
+    }
+}
+
 /// Admission policy when a session calls a device operation while no lock is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -538,6 +792,8 @@ struct StoredLease {
     ttl_secs: Option<u64>,
     #[serde(default)]
     mode: LeaseMode,
+    #[serde(default)]
+    kind: LeaseKind,
     /// Optional PID of a long-lived process-bound owner (e.g. MCP server). Never set for
     /// short-lived CLI `lock acquire` invocations so explicit shell leases persist across commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +803,18 @@ struct StoredLease {
     /// Hard wall-clock lifetime ceiling for sliding `LeaseMode::Auto` leases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_expires_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredReadLease {
+    owner_key: String,
+    owner: String,
+    reason: String,
+    expires_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid_start_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +868,8 @@ pub struct PublicLease {
     pub mine: bool,
     #[serde(default)]
     pub mode: LeaseMode,
+    #[serde(default)]
+    pub kind: LeaseKind,
 }
 
 /// Response from `control_lock` status/acquire/release operations.
@@ -607,6 +877,8 @@ pub struct PublicLease {
 pub struct ControlLockResponse {
     pub ok: bool,
     pub control_lock: Option<PublicLease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_leases: Vec<PublicLease>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_awake_active: Option<bool>,
 }
@@ -818,6 +1090,7 @@ fn hash_session_key(session_key: &str) -> String {
 pub struct ControlLock {
     directory: PathBuf,
     state_path: PathBuf,
+    read_leases_path: PathBuf,
     gate_path: PathBuf,
     epoch_path: PathBuf,
     estop_path: PathBuf,
@@ -841,12 +1114,14 @@ impl ControlLock {
 
     pub fn in_dir(directory: PathBuf) -> Self {
         let state_path = directory.join("lease.json");
+        let read_leases_path = directory.join("read_leases.json");
         let gate_path = directory.join("gate");
         let epoch_path = directory.join("epoch.json");
         let estop_path = directory.join("estop.json");
         Self {
             directory,
             state_path,
+            read_leases_path,
             gate_path,
             epoch_path,
             estop_path,
@@ -1188,6 +1463,61 @@ impl ControlLock {
         }
     }
 
+    fn read_shared_leases_map(&self) -> CoreResult<HashMap<String, StoredReadLease>> {
+        match std::fs::read_to_string(&self.read_leases_path) {
+            Ok(txt) => {
+                serde_json::from_str::<HashMap<String, StoredReadLease>>(&txt).map_err(|e| {
+                    CoreError::coded(
+                        "CONTROL_LOCK_CORRUPT",
+                        format!("Corrupted shared read lease store on disk (failing closed): {e}"),
+                    )
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(CoreError::Io(e)),
+        }
+    }
+
+    fn is_read_lease_expired(lease: &StoredReadLease, now: f64) -> bool {
+        lease.expires_at <= now
+            || lease
+                .owner_pid
+                .is_some_and(|pid| is_process_dead(pid, lease.owner_pid_start_ticks))
+    }
+
+    /// List all currently active (unexpired) shared [`LeaseKind::Read`] observation leases.
+    pub fn read_leases(&self, session_key: Option<&str>) -> CoreResult<Vec<PublicLease>> {
+        let caller_hash = Self::normalize_caller_hash(session_key);
+        let now = now_epoch_f64();
+        let map = self.read_shared_leases_map()?;
+        let mut out: Vec<PublicLease> = map
+            .values()
+            .filter(|l| !Self::is_read_lease_expired(l, now))
+            .map(|l| PublicLease {
+                owner: l.owner.clone(),
+                reason: l.reason.clone(),
+                expires_at: l.expires_at,
+                mine: caller_hash.as_deref() == Some(l.owner_key.as_str()),
+                mode: LeaseMode::Explicit,
+                kind: LeaseKind::Read,
+            })
+            .collect();
+        out.sort_by(|a, b| a.owner.cmp(&b.owner));
+        Ok(out)
+    }
+
+    /// Returns `true` when `session_key` currently holds an active shared [`LeaseKind::Read`] lease.
+    pub fn has_active_read_lease(&self, session_key: Option<&str>) -> CoreResult<bool> {
+        let Some(caller_hash) = Self::normalize_caller_hash(session_key) else {
+            return Ok(false);
+        };
+        let now = now_epoch_f64();
+        let map = self.read_shared_leases_map()?;
+        Ok(map
+            .get(&caller_hash)
+            .is_some_and(|l| !Self::is_read_lease_expired(l, now)))
+    }
+
     fn to_public(lease: Option<&StoredLease>, caller_key: Option<&str>) -> Option<PublicLease> {
         let l = lease?;
         Some(PublicLease {
@@ -1196,6 +1526,7 @@ impl ControlLock {
             expires_at: l.expires_at,
             mine: caller_key.is_some_and(|k| k == l.owner_key),
             mode: l.mode,
+            kind: l.kind,
         })
     }
 
@@ -1384,11 +1715,41 @@ impl ControlLock {
         ttl: Option<u64>,
         owner_process: Option<ProcessIdentity>,
     ) -> CoreResult<ControlLockResponse> {
+        self.change_with_kind(
+            operation,
+            LeaseKind::Control,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            owner_process,
+        )
+    }
+
+    /// Acquire, renew, release, or inspect either a shared [`LeaseKind::Read`] observation lease
+    /// or an exclusive [`LeaseKind::Control`] mutation lease.
+    ///
+    /// - Multiple concurrent sessions may hold [`LeaseKind::Read`] leases simultaneously without
+    ///   blocking each other (and without blocking or acquiring the exclusive control lease).
+    /// - [`LeaseKind::Control`] remains strictly exclusive across competing writers.
+    /// - Both kinds preserve the mandatory non-empty `reason` invariant on `acquire`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_with_kind(
+        &self,
+        operation: &str,
+        kind: LeaseKind,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
         if op == "status" || op.is_empty() {
             return Ok(ControlLockResponse {
                 ok: true,
                 control_lock: self.status(session_key)?,
+                read_leases: self.read_leases(session_key)?,
                 keep_awake_active: None,
             });
         }
@@ -1398,6 +1759,85 @@ impl ControlLock {
                 "Expected acquire, release, wait or status.",
             ));
         }
+
+        if kind == LeaseKind::Read {
+            let (caller_hash, acquire_meta) = if op == "acquire" {
+                let (hash, owner_str, reason_str, ttl_val) =
+                    Self::validate_acquire_params(session_key, owner, reason, ttl)?;
+                (hash, Some((owner_str, reason_str, ttl_val)))
+            } else {
+                let raw_key = session_key
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "SESSION_REQUIRED",
+                            format!(
+                                "Provide session_key or set {SESSION_ENV} to a private per-session key."
+                            ),
+                        )
+                    })?;
+                if raw_key.len() > 512 {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Session key must contain 1-512 characters.",
+                    ));
+                }
+                (hash_session_key(raw_key), None)
+            };
+
+            let gate = self.open_gate()?;
+            gate.lock_exclusive()?;
+            let res = (|| {
+                let now = now_epoch_f64();
+                let mut map = self.read_shared_leases_map()?;
+                map.retain(|_, v| !Self::is_read_lease_expired(v, now));
+                if op == "release" {
+                    map.remove(&caller_hash);
+                } else {
+                    let (owner_str, reason_str, ttl_val) = acquire_meta.unwrap();
+                    map.insert(
+                        caller_hash.clone(),
+                        StoredReadLease {
+                            owner_key: caller_hash.clone(),
+                            owner: owner_str,
+                            reason: reason_str,
+                            expires_at: now + ttl_val as f64,
+                            owner_pid: owner_process.map(|p| p.pid),
+                            owner_pid_start_ticks: owner_process.and_then(|p| p.start_ticks),
+                        },
+                    );
+                }
+                if map.is_empty() {
+                    let _ = std::fs::remove_file(&self.read_leases_path);
+                } else {
+                    let payload = serde_json::to_vec(&map)?;
+                    self.write_atomic_0600(&self.read_leases_path, &payload)?;
+                }
+                let mut readers: Vec<PublicLease> = map
+                    .values()
+                    .map(|l| PublicLease {
+                        owner: l.owner.clone(),
+                        reason: l.reason.clone(),
+                        expires_at: l.expires_at,
+                        mine: l.owner_key == caller_hash,
+                        mode: LeaseMode::Explicit,
+                        kind: LeaseKind::Read,
+                    })
+                    .collect();
+                readers.sort_by(|a, b| a.owner.cmp(&b.owner));
+                let active_control = self.read_lease()?.filter(|l| !self.is_lease_expired(l));
+                Ok(ControlLockResponse {
+                    ok: true,
+                    control_lock: Self::to_public(active_control.as_ref(), Some(&caller_hash)),
+                    read_leases: readers,
+                    keep_awake_active: None,
+                })
+            })();
+            let _ = FileExt::unlock(&gate);
+            return res;
+        }
+
         let (caller_hash, acquire_meta) = if op == "acquire" {
             let (hash, owner_str, reason_str, ttl_val) =
                 Self::validate_acquire_params(session_key, owner, reason, ttl)?;
@@ -1447,12 +1887,14 @@ impl ControlLock {
                 }
             }
             if op == "release" {
+                let readers = self.read_leases(session_key).unwrap_or_default();
                 if lease.is_none() {
                     // Idempotent release when no active lease is held: never bump `control_epoch`
                     // or disturb unrelated sessions.
                     return Ok(ControlLockResponse {
                         ok: true,
                         control_lock: None,
+                        read_leases: readers,
                         keep_awake_active: None,
                     });
                 }
@@ -1469,6 +1911,7 @@ impl ControlLock {
                 return Ok(ControlLockResponse {
                     ok: true,
                     control_lock: None,
+                    read_leases: readers,
                     keep_awake_active: None,
                 });
             }
@@ -1488,6 +1931,7 @@ impl ControlLock {
                 control_epoch: epoch,
                 ttl_secs: Some(ttl_val),
                 mode: LeaseMode::Explicit,
+                kind: LeaseKind::Control,
                 owner_pid: owner_process.map(|p| p.pid),
                 owner_pid_start_ticks: owner_process.and_then(|p| p.start_ticks),
                 max_expires_at: None,
@@ -1495,9 +1939,23 @@ impl ControlLock {
             let payload = serde_json::to_vec(&new_lease)?;
             self.write_atomic_0600(&self.state_path, &payload)?;
             self.record_monotonic_deadline(&new_lease, ttl_val);
+            // Seamlessly promote if this session also held a shared Read lease.
+            if let Ok(mut map) = self.read_shared_leases_map()
+                && map.remove(&caller_hash).is_some()
+            {
+                let now = now_epoch_f64();
+                map.retain(|_, v| !Self::is_read_lease_expired(v, now));
+                if map.is_empty() {
+                    let _ = std::fs::remove_file(&self.read_leases_path);
+                } else if let Ok(p) = serde_json::to_vec(&map) {
+                    let _ = self.write_atomic_0600(&self.read_leases_path, &p);
+                }
+            }
+            let readers = self.read_leases(session_key).unwrap_or_default();
             Ok(ControlLockResponse {
                 ok: true,
                 control_lock: Self::to_public(Some(&new_lease), Some(&caller_hash)),
+                read_leases: readers,
                 keep_awake_active: Some(true),
             })
         })();
@@ -1531,6 +1989,7 @@ impl ControlLock {
         Ok(ControlLockResponse {
             ok: true,
             control_lock: None,
+            read_leases: self.read_leases(None).unwrap_or_default(),
             keep_awake_active: None,
         })
     }
@@ -1856,6 +2315,18 @@ impl ControlLock {
             return Ok(AdmitOutcome::UnheldAdmitted);
         }
 
+        // Shared `LeaseKind::Read` holders are admitted non-blockingly for read operations
+        // without contending on or grabbing the exclusive `LeaseKind::Control` lease.
+        if req.op_class == LockOpClass::InteractiveRead
+            && self.has_active_read_lease(req.session_key)?
+        {
+            return Ok(AdmitOutcome::AlreadyHeld {
+                mode: LeaseMode::Explicit,
+                renewed: false,
+                snapshot: None,
+            });
+        }
+
         let caller_hash = Self::normalize_caller_hash(req.session_key);
         let require_held = req.policy == LockPolicy::Strict
             || (req.op_class == LockOpClass::Secret && req.policy != LockPolicy::Advisory);
@@ -2002,6 +2473,7 @@ impl ControlLock {
                 control_epoch: epoch,
                 ttl_secs: Some(desired_ttl),
                 mode: LeaseMode::Auto,
+                kind: LeaseKind::Control,
                 owner_pid: req.owner_process.map(|p| p.pid),
                 owner_pid_start_ticks: req.owner_process.and_then(|p| p.start_ticks),
                 max_expires_at: Some(now + MAX_AUTO_LEASE_LIFETIME as f64),
@@ -2880,5 +3352,182 @@ mod tests {
         coord.notify_next(tmp.path());
         coord.unregister(tmp.path(), &waiter);
         assert!(!coord.has_waiters(tmp.path()));
+    }
+
+    #[test]
+    fn read_vs_control_lease_split_allows_concurrent_readers_and_exclusive_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-rw"));
+
+        // Mandatory reason invariant applies to LeaseKind::Read too.
+        let missing_reason = lock
+            .change_with_kind(
+                "acquire",
+                LeaseKind::Read,
+                Some("reader-1"),
+                Some("obs-1"),
+                None,
+                Some(60),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(missing_reason.code(), "INVALID_PARAMS");
+
+        // Two concurrent readers acquire shared Read leases without blocking each other.
+        let r1 = lock
+            .change_with_kind(
+                "acquire",
+                LeaseKind::Read,
+                Some("reader-1"),
+                Some("obs-1"),
+                Some("watch screen"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r1.read_leases.len(), 1);
+        assert_eq!(r1.read_leases[0].kind, LeaseKind::Read);
+
+        let r2 = lock
+            .change_with_kind(
+                "acquire",
+                LeaseKind::Read,
+                Some("reader-2"),
+                Some("obs-2"),
+                Some("audit tree"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2.read_leases.len(), 2);
+
+        // Both readers are admitted for InteractiveRead even under Strict policy.
+        for sk in ["reader-1", "reader-2"] {
+            let res = lock
+                .admit_or_auto_acquire(&AutoAdmitRequest {
+                    policy: LockPolicy::Strict,
+                    op_class: LockOpClass::InteractiveRead,
+                    allow_auto_acquire: true,
+                    session_key: Some(sk),
+                    owner_hint: None,
+                    reason_hint: "read",
+                    owner_process: None,
+                    ttl_override: None,
+                })
+                .unwrap();
+            assert!(matches!(res, AdmitOutcome::AlreadyHeld { .. }));
+        }
+
+        // Neither reader can perform a Mutating op in Strict mode without Control lease.
+        let err = lock
+            .admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Strict,
+                op_class: LockOpClass::Mutating,
+                allow_auto_acquire: true,
+                session_key: Some("reader-1"),
+                owner_hint: None,
+                reason_hint: "act",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "CONTROL_LOCK_NOT_HELD");
+
+        // Writer acquires exclusive Control lease; competing writer is blocked with CONTROL_LOCKED,
+        // while existing shared Read lease holder remains admitted for InteractiveRead.
+        let w1 = lock
+            .change_with_kind(
+                "acquire",
+                LeaseKind::Control,
+                Some("writer-1"),
+                Some("ctl-1"),
+                Some("perform checkout"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(w1.control_lock.as_ref().unwrap().kind, LeaseKind::Control);
+
+        let w2_err = lock
+            .change_with_kind(
+                "acquire",
+                LeaseKind::Control,
+                Some("writer-2"),
+                Some("ctl-2"),
+                Some("competing write"),
+                Some(60),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(w2_err.code(), "CONTROL_LOCKED");
+
+        // Shared reader still passes InteractiveRead while writer holds exclusive Control lease.
+        assert!(
+            lock.admit_or_auto_acquire(&AutoAdmitRequest {
+                policy: LockPolicy::Auto,
+                op_class: LockOpClass::InteractiveRead,
+                allow_auto_acquire: true,
+                session_key: Some("reader-2"),
+                owner_hint: None,
+                reason_hint: "read",
+                owner_process: None,
+                ttl_override: None,
+            })
+            .is_ok()
+        );
+
+        // Releasing a Read lease removes only that reader without disturbing Control lease.
+        let rel = lock
+            .change_with_kind(
+                "release",
+                LeaseKind::Read,
+                Some("reader-1"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel.read_leases.len(), 1);
+        assert!(rel.control_lock.is_some());
+    }
+
+    #[test]
+    fn cooperative_human_auto_yield_detects_foreground_drift_and_is_non_latching() {
+        let state = HumanYieldState::new(500);
+        state.record_agent_foreground(Some("com.apple.Preferences"));
+
+        // Same foreground does not yield
+        assert!(
+            state
+                .detect_external_foreground_change(Some("com.apple.Preferences"), false)
+                .is_none()
+        );
+
+        // Unexpected human foreground change triggers structured HUMAN_YIELDED notice
+        let notice = state
+            .detect_external_foreground_change(Some("com.apple.MobileSMS"), true)
+            .expect("expected cooperative yield");
+        assert_eq!(notice.code, "HUMAN_YIELDED");
+        assert_eq!(
+            notice.previous_foreground.as_deref(),
+            Some("com.apple.Preferences")
+        );
+        assert_eq!(
+            notice.observed_foreground.as_deref(),
+            Some("com.apple.MobileSMS")
+        );
+        assert!(notice.repl_wiped);
+        assert!(state.active_notice().is_some());
+        assert_eq!(state.yield_count(), 1);
+
+        // Explicit signal increments yield count and stays non-latching once acknowledged
+        let sig =
+            state.signal_human_interaction("physical touch", Some("com.apple.mobilesafari"), true);
+        assert_eq!(sig.code, "HUMAN_YIELDED");
+        assert_eq!(state.yield_count(), 2);
+
+        state.acknowledge_foreground(Some("com.apple.mobilesafari"));
+        assert!(state.active_notice().is_none());
     }
 }

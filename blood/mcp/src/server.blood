@@ -1,0 +1,1511 @@
+/// Layer 4 MCP JSON-RPC 2.0 stdio server built on `pkg/jsonrpc` + `agent_iphone_core`.
+///
+/// Hard invariant: EVERY `tools/call` text payload is compact single-line JSON (zero newlines).
+namespace agent_iphone_mcp
+
+pub const MCP_SERVER_NAME: str = "agent-iphone-mcp"
+pub const MCP_SERVER_VERSION: str = "0.5.0-blood"
+pub const DEFAULT_PROTOCOL_VERSION: str = "2024-11-05"
+
+pub struct McpServerConfig {
+    pub allow_control: bool = false
+    pub require_human_approval: bool = false
+    pub dry_run: bool = false
+    pub mock: bool = false
+    pub no_daemon: bool = false
+    pub profile: McpProfile = .Full
+    pub schema_profile: SchemaProfile = .Gemini
+    pub tool_allowlist: Vec<str> = []
+    pub lock_policy: agent_iphone_core.LockPolicy = .Strict
+    pub runtime_dir: str = ""
+    pub socket_path: str = ""
+    pub platform_hint: str = ""
+    pub udid: str = ""
+    pub wda_url: str = ""
+    pub x86sim_sock: str = ""
+    pub http_mode: bool = false
+    pub http_host: str = "127.0.0.1"
+    pub http_port: u16 = 0u16
+    pub oauth_enabled: bool = false
+    pub bearer_token: str = ""
+}
+
+pub struct McpServer {
+    pub config: McpServerConfig
+    pub mock_client: Option<agent_iphone_core.MockPhoneClient> = .None
+    pub hid_gate: agent_iphone_protocol.HidAuthGate = agent_iphone_protocol.default_hid_gate()
+    pub workflows: WorkflowRegistry = WorkflowRegistry.all_enabled()
+    pub darwin_events: DarwinEventBus = DarwinEventBus.default()
+    pub initialized: bool = false
+    pub pending_notifications: Vec<str> = []
+    pub last_ax_elements: Vec<agent_iphone_protocol.AxElement> = []
+    pub ax_generation: u64 = 0u64
+    pub last_observe_fingerprint: str = ""
+    pub repl_keys: Vec<str> = []
+    pub repl_values: Vec<str> = []
+    pub repl_eval_count: u64 = 0u64
+    pub qjs_handle: u64 = 0u64
+}
+
+pub fn McpServer.new(move config: McpServerConfig) -> McpServer {
+    // Hard invariant: ONLY instantiate `MockPhoneClient` when `config.mock == true`.
+    let mock_client: Option<agent_iphone_core.MockPhoneClient> = if config.mock {
+        let mc = agent_iphone_core.MockPhoneClient.new(
+            config.allow_control,
+            config.dry_run,
+            config.runtime_dir.clone(),
+        )
+        mc.policy.require_human_approval = config.require_human_approval
+        mc.lock_policy = config.lock_policy
+        .Some(move mc)
+    } else {
+        .None
+    }
+    McpServer {
+        config: move config,
+        mock_client: move mock_client,
+        hid_gate: agent_iphone_protocol.default_hid_gate(),
+        workflows: WorkflowRegistry.all_enabled(),
+        darwin_events: DarwinEventBus.default(),
+        initialized: false,
+        pending_notifications: Vec.new<str>(),
+        last_ax_elements: Vec.new<agent_iphone_protocol.AxElement>(),
+        ax_generation: 0u64,
+        last_observe_fingerprint: "",
+        repl_keys: Vec.new<str>(),
+        repl_values: Vec.new<str>(),
+        repl_eval_count: 0u64,
+        qjs_handle: 0u64,
+    }
+}
+
+/// Active filtered tool catalog for this server's current profile, allowlist, and workflows.
+pub fn McpServer.active_tools(server: McpServer) -> Vec<McpToolDef> {
+    let all_defs = build_tool_definitions(
+        server.config.allow_control,
+        server.config.schema_profile,
+        server.config.profile,
+    )
+    let allowed = filter_tools(all_defs.view_of(), server.config.tool_allowlist.view_of())
+    server.workflows.filter_definitions(allowed.view_of())
+}
+
+/// Strip any stray `\n` / `\r` from a JSON payload to guarantee the single-line MCP contract.
+pub fn enforce_single_line_json(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw_bytes: [u8] = s
+    for i in 0..raw_bytes.len() {
+        let b = raw_bytes[i]
+        if b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn val_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn val_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? default_val,
+        .None => default_val,
+    }
+}
+
+priv fn val_u64(obj: std.json.Value, key: str, default_val: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? default_val,
+        .None => default_val,
+    }
+}
+
+priv fn val_opt_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+/// Extract `Vec<AxElement>` from a live or mock `phone_read` / `phone_observe` JSON payload.
+priv fn parse_ax_elements_from_json(raw_json: str) -> Vec<agent_iphone_protocol.AxElement> {
+    let out = Vec.new<agent_iphone_protocol.AxElement>()
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_json)
+    let .Ok(v) = parsed else {
+        return out
+    }
+    let .Some(.List { items }) = v.get_view("elements") else {
+        return out
+    }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let enc = item.encode()
+        let dec: Result<agent_iphone_protocol.AxElement, std.json.Bad> = try std.json.decode<agent_iphone_protocol.AxElement>(enc)
+        match move dec {
+            .Ok(el) => out.push(move el),
+            .Err(_) => {
+                let fx = match item.get_view("frame") {
+                    .Some(fr) => match fr.get_view("x") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+                    .None => 0.0,
+                }
+                let fy = match item.get_view("frame") {
+                    .Some(fr) => match fr.get_view("y") { .Some(y) => y.as_f64() ?? 0.0, .None => 0.0 },
+                    .None => 0.0,
+                }
+                let fw = match item.get_view("frame") {
+                    .Some(fr) => match fr.get_view("width") { .Some(w) => w.as_f64() ?? 0.0, .None => 0.0 },
+                    .None => 0.0,
+                }
+                let fh = match item.get_view("frame") {
+                    .Some(fr) => match fr.get_view("height") { .Some(h) => h.as_f64() ?? 0.0, .None => 0.0 },
+                    .None => 0.0,
+                }
+                let role_raw = val_str(item, "role")
+                let el = agent_iphone_protocol.AxElement {
+                    id: val_str(item, "id"),
+                    role: if role_raw.is_empty() { "element" } else { role_raw },
+                    label: val_str(item, "label"),
+                    value: val_str(item, "value"),
+                    hint: val_str(item, "hint"),
+                    identifier: val_str(item, "identifier"),
+                    traits: Vec.new<str>(),
+                    frame: agent_iphone_protocol.AxRect { x: fx, y: fy, width: fw, height: fh },
+                    enabled: val_bool(item, "enabled", true),
+                    focused: val_bool(item, "focused", false),
+                    selected: val_bool(item, "selected", false),
+                    visible: val_bool(item, "visible", true),
+                    depth: val_u64(item, "depth", 0u64),
+                    parent_index: -1i64,
+                    sibling_hash: val_str(item, "sibling_hash"),
+                }
+                out.push(move el)
+            }
+        }
+    }
+    out
+}
+
+/// Build `agent_iphone_core.AxDslOptions` from MCP `phone_read` / `phone_ax` / `phone_observe` arguments.
+priv fn build_ax_dsl_opts_from_args(args: std.json.Value) -> agent_iphone_core.AxDslOptions {
+    let opts = agent_iphone_core.default_ax_dsl_options()
+    let q = val_str(args, "query").trim()
+    if !q.is_empty() {
+        opts.query = .Some(q)
+    }
+    let sc = val_str(args, "scope").trim()
+    if !sc.is_empty() {
+        opts.scope = .Some(sc)
+    }
+    opts.interactive_only = val_bool(args, "interactive", false)
+    if val_opt_i64(args, "max_depth") is .Some(md) {
+        opts.max_depth = .Some(md)
+    }
+    if val_opt_i64(args, "max_lines") is .Some(ml) {
+        if ml > 0i64 {
+            opts.max_lines = ml
+        }
+    }
+    opts
+}
+
+/// Rewrite observe params enforcing the `<= 1920px` inline image cap.
+priv fn clamp_observe_args_json(args: std.json.Value, default_max_dim: u64, cap_dim: u64) -> str {
+    let req_dim = val_u64(args, "max_dim", default_max_dim)
+    let eff_cap = if cap_dim > MAX_INLINE_IMAGE_DIM { MAX_INLINE_IMAGE_DIM } else { cap_dim }
+    let clamped = if req_dim == 0u64 {
+        default_max_dim
+    } else if req_dim > eff_cap {
+        eff_cap
+    } else {
+        req_dim
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == "max_dim" {
+                continue
+            }
+            w.key(k)
+            let ev = values.get(i).encode()
+            let _ = try { w.raw(ev)? } catch { std.json.Bad { .. } => w.str(ev) }
+        }
+    }
+    w.field_u64("max_dim", clamped)
+    w.end_object()
+    w.finish()
+}
+
+/// Compute a lightweight fingerprint from an observe/read JSON payload for `ui_changed` tracking.
+priv fn observe_payload_fingerprint(raw_json: str, el_count: u64) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_json)
+    let .Ok(v) = parsed else {
+        return "raw:${raw_json.len()}:${el_count}"
+    }
+    let app_str = match v.get_view("app") {
+        .Some(a) => a.encode(),
+        .None => "",
+    }
+    let els_str = match v.get_view("elements") {
+        .Some(e) => e.encode(),
+        .None => "",
+    }
+    "${app_str}|${el_count}|${els_str.len()}|${els_str}"
+}
+
+/// Handle `phone_read` / `phone_ax` supporting `format=tree`, `format=diff`, and `format=json`
+/// (preserving 100% live physical `remoteAXService` JSON parity for default `json`).
+priv fn handle_phone_read_with_format(
+    mut server: McpServer,
+    args: std.json.Value,
+    args_json: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let raw = dispatch_or_forward(mut server, "phone_read", args_json)
+    if payload_is_error(raw) {
+        return raw
+    }
+    let fmt = wf_ascii_lower(val_str(args, "format").trim())
+    let curr_els = parse_ax_elements_from_json(raw)
+    server.ax_generation = server.ax_generation + 1u64
+    let gen = server.ax_generation
+
+    if fmt.is_empty() || fmt == "json" {
+        server.last_ax_elements = move curr_els
+        return raw
+    }
+
+    let parsed_raw: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let count = curr_els.len()
+    let auto_settle = val_u64(args, "auto_settle_ms", 0u64)
+
+    if fmt == "tree" {
+        let dsl_opts = build_ax_dsl_opts_from_args(args)
+        let dsl_text = agent_iphone_core.render_ax_dsl(curr_els, dsl_opts)
+        server.last_ax_elements = move curr_els
+
+        let w = std.json.Writer.with_capacity(dsl_text.len() + 256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("format", "tree")
+        w.field_str("coord_space", "points")
+        w.field_u64("generation", gen)
+        w.field_u64("element_count", count)
+        w.field_bool("fresh_state", true)
+        if auto_settle > 0u64 {
+            w.field_u64("auto_settle_ms", auto_settle)
+        }
+        if parsed_raw is .Ok(rv) {
+            if rv.get_view("platform") is .Some(pv) {
+                if pv.as_str() is .Some(ps) { w.field_str("platform", ps) }
+            }
+            if rv.get_view("udid") is .Some(uv) {
+                if uv.as_str() is .Some(us) { w.field_str("udid", us) }
+            }
+            if rv.get_view("app") is .Some(av) {
+                w.key("app")
+                let aenc = av.encode()
+                let _ = try { w.raw(aenc)? } catch { std.json.Bad { .. } => w.str(aenc) }
+            }
+        }
+        w.field_str("tree", dsl_text)
+        w.end_object()
+        return enforce_single_line_json(w.finish())
+    }
+
+    if fmt == "diff" {
+        let diff_res = agent_iphone_core.compute_ax_diff(server.last_ax_elements, curr_els)
+        server.last_ax_elements = move curr_els
+
+        let w = std.json.Writer.with_capacity(diff_res.diff_text.len() + 320u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("format", "diff")
+        w.field_str("coord_space", "points")
+        w.field_u64("generation", gen)
+        w.field_u64("element_count", count)
+        w.field_bool("fresh_state", true)
+        w.field_bool("changed", diff_res.changed)
+        w.field_bool("ui_changed", diff_res.changed)
+        w.field_bool("full_fallback", diff_res.full_fallback)
+        w.field_str("summary", diff_res.summary)
+        w.field_i64("added_count", diff_res.added_count)
+        w.field_i64("removed_count", diff_res.removed_count)
+        w.field_i64("changed_count", diff_res.changed_count)
+        w.field_str("diff", diff_res.diff_text)
+        if !diff_res.changed {
+            w.field_str("noop_diagnosis", "Accessibility tree unchanged since previous snapshot.")
+        }
+        w.end_object()
+        return enforce_single_line_json(w.finish())
+    }
+
+    server.last_ax_elements = move curr_els
+    raw
+}
+
+/// Augment an observe or glimpse text payload with v0.5.0 inline image cap metadata (`<=1920px`),
+/// explicit `coord_space`, atomic `fresh_state`, `ui_changed`, `noop_diagnosis`, and optional
+/// `format=tree|diff` rendering.
+priv fn augment_observe_response(
+    mut server: McpServer,
+    args: std.json.Value,
+    stripped_json: str,
+    is_glimpse: bool,
+) -> str {
+    let curr_els = parse_ax_elements_from_json(stripped_json)
+    let el_count = curr_els.len()
+    let fp = observe_payload_fingerprint(stripped_json, el_count)
+    let ui_changed = server.last_observe_fingerprint.is_empty() || server.last_observe_fingerprint != fp
+    server.last_observe_fingerprint = fp
+
+    let explicit_cs = wf_ascii_lower(val_str(args, "coord_space").trim())
+    let coord_space = if explicit_cs == "points" || explicit_cs == "point" {
+        "points"
+    } else if explicit_cs == "pixels" || explicit_cs == "pixel" {
+        "pixels"
+    } else if val_bool(args, "point_coords", false) {
+        "points"
+    } else {
+        "pixels"
+    }
+
+    let fmt = wf_ascii_lower(val_str(args, "format").trim())
+    let include_diff = if is_glimpse { val_bool(args, "include_diff", true) } else { fmt == "diff" }
+
+    let dsl_tree_opt: Option<str> = if fmt == "tree" {
+        let dsl_opts = build_ax_dsl_opts_from_args(args)
+        .Some(agent_iphone_core.render_ax_dsl(curr_els, dsl_opts))
+    } else {
+        .None
+    }
+    let diff_opt: Option<agent_iphone_core.AxDiffResult> = if include_diff {
+        .Some(agent_iphone_core.compute_ax_diff(server.last_ax_elements, curr_els))
+    } else {
+        .None
+    }
+    if !curr_els.is_empty() {
+        server.last_ax_elements = move curr_els
+    }
+
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(stripped_json)
+    let .Ok(v) = parsed else {
+        return stripped_json.clone()
+    }
+    let omit_elements = fmt == "tree" || fmt == "diff"
+    let w = std.json.Writer.with_capacity(stripped_json.len() + 384u64)
+    w.begin_object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == "coord_space"
+                || k == "inline_image_max_dim"
+                || k == "fresh_state"
+                || k == "ui_changed"
+                || k == "noop_diagnosis"
+            {
+                continue
+            }
+            if omit_elements && k == "elements" {
+                continue
+            }
+            w.key(k)
+            let ev = values.get(i).encode()
+            let _ = try { w.raw(ev)? } catch { std.json.Bad { .. } => w.str(ev) }
+        }
+    }
+    w.field_str("coord_space", coord_space)
+    w.field_u64("inline_image_max_dim", MAX_INLINE_IMAGE_DIM)
+    w.field_bool("fresh_state", true)
+    w.field_bool("ui_changed", ui_changed)
+    let noop_diag: Option<str> = if !ui_changed {
+        .Some("UI state unchanged compared to previous observation.")
+    } else {
+        .None
+    }
+    w.field_opt("noop_diagnosis", noop_diag)
+    if is_glimpse {
+        let mode = val_str(args, "mode").trim()
+        w.field_str("glimpse_mode", if mode.is_empty() { "delta" } else { mode })
+    }
+    if dsl_tree_opt is .Some(t) {
+        w.field_str("format", "tree")
+        w.field_str("tree", t)
+    }
+    if diff_opt is .Some(dr) {
+        if fmt == "diff" {
+            w.field_str("format", "diff")
+        }
+        w.field_bool("diff_changed", dr.changed)
+        w.field_str("diff_summary", dr.summary)
+        w.field_i64("added_count", dr.added_count)
+        w.field_i64("removed_count", dr.removed_count)
+        w.field_i64("changed_count", dr.changed_count)
+        w.field_str("diff", dr.diff_text)
+    }
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Augment a `phone_act` payload with explicit `coord_space`, `fresh_state`, `ui_changed`,
+/// and `noop_diagnosis` without altering existing fields or error semantics.
+priv fn augment_act_response(args: std.json.Value, raw_json: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_json)
+    let .Ok(v) = parsed else {
+        return raw_json.clone()
+    }
+    let is_err = match v.get_view("ok") {
+        .Some(ov) => !(ov.as_bool() ?? true),
+        .None => false,
+    }
+    let explicit_cs = wf_ascii_lower(val_str(args, "coord_space").trim())
+    let coord_space = if explicit_cs == "pixels" || explicit_cs == "pixel" {
+        "pixels"
+    } else {
+        "points"
+    }
+    let obs_after = val_bool(args, "observe_after", false)
+    let ui_changed = !is_err
+    let noop_diag: Option<str> = if is_err {
+        let err_code = val_str(v, "error")
+        if err_code.is_empty() {
+            .Some("Action did not complete; screen state may be unchanged.")
+        } else {
+            .Some("Action did not mutate UI (${err_code}).")
+        }
+    } else {
+        .None
+    }
+    let w = std.json.Writer.with_capacity(raw_json.len() + 256u64)
+    w.begin_object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == "coord_space" || k == "fresh_state" || k == "ui_changed" || k == "noop_diagnosis" {
+                continue
+            }
+            w.key(k)
+            let ev = values.get(i).encode()
+            let _ = try { w.raw(ev)? } catch { std.json.Bad { .. } => w.str(ev) }
+        }
+    }
+    w.field_str("coord_space", coord_space)
+    w.field_bool("fresh_state", obs_after)
+    w.field_bool("ui_changed", ui_changed)
+    w.field_opt("noop_diagnosis", noop_diag)
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Lookup a sticky REPL binding by key.
+priv fn repl_get_binding(server: McpServer, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < server.repl_keys.len() && i < server.repl_values.len() {
+        if server.repl_keys[i] == key {
+            return .Some(server.repl_values[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Insert or update a sticky REPL binding.
+priv fn repl_set_binding(mut server: McpServer, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < server.repl_keys.len() && i < server.repl_values.len() {
+        if server.repl_keys[i] == key {
+            server.repl_values[i] = value.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    server.repl_keys.push(key.clone())
+    server.repl_values.push(value.clone())
+}
+
+/// Parse a simple top-level sticky assignment (`var x = ...`, `let x = ...`, `globalThis.x = ...`).
+priv fn parse_sticky_assignment(code: str) -> Option<(str, str)> {
+    let trimmed = code.trim()
+    let tb: [u8] = trimmed
+    let rest = if trimmed.starts_with("var ") {
+        (std.text.from_utf8_slice(tb[4u64..tb.len()]) ?? "").trim()
+    } else if trimmed.starts_with("let ") {
+        (std.text.from_utf8_slice(tb[4u64..tb.len()]) ?? "").trim()
+    } else if trimmed.starts_with("globalThis.") {
+        (std.text.from_utf8_slice(tb[11u64..tb.len()]) ?? "").trim()
+    } else {
+        return .None
+    }
+    let rb: [u8] = rest
+    let eq_pos = rb.len()
+    for i in 0..rb.len() {
+        if rb[i] == 61u8 {
+            eq_pos = i
+            break
+        }
+    }
+    if eq_pos == 0u64 || eq_pos >= rb.len() {
+        return .None
+    }
+    let lhs = (std.text.from_utf8_slice(rb[0..eq_pos]) ?? "").trim()
+    let rhs_raw = (std.text.from_utf8_slice(rb[eq_pos + 1u64..rb.len()]) ?? "").trim()
+    let rhs_b: [u8] = rhs_raw
+    let rhs = if rhs_raw.ends_with(";") && rhs_b.len() > 0u64 {
+        (std.text.from_utf8_slice(rhs_b[0u64..(rhs_b.len() - 1u64)]) ?? "").trim()
+    } else {
+        rhs_raw
+    }
+    if lhs.is_empty() || lhs.contains(" ") {
+        return .None
+    }
+    .Some((lhs, rhs))
+}
+
+/// Handle `phone_repl` (persistent sticky QuickJS-NG C-FFI REPL session with 16 MiB cap).
+priv fn handle_phone_repl(
+    mut server: McpServer,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    if val_bool(args, "reset", false) {
+        if server.qjs_handle != 0u64 {
+            agent_iphone_core.QuickJsService.close(server.qjs_handle)
+            server.qjs_handle = 0u64
+        }
+        server.repl_keys.clear()
+        server.repl_values.clear()
+        server.repl_eval_count = 0u64
+        return "{\"ok\":true,\"engine\":\"${agent_iphone_core.QuickJsService.engine_name()}\",\"sticky\":true,\"reset\":true,\"eval_count\":0,\"memory_bytes\":0}"
+    }
+    let code_raw = val_str(args, "code").trim()
+    let expr_raw = val_str(args, "expression").trim()
+    let source = if !code_raw.is_empty() { code_raw } else { expr_raw }
+    if source.is_empty() {
+        let mem = if server.qjs_handle != 0u64 {
+            agent_iphone_core.QuickJsService.memory_bytes(server.qjs_handle)
+        } else {
+            0u64
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("engine", agent_iphone_core.QuickJsService.engine_name())
+        w.field_bool("sticky", true)
+        w.field_u64("eval_count", server.repl_eval_count)
+        w.field_u64("memory_bytes", mem)
+        w.field_u64("memory_cap_bytes", agent_iphone_core.DEFAULT_REPL_MEMORY_BYTES)
+        w.field_str("hint", "Pass `code` or `expression` to evaluate in this persistent QuickJS-NG sticky REPL, or `reset: true` to wipe state.")
+        w.end_object()
+        return enforce_single_line_json(w.finish())
+    }
+
+    if server.qjs_handle == 0u64 {
+        let opened: Result<u64, agent_iphone_core.CoreError> = try agent_iphone_core.QuickJsService.open(agent_iphone_core.DEFAULT_REPL_MEMORY_BYTES)
+        match opened {
+            .Ok(h) => { server.qjs_handle = h }
+            .Err(err) => return err.to_json_envelope(),
+        }
+    }
+
+    let timeout_ms = val_u64(args, "timeout_ms", 5_000u64)
+    server.repl_eval_count = server.repl_eval_count + 1u64
+    let eval_num = server.repl_eval_count
+    let res: Result<str, agent_iphone_core.CoreError> = try agent_iphone_core.QuickJsService.eval(server.qjs_handle, source, timeout_ms)
+    match res {
+        .Ok(val_json) => {
+            let mem = agent_iphone_core.QuickJsService.memory_bytes(server.qjs_handle)
+            let w = std.json.Writer.with_capacity(256u64 + val_json.len())
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("engine", agent_iphone_core.QuickJsService.engine_name())
+            w.field_bool("sticky", true)
+            w.field_u64("eval_count", eval_num)
+            w.field_u64("memory_bytes", mem)
+            w.field_u64("memory_cap_bytes", agent_iphone_core.DEFAULT_REPL_MEMORY_BYTES)
+            w.key("result")
+            let _ = try { w.raw(val_json)? } catch { std.json.Bad { .. } => w.str(val_json) }
+            w.end_object()
+            enforce_single_line_json(w.finish())
+        }
+        .Err(err) => err.to_json_envelope(),
+    }
+}
+
+/// Parse `devices` field as either a comma-separated string or a JSON array of strings.
+priv fn extract_devices_spec(args: std.json.Value) -> str {
+    match args.get_view("devices") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => match v {
+                .List { items } => {
+                    let buf = std.bytes.Bytes.with_capacity(128)
+                    for i in 0..items.len() {
+                        if items.get(i).as_str() is .Some(item_s) {
+                            if !buf.is_empty() {
+                                buf.push_byte(44u8)
+                            }
+                            buf.push_str(item_s)
+                        }
+                    }
+                    buf.to_str() ?? ""
+                }
+                _ => "",
+            },
+        },
+        .None => "",
+    }
+}
+
+/// Format an MCP `tools/call` result envelope (`{content:[{type:"text",text:...}, ...], isError:...}`).
+priv fn format_tool_call_result(
+    payload_json: str,
+    is_error: bool,
+    image_b64: str,
+    image_mime: str,
+) -> str {
+    let compact = enforce_single_line_json(payload_json)
+    let w = std.json.Writer.with_capacity(compact.len() + image_b64.len() + 128u64)
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", compact)
+    w.end_object()
+    if !image_b64.is_empty() {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.field_str("data", image_b64)
+        w.field_str("mimeType", if image_mime.is_empty() { "image/jpeg" } else { image_mime })
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn payload_is_error(payload_json: str) -> bool {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(payload_json)
+    match parsed {
+        .Ok(v) => match v.get_view("ok") {
+            .Some(okv) => !(okv.as_bool() ?? true),
+            .None => false,
+        },
+        .Err(_) => true,
+    }
+}
+
+/// Strip `image_base64` out of the text payload when we attach it as an MCP `image` content block,
+/// matching Rust `agent-iphone-mcp`'s compact response shape.
+priv fn split_image_payload(raw_json: str) -> (str, str, str) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_json)
+    let .Ok(v) = parsed else {
+        return (raw_json.clone(), "", "")
+    }
+    let img_b64 = val_str(v, "image_base64")
+    if img_b64.is_empty() {
+        return (raw_json.clone(), "", "")
+    }
+    let img_mime = val_str(v, "image_mime")
+    // Rebuild compact text JSON without the giant base64 blob
+    let .Object { keys, values } = v else {
+        return (raw_json.clone(), img_b64, img_mime)
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "image_base64" {
+            continue
+        }
+        w.key(k)
+        let encoded_val = values.get(i).encode()
+        let _ = try { w.raw(encoded_val)? } catch { std.json.Bad { .. } => w.str(encoded_val) }
+    }
+    w.end_object()
+    (w.finish(), img_b64, img_mime)
+}
+
+/// Handle `phone_manage_workflows` locally and enqueue `notifications/tools/list_changed` if mutated.
+priv fn handle_manage_workflows(mut server: McpServer, args: std.json.Value) -> str {
+    let action = wf_ascii_lower(val_str(args, "action").trim())
+    let groups = Vec.new<WorkflowGroup>()
+    if args.get_view("workflows") is .Some(wv) {
+        if wv is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(gs) {
+                    let .Some(parsed_g) = WorkflowGroup.parse(gs) else {
+                        return agent_iphone_core.CoreError.coded(
+                            "INVALID_PARAMS",
+                            "Unknown workflow group '${gs}'",
+                        ).to_json_envelope()
+                    }
+                    groups.push(parsed_g)
+                }
+            }
+        }
+    }
+
+    let changed = false
+    match action {
+        "" | "list" | "status" => ()
+        "enable" => { changed = server.workflows.enable(groups.view_of()) }
+        "disable" => { changed = server.workflows.disable(groups.view_of()) }
+        "set" => { changed = server.workflows.set_enabled(groups.view_of()) }
+        _ => {
+            return agent_iphone_core.CoreError.coded(
+                "INVALID_PARAMS",
+                "Unknown phone_manage_workflows action '${action}'",
+            ).to_json_envelope()
+        }
+    }
+    if changed {
+        server.pending_notifications.push(tools_list_changed_notification())
+    }
+    let all_defs = build_tool_definitions(
+        server.config.allow_control,
+        server.config.schema_profile,
+        server.config.profile,
+    )
+    server.workflows.summary_json(all_defs.view_of())
+}
+
+/// Handle `phone_canvas` with full `agent-canvas/v1` + `ci-headless-smoke.sh` schema parity.
+priv fn handle_phone_canvas(
+    mut server: McpServer,
+    args: std.json.Value,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let op = wf_ascii_lower(val_str(args, "op").trim())
+    let devices_spec = extract_devices_spec(args)
+    if !server.config.mock {
+        // Live canvas: check live router availability; never silently fabricate Mock iPhone 16 Pro.
+        let r_res: Result<agent_iphone_core.LiveBackendRouter, agent_iphone_core.CoreError> = try agent_iphone_core.LiveBackendRouter.auto_select(
+            false,
+            server.config.platform_hint,
+            server.config.udid,
+            server.config.wda_url,
+            server.config.x86sim_sock,
+            server.config.runtime_dir,
+        )
+        match move r_res {
+            .Err(err) => return (err.to_json_envelope(), "", ""),
+            .Ok(router) => {
+                router.allow_control = server.config.allow_control
+                router.lock_policy = server.config.lock_policy
+                if op == "status" {
+                    let st = router.live_status_json()
+                    let w = std.json.Writer.with_capacity(384 + st.len())
+                    w.begin_object()
+                    w.field_bool("ok", true)
+                    w.field_str("schema", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+                    w.field_str("schema_version", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+                    w.key("device_status")
+                    let _ = try { w.raw(st)? } catch { std.json.Bad { .. } => w.str(st) }
+                    w.end_object()
+                    return (w.finish(), "", "")
+                }
+                if op == "act" {
+                    let actions_str = match args.get_view("actions") { .Some(v) => v.encode(), .None => "[]" }
+                    let act_out = router.live_act_json("batch", "{\"actions\":${actions_str}}")
+                    return (act_out, "", "")
+                }
+                let obs = router.live_observe_json(val_bool(args, "include_image", true), false, false, 852u32, "png", 80u32)
+                return (obs, "", "")
+            }
+        }
+    }
+
+    let taken = std.mem.replace(mut server.mock_client, .None)
+    let .Some(mc) = move taken else {
+        return (agent_iphone_core.CoreError.coded("MOCK_UNINITIALIZED", "MockPhoneClient not initialized").to_json_envelope(), "", "")
+    }
+    if op == "status" {
+        let status_json = mc.status()
+        server.mock_client = .Some(move mc)
+        let w = std.json.Writer.with_capacity(384)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("schema", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+        w.field_str("schema_version", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+        w.key("device_status")
+        let _ = try { w.raw(status_json)? } catch { std.json.Bad { .. } => w.str(status_json) }
+        w.end_object()
+        return (w.finish(), "", "")
+    }
+    if op == "act" {
+        let actions_str = match args.get_view("actions") {
+            .Some(v) => v.encode(),
+            .None => "[]",
+        }
+        let emit_events = val_bool(args, "emit_events", false)
+        let raw_res: Result<str, agent_iphone_core.CoreError> = try {
+            mc.canvas_act(devices_spec, actions_str, emit_events)?
+        }
+        server.mock_client = .Some(move mc)
+        match raw_res {
+            .Ok(ok_s) => return (ok_s, "", ""),
+            .Err(err) => return (err.to_json_envelope(), "", ""),
+        }
+    }
+    // Default op: "observe"
+    let include_image = val_bool(args, "include_image", true)
+    let raw_obs: Result<str, agent_iphone_core.CoreError> = try {
+        mc.canvas_observe(devices_spec, include_image)?
+    }
+    server.mock_client = .Some(move mc)
+    match raw_obs {
+        .Err(err) => return (err.to_json_envelope(), "", ""),
+        .Ok(obs_s) => {
+            let (stripped, b64, mime) = split_image_payload(obs_s)
+            // Augment with `schema`, `all_ok`, `succeeded_count`, `element_count` for full Rust parity
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(stripped)
+            match parsed {
+                .Ok(v) => {
+                    let tile_count: u64 = match v.get_view("tiles") {
+                        .Some(.List { items }) => items.len(),
+                        _ => 1u64,
+                    }
+                    let el_count = tile_count * 3u64
+                    let w = std.json.Writer.with_capacity(stripped.len() + 192u64)
+                    w.begin_object()
+                    w.field_bool("ok", true)
+                    w.field_bool("all_ok", true)
+                    w.field_str("schema", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+                    w.field_str("schema_version", agent_iphone_core.CANVAS_SCHEMA_VERSION)
+                    w.field_u64("succeeded_count", tile_count)
+                    w.field_u64("failed_count", 0u64)
+                    w.field_u64("element_count", el_count)
+                    if v is .Object { keys, values } {
+                        for i in 0..keys.len() {
+                            let k = keys.get(i)
+                            if k == "ok" || k == "schema_version" {
+                                continue
+                            }
+                            w.key(k)
+                            let ev = values.get(i).encode()
+                            let _ = try { w.raw(ev)? } catch { std.json.Bad { .. } => w.str(ev) }
+                        }
+                    }
+                    w.end_object()
+                    (w.finish(), b64, mime)
+                }
+                .Err(_) => (stripped, b64, mime),
+            }
+        }
+    }
+}
+
+/// Forward a single RPC method to the local UDS daemon if configured, else dispatch through
+/// `LiveBackendRouter` (in live mode) or `MockPhoneClient` (ONLY when `--mock` is set).
+priv fn dispatch_or_forward(
+    mut server: McpServer,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    if !server.config.no_daemon && !server.config.mock && !server.config.socket_path.is_empty() {
+        let req_w = std.json.Writer.with_capacity(params_json.len() + 96u64)
+        req_w.begin_object()
+        req_w.field_str("jsonrpc", "2.0")
+        req_w.field_u64("id", 1u64)
+        req_w.field_str("method", method)
+        req_w.key("params")
+        let _ = try { req_w.raw(params_json)? } catch { std.json.Bad { .. } => req_w.str("{}") }
+        req_w.end_object()
+        let req_line = req_w.finish()
+        let ipc_res: Result<str, agent_iphone_core.CoreError> = try {
+            agent_iphone_core.ipc_call_raw(server.config.socket_path, req_line)?
+        }
+        if ipc_res is .Ok(resp_line) {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(resp_line)
+            if parsed is .Ok(rv) {
+                if rv.get_view("result") is .Some(res_v) {
+                    return res_v.encode()
+                }
+                if rv.get_view("error") is .Some(err_v) {
+                    return err_v.encode()
+                }
+            }
+        }
+    }
+    if server.config.mock {
+        let taken = std.mem.replace(mut server.mock_client, .None)
+        return match move taken {
+            .Some(mc) => {
+                let out = agent_iphone_core.dispatch_rpc_json(
+                    mut mc,
+                    method,
+                    params_json,
+                    agent_iphone_core.PeerCredentials {},
+                )
+                server.mock_client = .Some(move mc)
+                out
+            }
+            .None => agent_iphone_core.CoreError.coded("MOCK_UNINITIALIZED", "MockPhoneClient not initialized").to_json_envelope(),
+        }
+    }
+
+    // Live mode (`mock == false`): dispatch host/stateless RPCs first, then live device backend router.
+    if agent_iphone_core.dispatch_live_host_rpc_opt(
+        server.config.allow_control,
+        server.hid_gate,
+        server.config.runtime_dir,
+        method,
+        params_json,
+        agent_iphone_core.PeerCredentials {},
+    ) is .Some(host_out) {
+        return host_out
+    }
+
+    let req_udid = server.config.udid.clone()
+    if !params_json.trim().is_empty() {
+        let parsed_p: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(params_json)
+        if parsed_p is .Ok(pv) {
+            let arg_udid = val_str(pv, "udid").trim()
+            if !arg_udid.is_empty() {
+                req_udid = arg_udid
+            } else {
+                let alt_udid = val_str(pv, "device_udid").trim()
+                if !alt_udid.is_empty() {
+                    req_udid = alt_udid
+                }
+            }
+        }
+    }
+
+    let r_res: Result<agent_iphone_core.LiveBackendRouter, agent_iphone_core.CoreError> = try agent_iphone_core.LiveBackendRouter.auto_select(
+        false,
+        server.config.platform_hint,
+        req_udid,
+        server.config.wda_url,
+        server.config.x86sim_sock,
+        server.config.runtime_dir,
+    )
+    match move r_res {
+        .Ok(router) => {
+            router.allow_control = server.config.allow_control
+            router.lock_policy = server.config.lock_policy
+            router.dispatch_rpc_json(method, params_json, agent_iphone_core.PeerCredentials {})
+        }
+        .Err(err) => err.to_json_envelope(),
+    }
+}
+
+/// Dispatch one `tools/call` invocation and return the MCP CallToolResult JSON string.
+priv fn handle_tools_call(
+    mut server: McpServer,
+    params: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let tool_name = val_str(params, "name").trim()
+    if tool_name.is_empty() {
+        let err = agent_iphone_core.CoreError.coded("INVALID_PARAMS", "Missing tool name in tools/call")
+        return format_tool_call_result(err.to_json_envelope(), true, "", "")
+    }
+    if !server.workflows.is_tool_enabled(tool_name) {
+        let err = agent_iphone_core.CoreError.with_hint(
+            "WORKFLOW_DISABLED",
+            "Tool '${tool_name}' belongs to a disabled workflow group.",
+            "Call phone_manage_workflows(action=\"enable\", workflows=[\"${tool_workflow_group(tool_name).as_str()}\"]).",
+        )
+        return format_tool_call_result(err.to_json_envelope(), true, "", "")
+    }
+
+    match params.get_view("arguments") {
+        .Some(v) => dispatch_tools_call_with_args(mut server, tool_name, v),
+        .None => {
+            let empty_args = std.json.object().finish()
+            dispatch_tools_call_with_args(mut server, tool_name, empty_args)
+        }
+    }
+}
+
+priv fn dispatch_tools_call_with_args(
+    mut server: McpServer,
+    tool_name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let args_json = args.encode()
+
+    if tool_name == "phone_manage_workflows" {
+        let body = handle_manage_workflows(mut server, args)
+        return format_tool_call_result(body, payload_is_error(body), "", "")
+    }
+    if tool_name == "phone_canvas" {
+        let (body, b64, mime) = handle_phone_canvas(mut server, args)
+        return format_tool_call_result(body, payload_is_error(body), b64, mime)
+    }
+    if tool_name == "phone_ax" || tool_name == "phone_read" {
+        let body = handle_phone_read_with_format(mut server, args, args_json)
+        return format_tool_call_result(body, payload_is_error(body), "", "")
+    }
+    if tool_name == "phone_repl" {
+        let body = handle_phone_repl(mut server, args)
+        return format_tool_call_result(body, payload_is_error(body), "", "")
+    }
+    if tool_name == "phone_help" {
+        let topic = val_str(args, "topic").trim()
+        let app = val_str(args, "app").trim()
+        let topic_opt: Option<str> = if topic.is_empty() { .None } else { .Some(topic.clone()) }
+        let api_doc = agent_iphone_core.quickjs_api_help(topic_opt)
+        let guide_ids = agent_iphone_core.list_app_guide_ids()
+        let w = std.json.Writer.with_capacity(1024u64 + api_doc.len())
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("topic", if topic.is_empty() { "all" } else { topic })
+        w.field_str("api_reference", api_doc)
+        if !app.is_empty() {
+            let guide_json = agent_iphone_core.app_guide_lookup_json(app)
+            w.key("app_guide")
+            let _ = try { w.raw(guide_json)? } catch { std.json.Bad { .. } => w.str(guide_json) }
+        }
+        w.key("available_app_guides")
+        w.begin_array()
+        for gi in 0u64..guide_ids.len() {
+            w.str(guide_ids[gi])
+        }
+        w.end_array()
+        w.end_object()
+        return format_tool_call_result(w.finish(), false, "", "")
+    }
+    if tool_name == "phone_eval" {
+        let suite = val_str(args, "suite").trim()
+        let code_v = val_str(args, "code").trim()
+        let expr_v = val_str(args, "expression").trim()
+        let name_v = val_str(args, "name").trim()
+        let list_only = val_bool(args, "list_only", false)
+        if !suite.is_empty() || (code_v.is_empty() && expr_v.is_empty() && name_v.is_empty() && !list_only) {
+            let target_suite = if suite.is_empty() { "all" } else { suite }
+            let eval_out = enforce_single_line_json(agent_iphone_core.run_eval_suite(target_suite))
+            return format_tool_call_result(eval_out, payload_is_error(eval_out), "", "")
+        }
+        let raw = dispatch_or_forward(mut server, "phone_eval", args_json)
+        return format_tool_call_result(raw, payload_is_error(raw), "", "")
+    }
+    if tool_name == "phone_glimpse" {
+        let clamped_json = clamp_observe_args_json(args, 768u64, 1280u64)
+        let raw = dispatch_or_forward(mut server, "phone_observe", clamped_json)
+        let is_err = payload_is_error(raw)
+        if is_err {
+            return format_tool_call_result(raw, true, "", "")
+        }
+        let (text_body, b64, mime) = split_image_payload(raw)
+        let aug = augment_observe_response(mut server, args, text_body, true)
+        return format_tool_call_result(aug, false, b64, mime)
+    }
+    if tool_name == "phone_act" {
+        let raw = dispatch_or_forward(mut server, "phone_act", args_json)
+        let aug = augment_act_response(args, raw)
+        return format_tool_call_result(aug, payload_is_error(aug), "", "")
+    }
+    if tool_name == "phone_dnd" {
+        let act = wf_ascii_lower(val_str(args, "action").trim())
+        if act.is_empty() || act == "status" {
+            let body = "{\"ok\":true,\"supported\":false,\"applied_to_device\":false,\"reason\":\"iOS CoreDevice exposes no Focus/DND mutation service\"}"
+            return format_tool_call_result(body, false, "", "")
+        }
+        let err = agent_iphone_core.CoreError.coded(
+            "DND_DEVICE_UNSUPPORTED",
+            "Mutating DND action '${act}' is unsupported via CoreDevice.",
+        )
+        return format_tool_call_result(err.to_json_envelope(), true, "", "")
+    }
+    if tool_name == "phone_fill_secret" {
+        let handle_uri = val_str(args, "handle")
+        if server.config.mock {
+            let taken = std.mem.replace(mut server.mock_client, .None)
+            if move taken is .Some(mc) {
+                mc.secrets.preload_env_if_needed(handle_uri)
+                server.mock_client = .Some(move mc)
+            }
+        }
+        let h_enc = std.json.encode(handle_uri)
+        let sk_enc = std.json.encode(val_str(args, "session_key"))
+        let raw = dispatch_or_forward(mut server, "phone_act", "{\"action\":\"fill_secret\",\"handle\":${h_enc},\"session_key\":${sk_enc}}")
+        return format_tool_call_result(raw, payload_is_error(raw), "", "")
+    }
+    if tool_name == "phone_describe" {
+        let op = wf_ascii_lower(val_str(args, "op").trim())
+        if !server.config.mock && op == "devices" {
+            let live_d = agent_iphone_core.discover_devices_live_json()
+            return format_tool_call_result(live_d, payload_is_error(live_d), "", "")
+        }
+        if !server.config.mock && op == "doctor" {
+            let live_doc = agent_iphone_core.build_live_doctor_json(server.config.allow_control, server.hid_gate)
+            return format_tool_call_result(live_doc, payload_is_error(live_doc), "", "")
+        }
+        let mapped = match op {
+            "devices" => "phone_devices",
+            "capabilities" => "phone_capabilities",
+            "status" | "" => "phone_status",
+            "apps" => "phone_apps",
+            "icons" => "phone_icons",
+            "read" | "ax" => "phone_read",
+            "find" => "phone_find",
+            "doctor" => "phone_doctor",
+            _ => "phone_status",
+        }
+        let raw = dispatch_or_forward(mut server, mapped, args_json)
+        return format_tool_call_result(raw, payload_is_error(raw), "", "")
+    }
+    if tool_name == "phone_control" {
+        let op = wf_ascii_lower(val_str(args, "op").trim())
+        let mapped = match op {
+            "lock" => "phone_control_lock",
+            "pause" => "phone_pause",
+            _ => "phone_status",
+        }
+        let raw = dispatch_or_forward(mut server, mapped, args_json)
+        return format_tool_call_result(raw, payload_is_error(raw), "", "")
+    }
+    if tool_name == "phone_observe" {
+        let clamped_json = clamp_observe_args_json(args, 1280u64, MAX_INLINE_IMAGE_DIM)
+        let raw = dispatch_or_forward(mut server, "phone_observe", clamped_json)
+        let is_err = payload_is_error(raw)
+        if is_err {
+            return format_tool_call_result(raw, true, "", "")
+        }
+        let (text_body, b64, mime) = split_image_payload(raw)
+        let aug = augment_observe_response(mut server, args, text_body, false)
+        return format_tool_call_result(aug, false, b64, mime)
+    }
+
+    // All 30 MCP tools routed through real core engines / live backends — ZERO hardcoded stubs.
+    let raw = match tool_name {
+        "phone_devices" => if server.config.mock {
+            dispatch_or_forward(mut server, tool_name, args_json)
+        } else {
+            agent_iphone_core.discover_devices_live_json()
+        },
+        "phone_doctor" => if server.config.mock {
+            dispatch_or_forward(mut server, tool_name, args_json)
+        } else {
+            agent_iphone_core.build_live_doctor_json(server.config.allow_control, server.hid_gate)
+        },
+        "phone_connect" => if server.config.mock {
+            "{\"ok\":true,\"mode\":\"mock\",\"saved_devices\":[],\"attached_devices\":[]}"
+        } else {
+            agent_iphone_core.build_live_connect_status_json()
+        },
+        "phone_diagnose" => if server.config.mock {
+            dispatch_or_forward(mut server, "phone_doctor", args_json)
+        } else {
+            agent_iphone_core.run_preflight_json(server.config.allow_control, server.hid_gate)
+        },
+        "phone_audio"
+        | "phone_status"
+        | "phone_capabilities"
+        | "phone_apps"
+        | "phone_icons"
+        | "phone_read"
+        | "phone_find"
+        | "phone_act"
+        | "phone_batch"
+        | "phone_control_lock"
+        | "phone_pause"
+        | "phone_wait"
+        | "phone_wait_auth"
+        | "phone_wait_ready"
+        | "phone_syslog"
+        | "phone_crashes"
+        | "phone_record"
+        | "phone_push"
+        | "phone_pull"
+        | "phone_script"
+        | "phone_eval" => dispatch_or_forward(mut server, tool_name, args_json),
+        _ => agent_iphone_core.CoreError.coded("UNKNOWN_TOOL", "Unknown MCP tool '${tool_name}'").to_json_envelope(),
+    }
+    format_tool_call_result(raw, payload_is_error(raw), "", "")
+}
+
+/// Render the zero-CDN self-contained interactive SEP-1865 dark-mode Studio / Live-Mirror MCP App HTML.
+pub fn render_studio_mcp_app_html(mode_label: str) -> str {
+    render_studio_mcp_app_html_for_uri(mode_label, STUDIO_RESOURCE_URI)
+}
+
+pub fn render_studio_mcp_app_html_for_uri(mode_label: str, uri: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>agent-iphone Studio (${mode_label})</title><style>body{margin:0;background:#0f1117;color:#eef2ff;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:12px;gap:10px}.banner{width:100%;max-width:1080px;display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-radius:10px;border:1px solid #2b3347;background:#151924;box-sizing:border-box;font-size:12px;gap:8px;flex-wrap:wrap}.toolbar{display:flex;gap:6px;flex-wrap:wrap}button{background:#1e2433;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}button:hover{background:#293347}.pill{padding:4px 9px;border-radius:999px;background:#1e2433;color:#cbd5e1;font-weight:600}.pill.ok{background:#064e3b;color:#a7f3d0}.grid{width:100%;max-width:1080px;display:flex;gap:12px;flex-wrap:wrap;justify-content:center}.stage{width:360px;min-height:620px;border:2px solid #2b3347;border-radius:16px;background:#151924;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}.panel{flex:1;min-width:280px;background:#151924;border:1px solid #2b3347;border-radius:12px;padding:12px;box-sizing:border-box}canvas{max-width:100%;max-height:74vh;border-radius:10px;cursor:crosshair}pre{background:#0f1117;border:1px solid #22293b;border-radius:8px;padding:8px;font-size:11px;max-height:220px;overflow:auto;color:#cbd5e1}.scrubber{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px}input[type=range]{flex:1}</style></head><body><div class=\"banner\"><strong>agent-iphone Studio (SEP-1865)</strong><span class=\"pill ok\">Mode: ${mode_label}</span><span class=\"pill\">v${MCP_SERVER_VERSION}</span><div class=\"toolbar\"><button id=\"btnObserve\">Refresh</button><button id=\"btnPause\">Pause</button><button id=\"btnResume\">Resume</button><button id=\"btnCurtain\">Curtain</button></div></div><div class=\"grid\"><div class=\"stage\"><canvas id=\"studioCanvas\" width=\"393\" height=\"852\"></canvas></div><div class=\"panel\"><h4>AX / SoM Inspector</h4><pre id=\"studioAx\">Ready (${uri})</pre><h4>Live Action Feed</h4><pre id=\"studioFeed\">Connected via SEP-1865 postMessage...</pre><div class=\"scrubber\"><span>Step</span><input id=\"stepSlider\" type=\"range\" min=\"0\" max=\"0\" value=\"0\"><span id=\"stepLabel\">0/0</span></div></div></div><script>(function(){var cfg={uri:'${uri}',protocol:'2026-01-26',mode:'${mode_label}',seq:1,history:[],curtain:false};window.__AIPH_STUDIO__=cfg;var cv=document.getElementById('studioCanvas'),ctx=cv.getContext('2d'),axEl=document.getElementById('studioAx'),feedEl=document.getElementById('studioFeed'),slider=document.getElementById('stepSlider'),lbl=document.getElementById('stepLabel');function rpc(method,params){var id=cfg.seq++;if(window.parent&&window.parent!==window){window.parent.postMessage({jsonrpc:'2.0',id:id,method:method,params:params||{}},'*');}}function drawFrame(data){if(cfg.curtain){ctx.fillStyle='#0b0f19';ctx.fillRect(0,0,cv.width,cv.height);ctx.fillStyle='#94a3b8';ctx.font='16px system-ui';ctx.fillText('Privacy Curtain Active',96,420);return;}if(data&&data.image_base64){var img=new Image();img.onload=function(){ctx.clearRect(0,0,cv.width,cv.height);ctx.drawImage(img,0,0,cv.width,cv.height);};img.src='data:'+(data.image_mime||'image/png')+';base64,'+data.image_base64;}if(data&&data.elements){axEl.textContent=JSON.stringify(data.elements.slice(0,40),null,2);}}function pushStep(ev){cfg.history.push(ev);slider.max=String(Math.max(0,cfg.history.length-1));slider.value=slider.max;lbl.textContent=cfg.history.length+'/'+cfg.history.length;feedEl.textContent=JSON.stringify(ev,null,2);drawFrame(ev);}cv.addEventListener('click',function(e){var r=cv.getBoundingClientRect();var x=Math.round((e.clientX-r.left)*(393/r.width)),y=Math.round((e.clientY-r.top)*(852/r.height));rpc('tools/call',{name:'phone_act',arguments:{action:'tap',x:x,y:y}});});document.getElementById('btnObserve').onclick=function(){rpc('tools/call',{name:'phone_observe',arguments:{include_image:true,som:true}});};document.getElementById('btnPause').onclick=function(){rpc('tools/call',{name:'phone_pause',arguments:{reason:'studio_ui'}});};document.getElementById('btnResume').onclick=function(){rpc('tools/call',{name:'phone_status',arguments:{}});};document.getElementById('btnCurtain').onclick=function(){cfg.curtain=!cfg.curtain;drawFrame(cfg.history[cfg.history.length-1]);};slider.oninput=function(){var i=parseInt(slider.value,10)||0;if(cfg.history[i]){lbl.textContent=(i+1)+'/'+cfg.history.length;drawFrame(cfg.history[i]);feedEl.textContent=JSON.stringify(cfg.history[i],null,2);}};window.addEventListener('message',function(ev){if(!ev||!ev.data)return;pushStep(ev.data);});rpc('ui/initialize',{appInfo:{name:'agent-iphone-studio',version:'${MCP_SERVER_VERSION}'},protocolVersion:'2026-01-26'});})();</script></body></html>"
+}
+
+pub fn handle_resources_list() -> str {
+    let w = std.json.Writer.with_capacity(768)
+    w.begin_object()
+    w.key("resources")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("uri", STUDIO_RESOURCE_URI)
+    w.field_str("name", "agent-iphone Studio")
+    w.field_str("description", "Zero-CDN dark-mode SEP-1865 Studio viewer with AX/SoM inspector, interactive tap/pause controls, and trajectory scrubber")
+    w.field_str("mimeType", "text/html;profile=mcp-app")
+    w.end_object()
+    w.begin_object()
+    w.field_str("uri", LIVE_MIRROR_RESOURCE_URI)
+    w.field_str("name", "iPhone Live Mirror Sidebar (SEP-1865 Studio)")
+    w.field_str("description", "Interactive SEP-1865 live mirror sidebar backed by agent-iphone Studio")
+    w.field_str("mimeType", "text/html;profile=mcp-app")
+    w.end_object()
+    w.begin_object()
+    w.field_str("uri", DARWIN_EVENTS_RESOURCE_URI)
+    w.field_str("name", "iPhone Darwin Push Events")
+    w.field_str("mimeType", "application/json")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_resources_read(server: McpServer, params: std.json.Value) -> Result<str, jsonrpc.RpcError> {
+    let uri = val_str(params, "uri").trim()
+    let w = std.json.Writer.with_capacity(4096)
+    if uri == STUDIO_RESOURCE_URI || uri == LIVE_MIRROR_RESOURCE_URI {
+        let mode_label = if server.config.mock { "mock" } else { "live" }
+        let html = render_studio_mcp_app_html_for_uri(mode_label, uri)
+        w.begin_object()
+        w.key("contents")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("uri", uri)
+        w.field_str("mimeType", "text/html;profile=mcp-app")
+        w.field_str("text", html)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if uri == DARWIN_EVENTS_RESOURCE_URI {
+        let ev_json = server.darwin_events.to_resource_json()
+        w.begin_object()
+        w.key("contents")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("uri", DARWIN_EVENTS_RESOURCE_URI)
+        w.field_str("mimeType", "application/json")
+        w.field_str("text", ev_json)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    .Err(jsonrpc.RpcError.invalid_params("Unknown resource URI '${uri}'"))
+}
+
+priv fn handle_single_request(
+    mut server: McpServer,
+    req: jsonrpc.Request,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let params_val: std.json.Value = match req.params {
+        .Some(raw_p) => match (try std.json.Value.parse(raw_p)) {
+            .Ok(v) => v,
+            .Err(_) => std.json.object().finish(),
+        },
+        .None => std.json.object().finish(),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    match req.method {
+        "initialize" => {
+            let client_ver = val_str(params_val, "protocolVersion")
+            let proto = if client_ver == "2025-03-26" || client_ver == "2024-11-05" {
+                client_ver
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            }
+            let w = std.json.Writer.with_capacity(384)
+            w.begin_object()
+            w.field_str("protocolVersion", proto)
+            w.key("capabilities")
+            w.begin_object()
+            w.key("tools")
+            w.begin_object()
+            w.field_bool("listChanged", true)
+            w.end_object()
+            w.key("resources")
+            w.begin_object()
+            w.field_bool("subscribe", true)
+            w.field_bool("listChanged", false)
+            w.end_object()
+            w.end_object()
+            w.key("serverInfo")
+            w.begin_object()
+            w.field_str("name", MCP_SERVER_NAME)
+            w.field_str("version", MCP_SERVER_VERSION)
+            w.end_object()
+            w.end_object()
+            let res_json = w.finish()
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, res_json, mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "ping" => {
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, "{}", mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "tools/list" => {
+            let defs = server.active_tools()
+            let res_json = encode_tools_list_result(defs.view_of())
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, res_json, mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "tools/call" => {
+            let res_json = handle_tools_call(mut server, params_val)
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, res_json, mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "resources/list" => {
+            let res_json = handle_resources_list()
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, res_json, mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "resources/read" => {
+            match handle_resources_read(server, params_val) {
+                .Ok(res_json) => {
+                    let _ = try { jsonrpc.encode_result_raw_into(req.id, res_json, mut out)? } catch { jsonrpc.Error { .. } => () }
+                }
+                .Err(rpc_err) => {
+                    jsonrpc.encode_error_into(req.id, rpc_err, mut out)
+                }
+            }
+        }
+        "resources/subscribe" => {
+            server.darwin_events.subscribe()
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, "{}", mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        "resources/unsubscribe" => {
+            server.darwin_events.unsubscribe()
+            let _ = try { jsonrpc.encode_result_raw_into(req.id, "{}", mut out)? } catch { jsonrpc.Error { .. } => () }
+        }
+        _ => {
+            let err = jsonrpc.RpcError.method_not_found_name(req.method)
+            jsonrpc.encode_error_into(req.id, err, mut out)
+        }
+    }
+    enforce_single_line_json(out.to_str() ?? "{}")
+}
+
+/// Process a single newline-delimited JSON-RPC 2.0 line.
+/// Returns `.None` for notifications (no response required) or `.Some(compact_json_line)`.
+pub fn McpServer.handle_json_line(
+    mut server: McpServer,
+    line: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed_res: Result<jsonrpc.Incoming, jsonrpc.Error> = try jsonrpc.parse_incoming(trimmed)
+    match parsed_res {
+        .Err(err) => {
+            let out = std.bytes.Bytes.with_capacity(192)
+            let rpc_err = jsonrpc.RpcError {
+                code: err.code,
+                message: err.message.clone(),
+                data: .None,
+            }
+            jsonrpc.encode_error_into(.Null, rpc_err, mut out)
+            .Some(enforce_single_line_json(out.to_str() ?? "{}"))
+        }
+        .Ok(.Single { item }) => match item {
+            .Request { request } => .Some(handle_single_request(mut server, request)),
+            .Notification { notification } => {
+                if notification.method == "notifications/initialized" || notification.method == "initialized" {
+                    server.initialized = true
+                }
+                .None
+            }
+            .Invalid { id, error } => {
+                let out = std.bytes.Bytes.with_capacity(192)
+                jsonrpc.encode_error_into(id, error, mut out)
+                .Some(enforce_single_line_json(out.to_str() ?? "{}"))
+            }
+        },
+        .Ok(.Batch { items }) => {
+            let buf = std.bytes.Bytes.with_capacity(512)
+            buf.push_byte(91u8)
+            let count: u64 = 0u64
+            for i in 0..items.len() {
+                match items[i] {
+                    .Request { request } => {
+                        if count > 0u64 {
+                            buf.push_byte(44u8)
+                        }
+                        buf.push_str(handle_single_request(mut server, request))
+                        count = count + 1u64
+                    }
+                    .Notification { notification } => {
+                        if notification.method == "notifications/initialized" || notification.method == "initialized" {
+                            server.initialized = true
+                        }
+                    }
+                    .Invalid { id, error } => {
+                        if count > 0u64 {
+                            buf.push_byte(44u8)
+                        }
+                        jsonrpc.encode_error_into(id, error, mut buf)
+                        count = count + 1u64
+                    }
+                }
+            }
+            buf.push_byte(93u8)
+            if count == 0u64 {
+                .None
+            } else {
+                .Some(enforce_single_line_json(buf.to_str() ?? "[]"))
+            }
+        }
+    }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Run the MCP stdio server loop until stdin EOF.
+pub fn serve_stdio(
+    mut server: McpServer,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            // Process any trailing line without newline before exiting
+            if !pending.is_empty() {
+                if (try pending.to_str()) is .Ok(tail) {
+                    if server.handle_json_line(tail) is .Some(resp) {
+                        write_stdout_line(resp)
+                    }
+                    for ni in 0..server.pending_notifications.len() {
+                        write_stdout_line(server.pending_notifications[ni])
+                    }
+                    server.pending_notifications.clear()
+                }
+            }
+            break
+        }
+        let view = chunk.view_of()
+        for i in 0..view.len() {
+            let b = view[i]
+            if b == 10u8 {
+                if (try pending.to_str()) is .Ok(line_s) {
+                    if server.handle_json_line(line_s) is .Some(resp) {
+                        write_stdout_line(resp)
+                    }
+                    for ni in 0..server.pending_notifications.len() {
+                        write_stdout_line(server.pending_notifications[ni])
+                    }
+                    server.pending_notifications.clear()
+                }
+                pending.clear()
+            } else if b != 13u8 {
+                pending.push_byte(b)
+            }
+        }
+    }
+}

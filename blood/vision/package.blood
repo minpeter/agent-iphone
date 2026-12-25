@@ -1,0 +1,32 @@
+/// Layer 2: Pure-Blood vision & image analysis using `pkg/image` + `pkg/regex`:
+/// coordinate transforms, visual diff, screenshot budget, Cobalt SoM + grid overlays,
+/// banner/call guards, OTP redaction, AX+OCR fusion, and AX wireframe synthesis.
+Package {
+    name: "agent_iphone_vision"
+    caps: [.Fs, .Net, .Clock, .Env, .Process]
+    test_caps: [.Fs, .Net, .Clock, .Env, .Process]
+    deps: [
+        Dep { name: "agent_iphone_protocol", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Env] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "aiph_ort_is_available",
+            "aiph_ort_version",
+            "aiph_ort_session_open",
+            "aiph_ort_session_close",
+            "aiph_ort_session_io_counts",
+            "aiph_ort_run_f32",
+        ]
+        linux: Link {
+            c_sources: ["c/ort_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["dl"]
+        }
+        macos: Link {
+            c_sources: ["c/ort_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

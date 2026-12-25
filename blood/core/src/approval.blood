@@ -1,0 +1,1290 @@
+/// PR #42 agent caller detection, anti-self-approval guard, and HMAC-SHA256 Approval Broker
+/// (`agent_iphone_core`).
+///
+/// Hard invariants:
+/// - Agents MUST NEVER self-approve pending approval requests (`SELF_APPROVAL_BLOCKED`).
+/// - Agent-initiated persistent stops require both a non-empty `reason` (`AGENT_STOP_REASON_REQUIRED`)
+///   and explicit `confirm_self_lockout` (`AGENT_STOP_CONFIRMATION_REQUIRED`).
+/// - All approval tokens and queue MACs use RFC 2104 HMAC-SHA256 built over `SessionHasher`
+///   (OpenSSL in production, pure FIPS 180-4 SHA-256 in sandboxed tests; NEVER `std.crypto`).
+/// - Listing pending approvals NEVER exposes `token_mac` to callers.
+namespace agent_iphone_core
+
+pub const AGENT_PID_ENV: str = "AGENT_IPHONE_AGENT_PID"
+pub const AGENT_PROCESS_MARKER_ENV: str = "AGENT_IPHONE_AGENT_PROCESS"
+pub const DANGEROUSLY_ALLOW_AGENT_STOP_FLAG: str = "--dangerously-allow-agent-stop"
+pub const AGENT_STOP_REASON_REQUIRED_CODE: str = "AGENT_STOP_REASON_REQUIRED"
+pub const AGENT_STOP_CONFIRMATION_REQUIRED_CODE: str = "AGENT_STOP_CONFIRMATION_REQUIRED"
+pub const SELF_APPROVAL_BLOCKED_CODE: str = "SELF_APPROVAL_BLOCKED"
+pub const APPROVAL_QUEUE_SUBDIR: str = "approvals"
+pub const APPROVAL_QUEUE_FILENAME: str = "queue.json"
+pub const APPROVALS_FILENAME: str = "approvals.json"
+pub const APPROVAL_HMAC_KEY_FILENAME: str = ".approvals.hmac.key"
+pub const SIGNED_APPROVALS_ENVELOPE_VERSION: u32 = 1u32
+pub const ERR_APPROVAL_STORE_TAMPERED: str = "APPROVAL_STORE_TAMPERED"
+pub const ERR_APPROVAL_STORE_CORRUPT: str = "APPROVAL_STORE_CORRUPT"
+pub const ERR_APPROVAL_STORE_LEGACY_UNSIGNED: str = "APPROVAL_STORE_LEGACY_UNSIGNED"
+pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60u64
+pub const MAX_APPROVAL_TTL_SECS: u64 = 3600u64
+
+pub const AGENT_CALLER_ENV_VARS: [str; 22] = [
+    "AGENT_IPHONE_AGENT_PROCESS",
+    "AGENT_IPHONE_AGENT_PID",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "AMP_THREAD_ID",
+    "AGENT_SESSION",
+    "T3_THREAD_ID",
+    "T3CODE_THREAD_ID",
+    "T3_ACP_MCP_ENDPOINT",
+    "MCP_CLIENT",
+    "MCP_SERVER",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "HERMES_AGENT",
+    "OPENCLAW_AGENT",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+]
+
+/// Structured result of checking whether the caller runs inside an AI agent / MCP harness.
+@derive(Eq, Show, std.Json)
+pub struct AgentCallerDetection {
+    pub is_agent: bool
+    pub signals: Vec<str> = []
+}
+
+priv fn appr_is_false_marker(raw: str) -> bool {
+    let low = ascii_lower(raw.trim())
+    low.is_empty() || low == "0" || low == "false" || low == "no" || low == "off"
+}
+
+priv fn appr_is_known_agent_env(key: str) -> bool {
+    for i in 0..AGENT_CALLER_ENV_VARS.len() {
+        if AGENT_CALLER_ENV_VARS[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure helper evaluating an explicit `(key, value)` environment slice for agent caller signals.
+pub fn detect_agent_caller_from_env(env_pairs: [(str, str)]) -> AgentCallerDetection {
+    let signals = Vec.new<str>()
+    for i in 0..env_pairs.len() {
+        let key = env_pairs[i].0
+        let val = env_pairs[i].1
+        if !appr_is_known_agent_env(key) {
+            continue
+        }
+        if key == AGENT_PROCESS_MARKER_ENV {
+            if !appr_is_false_marker(val) {
+                signals.push("env:${key}")
+            }
+        } else if !val.trim().is_empty() {
+            signals.push("env:${key}")
+        }
+    }
+    AgentCallerDetection {
+        is_agent: !signals.is_empty(),
+        signals,
+    }
+}
+
+/// Inspect the current process environment for AI agent / MCP harness indicators (PR #42).
+pub fn detect_agent_caller() -> AgentCallerDetection needs { std.sys.Env } {
+    let signals = Vec.new<str>()
+    for i in 0..AGENT_CALLER_ENV_VARS.len() {
+        let key = AGENT_CALLER_ENV_VARS[i]
+        if std.sys.Env.var(key) is .Some(val) {
+            if key == AGENT_PROCESS_MARKER_ENV {
+                if !appr_is_false_marker(val) {
+                    signals.push("env:${key}")
+                }
+            } else if !val.trim().is_empty() {
+                signals.push("env:${key}")
+            }
+        }
+    }
+    AgentCallerDetection {
+        is_agent: !signals.is_empty(),
+        signals,
+    }
+}
+
+/// PR #42 stop self-lockout guard:
+/// Prevents an AI agent from accidentally latching the human-only halt (`OPERATOR_ONLY`)
+/// without both a non-empty `reason` and explicit `confirm_self_lockout = true`.
+pub fn check_agent_stop_guard(
+    is_agent: bool,
+    reason: str,
+    confirm_self_lockout: bool,
+) fails { CoreError } {
+    if !is_agent {
+        return
+    }
+    if reason.trim().is_empty() {
+        fail CoreError.with_hint(
+            AGENT_STOP_REASON_REQUIRED_CODE,
+            "Agent-initiated persistent stop requires a non-empty reason.",
+            "Pass --reason \"...\" explaining why human takeover is required.",
+        )
+    }
+    if !confirm_self_lockout {
+        fail CoreError.with_hint(
+            AGENT_STOP_CONFIRMATION_REQUIRED_CODE,
+            "Refusing agent-initiated persistent stop without explicit self-lockout confirmation.",
+            "Pass ${DANGEROUSLY_ALLOW_AGENT_STOP_FLAG} (or confirm_self_lockout=true) to confirm latching human-only stop.",
+        )
+    }
+}
+
+/// Refuse agent self-approval or self-resume (`SELF_APPROVAL_BLOCKED`).
+pub fn check_anti_self_approval(caller_is_agent: bool, target_desc: str) fails { CoreError } {
+    if caller_is_agent {
+        fail CoreError.with_hint(
+            SELF_APPROVAL_BLOCKED_CODE,
+            "Refusing agent self-approval for '${target_desc}'.",
+            "Human approval or resume must be executed from an independent local operator terminal or gateway UI.",
+        )
+    }
+}
+
+// ============================================================================
+// RFC 2104 HMAC-SHA256 over `SessionHasher` (zero `std.crypto`)
+// ============================================================================
+
+priv fn appr_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn appr_hex_decode(hex: str) -> Vec<u8> fails { CoreError } {
+    let raw: [u8] = hex.trim()
+    if raw.len() == 0u64 || (raw.len() % 2u64) != 0u64 {
+        fail CoreError.coded("CRYPTO_ERROR", "Invalid hex digest length")
+    }
+    let out = Vec.with_capacity<u8>(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let .Some(hi) = appr_hex_nibble(raw[i]) else {
+            fail CoreError.coded("CRYPTO_ERROR", "Invalid hex character in digest")
+        }
+        let .Some(lo) = appr_hex_nibble(raw[i + 1u64]) else {
+            fail CoreError.coded("CRYPTO_ERROR", "Invalid hex character in digest")
+        }
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    out
+}
+
+/// Constant-time string comparison for HMAC digests and approval tokens.
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < ba.len() {
+        diff = diff | (ba[i] ^ bb[i])
+        i = i + 1u64
+    }
+    diff == 0u8
+}
+
+/// Standard RFC 2104 HMAC-SHA256 returning a 64-char lowercase hex MAC via `SessionHasher`.
+pub fn hmac_sha256_hex(
+    key: [u8],
+    message: [u8],
+) -> str needs { SessionHasher } fails { CoreError } {
+    let block_key = Vec.filled<u8>(64u64, 0u8)
+    if key.len() > 64u64 {
+        let hashed_hex = SessionHasher.sha256_hex(key)?
+        let hashed = appr_hex_decode(hashed_hex)?
+        let n = std.num.min<u64>(hashed.len(), 64u64)
+        for i in 0..n {
+            block_key[i] = hashed[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            block_key[i] = key[i]
+        }
+    }
+
+    let inner_buf = Vec.with_capacity<u8>(64u64 + message.len())
+    for i in 0u64..64u64 {
+        inner_buf.push(block_key[i] ^ 0x36u8)
+    }
+    for i in 0..message.len() {
+        inner_buf.push(message[i])
+    }
+    let inner_hex = SessionHasher.sha256_hex(inner_buf.view_of())?
+    let inner_bytes = appr_hex_decode(inner_hex)?
+
+    let outer_buf = Vec.with_capacity<u8>(64u64 + inner_bytes.len())
+    for i in 0u64..64u64 {
+        outer_buf.push(block_key[i] ^ 0x5cu8)
+    }
+    for i in 0..inner_bytes.len() {
+        outer_buf.push(inner_bytes[i])
+    }
+    SessionHasher.sha256_hex(outer_buf.view_of())?
+}
+
+/// Pure RFC 2104 HMAC-SHA256 returning a 64-char lowercase hex MAC over `sha256_fips180_hex`
+/// (zero `std.crypto`, no service capability required).
+pub fn hmac_sha256_fips180_hex(key: [u8], message: [u8]) -> str fails { CoreError } {
+    let block_key = Vec.filled<u8>(64u64, 0u8)
+    if key.len() > 64u64 {
+        let hashed_hex = sha256_fips180_hex(key)
+        let hashed = appr_hex_decode(hashed_hex)?
+        let n = std.num.min<u64>(hashed.len(), 64u64)
+        for i in 0u64..n {
+            block_key[i] = hashed[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            block_key[i] = key[i]
+        }
+    }
+
+    let inner_buf = Vec.with_capacity<u8>(64u64 + message.len())
+    for i in 0u64..64u64 {
+        inner_buf.push(block_key[i] ^ 0x36u8)
+    }
+    for i in 0u64..message.len() {
+        inner_buf.push(message[i])
+    }
+    let inner_hex = sha256_fips180_hex(inner_buf.view_of())
+    let inner_bytes = appr_hex_decode(inner_hex)?
+
+    let outer_buf = Vec.with_capacity<u8>(64u64 + inner_bytes.len())
+    for i in 0u64..64u64 {
+        outer_buf.push(block_key[i] ^ 0x5cu8)
+    }
+    for i in 0u64..inner_bytes.len() {
+        outer_buf.push(inner_bytes[i])
+    }
+    sha256_fips180_hex(outer_buf.view_of())
+}
+
+/// Direct OpenSSL RFC 2104 HMAC-SHA256 using `agent_iphone_protocol.ossl_sha256_hex` (zero `std.crypto`).
+pub fn hmac_sha256_ossl_hex(
+    key: [u8],
+    message: [u8],
+) -> str needs { agent_iphone_protocol.OpenSsl } fails { CoreError } {
+    let block_key = Vec.filled<u8>(64u64, 0u8)
+    if key.len() > 64u64 {
+        let hashed_hex = try {
+            agent_iphone_protocol.ossl_sha256_hex(key)?
+        } catch {
+            agent_iphone_protocol.CryptoError { message, .. } => {
+                fail CoreError.coded("CRYPTO_ERROR", "OpenSSL SHA-256 failed: ${message}")
+            }
+        }
+        let hashed = appr_hex_decode(hashed_hex)?
+        let n = std.num.min<u64>(hashed.len(), 64u64)
+        for i in 0u64..n {
+            block_key[i] = hashed[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            block_key[i] = key[i]
+        }
+    }
+
+    let inner_buf = Vec.with_capacity<u8>(64u64 + message.len())
+    for i in 0u64..64u64 {
+        inner_buf.push(block_key[i] ^ 0x36u8)
+    }
+    for i in 0u64..message.len() {
+        inner_buf.push(message[i])
+    }
+    let inner_hex = try {
+        agent_iphone_protocol.ossl_sha256_hex(inner_buf.view_of())?
+    } catch {
+        agent_iphone_protocol.CryptoError { message, .. } => {
+            fail CoreError.coded("CRYPTO_ERROR", "OpenSSL SHA-256 failed: ${message}")
+        }
+    }
+    let inner_bytes = appr_hex_decode(inner_hex)?
+
+    let outer_buf = Vec.with_capacity<u8>(64u64 + inner_bytes.len())
+    for i in 0u64..64u64 {
+        outer_buf.push(block_key[i] ^ 0x5cu8)
+    }
+    for i in 0u64..inner_bytes.len() {
+        outer_buf.push(inner_bytes[i])
+    }
+    try {
+        agent_iphone_protocol.ossl_sha256_hex(outer_buf.view_of())?
+    } catch {
+        agent_iphone_protocol.CryptoError { message, .. } => {
+            fail CoreError.coded("CRYPTO_ERROR", "OpenSSL SHA-256 failed: ${message}")
+        }
+    }
+}
+
+// ============================================================================
+// HMAC-SHA256 Sealed `approvals.json` Envelope Generation & Verification (v0.5.0)
+// ============================================================================
+
+priv fn appr_is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn appr_scan_json_string_end(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if start >= n || bytes[start] != 34u8 {
+        return .None
+    }
+    let pos = start + 1u64
+    let escaped = false
+    while pos < n {
+        let b = bytes[pos]
+        if escaped {
+            escaped = false
+        } else if b == 92u8 {
+            // '\\'
+            escaped = true
+        } else if b == 34u8 {
+            // '"'
+            return .Some(pos + 1u64)
+        }
+        pos = pos + 1u64
+    }
+    .None
+}
+
+/// Extract the exact raw compacted JSON value of a top-level object field (`target_key`)
+/// while rejecting duplicate top-level keys (prevents JSON key-smuggling bypasses).
+pub fn extract_compact_top_level_field(raw: str, target_key: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len && appr_is_json_ws(bytes[i]) {
+        i = i + 1u64
+    }
+    if i >= len || bytes[i] != 123u8 {
+        // '{'
+        return .None
+    }
+    i = i + 1u64
+
+    let seen_keys = Set.new<str>()
+    let found: Option<str> = .None
+
+    while i < len && appr_is_json_ws(bytes[i]) {
+        i = i + 1u64
+    }
+    if i < len && bytes[i] == 125u8 {
+        // '}'
+        i = i + 1u64
+        while i < len && appr_is_json_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        return if i == len { found } else { .None }
+    }
+
+    loop {
+        while i < len && appr_is_json_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        let .Some(key_end) = appr_scan_json_string_end(bytes, i) else {
+            return .None
+        }
+        let key_slice_v: view str = raw[i..key_end]
+        let key_slice = key_slice_v.to_owned()
+        let key_val_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(key_slice)
+        let decoded_key = match move key_val_res {
+            .Ok(kv) => match kv.as_str() {
+                .Some(s) => s.clone(),
+                .None => return .None,
+            },
+            .Err(_) => return .None,
+        }
+        if seen_keys.contains(decoded_key) {
+            return .None
+        }
+        let _ = seen_keys.insert(decoded_key.clone())
+
+        i = key_end
+        while i < len && appr_is_json_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        if i >= len || bytes[i] != 58u8 {
+            // ':'
+            return .None
+        }
+        i = i + 1u64
+        while i < len && appr_is_json_ws(bytes[i]) {
+            i = i + 1u64
+        }
+
+        let capture = decoded_key == target_key
+        let compacted = std.bytes.Bytes.with_capacity(128u64)
+        let depth: u64 = 0u64
+        let value_start = i
+        loop {
+            if i >= len {
+                if depth == 0u64 && i > value_start {
+                    break
+                }
+                return .None
+            }
+            let b = bytes[i]
+            if b == 34u8 {
+                // '"'
+                let .Some(s_end) = appr_scan_json_string_end(bytes, i) else {
+                    return .None
+                }
+                if capture {
+                    let sv: view str = raw[i..s_end]
+                    compacted.push_str(sv.to_owned())
+                }
+                i = s_end
+                if depth == 0u64 {
+                    break
+                }
+            } else if b == 123u8 || b == 91u8 {
+                // '{' or '['
+                depth = depth + 1u64
+                if capture {
+                    compacted.push_byte(b)
+                }
+                i = i + 1u64
+            } else if b == 125u8 || b == 93u8 {
+                // '}' or ']'
+                if depth == 0u64 {
+                    break
+                }
+                depth = depth - 1u64
+                if capture {
+                    compacted.push_byte(b)
+                }
+                i = i + 1u64
+                if depth == 0u64 {
+                    break
+                }
+            } else if b == 44u8 && depth == 0u64 {
+                // ','
+                break
+            } else if appr_is_json_ws(b) {
+                if depth == 0u64 && i > value_start {
+                    break
+                }
+                i = i + 1u64
+            } else {
+                if b >= 128u8 {
+                    return .None
+                }
+                if capture {
+                    compacted.push_byte(b)
+                }
+                i = i + 1u64
+            }
+        }
+        if i == value_start {
+            return .None
+        }
+        if capture {
+            found = .Some(compacted.to_str() ?? "")
+        }
+
+        while i < len && appr_is_json_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        if i >= len {
+            return .None
+        }
+        if bytes[i] == 44u8 {
+            // ','
+            i = i + 1u64
+            continue
+        }
+        if bytes[i] == 125u8 {
+            // '}'
+            i = i + 1u64
+            break
+        }
+        return .None
+    }
+
+    while i < len && appr_is_json_ws(bytes[i]) {
+        i = i + 1u64
+    }
+    if i != len {
+        return .None
+    }
+    found
+}
+
+priv fn appr_compact_json_state(state_json: str) -> str fails { CoreError } {
+    let val = try {
+        std.json.Value.parse(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded(ERR_APPROVAL_STORE_CORRUPT, "Invalid approvals state JSON."),
+    }
+    val.encode()
+}
+
+priv fn appr_format_sealed_envelope(compact_state: str, mac_hex: str) -> str {
+    "{\"version\":${SIGNED_APPROVALS_ENVELOPE_VERSION},\"state\":${compact_state},\"hmac_sha256\":\"${mac_hex}\"}"
+}
+
+priv fn appr_is_legacy_unsigned_state(root: std.json.Value) -> bool {
+    if root.get_view("hmac_sha256").is_some() || root.get_view("state").is_some() {
+        return false
+    }
+    let has_cards = match root.get_view("cards") {
+        .Some(v) => v.encode().starts_with("{"),
+        .None => false,
+    }
+    let has_creds = match root.get_view("credentials") {
+        .Some(v) => v.encode().starts_with("{"),
+        .None => false,
+    }
+    let has_reqs = match root.get_view("requests") {
+        .Some(v) => v.is_array(),
+        .None => false,
+    }
+    has_cards || has_creds || has_reqs
+}
+
+priv fn appr_parse_and_extract_envelope(envelope_json: str) -> (str, str) fails { CoreError } {
+    let root = try {
+        std.json.Value.parse(envelope_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded(ERR_APPROVAL_STORE_CORRUPT, "Failed to parse approvals.json."),
+    }
+    let hmac_opt: Option<str> = match root.get_view("hmac_sha256") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some(hmac_hex) = hmac_opt else {
+        if appr_is_legacy_unsigned_state(root) {
+            fail CoreError.coded(
+                ERR_APPROVAL_STORE_LEGACY_UNSIGNED,
+                "Legacy unsigned approvals.json detected; migrate or reset from an interactive operator terminal.",
+            )
+        }
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    let ver_opt: Option<u64> = match root.get_view("version") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    if ver_opt != .Some(SIGNED_APPROVALS_ENVELOPE_VERSION.to_u64()) {
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    // Require exact 32-byte (64 hex char) HMAC-SHA256 tag
+    let tag_res: Result<Vec<u8>, CoreError> = try appr_hex_decode(hmac_hex)
+    match move tag_res {
+        .Ok(b) => {
+            if b.len() != 32u64 {
+                fail CoreError.coded(
+                    ERR_APPROVAL_STORE_TAMPERED,
+                    "approvals.json failed HMAC-SHA256 integrity verification",
+                )
+            }
+        }
+        .Err(_) => {
+            fail CoreError.coded(
+                ERR_APPROVAL_STORE_TAMPERED,
+                "approvals.json failed HMAC-SHA256 integrity verification",
+            )
+        }
+    }
+    let .Some(compact_state) = extract_compact_top_level_field(envelope_json, "state") else {
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    // Validate extracted state parses cleanly as JSON
+    let _ = try {
+        std.json.Value.parse(compact_state)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded(ERR_APPROVAL_STORE_CORRUPT, "Malformed authenticated approvals.json state."),
+    }
+    (compact_state, ascii_lower(hmac_hex))
+}
+
+/// Seal a JSON approvals state string into an HMAC-SHA256 signed `approvals.json` envelope
+/// using the active `SessionHasher` (OpenSSL in production, FIPS 180-4 in tests).
+pub fn seal_approvals_envelope(
+    state_json: str,
+    secret: str,
+) -> str needs { SessionHasher } fails { CoreError } {
+    if secret.trim().is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "HMAC seal secret must not be empty.")
+    }
+    let compact_state = appr_compact_json_state(state_json)?
+    let mac = hmac_sha256_hex(secret, compact_state)?
+    appr_format_sealed_envelope(compact_state, mac)
+}
+
+/// Seal a JSON approvals state string into an HMAC-SHA256 signed `approvals.json` envelope
+/// using pure FIPS 180-4 SHA-256 (`sha256_fips180_hex`, zero `std.crypto`).
+pub fn seal_approvals_envelope_pure(state_json: str, secret: str) -> str fails { CoreError } {
+    if secret.trim().is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "HMAC seal secret must not be empty.")
+    }
+    let compact_state = appr_compact_json_state(state_json)?
+    let mac = hmac_sha256_fips180_hex(secret, compact_state)?
+    appr_format_sealed_envelope(compact_state, mac)
+}
+
+/// Seal a JSON approvals state string into an HMAC-SHA256 signed `approvals.json` envelope
+/// using OpenSSL (`agent_iphone_protocol.ossl_sha256_hex`, zero `std.crypto`).
+pub fn seal_approvals_envelope_ossl(
+    state_json: str,
+    secret: str,
+) -> str needs { agent_iphone_protocol.OpenSsl } fails { CoreError } {
+    if secret.trim().is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "HMAC seal secret must not be empty.")
+    }
+    let compact_state = appr_compact_json_state(state_json)?
+    let mac = hmac_sha256_ossl_hex(secret, compact_state)?
+    appr_format_sealed_envelope(compact_state, mac)
+}
+
+/// Verify an HMAC-SHA256 sealed `approvals.json` envelope via `SessionHasher` (constant-time)
+/// and return the authenticated compact `"state"` JSON string. Fails closed on tampering,
+/// duplicate top-level keys, version mismatch, or legacy unsigned stores.
+pub fn verify_sealed_approvals_envelope(
+    envelope_json: str,
+    secret: str,
+) -> str needs { SessionHasher } fails { CoreError } {
+    let (compact_state, provided_mac) = appr_parse_and_extract_envelope(envelope_json)?
+    let expected_mac = hmac_sha256_hex(secret, compact_state)?
+    if !constant_time_eq_str(expected_mac, provided_mac) {
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    compact_state
+}
+
+/// Pure FIPS 180-4 variant of `verify_sealed_approvals_envelope` (zero `std.crypto`).
+pub fn verify_sealed_approvals_envelope_pure(
+    envelope_json: str,
+    secret: str,
+) -> str fails { CoreError } {
+    let (compact_state, provided_mac) = appr_parse_and_extract_envelope(envelope_json)?
+    let expected_mac = hmac_sha256_fips180_hex(secret, compact_state)?
+    if !constant_time_eq_str(expected_mac, provided_mac) {
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    compact_state
+}
+
+/// Direct OpenSSL variant of `verify_sealed_approvals_envelope` (zero `std.crypto`).
+pub fn verify_sealed_approvals_envelope_ossl(
+    envelope_json: str,
+    secret: str,
+) -> str needs { agent_iphone_protocol.OpenSsl } fails { CoreError } {
+    let (compact_state, provided_mac) = appr_parse_and_extract_envelope(envelope_json)?
+    let expected_mac = hmac_sha256_ossl_hex(secret, compact_state)?
+    if !constant_time_eq_str(expected_mac, provided_mac) {
+        fail CoreError.coded(
+            ERR_APPROVAL_STORE_TAMPERED,
+            "approvals.json failed HMAC-SHA256 integrity verification",
+        )
+    }
+    compact_state
+}
+
+// ============================================================================
+// HMAC-SHA256 Approval Broker (`<runtime_dir>/approvals/queue.json`)
+// ============================================================================
+
+/// Lifecycle status of a human approval request.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ApprovalStatus {
+    Pending
+    Approved
+    Denied
+    Expired
+}
+
+pub fn ApprovalStatus.as_str(s: ApprovalStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Approved => "approved",
+        .Denied => "denied",
+        .Expired => "expired",
+    }
+}
+
+/// Persisted human approval request bound to `(request_id, nonce, action, target)`.
+@derive(Eq, Show, std.Json)
+pub struct ApprovalRequest {
+    pub request_id: str
+    pub action: str
+    pub target: str
+    pub reason: str
+    pub nonce: str
+    pub status: ApprovalStatus = .Pending
+    pub created_at_ms: u64 = 0u64
+    pub expires_at_ms: u64 = 0u64
+    pub decided_by: str = ""
+    pub decided_at_ms: u64 = 0u64
+    pub token_mac: str = ""
+}
+
+/// Operator decision result returned by `ApprovalBroker.decide_approval`.
+@derive(Eq, Show, std.Json)
+pub struct ApprovalDecision {
+    pub request_id: str
+    pub status: ApprovalStatus
+    pub approved: bool
+    pub decided_by: str
+    pub decided_at_ms: u64
+    pub approval_token: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApprQueueFile {
+    version: u32 = 1u32
+    next_seq: u64 = 1u64
+    requests: Vec<ApprovalRequest> = []
+}
+
+/// Persistent approval broker backed by `<runtime_dir>/approvals/queue.json`.
+@derive(Eq, Show)
+pub struct ApprovalBroker {
+    pub runtime_dir: str
+    pub hmac_secret: str = ""
+}
+
+pub fn ApprovalBroker.for_runtime_dir(runtime_dir: str) -> ApprovalBroker {
+    ApprovalBroker {
+        runtime_dir: runtime_dir.clone(),
+        hmac_secret: "",
+    }
+}
+
+pub fn ApprovalBroker.with_secret(runtime_dir: str, hmac_secret: str) -> ApprovalBroker {
+    ApprovalBroker {
+        runtime_dir: runtime_dir.clone(),
+        hmac_secret: hmac_secret.clone(),
+    }
+}
+
+pub fn ApprovalBroker.approvals_dir(broker: ApprovalBroker) -> str {
+    std.path.join(broker.runtime_dir, APPROVAL_QUEUE_SUBDIR)
+}
+
+pub fn ApprovalBroker.queue_path(broker: ApprovalBroker) -> str {
+    std.path.join(broker.approvals_dir(), APPROVAL_QUEUE_FILENAME)
+}
+
+/// Path to the HMAC-SHA256 sealed `<runtime_dir>/approvals.json` envelope.
+pub fn ApprovalBroker.approvals_path(broker: ApprovalBroker) -> str {
+    std.path.join(broker.runtime_dir, APPROVALS_FILENAME)
+}
+
+/// Persist a JSON state string inside an HMAC-SHA256 sealed `<runtime_dir>/approvals.json` envelope.
+pub fn ApprovalBroker.save_sealed_approvals_state(
+    broker: ApprovalBroker,
+    state_json: str,
+) needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let secret = appr_resolve_hmac_secret(broker)?
+    let sealed = seal_approvals_envelope(state_json, secret)?
+    appr_ensure_dir(broker.runtime_dir)
+    let path = broker.approvals_path()
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(sealed))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("APPROVAL_PERSIST_FAILED", "Failed persisting sealed approvals.json"),
+    }
+}
+
+/// Load and HMAC-verify `<runtime_dir>/approvals.json`, returning `.None` if absent or the
+/// authenticated compact `"state"` JSON string if valid. Fails closed on tampering.
+pub fn ApprovalBroker.load_sealed_approvals_state(
+    broker: ApprovalBroker,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let path = broker.approvals_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("APPROVAL_PERSIST_FAILED", "Failed reading sealed approvals.json"),
+        std.Malformed { .. } => fail CoreError.coded(ERR_APPROVAL_STORE_CORRUPT, "Corrupted approvals.json (invalid UTF-8)"),
+    }
+    let secret = appr_resolve_hmac_secret(broker)?
+    .Some(verify_sealed_approvals_envelope(raw, secret)?)
+}
+
+priv fn appr_ensure_dir(dir: str) needs { std.sys.Fs } {
+    if dir.trim().is_empty() {
+        return
+    }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn appr_resolve_hmac_secret(
+    broker: ApprovalBroker,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    if !broker.hmac_secret.trim().is_empty() {
+        return broker.hmac_secret.trim()
+    }
+    let key_path = std.path.join(broker.approvals_dir(), APPROVAL_HMAC_KEY_FILENAME)
+    let exists = try { std.sys.Fs.exists(key_path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let existing = try {
+            std.sys.Fs.read_text(key_path)?
+        } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let trimmed = existing.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    appr_ensure_dir(broker.approvals_dir())
+    let seed = "agent-iphone-approval-seal:${broker.runtime_dir}:${wall_epoch_ms()}"
+    let derived = SessionHasher.sha256_hex(seed)?
+    let _ = try { std.sys.Fs.write(key_path, std.bytes.of_str(derived))? } catch { std.sys.IoError { .. } => () }
+    derived
+}
+
+priv fn appr_load_queue(broker: ApprovalBroker) -> ApprQueueFile needs { std.sys.Fs } fails { CoreError } {
+    let path = broker.queue_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return ApprQueueFile {}
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed reading approvals queue.json"),
+        std.Malformed { .. } => fail CoreError.coded("APPROVAL_QUEUE_CORRUPT", "Corrupted approvals queue.json (invalid UTF-8)"),
+    }
+    if raw.trim().is_empty() {
+        return ApprQueueFile {}
+    }
+    try {
+        std.json.decode<ApprQueueFile>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("APPROVAL_QUEUE_CORRUPT", "Corrupted approvals queue.json (invalid JSON)"),
+    }
+}
+
+priv fn appr_save_queue(broker: ApprovalBroker, q: ApprQueueFile) needs { std.sys.Fs } fails { CoreError } {
+    appr_ensure_dir(broker.approvals_dir())
+    let path = broker.queue_path()
+    let encoded = std.json.encode(q)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed persisting approvals queue.json"),
+    }
+}
+
+priv fn appr_expire_stale(mut q: ApprQueueFile, now_ms: u64) -> bool {
+    let changed = false
+    for i in 0..q.requests.len() {
+        if q.requests[i].status is .Pending && now_ms >= q.requests[i].expires_at_ms {
+            q.requests[i].status = .Expired
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn appr_compute_token_mac(
+    secret: str,
+    request_id: str,
+    nonce: str,
+    action: str,
+    target: str,
+) -> str needs { SessionHasher } fails { CoreError } {
+    let payload = "agent-iphone.approval.v1|${request_id}|${nonce}|${action}|${target}"
+    hmac_sha256_hex(secret, payload)?
+}
+
+/// Create a pending human approval request with a fresh nonce and HMAC-SHA256 binding.
+pub fn ApprovalBroker.request_approval(
+    broker: ApprovalBroker,
+    action: str,
+    target: str,
+    reason: str,
+    ttl_secs: u64,
+) -> ApprovalRequest needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let act = action.trim()
+    if act.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Approval request action must not be empty.")
+    }
+    let eff_ttl = if ttl_secs == 0u64 {
+        DEFAULT_APPROVAL_TTL_SECS
+    } else if ttl_secs > MAX_APPROVAL_TTL_SECS {
+        MAX_APPROVAL_TTL_SECS
+    } else {
+        ttl_secs
+    }
+    let now_ms = wall_epoch_ms()
+    let q = appr_load_queue(broker)?
+    let _ = appr_expire_stale(mut q, now_ms)
+    let seq = q.next_seq
+    q.next_seq = q.next_seq + 1u64
+
+    let secret = appr_resolve_hmac_secret(broker)?
+    let nonce_seed = "${now_ms}:${seq}:${act}:${target}:${secret}"
+    let nonce_full = SessionHasher.sha256_hex(nonce_seed)?
+    let nonce_view: view str = nonce_full[0..24]
+    let nonce = nonce_view.to_owned()
+    let req_id_suffix: view str = nonce_full[24..36]
+    let request_id = "appr-${seq}-${req_id_suffix}"
+
+    let clean_target = redact_for_logging(target.trim())
+    let clean_reason = redact_for_logging(reason.trim())
+    let token_mac = appr_compute_token_mac(secret, request_id, nonce, act, clean_target)?
+
+    let req = ApprovalRequest {
+        request_id: request_id.clone(),
+        action: act,
+        target: clean_target,
+        reason: clean_reason,
+        nonce,
+        status: .Pending,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms + (eff_ttl * 1000u64),
+        decided_by: "",
+        decided_at_ms: 0u64,
+        token_mac,
+    }
+    q.requests.push(req.clone())
+    appr_save_queue(broker, q)?
+    req
+}
+
+/// Record an operator approval or denial for `request_id`.
+/// Hard invariant: refuses `caller_is_agent == true` with `SELF_APPROVAL_BLOCKED`.
+pub fn ApprovalBroker.decide_approval(
+    broker: ApprovalBroker,
+    request_id: str,
+    approved: bool,
+    decided_by: str,
+    caller_is_agent: bool,
+) -> ApprovalDecision needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    check_anti_self_approval(caller_is_agent, request_id)?
+    let trimmed_id = request_id.trim()
+    if trimmed_id.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "request_id must not be empty.")
+    }
+    let now_ms = wall_epoch_ms()
+    let q = appr_load_queue(broker)?
+    let expired_any = appr_expire_stale(mut q, now_ms)
+
+    let found_idx: Option<u64> = .None
+    for i in 0..q.requests.len() {
+        if q.requests[i].request_id == trimmed_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        if expired_any {
+            appr_save_queue(broker, q)?
+        }
+        fail CoreError.coded("APPROVAL_NOT_FOUND", "Approval request '${trimmed_id}' not found.")
+    }
+
+    let cur_status = q.requests[idx].status
+    if cur_status is .Expired {
+        appr_save_queue(broker, q)?
+        fail CoreError.coded("APPROVAL_EXPIRED", "Approval request '${trimmed_id}' has expired (fail-closed).")
+    }
+    if !(cur_status is .Pending) {
+        fail CoreError.coded(
+            "APPROVAL_ALREADY_DECIDED",
+            "Approval request '${trimmed_id}' is already ${cur_status.as_str()}.",
+        )
+    }
+
+    let actor = if decided_by.trim().is_empty() { "operator" } else { decided_by.trim() }
+    let next_status: ApprovalStatus = if approved { .Approved } else { .Denied }
+    q.requests[idx].status = next_status
+    q.requests[idx].decided_by = actor.clone()
+    q.requests[idx].decided_at_ms = now_ms
+
+    let token_out = if approved {
+        let secret = appr_resolve_hmac_secret(broker)?
+        let recomputed = appr_compute_token_mac(
+            secret,
+            q.requests[idx].request_id,
+            q.requests[idx].nonce,
+            q.requests[idx].action,
+            q.requests[idx].target,
+        )?
+        q.requests[idx].token_mac = recomputed.clone()
+        recomputed
+    } else {
+        ""
+    }
+    appr_save_queue(broker, q)?
+
+    ApprovalDecision {
+        request_id: trimmed_id,
+        status: next_status,
+        approved,
+        decided_by: actor,
+        decided_at_ms: now_ms,
+        approval_token: token_out,
+    }
+}
+
+/// List approval requests as compact single-line JSON (never exposing `token_mac`).
+pub fn ApprovalBroker.list_approvals_json(
+    broker: ApprovalBroker,
+    include_resolved: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_epoch_ms()
+    let q_res: Result<ApprQueueFile, CoreError> = try appr_load_queue(broker)
+    let q = match move q_res {
+        .Ok(loaded) => move loaded,
+        .Err(_) => ApprQueueFile {},
+    }
+    let _ = appr_expire_stale(mut q, now_ms)
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("include_resolved", include_resolved)
+    w.key("requests")
+    w.begin_array()
+    let count: u64 = 0u64
+    for i in 0..q.requests.len() {
+        let r = q.requests[i]
+        if !include_resolved && !(r.status is .Pending) {
+            continue
+        }
+        w.begin_object()
+        w.field_str("request_id", r.request_id)
+        w.field_str("action", r.action)
+        w.field_str("target", r.target)
+        w.field_str("reason", r.reason)
+        w.field_str("status", r.status.as_str())
+        w.field_u64("created_at_ms", r.created_at_ms)
+        w.field_u64("expires_at_ms", r.expires_at_ms)
+        if !r.decided_by.is_empty() {
+            w.field_str("decided_by", r.decided_by)
+        }
+        if r.decided_at_ms > 0u64 {
+            w.field_u64("decided_at_ms", r.decided_at_ms)
+        }
+        w.end_object()
+        count = count + 1u64
+    }
+    w.end_array()
+    w.field_u64("count", count)
+    w.end_object()
+    w.finish()
+}
+
+/// Verify an HMAC-SHA256 approval token for `request_id` using `SessionHasher` (constant-time).
+pub fn ApprovalBroker.verify_approval_token(
+    broker: ApprovalBroker,
+    request_id: str,
+    token: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let trimmed_id = request_id.trim()
+    let trimmed_tok = token.trim()
+    if trimmed_id.is_empty() || trimmed_tok.is_empty() {
+        return false
+    }
+    let now_ms = wall_epoch_ms()
+    let q = appr_load_queue(broker)?
+    let _ = appr_expire_stale(mut q, now_ms)
+    for i in 0..q.requests.len() {
+        let r = q.requests[i]
+        if r.request_id != trimmed_id {
+            continue
+        }
+        if !(r.status is .Approved) {
+            return false
+        }
+        if now_ms >= r.expires_at_ms {
+            return false
+        }
+        let secret = appr_resolve_hmac_secret(broker)?
+        let expected = appr_compute_token_mac(secret, r.request_id, r.nonce, r.action, r.target)?
+        return constant_time_eq_str(expected, trimmed_tok) && constant_time_eq_str(r.token_mac, trimmed_tok)
+    }
+    false
+}
+
+test "core_pr42_agent_stop_guard_and_approval_broker_anti_self_approval" {
+    // 1. Agent caller detection from environment signals
+    let clean_env: Vec<(str, str)> = [("HOME", "/home/human"), ("TERM", "xterm-256color")]
+    let clean_det = detect_agent_caller_from_env(clean_env.view_of())
+    assert !clean_det.is_agent
+    assert clean_det.signals.is_empty()
+
+    let agent_env: Vec<(str, str)> = [
+        ("CLAUDECODE", "1"),
+        ("T3_THREAD_ID", "thr-123"),
+        ("AGENT_IPHONE_AGENT_PROCESS", "0"),
+    ]
+    let agent_det = detect_agent_caller_from_env(agent_env.view_of())
+    assert agent_det.is_agent
+    assert agent_det.signals.len() == 2u64
+
+    // 2. PR #42 stop self-lockout guard
+    check_agent_stop_guard(false, "", false)?
+    let no_reason = try check_agent_stop_guard(true, "   ", true)
+    assert no_reason is .Err(CoreError { code: "AGENT_STOP_REASON_REQUIRED", .. })
+    let no_confirm = try check_agent_stop_guard(true, "payment screen stuck", false)
+    assert no_confirm is .Err(CoreError { code: "AGENT_STOP_CONFIRMATION_REQUIRED", .. })
+    check_agent_stop_guard(true, "payment screen stuck", true)?
+
+    // 3. RFC 4231 Test Case 2 HMAC-SHA256 vector ("Jefe", "what do ya want for nothing?")
+    provide { std.sys.Host, PureSha256Hasher } {
+        let mac = hmac_sha256_hex("Jefe", "what do ya want for nothing?")?
+        assert mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+        // Live env detection compiles and runs cleanly
+        let _live_det = detect_agent_caller()
+
+        let tmp = std.r#test.TempDir.with_prefix("aiph_appr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let broker = ApprovalBroker.with_secret(dir, "test-broker-hmac-key-01")
+        let req = broker.request_approval("tap", "즉시결제", "confirm purchase", 120u64)?
+        assert req.status is .Pending
+        assert !req.nonce.is_empty()
+        assert req.token_mac.len() == 64u64
+
+        // Pending listing MUST NOT leak token_mac
+        let pending_json = broker.list_approvals_json(false)
+        assert !pending_json.contains("\n")
+        assert pending_json.contains("\"count\":1")
+        assert pending_json.contains(req.request_id)
+        assert !pending_json.contains(req.token_mac)
+
+        // Agent self-approval MUST be blocked
+        let self_appr = try broker.decide_approval(req.request_id, true, "agent", true)
+        assert self_appr is .Err(CoreError { code: "SELF_APPROVAL_BLOCKED", .. })
+
+        // Unapproved request fails token verification
+        assert !broker.verify_approval_token(req.request_id, req.token_mac)?
+
+        // Independent human operator approves -> returns valid HMAC token
+        let dec = broker.decide_approval(req.request_id, true, "minpeter", false)?
+        assert dec.approved
+        assert dec.status is .Approved
+        assert !dec.approval_token.is_empty()
+        assert broker.verify_approval_token(req.request_id, dec.approval_token)?
+        assert !broker.verify_approval_token(req.request_id, "0000000000000000000000000000000000000000000000000000000000000000")?
+
+        // Double decision is rejected
+        let dup = try broker.decide_approval(req.request_id, false, "minpeter", false)
+        assert dup is .Err(CoreError { code: "APPROVAL_ALREADY_DECIDED", .. })
+
+        // Pending list is now empty; include_resolved shows 1
+        assert broker.list_approvals_json(false).contains("\"count\":0")
+        assert broker.list_approvals_json(true).contains("\"count\":1")
+
+        // Denied request never verifies
+        let req2 = broker.request_approval("tap", "Delete Account", "danger", 120u64)?
+        let dec2 = broker.decide_approval(req2.request_id, false, "minpeter", false)?
+        assert !dec2.approved
+        assert dec2.approval_token.is_empty()
+        assert !broker.verify_approval_token(req2.request_id, req2.token_mac)?
+    }
+}
+
+test "core_approval_sealed_envelope_roundtrip_and_tamper_detection" {
+    let secret = "seal-key-v050-test-secret"
+    let state = "{\"cards\":{\"c1\":{\"status\":\"approved\"}},\"credentials\":{}}"
+
+    // 1. Pure FIPS 180-4 seal & verify roundtrip
+    let sealed = seal_approvals_envelope_pure(state, secret)?
+    assert sealed.contains("\"version\":1")
+    assert sealed.contains("\"hmac_sha256\":\"")
+    let verified = verify_sealed_approvals_envelope_pure(sealed, secret)?
+    assert verified == state
+
+    // 2. Pretty-printed envelope whitespace outside strings still verifies against exact compacted state
+    let extracted_mac = extract_compact_top_level_field(sealed, "hmac_sha256")
+    let .Some(mac_quoted) = extracted_mac else { assert false; return }
+    let pretty = "{\n  \"version\": 1,\n  \"state\": {\n    \"cards\": { \"c1\": { \"status\": \"approved\" } },\n    \"credentials\": {}\n  },\n  \"hmac_sha256\": ${mac_quoted}\n}"
+    assert verify_sealed_approvals_envelope_pure(pretty, secret)? == state
+
+    // 3. Tampered state fails closed with APPROVAL_STORE_TAMPERED
+    let tampered = sealed.replace("approved", "denied")
+    assert (try verify_sealed_approvals_envelope_pure(tampered, secret)) is .Err(CoreError { code: "APPROVAL_STORE_TAMPERED", .. })
+
+    // 4. Wrong secret fails closed with APPROVAL_STORE_TAMPERED
+    assert (try verify_sealed_approvals_envelope_pure(sealed, "wrong-secret")) is .Err(CoreError { code: "APPROVAL_STORE_TAMPERED", .. })
+
+    // 5. Wrong envelope version fails closed with APPROVAL_STORE_TAMPERED
+    let bad_ver = sealed.replace("\"version\":1", "\"version\":2")
+    assert (try verify_sealed_approvals_envelope_pure(bad_ver, secret)) is .Err(CoreError { code: "APPROVAL_STORE_TAMPERED", .. })
+
+    // 6. Duplicate top-level key smuggling attack fails closed
+    let smuggled = "{\"version\":1,\"state\":${state},\"state\":{\"cards\":{}},\"hmac_sha256\":${mac_quoted}}"
+    assert (try verify_sealed_approvals_envelope_pure(smuggled, secret)) is .Err(CoreError { code: "APPROVAL_STORE_TAMPERED", .. })
+
+    // 7. Legacy unsigned approvals.json fails closed with APPROVAL_STORE_LEGACY_UNSIGNED
+    let legacy = "{\"cards\":{},\"credentials\":{}}"
+    assert (try verify_sealed_approvals_envelope_pure(legacy, secret)) is .Err(CoreError { code: "APPROVAL_STORE_LEGACY_UNSIGNED", .. })
+
+    // 8. Corrupted JSON fails with APPROVAL_STORE_CORRUPT
+    assert (try verify_sealed_approvals_envelope_pure("{broken", secret)) is .Err(CoreError { code: "APPROVAL_STORE_CORRUPT", .. })
+
+    // 9. Broker disk roundtrip + on-disk tamper detection via SessionHasher
+    provide { std.sys.Host, PureSha256Hasher } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_seal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let broker = ApprovalBroker.with_secret(std.r#test.TempDir.path(tmp), secret)
+
+        assert broker.load_sealed_approvals_state()? == .None
+        broker.save_sealed_approvals_state(state)?
+        assert broker.load_sealed_approvals_state()? == .Some(state)
+
+        // Tamper on disk -> fails closed
+        let disk_raw = std.sys.Fs.read_text(broker.approvals_path())?
+        std.sys.Fs.write(broker.approvals_path(), std.bytes.of_str(disk_raw.replace("approved", "allow_always")))?
+        assert (try broker.load_sealed_approvals_state()) is .Err(CoreError { code: "APPROVAL_STORE_TAMPERED", .. })
+    }
+}

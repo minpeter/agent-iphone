@@ -1,0 +1,643 @@
+/// Screen-bound approval context verification (`B-P0-1`) preventing TOCTOU and
+/// overlay/notification tapjacking between approval card issuance and execution (`agent_iphone_core`).
+///
+/// Uses FIPS 180-4 `sha256_fips180_hex` (ZERO `std.crypto`) and 64-bit perceptual dHash
+/// Hamming distance verification with bounded tolerance and fail-closed drift semantics.
+namespace agent_iphone_core
+
+/// Default maximum 64-bit perceptual dHash Hamming distance tolerated between approval
+/// issuance and execution (absorbs minor status-bar clock/battery ticks while rejecting
+/// screen transitions, dialogs, or notification overlays).
+pub const DEFAULT_MAX_DHASH_DISTANCE: u32 = 6u32
+
+/// Default maximum target bounding-box coordinate/size drift (in points/pixels) tolerated
+/// between approval issuance and execution.
+pub const DEFAULT_MAX_BBOX_DRIFT: i32 = 16i32
+
+/// Canonical error code when live screen context drifted from the approved binding.
+pub const ERR_APPROVAL_CONTEXT_DRIFT: str = "APPROVAL_CONTEXT_DRIFT"
+
+/// Canonical error code when a screen-bound approval TTL has expired.
+pub const ERR_APPROVAL_EXPIRED: str = "APPROVAL_EXPIRED"
+
+/// Integer bounding box anchoring the approved UI target geometry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TargetBbox {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+priv fn secb_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { 0i32 - v } else { v }
+}
+
+pub fn TargetBbox.from_ax_rect(rect: agent_iphone_protocol.AxRect) -> TargetBbox {
+    let w = std.f64.max(std.f64.round(rect.width), 0.0).to_i32()
+    let h = std.f64.max(std.f64.round(rect.height), 0.0).to_i32()
+    TargetBbox {
+        x: std.f64.round(rect.x).to_i32(),
+        y: std.f64.round(rect.y).to_i32(),
+        width: w,
+        height: h,
+    }
+}
+
+pub fn TargetBbox.from_point(x: f64, y: f64) -> TargetBbox {
+    TargetBbox {
+        x: std.f64.round(x).to_i32(),
+        y: std.f64.round(y).to_i32(),
+        width: 1i32,
+        height: 1i32,
+    }
+}
+
+/// Maximum absolute component difference against another bounding box.
+pub fn TargetBbox.max_delta(a: TargetBbox, b: TargetBbox) -> i32 {
+    let dx = secb_abs_i32(a.x - b.x)
+    let dy = secb_abs_i32(a.y - b.y)
+    let dw = secb_abs_i32(a.width - b.width)
+    let dh = secb_abs_i32(a.height - b.height)
+    std.num.max<i32>(std.num.max<i32>(dx, dy), std.num.max<i32>(dw, dh))
+}
+
+/// Canonical action class anchored inside a screen-bound approval context.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ApprovalActionClass {
+    Tap
+    TypeText
+    FillSecret
+    ExternalUrl
+    Destructive
+    PaymentOrSend
+    InstallOrUninstall
+    SystemMutation
+    Other
+}
+
+pub fn ApprovalActionClass.as_str(cls: ApprovalActionClass) -> str {
+    match cls {
+        .Tap => "tap",
+        .TypeText => "type_text",
+        .FillSecret => "fill_secret",
+        .ExternalUrl => "external_url",
+        .Destructive => "destructive",
+        .PaymentOrSend => "payment_or_send",
+        .InstallOrUninstall => "install_or_uninstall",
+        .SystemMutation => "system_mutation",
+        .Other => "other",
+    }
+}
+
+priv fn secb_contains_any(haystack: str, needles: [str]) -> bool {
+    for i in 0u64..needles.len() {
+        if haystack.contains(needles[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify an action + optional target label into a canonical `ApprovalActionClass`.
+pub fn ApprovalActionClass.from_action(action: str, target_label: Option<str>) -> ApprovalActionClass {
+    let lower_action = ascii_lower(action.trim())
+    let lower_label = match target_label {
+        .Some(l) => ascii_lower(l.trim()),
+        .None => "",
+    }
+
+    if lower_action == "fill_secret" {
+        return .FillSecret
+    }
+    if lower_action == "open_url" || lower_action == "open-url" {
+        return .ExternalUrl
+    }
+    if lower_action == "install_app"
+        || lower_action == "uninstall_app"
+        || lower_action == "install"
+        || lower_action == "uninstall"
+    {
+        return .InstallOrUninstall
+    }
+    if lower_action == "terminate_app"
+        || lower_action == "clear_app"
+        || lower_action == "erase"
+        || lower_action == "reset"
+        || lower_action == "delete"
+    {
+        return .Destructive
+    }
+    if !lower_label.is_empty() {
+        if secb_contains_any(lower_label, [
+            "pay", "send", "transfer", "purchase", "buy", "checkout",
+            "결제", "송금", "이체", "구매", "전송", "보내기",
+        ]) {
+            return .PaymentOrSend
+        }
+        if secb_contains_any(lower_label, [
+            "delete", "remove", "erase", "reset", "삭제", "초기화", "해지",
+        ]) {
+            return .Destructive
+        }
+    }
+    if lower_action == "tap"
+        || lower_action == "double_tap"
+        || lower_action == "long_press"
+        || lower_action == "click"
+        || lower_action == "press"
+    {
+        return .Tap
+    }
+    if lower_action == "type"
+        || lower_action == "type_text"
+        || lower_action == "fill"
+        || lower_action == "clipboard_set"
+        || lower_action == "paste"
+    {
+        return .TypeText
+    }
+    if lower_action == "set_location"
+        || lower_action == "set_appearance"
+        || lower_action == "dnd"
+        || lower_action == "press_button"
+        || lower_action == "press_key"
+        || lower_action == "webview_eval"
+    {
+        return .SystemMutation
+    }
+    .Other
+}
+
+/// Compute lowercase hex SHA-256 hash of a normalized target AX label/identifier (zero `std.crypto`).
+pub fn hash_target_label(label: str) -> str {
+    let normalized = ascii_lower(label.trim())
+    let bytes = std.bytes.of_str(normalized)
+    sha256_fips180_hex(bytes.view_of())
+}
+
+@overflow(wrap)
+priv fn secb_popcount_u64(v: u64) -> u32 {
+    let x = v
+    let count: u32 = 0u32
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        count = count + 1u32
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn secb_parse_hex_u64_exact16(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.len() != 16u64 {
+        return .None
+    }
+    let bytes: [u8] = s
+    let acc: u64 = 0u64
+    for i in 0u64..16u64 {
+        let b = bytes[i]
+        let nib: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib
+    }
+    .Some(acc)
+}
+
+/// Compute Hamming distance between two 16-hex-char 64-bit dHashes, returning `.None` if
+/// either string is not a 16-character hexadecimal 64-bit hash.
+pub fn dhash_hamming_distance(a: str, b: str) -> Option<u32> {
+    let .Some(va) = secb_parse_hex_u64_exact16(a) else { return .None }
+    let .Some(vb) = secb_parse_hex_u64_exact16(b) else { return .None }
+    .Some(secb_popcount_u64(va ^ vb))
+}
+
+priv fn secb_normalize_ref(r: str) -> str {
+    let trimmed = r.trim()
+    let bare = if trimmed.starts_with("@") && trimmed.len() > 1u64 {
+        let v: view str = trimmed[1u64..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+    ascii_lower(bare)
+}
+
+/// Screen-bound context anchoring an approval card to the exact visual & UI state
+/// observed when the approval was requested.
+@derive(Eq, Show, std.Json)
+pub struct ScreenBindingContext {
+    pub app_id: Option<str> = .None
+    pub screen_hash: Option<str> = .None
+    pub target_ref: Option<str> = .None
+    pub target_label_hash: Option<str> = .None
+    pub target_bbox: Option<TargetBbox> = .None
+    pub action_class: Option<ApprovalActionClass> = .None
+    pub max_dhash_distance: Option<u32> = .None
+    pub ttl_secs: Option<u64> = .None
+}
+
+/// Structured verification outcome returned by `verify_against_live_report` / `verify_screen_binding_report`.
+@derive(Eq, Show, std.Json)
+pub struct ScreenBindingVerification {
+    pub verified: bool
+    pub error_code: str = ""
+    pub drift_field: str = ""
+    pub message: str = ""
+    pub dhash_distance: Option<u32> = .None
+    pub bbox_delta: Option<i32> = .None
+}
+
+pub fn ScreenBindingContext.is_empty(ctx: ScreenBindingContext) -> bool {
+    ctx.app_id.is_none()
+        && ctx.screen_hash.is_none()
+        && ctx.target_ref.is_none()
+        && ctx.target_label_hash.is_none()
+        && ctx.target_bbox.is_none()
+        && ctx.action_class.is_none()
+        && ctx.ttl_secs.is_none()
+}
+
+priv fn secb_feed_opt(mut buf: Vec<u8>, tag: str, val: Option<str>) {
+    let tb: [u8] = tag
+    for i in 0u64..tb.len() {
+        buf.push(tb[i])
+    }
+    buf.push(0u8)
+    match val {
+        .Some(s) => {
+            buf.push(1u8)
+            let sb: [u8] = s
+            let len = sb.len()
+            buf.push(((len >> 56u64) & 0xffu64).to_u8())
+            buf.push(((len >> 48u64) & 0xffu64).to_u8())
+            buf.push(((len >> 40u64) & 0xffu64).to_u8())
+            buf.push(((len >> 32u64) & 0xffu64).to_u8())
+            buf.push(((len >> 24u64) & 0xffu64).to_u8())
+            buf.push(((len >> 16u64) & 0xffu64).to_u8())
+            buf.push(((len >> 8u64) & 0xffu64).to_u8())
+            buf.push((len & 0xffu64).to_u8())
+            for i in 0u64..len {
+                buf.push(sb[i])
+            }
+        }
+        .None => {
+            buf.push(0u8)
+        }
+    }
+}
+
+/// Compute a deterministic SHA-256 hex digest over all populated fields of `ScreenBindingContext`.
+pub fn ScreenBindingContext.canonical_digest(ctx: ScreenBindingContext) -> str {
+    let buf = Vec.with_capacity<u8>(256u64)
+    let app_norm: Option<str> = match ctx.app_id {
+        .Some(s) => .Some(ascii_lower(s.trim())),
+        .None => .None,
+    }
+    let hash_norm: Option<str> = match ctx.screen_hash {
+        .Some(s) => .Some(ascii_lower(s.trim())),
+        .None => .None,
+    }
+    let ref_norm: Option<str> = match ctx.target_ref {
+        .Some(s) => .Some(secb_normalize_ref(s)),
+        .None => .None,
+    }
+    let label_norm: Option<str> = match ctx.target_label_hash {
+        .Some(s) => .Some(ascii_lower(s.trim())),
+        .None => .None,
+    }
+    let bbox_str: Option<str> = match ctx.target_bbox {
+        .Some(b) => .Some("${b.x},${b.y},${b.width},${b.height}"),
+        .None => .None,
+    }
+    let cls_str: Option<str> = match ctx.action_class {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let dist_str: Option<str> = match ctx.max_dhash_distance {
+        .Some(d) => .Some("${d}"),
+        .None => .None,
+    }
+    let ttl_str: Option<str> = match ctx.ttl_secs {
+        .Some(t) => .Some("${t}"),
+        .None => .None,
+    }
+
+    secb_feed_opt(mut buf, "app_id", app_norm)
+    secb_feed_opt(mut buf, "screen_hash", hash_norm)
+    secb_feed_opt(mut buf, "target_ref", ref_norm)
+    secb_feed_opt(mut buf, "target_label_hash", label_norm)
+    secb_feed_opt(mut buf, "target_bbox", bbox_str)
+    secb_feed_opt(mut buf, "action_class", cls_str)
+    secb_feed_opt(mut buf, "max_dhash_distance", dist_str)
+    secb_feed_opt(mut buf, "ttl_secs", ttl_str)
+
+    sha256_fips180_hex(buf.view_of())
+}
+
+/// Verify approval-time screen binding context against the live screen context and return a
+/// structured `ScreenBindingVerification` report (failing closed on any drift).
+pub fn ScreenBindingContext.verify_against_live_report(
+    bound: ScreenBindingContext,
+    live: ScreenBindingContext,
+) -> ScreenBindingVerification {
+    if bound.app_id is .Some(bound_app) {
+        let bound_norm = ascii_lower(bound_app.trim())
+        let live_norm: Option<str> = match live.app_id {
+            .Some(la) => {
+                let t = ascii_lower(la.trim())
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        }
+        if live_norm != .Some(bound_norm) {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "app_id",
+                message: "Foreground app drifted since approval: expected '${bound_app}'.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+
+    if bound.action_class is .Some(bound_cls) {
+        if live.action_class != .Some(bound_cls) {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "action_class",
+                message: "Action class drifted since approval: expected '${bound_cls.as_str()}'.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+
+    if bound.screen_hash is .Some(bound_hash) {
+        let .Some(live_hash) = live.screen_hash else {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "screen_hash",
+                message: "Live screen hash is unavailable to verify screen-bound approval (fail-closed).",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+        let max_dist = match bound.max_dhash_distance {
+            .Some(d) => d,
+            .None => DEFAULT_MAX_DHASH_DISTANCE,
+        }
+        if dhash_hamming_distance(bound_hash, live_hash) is .Some(dist) {
+            if dist > max_dist {
+                return ScreenBindingVerification {
+                    verified: false,
+                    error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                    drift_field: "screen_hash",
+                    message: "Screen visual state drifted since approval (dHash Hamming distance ${dist} > max ${max_dist}); possible overlay/notification tapjacking.",
+                    dhash_distance: .Some(dist),
+                    bbox_delta: .None,
+                }
+            }
+        } else if ascii_lower(bound_hash.trim()) != ascii_lower(live_hash.trim()) {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "screen_hash",
+                message: "Screen hash drifted since approval: expected '${bound_hash}', observed '${live_hash}'.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+
+    if bound.target_ref is .Some(bound_ref) {
+        let expected = secb_normalize_ref(bound_ref)
+        let actual: Option<str> = match live.target_ref {
+            .Some(lr) => .Some(secb_normalize_ref(lr)),
+            .None => .None,
+        }
+        if actual != .Some(expected) {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "target_ref",
+                message: "Target element ref drifted since approval: expected '${bound_ref}'.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+
+    if bound.target_label_hash is .Some(bound_lh) {
+        let expected = ascii_lower(bound_lh.trim())
+        let actual: Option<str> = match live.target_label_hash {
+            .Some(llh) => .Some(ascii_lower(llh.trim())),
+            .None => .None,
+        }
+        if actual != .Some(expected) {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "target_label_hash",
+                message: "Target element label changed under approval target (possible overlay tapjacking).",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+
+    if bound.target_bbox is .Some(bound_bbox) {
+        let .Some(live_bbox) = live.target_bbox else {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "target_bbox",
+                message: "Target bounding box unavailable on live screen to verify screen-bound approval.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+        let delta = bound_bbox.max_delta(live_bbox)
+        if delta > DEFAULT_MAX_BBOX_DRIFT {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_CONTEXT_DRIFT,
+                drift_field: "target_bbox",
+                message: "Target bounding box shifted by ${delta}px since approval (max allowed ${DEFAULT_MAX_BBOX_DRIFT}px).",
+                dhash_distance: .None,
+                bbox_delta: .Some(delta),
+            }
+        }
+    }
+
+    ScreenBindingVerification {
+        verified: true,
+        error_code: "",
+        drift_field: "",
+        message: "verified",
+        dhash_distance: .None,
+        bbox_delta: .None,
+    }
+}
+
+/// Verify approval-time screen context against the live screen context, failing closed with
+/// `CoreError` (`APPROVAL_CONTEXT_DRIFT`) on any drift.
+pub fn ScreenBindingContext.verify_against_live(
+    bound: ScreenBindingContext,
+    live: ScreenBindingContext,
+) fails { CoreError } {
+    let report = bound.verify_against_live_report(live)
+    if !report.verified {
+        fail CoreError.with_hint(
+            report.error_code,
+            report.message,
+            "Re-observe the live screen and request a fresh approval card.",
+        )
+    }
+}
+
+/// Verify both explicit binding TTL (when set) and live screen context, returning a report.
+pub fn verify_screen_binding_report(
+    bound: ScreenBindingContext,
+    live: ScreenBindingContext,
+    created_at_ms: u64,
+    now_ms: u64,
+) -> ScreenBindingVerification {
+    if bound.ttl_secs is .Some(ttl_secs) {
+        let safe_ttl = if ttl_secs > 1000000000000u64 { 1000000000000u64 } else { ttl_secs }
+        let ttl_ms = safe_ttl * 1000u64
+        let expires_at_ms = created_at_ms + ttl_ms
+        if now_ms >= expires_at_ms {
+            return ScreenBindingVerification {
+                verified: false,
+                error_code: ERR_APPROVAL_EXPIRED,
+                drift_field: "ttl_secs",
+                message: "Screen-bound approval TTL (${ttl_secs}s) has expired.",
+                dhash_distance: .None,
+                bbox_delta: .None,
+            }
+        }
+    }
+    bound.verify_against_live_report(live)
+}
+
+/// Verify both explicit binding TTL (when set) and live screen context atomically.
+pub fn verify_screen_binding_with_ttl(
+    bound: ScreenBindingContext,
+    live: ScreenBindingContext,
+    created_at_ms: u64,
+    now_ms: u64,
+) fails { CoreError } {
+    let report = verify_screen_binding_report(bound, live, created_at_ms, now_ms)
+    if !report.verified {
+        let hint = if report.error_code == ERR_APPROVAL_EXPIRED {
+            "Request a fresh approval card."
+        } else {
+            "Re-observe the live screen and request a fresh approval card."
+        }
+        fail CoreError.with_hint(report.error_code, report.message, hint)
+    }
+}
+
+// ============================================================================
+// Unit Tests (`test "core_security_binding_*"`)
+// ============================================================================
+
+priv fn secb_sample_context() -> ScreenBindingContext {
+    ScreenBindingContext {
+        app_id: .Some("com.example.wallet"),
+        screen_hash: .Some("0123456789abcdef"),
+        target_ref: .Some("e4"),
+        target_label_hash: .Some(hash_target_label("Confirm Transfer")),
+        target_bbox: .Some(TargetBbox { x: 40i32, y: 620i32, width: 310i32, height: 48i32 }),
+        action_class: .Some(.PaymentOrSend),
+        max_dhash_distance: .Some(6u32),
+        ttl_secs: .Some(60u64),
+    }
+}
+
+test "core_security_binding_accepts_exact_and_minor_dhash_tick" {
+    let bound = secb_sample_context()
+    assert !bound.is_empty()
+    bound.verify_against_live(bound)?
+
+    // Flip 3 bits in dHash (0x0123456789abcdef ^ 0xb = 0x0123456789abcde4 -> distance 3 <= 6)
+    assert dhash_hamming_distance("0123456789abcdef", "0123456789abcde4") == .Some(3u32)
+    assert dhash_hamming_distance("short", "0123456789abcdef") == .None
+
+    let live = bound.clone()
+    live.screen_hash = .Some("0123456789abcde4")
+    live.target_ref = .Some("@E4")
+    live.target_bbox = .Some(TargetBbox { x: 44i32, y: 622i32, width: 310i32, height: 48i32 })
+    verify_screen_binding_with_ttl(bound, live, 1000u64, 10000u64)?
+
+    // Canonical digest is deterministic 64-char hex
+    let d1 = bound.canonical_digest()
+    let d2 = bound.canonical_digest()
+    assert d1.len() == 64u64
+    assert d1 == d2
+}
+
+test "core_security_binding_rejects_app_overlay_label_bbox_class_and_ttl" {
+    let bound = secb_sample_context()
+
+    // 1. App drift
+    let app_drift = bound.clone()
+    app_drift.app_id = .Some("com.apple.MobileSMS")
+    let r_app = bound.verify_against_live_report(app_drift)
+    assert !r_app.verified
+    assert r_app.error_code == ERR_APPROVAL_CONTEXT_DRIFT
+    assert r_app.drift_field == "app_id"
+    assert (try bound.verify_against_live(app_drift)) is .Err(CoreError { code: "APPROVAL_CONTEXT_DRIFT", .. })
+
+    // 2. Visual overlay tapjacking (dHash Hamming distance > 6)
+    let visual_drift = bound.clone()
+    visual_drift.screen_hash = .Some("fedcba9876543210")
+    let r_vis = bound.verify_against_live_report(visual_drift)
+    assert !r_vis.verified
+    assert r_vis.drift_field == "screen_hash"
+    assert r_vis.dhash_distance == .Some(64u32)
+
+    // 3. Target label swapped under coordinates
+    let label_drift = bound.clone()
+    label_drift.target_label_hash = .Some(hash_target_label("Allow Full Access"))
+    let r_lbl = bound.verify_against_live_report(label_drift)
+    assert !r_lbl.verified
+    assert r_lbl.drift_field == "target_label_hash"
+
+    // 4. Target bbox shifted beyond tolerance
+    let bbox_drift = bound.clone()
+    bbox_drift.target_bbox = .Some(TargetBbox { x: 40i32, y: 500i32, width: 310i32, height: 48i32 })
+    let r_bbox = bound.verify_against_live_report(bbox_drift)
+    assert !r_bbox.verified
+    assert r_bbox.drift_field == "target_bbox"
+    assert r_bbox.bbox_delta == .Some(120i32)
+
+    // 5. Action class mismatch
+    let cls_drift = bound.clone()
+    cls_drift.action_class = .Some(.Destructive)
+    let r_cls = bound.verify_against_live_report(cls_drift)
+    assert !r_cls.verified
+    assert r_cls.drift_field == "action_class"
+
+    // 6. TTL expired
+    let ttl_err = try verify_screen_binding_with_ttl(bound, bound, 1000u64, 62000u64)
+    assert ttl_err is .Err(CoreError { code: "APPROVAL_EXPIRED", .. })
+
+    // 7. Action classification helpers
+    assert ApprovalActionClass.from_action("fill_secret", .None) == .FillSecret
+    assert ApprovalActionClass.from_action("open_url", .None) == .ExternalUrl
+    assert ApprovalActionClass.from_action("tap", .Some("송금하기")) == .PaymentOrSend
+    assert ApprovalActionClass.from_action("tap", .Some("Delete Account")) == .Destructive
+    assert ApprovalActionClass.from_action("tap", .Some("General")) == .Tap
+}

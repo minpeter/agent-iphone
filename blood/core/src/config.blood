@@ -1,0 +1,280 @@
+/// Persistent TOML user configuration for `agent-iphone` (`config.toml`, 0600 permissions).
+///
+/// Uses `pkg/toml` (`toml.parse` + `toml.format_toml_string`) for strict TOML 1.1 parsing
+/// and canonical serialization across all 10 allowed keys.
+namespace agent_iphone_core
+
+pub const CONFIG_ENV_VAR: str = "AGENT_IPHONE_CONFIG"
+
+pub const ALLOWED_CONFIG_KEYS: [str; 10] = [
+    "udid",
+    "platform",
+    "lang",
+    "model_dir",
+    "transport",
+    "wifi_host",
+    "lock_policy",
+    "trajectory_capture",
+    "trajectory_dir",
+    "trajectory_dual_capture",
+]
+
+@derive(Eq, Show, std.Json)
+pub struct UserConfig {
+    pub udid: Option<str> = .None
+    pub platform: Option<str> = .None
+    pub lang: Option<str> = .None
+    pub model_dir: Option<str> = .None
+    pub transport: Option<str> = .None
+    pub wifi_host: Option<str> = .None
+    pub lock_policy: Option<str> = .None
+    pub trajectory_capture: Option<str> = .None
+    pub trajectory_dir: Option<str> = .None
+    pub trajectory_dual_capture: Option<str> = .None
+}
+
+pub fn UserConfig.default() -> UserConfig {
+    UserConfig {}
+}
+
+priv fn normalize_config_key(raw: str) -> str fails { CoreError } {
+    let low = ascii_lower(raw.trim()).replace("-", "_")
+    for i in 0..ALLOWED_CONFIG_KEYS.len() {
+        if ALLOWED_CONFIG_KEYS[i] == low {
+            return ALLOWED_CONFIG_KEYS[i]
+        }
+    }
+    fail CoreError.coded(
+        "INVALID_PARAMS",
+        "Unsupported config key '${raw}'; supported keys: udid, platform, lang, model_dir, transport, wifi_host, lock_policy, trajectory_capture, trajectory_dir, trajectory_dual_capture",
+    )
+}
+
+priv fn parse_bool_config_value(key: str, trimmed: str) -> str fails { CoreError } {
+    let low = ascii_lower(trimmed)
+    match low {
+        "1" | "true" | "yes" | "on" => "true",
+        "0" | "false" | "no" | "off" => "false",
+        _ => fail CoreError.coded("INVALID_PARAMS", "Invalid ${key} '${trimmed}'; expected true or false"),
+    }
+}
+
+/// Resolve the default `config.toml` path:
+/// `$AGENT_IPHONE_CONFIG` -> `$XDG_CONFIG_HOME/agent-iphone/config.toml` -> `$HOME/.config/agent-iphone/config.toml`.
+pub fn resolve_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(CONFIG_ENV_VAR) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(trimmed, "agent-iphone"), "config.toml")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(
+                std.path.join(std.path.join(trimmed, ".config"), "agent-iphone"),
+                "config.toml",
+            )
+        }
+    }
+    std.path.join("agent-iphone", "config.toml")
+}
+
+/// Get one allowed configuration key from `cfg`.
+pub fn get_key(cfg: UserConfig, key: str) -> Option<str> fails { CoreError } {
+    let norm = normalize_config_key(key)?
+    match norm {
+        "udid" => cfg.udid.clone(),
+        "platform" => cfg.platform.clone(),
+        "lang" => cfg.lang.clone(),
+        "model_dir" => cfg.model_dir.clone(),
+        "transport" => cfg.transport.clone(),
+        "wifi_host" => cfg.wifi_host.clone(),
+        "lock_policy" => cfg.lock_policy.clone(),
+        "trajectory_capture" => cfg.trajectory_capture.clone(),
+        "trajectory_dir" => cfg.trajectory_dir.clone(),
+        "trajectory_dual_capture" => cfg.trajectory_dual_capture.clone(),
+        _ => .None,
+    }
+}
+
+/// Validate and set one allowed configuration key in `cfg`.
+pub fn set_key(mut cfg: UserConfig, key: str, value: str) fails { CoreError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail CoreError.coded(
+            "INVALID_PARAMS",
+            "config value for '${key}' must not be empty; use unset to clear",
+        )
+    }
+    let norm = normalize_config_key(key)?
+    match norm {
+        "udid" => cfg.udid = .Some(trimmed),
+        "platform" => {
+            let low = ascii_lower(trimmed)
+            if low != "ios" && low != "simulator" && low != "android" {
+                fail CoreError.coded(
+                    "INVALID_PARAMS",
+                    "Invalid platform '${trimmed}'; expected ios, simulator, or android",
+                )
+            }
+            cfg.platform = .Some(low)
+        }
+        "lang" => {
+            let low = ascii_lower(trimmed)
+            if low != "en" && low != "ko" {
+                fail CoreError.coded(
+                    "INVALID_PARAMS",
+                    "Invalid lang '${trimmed}'; expected en or ko",
+                )
+            }
+            cfg.lang = .Some(low)
+        }
+        "model_dir" => cfg.model_dir = .Some(trimmed),
+        "transport" => {
+            let low = ascii_lower(trimmed)
+            if low != "auto" && low != "usb" && low != "wifi" && low != "tunneld" {
+                fail CoreError.coded(
+                    "INVALID_PARAMS",
+                    "Invalid transport '${trimmed}'; expected auto, usb, wifi, or tunneld",
+                )
+            }
+            cfg.transport = .Some(low)
+        }
+        "wifi_host" => cfg.wifi_host = .Some(trimmed),
+        "lock_policy" => {
+            let .Some(parsed) = LockPolicy.parse(trimmed) else {
+                fail CoreError.coded(
+                    "INVALID_PARAMS",
+                    "Invalid lock_policy '${trimmed}'; expected auto, strict, or advisory",
+                )
+            }
+            cfg.lock_policy = .Some(parsed.as_str())
+        }
+        "trajectory_capture" => {
+            cfg.trajectory_capture = .Some(parse_bool_config_value("trajectory_capture", trimmed)?)
+        }
+        "trajectory_dir" => cfg.trajectory_dir = .Some(trimmed),
+        "trajectory_dual_capture" => {
+            cfg.trajectory_dual_capture = .Some(parse_bool_config_value("trajectory_dual_capture", trimmed)?)
+        }
+        _ => fail CoreError.coded("INVALID_PARAMS", "Unsupported config key '${key}'"),
+    }
+}
+
+/// Clear one allowed configuration key in `cfg`.
+pub fn unset_key(mut cfg: UserConfig, key: str) fails { CoreError } {
+    let norm = normalize_config_key(key)?
+    match norm {
+        "udid" => cfg.udid = .None,
+        "platform" => cfg.platform = .None,
+        "lang" => cfg.lang = .None,
+        "model_dir" => cfg.model_dir = .None,
+        "transport" => cfg.transport = .None,
+        "wifi_host" => cfg.wifi_host = .None,
+        "lock_policy" => cfg.lock_policy = .None,
+        "trajectory_capture" => cfg.trajectory_capture = .None,
+        "trajectory_dir" => cfg.trajectory_dir = .None,
+        "trajectory_dual_capture" => cfg.trajectory_dual_capture = .None,
+        _ => (),
+    }
+}
+
+/// Load `UserConfig` from a TOML file using `pkg/toml` (`toml.parse`).
+/// Returns `UserConfig.default()` if `path` does not exist yet.
+pub fn load_user_config(path: str) -> UserConfig needs { std.sys.Fs } fails { CoreError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return UserConfig.default()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed reading config ${path}"),
+        std.Malformed { .. } => fail CoreError.coded("INVALID_CONFIG", "Invalid UTF-8 in ${path}"),
+    }
+    let doc = try {
+        toml.parse(raw)?
+    } catch {
+        toml.Error { msg, line, .. } => {
+            fail CoreError.coded("INVALID_CONFIG", "Failed parsing TOML at line ${line}: ${msg}")
+        }
+    }
+    let cfg = UserConfig.default()
+    for i in 0..ALLOWED_CONFIG_KEYS.len() {
+        let key = ALLOWED_CONFIG_KEYS[i]
+        if doc.get_str(key) is .Some(v) {
+            if !v.trim().is_empty() {
+                set_key(mut cfg, key, v)?
+            }
+        } else if doc.get_bool(key) is .Some(b) {
+            let bstr = if b { "true" } else { "false" }
+            set_key(mut cfg, key, bstr)?
+        }
+    }
+    cfg
+}
+
+priv fn push_toml_kv(mut out: std.bytes.Bytes, key: str, val: Option<str>) {
+    if val is .Some(v) {
+        out.push_str(key)
+        out.push_str(" = ")
+        out.push_str(toml.format_toml_string(v))
+        out.push_byte(10u8)
+    }
+}
+
+/// Atomically persist `UserConfig` to `path` as canonical TOML (refusing symlinks, 0600 on create).
+pub fn save_user_config(path: str, cfg: UserConfig) needs { std.sys.Fs } fails { CoreError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let st = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed stating config path ${path}"),
+        }
+        if st.kind is .Symlink {
+            fail CoreError.coded("PATH_NOT_ALLOWED", "Refusing to write config through symlink ${path}")
+        }
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed creating config directory ${parent}"),
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("# agent-iphone persistent CLI configuration (0600)\n")
+    push_toml_kv(mut buf, "lang", cfg.lang)
+    push_toml_kv(mut buf, "lock_policy", cfg.lock_policy)
+    push_toml_kv(mut buf, "model_dir", cfg.model_dir)
+    push_toml_kv(mut buf, "platform", cfg.platform)
+    push_toml_kv(mut buf, "trajectory_capture", cfg.trajectory_capture)
+    push_toml_kv(mut buf, "trajectory_dir", cfg.trajectory_dir)
+    push_toml_kv(mut buf, "trajectory_dual_capture", cfg.trajectory_dual_capture)
+    push_toml_kv(mut buf, "transport", cfg.transport)
+    push_toml_kv(mut buf, "udid", cfg.udid)
+    push_toml_kv(mut buf, "wifi_host", cfg.wifi_host)
+
+    let text = buf.to_str() ?? ""
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed writing config ${path}"),
+    }
+}

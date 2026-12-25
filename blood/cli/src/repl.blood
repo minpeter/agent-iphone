@@ -1,0 +1,177 @@
+/// Interactive line-oriented REPL (`agent-iphone repl`) supporting quick inspection
+/// and live RPC dispatch over stdin/stdout.
+///
+/// Mirrors `crates/agent-iphone-cli/src/repl.rs`.
+namespace agent_iphone_cli
+
+/// Split a single REPL input line into whitespace-delimited tokens, honoring double quotes.
+pub fn split_repl_tokens(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw: [u8] = line
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let buf = std.bytes.Bytes.with_capacity(32)
+        let in_quote = false
+        while i < n {
+            let b = raw[i]
+            if b == 34u8 {
+                in_quote = !in_quote
+                i = i + 1u64
+                continue
+            }
+            if !in_quote && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) {
+                break
+            }
+            buf.push_byte(b)
+            i = i + 1u64
+        }
+        let tok = buf.to_str() ?? ""
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Evaluate one REPL command line and return `(should_continue, output_line)`.
+pub fn eval_repl_line(
+    opts: GlobalOpts,
+    mut client: agent_iphone_core.MockPhoneClient,
+    line: str,
+) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let tokens = split_repl_tokens(line)
+    if tokens.is_empty() {
+        return (true, "")
+    }
+    let cmd = cli_ascii_lower(tokens[0])
+    if cmd == "quit" || cmd == "exit" || cmd == ":q" {
+        return (false, "{\"ok\":true,\"repl\":\"bye\"}")
+    }
+    if cmd == "help" || cmd == "?" {
+        return (true, "{\"ok\":true,\"commands\":[\"status\",\"devices\",\"apps\",\"read\",\"find <sel>\",\"observe\",\"tap <x> <y>\",\"type <text>\",\"pause [reason]\",\"resume\",\"journal\",\"doctor\",\"quit\"]}")
+    }
+    if cmd == "status" || cmd == "devices" || cmd == "capabilities" || cmd == "icons" || cmd == "doctor" || cmd == "resume" {
+        let resp = dispatch_cli_rpc(opts, mut client, cmd, "{}")
+        return (true, resp)
+    }
+    if cmd == "apps" {
+        let q = if tokens.len() > 1u64 { tokens[1] } else { "" }
+        let resp = dispatch_cli_rpc(opts, mut client, "apps", "{\"query\":${std.json.encode(q)}}")
+        return (true, resp)
+    }
+    if cmd == "read" || cmd == "ax" {
+        let resp = dispatch_cli_rpc(opts, mut client, "read", "{}")
+        return (true, resp)
+    }
+    if cmd == "find" {
+        let sel = if tokens.len() > 1u64 { tokens[1] } else { "" }
+        let resp = dispatch_cli_rpc(opts, mut client, "find", "{\"selector\":${std.json.encode(sel)}}")
+        return (true, resp)
+    }
+    if cmd == "observe" {
+        let resp = dispatch_cli_rpc(opts, mut client, "observe", "{\"include_image\":false}")
+        return (true, resp)
+    }
+    if cmd == "tap" {
+        let x = if tokens.len() > 1u64 { parse_f64_arg(tokens[1], 196.0) } else { 196.0 }
+        let y = if tokens.len() > 2u64 { parse_f64_arg(tokens[2], 426.0) } else { 426.0 }
+        let sk_enc = std.json.encode(opts.session_key)
+        let resp = dispatch_cli_rpc(opts, mut client, "act", "{\"action\":\"tap\",\"x\":${x},\"y\":${y},\"session_key\":${sk_enc}}")
+        return (true, resp)
+    }
+    if cmd == "type" {
+        let txt = if tokens.len() > 1u64 { tokens[1] } else { "" }
+        let sk_enc = std.json.encode(opts.session_key)
+        let resp = dispatch_cli_rpc(opts, mut client, "act", "{\"action\":\"type_text\",\"text\":${std.json.encode(txt)},\"session_key\":${sk_enc}}")
+        return (true, resp)
+    }
+    if cmd == "pause" || cmd == "stop" {
+        let why = if tokens.len() > 1u64 { tokens[1] } else { "repl pause" }
+        let resp = dispatch_cli_rpc(opts, mut client, "pause", "{\"reason\":${std.json.encode(why)}}")
+        return (true, resp)
+    }
+    if cmd == "journal" {
+        let resp = dispatch_cli_rpc(opts, mut client, "journal", "{\"limit\":20}")
+        return (true, resp)
+    }
+    (true, "{\"ok\":false,\"error\":\"UNKNOWN_REPL_COMMAND\",\"command\":${std.json.encode(cmd)}}")
+}
+
+/// Run interactive stdin REPL loop until EOF or `quit`/`exit`.
+pub fn run_repl_loop(
+    opts: GlobalOpts,
+    mut client: agent_iphone_core.MockPhoneClient,
+) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let pending = std.bytes.Bytes.with_capacity(1024)
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        chunk.clear()
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                if (try pending.to_str()) is .Ok(tail) {
+                    let (_, out) = eval_repl_line(opts, mut client, tail)
+                    if !out.is_empty() {
+                        cli_write_stdout_line(out)
+                    }
+                }
+            }
+            break
+        }
+        let view = chunk.view_of()
+        for i in 0..view.len() {
+            let b = view[i]
+            if b == 10u8 {
+                if (try pending.to_str()) is .Ok(line_s) {
+                    let (cont, out) = eval_repl_line(opts, mut client, line_s)
+                    if !out.is_empty() {
+                        cli_write_stdout_line(out)
+                    }
+                    if !cont {
+                        return EXIT_OK
+                    }
+                }
+                pending.clear()
+            } else if b != 13u8 {
+                pending.push_byte(b)
+            }
+        }
+    }
+    EXIT_OK
+}
+
+test "cli_repl_tokenizer_and_eval" {
+    let toks = split_repl_tokens("find \"Wi-Fi, HomeNet\"  123")
+    assert toks.len() == 3u64
+    assert toks[0] == "find"
+    assert toks[1] == "Wi-Fi, HomeNet"
+    assert toks[2] == "123"
+
+    provide { std.sys.Host, agent_iphone_core.PureSha256Hasher } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_repl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opts = GlobalOpts {
+            mock: true,
+            no_daemon: true,
+            runtime_dir: std.r#test.TempDir.path(tmp),
+        }
+        let client = agent_iphone_core.MockPhoneClient.new(false, false, std.r#test.TempDir.path(tmp))
+        let (c1, r1) = eval_repl_line(opts, mut client, "status")
+        assert c1
+        assert r1.contains("\"ok\":true")
+        let (c2, r2) = eval_repl_line(opts, mut client, "quit")
+        assert !c2
+        assert r2.contains("bye")
+    }
+}

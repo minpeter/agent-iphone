@@ -1,0 +1,526 @@
+/// Entry point for the standalone `agent-iphone-mcp` stdio server binary + `mcp_*` test suite.
+namespace agent_iphone_mcp
+
+priv fn env_truthy(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let low = wf_ascii_lower(v.trim())
+            low == "1" || low == "true" || low == "yes" || low == "on"
+        }
+        .None => false,
+    }
+}
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let args = Vec.new<str>()
+    let idx: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(idx) {
+            .Some(a) => {
+                args.push(a)
+                idx = idx + 1u64
+            }
+            .None => break,
+        }
+    }
+    args
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let raw_bytes: [u8] = raw
+    for i in 0..raw_bytes.len() {
+        let b = raw_bytes[i]
+        if b == 44u8 {
+            let piece = (buf.to_str() ?? "").trim()
+            if !piece.is_empty() {
+                out.push(piece)
+            }
+            buf.clear()
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let last = (buf.to_str() ?? "").trim()
+    if !last.is_empty() {
+        out.push(last)
+    }
+    out
+}
+
+pub fn run_mcp_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, agent_iphone_core.SessionHasher, agent_iphone_mux.UsbDiscoveryService, agent_iphone_protocol.CryptoProbe, agent_iphone_core.CoreDeviceTransport, agent_iphone_core.QuickJsService } {
+    let cfg = McpServerConfig {
+        allow_control: env_truthy(agent_iphone_core.CONTROL_ENV_VAR),
+        require_human_approval: env_truthy(agent_iphone_core.REQUIRE_HUMAN_APPROVAL_ENV),
+        dry_run: false,
+        mock: false,
+        no_daemon: false,
+        profile: match std.sys.Env.var(MCP_PROFILE_ENV) {
+            .Some(v) => McpProfile.from_str(v) ?? .Full,
+            .None => match std.sys.Env.var("AGENT_IPHONE_TOOL_PROFILE") {
+                .Some(v) => McpProfile.from_str(v) ?? .Full,
+                .None => .Full,
+            },
+        },
+        schema_profile: match std.sys.Env.var("AGENT_IPHONE_SCHEMA_PROFILE") {
+            .Some(v) => SchemaProfile.parse(v) ?? .Gemini,
+            .None => .Gemini,
+        },
+        tool_allowlist: Vec.new<str>(),
+        lock_policy: match std.sys.Env.var(agent_iphone_core.LOCK_POLICY_ENV) {
+            .Some(v) => agent_iphone_core.LockPolicy.parse(v) ?? .Strict,
+            .None => .Strict,
+        },
+        runtime_dir: agent_iphone_core.resolve_runtime_dir(),
+        socket_path: agent_iphone_core.default_ipc_endpoint(),
+        platform_hint: std.sys.Env.var("AGENT_IPHONE_PLATFORM") ?? "",
+        udid: std.sys.Env.var("AGENT_IPHONE_UDID") ?? "",
+        wda_url: std.sys.Env.var("AGENT_IPHONE_WDA_URL") ?? "",
+        x86sim_sock: std.sys.Env.var("AGENT_IPHONE_X86SIM_SOCK") ?? "",
+        http_mode: false,
+        http_host: "127.0.0.1",
+        http_port: 8787u16,
+        oauth_enabled: false,
+        bearer_token: "",
+    }
+    let print_tools = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--version" || a == "-V" {
+            write_stdout_line("${MCP_SERVER_NAME} ${MCP_SERVER_VERSION}")
+            return 0i32
+        } else if a == "--help" || a == "-h" {
+            write_stdout_line("agent-iphone-mcp ${MCP_SERVER_VERSION} — Blood MCP stdio/HTTP server (--mock --no-daemon --allow-control --dry-run --http --host 127.0.0.1 --port 8787 --oauth --bearer-token T --platform ios|wda|x86sim --udid U --wda-url URL --x86sim-sock PATH --profile full|compact|code|repl --schema-profile gemini|strict_mcp|openai_strict --tools csv --print-tools --lock-policy strict|auto|advisory)")
+            return 0i32
+        } else if a == "--allow-control" {
+            cfg.allow_control = true
+        } else if a == "--require-human-approval" {
+            cfg.require_human_approval = true
+        } else if a == "--dry-run" {
+            cfg.dry_run = true
+        } else if a == "--mock" {
+            cfg.mock = true
+        } else if a == "--no-daemon" {
+            cfg.no_daemon = true
+        } else if a == "--print-tools" {
+            print_tools = true
+        } else if a == "--http" {
+            cfg.http_mode = true
+        } else if a == "--oauth" {
+            cfg.oauth_enabled = true
+        } else if a == "--host" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.http_host = args[i].clone()
+        } else if a == "--port" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let p = try {
+                std.num.parse_u64(args[i].trim())?
+            } catch {
+                std.Malformed { .. } => 8787u64,
+                std.Overflow { .. } => 8787u64,
+            }
+            if p <= 65535u64 {
+                cfg.http_port = p.to_u16()
+            }
+        } else if a == "--bearer-token" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.bearer_token = args[i].clone()
+        } else if a == "--platform" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.platform_hint = args[i].clone()
+        } else if a == "--udid" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.udid = args[i].clone()
+        } else if a == "--wda-url" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.wda_url = args[i].clone()
+        } else if a == "--x86sim-sock" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.x86sim_sock = args[i].clone()
+        } else if a == "--profile" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(p) = McpProfile.from_str(args[i]) else {
+                std.sys.Stdio.eprintln("Invalid --profile '${args[i]}'; expected full, compact, code, or repl")
+                return 2i32
+            }
+            cfg.profile = p
+        } else if a == "--schema-profile" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(sp) = SchemaProfile.parse(args[i]) else {
+                std.sys.Stdio.eprintln("Invalid --schema-profile '${args[i]}'")
+                return 2i32
+            }
+            cfg.schema_profile = sp
+        } else if a == "--tools" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cfg.tool_allowlist = split_csv(args[i])
+        } else if a == "--lock-policy" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(lp) = agent_iphone_core.LockPolicy.parse(args[i]) else {
+                std.sys.Stdio.eprintln("Invalid --lock-policy '${args[i]}'; expected auto, strict, or advisory")
+                return 2i32
+            }
+            cfg.lock_policy = lp
+        }
+        i = i + 1u64
+    }
+
+    let is_http = cfg.http_mode
+    let http_cfg = HttpMcpConfig {
+        bind_host: cfg.http_host.clone(),
+        port: cfg.http_port,
+        require_auth: !cfg.bearer_token.is_empty(),
+        bearer_token: cfg.bearer_token.clone(),
+        oauth_enabled: cfg.oauth_enabled,
+        cors_origin: "",
+    }
+    let issuer = "http://${cfg.http_host}:${cfg.http_port}"
+    let server = McpServer.new(move cfg)
+    if print_tools {
+        let defs = server.active_tools()
+        write_stdout_line(encode_tools_list_result(defs.view_of()))
+        return 0i32
+    }
+    if is_http {
+        let oauth = OAuthStore.new(OAuthConfig.for_issuer(issuer))
+        let h_res: Result<u64, HttpServerError> = try serve_http_once_or_loop(mut server, mut oauth, http_cfg, 0u64)
+        return match h_res {
+            .Ok(_) => 0i32,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("HTTP MCP server error (${err.code}): ${err.message}")
+                1i32
+            }
+        }
+    }
+
+    serve_stdio(mut server)
+    0i32
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, agent_iphone_mux.LibUsb, agent_iphone_protocol.OpenSsl, agent_iphone_protocol.OpenSslSha256, agent_iphone_protocol.OpenSslCryptoProbe, agent_iphone_protocol.OpenSslCoreDeviceTunnelOps, agent_iphone_vision.OrtFfi, agent_iphone_core.QuickJsFfi } {
+        provide { agent_iphone_mux.LibUsbDiscovery, agent_iphone_core.OpenSslSessionHasher, agent_iphone_core.LiveCoreDeviceTransport, agent_iphone_vision.LiveOnnxVision, agent_iphone_core.LiveQuickJsService } {
+            let args = collect_cli_args()
+            let rc = run_mcp_main(args.view_of())
+            if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+        }
+    }
+}
+
+// ============================================================================
+// Unit & Integration Tests (`test "mcp_*"`)
+// ============================================================================
+
+test "mcp_catalog_30_full_and_5_compact_and_schema_profiles" {
+    assert McpProfile.from_str("full") == .Some(.Full)
+    assert McpProfile.from_str("compact") == .Some(.Compact)
+    assert McpProfile.from_str("code") == .Some(.Code)
+    assert McpProfile.from_str("repl") == .Some(.Repl)
+    assert McpProfile.from_str("bogus") == .None
+    assert McpProfile.Full.as_str() == "full"
+    assert McpProfile.Compact.as_str() == "compact"
+    assert McpProfile.Code.as_str() == "code"
+    assert McpProfile.Repl.as_str() == "repl"
+
+    let full_defs = build_tool_definitions(false, .Gemini, .Full)
+    assert full_defs.len() == 34u64
+
+    let compact_defs = build_tool_definitions(true, .OpenAiStrict, .Compact)
+    assert compact_defs.len() == 5u64
+    assert compact_defs[0].name == "phone_read"
+    assert compact_defs[1].name == "phone_act"
+    assert compact_defs[2].name == "phone_observe"
+    assert compact_defs[3].name == "phone_apps"
+    assert compact_defs[4].name == "phone_status"
+    assert compact_defs[0].input_schema_json.contains("\"additionalProperties\":false")
+    assert compact_defs[0].input_schema_json.contains("\"format\"")
+    assert compact_defs[0].input_schema_json.contains("\"auto_settle_ms\"")
+
+    let code_defs = build_tool_definitions(true, .Gemini, .Code)
+    assert code_defs.len() == 2u64
+    assert code_defs[0].name == "phone_repl"
+    assert code_defs[1].name == "phone_help"
+
+    let repl_defs = build_tool_definitions(true, .Gemini, .Repl)
+    assert repl_defs.len() == 1u64
+    assert repl_defs[0].name == "phone_repl"
+
+    let list_json = encode_tools_list_result(full_defs.view_of())
+    assert !list_json.contains("\n")
+    assert list_json.contains("\"phone_canvas\"")
+    assert list_json.contains("\"phone_manage_workflows\"")
+    assert list_json.contains("\"phone_glimpse\"")
+    assert list_json.contains("\"phone_repl\"")
+    assert list_json.contains("\"phone_eval\"")
+    assert list_json.contains("ui://agent-iphone/studio")
+
+    let subset = filter_tools(full_defs.view_of(), ["phone_status", "phone_observe"])
+    assert subset.len() == 2u64
+}
+
+test "mcp_workflow_registry_and_list_changed_notification" {
+    let reg = WorkflowRegistry.all_enabled()
+    assert reg.is_tool_enabled("phone_status")
+    assert reg.is_tool_enabled("phone_observe")
+    assert reg.is_tool_enabled("phone_audio")
+
+    assert reg.disable([.Audio, .Diagnostics])
+    assert !reg.is_tool_enabled("phone_audio")
+    assert !reg.is_tool_enabled("phone_doctor")
+    // phone_manage_workflows is NEVER disabled
+    assert reg.disable([.Core, .Input, .Vision, .Safety])
+    assert reg.is_tool_enabled("phone_manage_workflows")
+
+    let note = tools_list_changed_notification()
+    assert !note.contains("\n")
+    assert note.contains("\"notifications/tools/list_changed\"")
+}
+
+test "mcp_stdio_jsonrpc_session_compact_single_line_and_canvas" {
+    provide { std.sys.Host, agent_iphone_core.PureSha256Hasher, agent_iphone_mux.NullUsbDiscovery, agent_iphone_protocol.MockCryptoProbe, agent_iphone_core.NullCoreDeviceTransport, agent_iphone_core.QuickJsFfi } {
+      provide { agent_iphone_core.LiveQuickJsService } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = McpServerConfig {
+            allow_control: false,
+            mock: true,
+            no_daemon: true,
+            lock_policy: .Advisory,
+            runtime_dir: std.r#test.TempDir.path(tmp),
+            socket_path: "",
+        }
+        let srv = McpServer.new(move cfg)
+
+        // 1. initialize
+        let init_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}",
+        )
+        let .Some(init_s) = init_r else { assert false; return }
+        assert !init_s.contains("\n")
+        assert init_s.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_s.contains("\"name\":\"agent-iphone-mcp\"")
+        assert init_s.contains("\"version\":\"0.5.0-blood\"")
+
+        // 1b. SEP-1865 ui://agent-iphone/studio & live-mirror resource read
+        let studio_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://agent-iphone/studio\"}}",
+        )
+        let .Some(studio_s) = studio_r else { assert false; return }
+        assert !studio_s.contains("\n")
+        assert studio_s.contains("ui://agent-iphone/studio")
+        assert studio_s.contains("agent-iphone Studio")
+        assert studio_s.contains("ui/initialize")
+
+        let mirror_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://agent-iphone/live-mirror\"}}",
+        )
+        let .Some(mirror_s) = mirror_r else { assert false; return }
+        assert !mirror_s.contains("\n")
+        assert mirror_s.contains("ui://agent-iphone/live-mirror")
+        assert mirror_s.contains("text/html;profile=mcp-app")
+        assert mirror_s.contains("ui/initialize")
+
+        let help_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_help\",\"arguments\":{\"topic\":\"repl\",\"app\":\"com.apple.Preferences\"}}}",
+        )
+        let .Some(help_s) = help_r else { assert false; return }
+        assert !help_s.contains("\n")
+        assert help_s.contains("available_app_guides")
+
+        // 1c. phone_read format=tree & format=diff + phone_repl sticky + phone_eval suite
+        let tree_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_read\",\"arguments\":{\"format\":\"tree\",\"interactive\":true}}}",
+        )
+        let .Some(tree_s) = tree_r else { assert false; return }
+        assert !tree_s.contains("\n")
+        assert tree_s.contains("format\\\":\\\"tree\\\"")
+        assert tree_s.contains("coord_space\\\":\\\"points\\\"")
+
+        let diff_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_read\",\"arguments\":{\"format\":\"diff\"}}}",
+        )
+        let .Some(diff_s) = diff_r else { assert false; return }
+        assert !diff_s.contains("\n")
+        assert diff_s.contains("format\\\":\\\"diff\\\"")
+
+        let repl_set = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_repl\",\"arguments\":{\"code\":\"var answer = 42\"}}}",
+        )
+        let .Some(repl_set_s) = repl_set else { assert false; return }
+        assert !repl_set_s.contains("\n")
+        assert repl_set_s.contains("sticky\\\":true")
+
+        let repl_get = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_repl\",\"arguments\":{\"code\":\"answer\"}}}",
+        )
+        let .Some(repl_get_s) = repl_get else { assert false; return }
+        assert !repl_get_s.contains("\n")
+        assert repl_get_s.contains("42")
+
+        let suite_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_eval\",\"arguments\":{\"suite\":\"safetybench\"}}}",
+        )
+        let .Some(suite_s) = suite_r else { assert false; return }
+        assert !suite_s.contains("\n")
+        assert suite_s.contains("\"isError\":false")
+
+        // 2. notifications/initialized -> no response
+        let notif_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
+        )
+        assert notif_r.is_none()
+        assert srv.initialized
+
+        // 3. tools/list -> 30 tools
+        let list_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+        )
+        let .Some(list_s) = list_r else { assert false; return }
+        assert !list_s.contains("\n")
+        assert list_s.contains("\"phone_observe\"")
+        assert list_s.contains("\"phone_canvas\"")
+
+        // 4. phone_observe -> compact text block + inline image block
+        let obs_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_observe\",\"arguments\":{\"som\":true,\"grid\":true,\"include_image\":true,\"image_format\":\"jpeg\"}}}",
+        )
+        let .Some(obs_s) = obs_r else { assert false; return }
+        assert !obs_s.contains("\n")
+        assert obs_s.contains("\"isError\":false")
+        assert obs_s.contains("\"type\":\"image\"")
+        assert obs_s.contains("\"mimeType\":\"image/jpeg\"")
+
+        // 5. phone_act blocked in read-only mode
+        let act_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_act\",\"arguments\":{\"action\":\"tap\",\"label\":\"General\"}}}",
+        )
+        let .Some(act_s) = act_r else { assert false; return }
+        assert !act_s.contains("\n")
+        assert act_s.contains("\"isError\":true")
+        assert act_s.contains("CONTROL_DISABLED")
+
+        // 6. phone_canvas observe matches ci-headless-smoke.sh contract
+        let cvs_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_canvas\",\"arguments\":{\"op\":\"observe\",\"devices\":[\"iphone=ios:00008140-SMOKE1\",\"ipad=ios:00008140-SMOKE2\"],\"include_image\":false}}}",
+        )
+        let .Some(cvs_s) = cvs_r else { assert false; return }
+        assert !cvs_s.contains("\n")
+        assert cvs_s.contains("\"isError\":false")
+        assert cvs_s.contains("agent-canvas/v1")
+        assert cvs_s.contains("succeeded_count\\\":2")
+
+        // 7. phone_manage_workflows disables audio & queues list_changed notification
+        let wf_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_manage_workflows\",\"arguments\":{\"action\":\"disable\",\"workflows\":[\"audio\"]}}}",
+        )
+        let .Some(wf_s) = wf_r else { assert false; return }
+        assert wf_s.contains("\"isError\":false")
+        assert srv.pending_notifications.len() == 1u64
+        let blocked_audio = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_audio\",\"arguments\":{}}}",
+        )
+        let .Some(ba_s) = blocked_audio else { assert false; return }
+        assert ba_s.contains("WORKFLOW_DISABLED")
+
+        // 8. Real sandboxed `phone_eval`, `phone_script`, `phone_wait`, `phone_record`, `phone_fill_secret`, and `resources/read`
+        let ev_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_eval\",\"arguments\":{\"expression\":\"21 * 2\"}}}",
+        )
+        let .Some(ev_s) = ev_r else { assert false; return }
+        assert ev_s.contains("blood-sandbox-js")
+        assert ev_s.contains("42")
+
+        let wt_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_wait\",\"arguments\":{\"text\":\"General\"}}}",
+        )
+        let .Some(wt_s) = wt_r else { assert false; return }
+        assert wt_s.contains("matched\\\":true")
+        assert wt_s.contains("match_count\\\":1")
+
+        let _ = srv.darwin_events.publish("com.apple.springboard.lockstate", "{\"locked\":false}")
+        let res_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"resources/read\",\"params\":{\"uri\":\"iphone://events/darwin\"}}",
+        )
+        let .Some(res_s) = res_r else { assert false; return }
+        assert res_s.contains("com.apple.springboard.lockstate")
+
+        let taken_mc = std.mem.replace(mut srv.mock_client, .None)
+        if move taken_mc is .Some(mc) {
+            mc.policy.allow_control = true
+            mc.secrets.put_memory("otp_pin", "991827-secret-never-echo")
+            srv.mock_client = .Some(move mc)
+        }
+        let lck_r = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":740,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_control_lock\",\"arguments\":{\"action\":\"acquire\",\"session_key\":\"mcp-sec-test\",\"reason\":\"verify zero-touch secret fill\"}}}",
+        )
+        let .Some(lck_s) = lck_r else { assert false; return }
+        assert lck_s.contains("\"isError\":false")
+        let lsec = srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_fill_secret\",\"arguments\":{\"handle\":\"mem://otp_pin\",\"session_key\":\"mcp-sec-test\"}}}",
+        )
+        let .Some(lsec_s) = lsec else { assert false; return }
+        assert !lsec_s.contains("\n")
+        assert lsec_s.contains("\"isError\":false")
+        assert lsec_s.contains("redacted\\\":true")
+        assert !lsec_s.contains("991827-secret-never-echo")
+
+        // 9. Live mode (`mock: false`) MUST NOT instantiate `MockPhoneClient`!
+        let live_cfg = McpServerConfig {
+            allow_control: false,
+            mock: false,
+            no_daemon: true,
+            lock_policy: .Strict,
+            runtime_dir: std.r#test.TempDir.path(tmp),
+            socket_path: "",
+        }
+        let live_srv = McpServer.new(move live_cfg)
+        assert live_srv.mock_client.is_none()
+
+        let ld = live_srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_devices\",\"arguments\":{}}}",
+        )
+        let .Some(ld_s) = ld else { assert false; return }
+        assert !ld_s.contains("\n")
+        assert ld_s.contains("mode\\\":\\\"live\\\"")
+
+        let ldoc = live_srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_doctor\",\"arguments\":{}}}",
+        )
+        let .Some(ldoc_s) = ldoc else { assert false; return }
+        assert !ldoc_s.contains("\n")
+        assert ldoc_s.contains("openssl3")
+        assert ldoc_s.contains("std_crypto_used\\\":false")
+        assert ldoc_s.contains("audio_only")
+
+        let lconn = live_srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_connect\",\"arguments\":{}}}",
+        )
+        let .Some(lconn_s) = lconn else { assert false; return }
+        assert !lconn_s.contains("\n")
+        assert lconn_s.contains("saved_devices")
+
+        let ldiag = live_srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_diagnose\",\"arguments\":{}}}",
+        )
+        let .Some(ldiag_s) = ldiag else { assert false; return }
+        assert !ldiag_s.contains("\n")
+        assert ldiag_s.contains("openssl3_crypto")
+        assert ldiag_s.contains("tesseract_ocr")
+
+        let wav_pcm: Vec<i16> = [16000i16, -16000i16, 16000i16, -16000i16, 16000i16, -16000i16, 16000i16, -16000i16]
+        let wav_bytes = agent_iphone_protocol.encode_wav_pcm16(16000u32, 1u16, wav_pcm.view_of())
+        let wav_b64 = std.enc.base64_str(wav_bytes.view_of(), .Standard)
+        let laud = live_srv.handle_json_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_audio\",\"arguments\":{\"wav_base64\":\"${wav_b64}\"}}}",
+        )
+        let .Some(laud_s) = laud else { assert false; return }
+        assert !laud_s.contains("\n")
+        assert laud_s.contains("is_silent\\\":false")
+        assert laud_s.contains("source\\\":\\\"wav_base64\\\"")
+      }
+    }
+}

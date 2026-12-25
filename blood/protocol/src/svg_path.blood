@@ -1,0 +1,572 @@
+/// Pure-Blood SVG path (`d="..."`) parser and curve flattener for continuous touch strokes.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/svg_path.rs`.
+/// Supports all W3C SVG 1.1 / SVG 2 path commands (`M/m`, `L/l`, `H/h`, `V/v`,
+/// `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, `Z/z`) plus aspect-preserving `fit_box` scaling.
+namespace agent_iphone_protocol
+
+/// Optional coordinate transform applied to flattened SVG path sub-polylines.
+@derive(Copy, Eq, Show)
+pub struct SvgPathTransform {
+    pub scale: Option<f64> = .None
+    pub offset_x: f64 = 0.0
+    pub offset_y: f64 = 0.0
+    pub fit_box: Option<(f64, f64, f64, f64)> = .None
+    pub curve_steps: Option<u64> = .None
+}
+
+priv fn svg_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "invalid_argument", message: msg.clone() }
+}
+
+@derive(Copy)
+priv enum SvgToken {
+    Cmd { ch: u8 }
+    Num { val: f64 }
+}
+
+priv fn is_svg_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x2Cu8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn tokenize_svg_path(d: str) -> Vec<SvgToken> fails { ProtocolError } {
+    let bytes: [u8] = d
+    let out: Vec<SvgToken> = []
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if is_svg_ws(b) {
+            i = i + 1
+            continue
+        }
+        if is_ascii_alpha(b) {
+            out.push(.Cmd { ch: b })
+            i = i + 1
+            continue
+        }
+        let start = i
+        if b == 43u8 || b == 45u8 { // '+' or '-'
+            i = i + 1
+        }
+        let saw_digit = false
+        while i < bytes.len && is_ascii_digit(bytes[i]) {
+            saw_digit = true
+            i = i + 1
+        }
+        if i < bytes.len && bytes[i] == 46u8 { // '.'
+            i = i + 1
+            while i < bytes.len && is_ascii_digit(bytes[i]) {
+                saw_digit = true
+                i = i + 1
+            }
+        }
+        if !saw_digit {
+            fail svg_err("unexpected character in svg_path")
+        }
+        if i < bytes.len && (bytes[i] == 101u8 || bytes[i] == 69u8) { // 'e' or 'E'
+            let exp_start = i
+            i = i + 1
+            if i < bytes.len && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+                i = i + 1
+            }
+            let exp_digits = false
+            while i < bytes.len && is_ascii_digit(bytes[i]) {
+                exp_digits = true
+                i = i + 1
+            }
+            if !exp_digits {
+                i = exp_start
+            }
+        }
+        let num_str = d[start..i]
+        let parsed: Option<f64> = try std.num.parse_f64(num_str)
+        let .Some(val) = parsed else {
+            fail svg_err("invalid number in svg_path")
+        }
+        if !val.is_finite() {
+            fail svg_err("non-finite number in svg_path")
+        }
+        out.push(.Num { val })
+    }
+    out
+}
+
+priv fn read_svg_num(tokens: [SvgToken], mut idx: u64) -> f64 fails { ProtocolError } {
+    if idx >= tokens.len {
+        fail svg_err("unexpected end of numeric arguments in svg_path")
+    }
+    match tokens[idx] {
+        .Num { val } => {
+            idx = idx + 1
+            val
+        }
+        .Cmd { .. } => fail svg_err("expected number in svg_path"),
+    }
+}
+
+priv fn read_svg_pair(tokens: [SvgToken], mut idx: u64) -> (f64, f64) fails { ProtocolError } {
+    let x = read_svg_num(tokens, mut idx)?
+    let y = read_svg_num(tokens, mut idx)?
+    (x, y)
+}
+
+priv fn angle_between(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = (ux * vx) + (uy * vy)
+    let len = std.f64.max((((ux * ux) + (uy * uy)) * ((vx * vx) + (vy * vy))).sqrt(), 1e-12)
+    let ratio = std.f64.clamp(dot / len, -1.0, 1.0)
+    let a = ratio.acos()
+    if ((ux * vy) - (uy * vx)) < 0.0 { -a } else { a }
+}
+
+priv fn flatten_svg_arc(
+    x1: f64,
+    y1: f64,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64,
+    y2: f64,
+    steps: u64,
+    mut out: Vec<(f64, f64)>,
+) {
+    if (x1 - x2).abs() < 1e-9 && (y1 - y2).abs() < 1e-9 {
+        return
+    }
+    let rx = rx_in.abs()
+    let ry = ry_in.abs()
+    if rx < 1e-9 || ry < 1e-9 {
+        out.push((x2, y2))
+        return
+    }
+
+    let phi = x_rot_deg * (std.f64.PI / 180.0)
+    let (sin_phi, cos_phi) = phi.sin_cos()
+
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = (cos_phi * dx2) + (sin_phi * dy2)
+    let y1p = (-sin_phi * dx2) + (cos_phi * dy2)
+
+    let lambda = ((x1p * x1p) / (rx * rx)) + ((y1p * y1p) / (ry * ry))
+    if lambda > 1.0 {
+        let s = lambda.sqrt()
+        rx = rx * s
+        ry = ry * s
+    }
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let num = std.f64.max((rx2 * ry2) - (rx2 * y1p2) - (ry2 * x1p2), 0.0)
+    let den = std.f64.max((rx2 * y1p2) + (ry2 * x1p2), 1e-12)
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 }
+    let coef = sign * (num / den).sqrt()
+    let cxp = coef * ((rx * y1p) / ry)
+    let cyp = coef * (-(ry * x1p) / rx)
+
+    let cx = ((cos_phi * cxp) - (sin_phi * cyp)) + ((x1 + x2) * 0.5)
+    let cy = ((sin_phi * cxp) + (cos_phi * cyp)) + ((y1 + y2) * 0.5)
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+
+    let theta1 = angle_between(1.0, 0.0, ux, uy)
+    let dtheta = angle_between(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 {
+        dtheta = dtheta - std.f64.TAU
+    } else if sweep && dtheta < 0.0 {
+        dtheta = dtheta + std.f64.TAU
+    }
+
+    let quarters = (dtheta.abs() / std.f64.HALF_PI).ceil().to_u64()
+    let q_clamped = if quarters < 1u64 { 1u64 } else { quarters }
+    let half_steps = steps / 2u64
+    let per_q = if half_steps < 4u64 { 4u64 } else { half_steps }
+    let raw_segs = q_clamped * per_q
+    let segs = std.num.clamp(raw_segs, 4u64, 128u64)
+
+    let i: u64 = 1u64
+    while i <= segs {
+        let theta = theta1 + (dtheta * (i.to_f64() / segs.to_f64()))
+        let (st, ct) = theta.sin_cos()
+        let px = ((cos_phi * rx * ct) - (sin_phi * ry * st)) + cx
+        let py = ((sin_phi * rx * ct) + (cos_phi * ry * st)) + cy
+        out.push((px, py))
+        i = i + 1
+    }
+}
+
+priv fn flush_subpath(mut current: Vec<(f64, f64)>, mut subpaths: Vec<Vec<(f64, f64)>>) {
+    if current.len() >= 2u64 {
+        let taken = std.mem.take(mut current)
+        subpaths.push(move taken)
+    } else {
+        current.clear()
+    }
+}
+
+/// Parse an SVG `d` attribute string into one or more continuous polylines `(x, y)`.
+pub fn flatten_svg_path(d: str, transform: SvgPathTransform) -> Vec<Vec<(f64, f64)>> fails { ProtocolError } {
+    let tokens_vec = tokenize_svg_path(d)?
+    if tokens_vec.is_empty() {
+        fail svg_err("svg_path is empty")
+    }
+    let tokens = tokens_vec.view_of()
+    let curve_steps = std.num.clamp(transform.curve_steps ?? 16u64, 4u64, 64u64)
+
+    let subpaths: Vec<Vec<(f64, f64)>> = []
+    let current: Vec<(f64, f64)> = []
+
+    let idx: u64 = 0
+    let cmd: Option<u8> = .None
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let last_cubic_ctrl: Option<(f64, f64)> = .None
+    let last_quad_ctrl: Option<(f64, f64)> = .None
+
+    while idx < tokens.len {
+        match tokens[idx] {
+            .Cmd { ch } => {
+                cmd = .Some(ch)
+                idx = idx + 1
+                if ch == 90u8 || ch == 122u8 { // 'Z' or 'z'
+                    if !current.is_empty() && ((cx - start_x).abs() > 1e-6 || (cy - start_y).abs() > 1e-6) {
+                        current.push((start_x, start_y))
+                    }
+                    cx = start_x
+                    cy = start_y
+                    last_cubic_ctrl = .None
+                    last_quad_ctrl = .None
+                    flush_subpath(mut current, mut subpaths)
+                    cmd = .None
+                    continue
+                }
+            }
+            .Num { .. } => {
+                if cmd.is_none() {
+                    fail svg_err("svg_path must start with a path command (e.g. M)")
+                }
+            }
+        }
+
+        let .Some(active_cmd) = cmd else { continue }
+        if idx >= tokens.len || (tokens[idx] is .Cmd { .. }) {
+            continue
+        }
+
+        if active_cmd == 77u8 || active_cmd == 109u8 { // 'M' or 'm'
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            flush_subpath(mut current, mut subpaths)
+            if active_cmd == 109u8 {
+                cx = cx + x
+                cy = cy + y
+            } else {
+                cx = x
+                cy = y
+            }
+            start_x = cx
+            start_y = cy
+            current.push((cx, cy))
+            last_cubic_ctrl = .None
+            last_quad_ctrl = .None
+            cmd = .Some(if active_cmd == 109u8 { 108u8 } else { 76u8 }) // 'l' or 'L'
+        } else if active_cmd == 76u8 || active_cmd == 108u8 { // 'L' or 'l'
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            if active_cmd == 108u8 {
+                cx = cx + x
+                cy = cy + y
+            } else {
+                cx = x
+                cy = y
+            }
+            if current.is_empty() {
+                current.push((start_x, start_y))
+            }
+            current.push((cx, cy))
+            last_cubic_ctrl = .None
+            last_quad_ctrl = .None
+        } else if active_cmd == 72u8 || active_cmd == 104u8 { // 'H' or 'h'
+            let x = read_svg_num(tokens, mut idx)?
+            if active_cmd == 104u8 { cx = cx + x } else { cx = x }
+            if current.is_empty() {
+                current.push((start_x, start_y))
+            }
+            current.push((cx, cy))
+            last_cubic_ctrl = .None
+            last_quad_ctrl = .None
+        } else if active_cmd == 86u8 || active_cmd == 118u8 { // 'V' or 'v'
+            let y = read_svg_num(tokens, mut idx)?
+            if active_cmd == 118u8 { cy = cy + y } else { cy = y }
+            if current.is_empty() {
+                current.push((start_x, start_y))
+            }
+            current.push((cx, cy))
+            last_cubic_ctrl = .None
+            last_quad_ctrl = .None
+        } else if active_cmd == 67u8 || active_cmd == 99u8 { // 'C' or 'c'
+            let (x1, y1) = read_svg_pair(tokens, mut idx)?
+            let (x2, y2) = read_svg_pair(tokens, mut idx)?
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let is_rel = active_cmd == 99u8
+            let c1x = if is_rel { cx + x1 } else { x1 }
+            let c1y = if is_rel { cy + y1 } else { y1 }
+            let c2x = if is_rel { cx + x2 } else { x2 }
+            let c2y = if is_rel { cy + y2 } else { y2 }
+            let ex = if is_rel { cx + x } else { x }
+            let ey = if is_rel { cy + y } else { y }
+            if current.is_empty() {
+                current.push((cx, cy))
+            }
+            let s: u64 = 1u64
+            while s <= curve_steps {
+                let t = s.to_f64() / curve_steps.to_f64()
+                let u = 1.0 - t
+                let px = (u * u * u * cx)
+                    + (3.0 * u * u * t * c1x)
+                    + (3.0 * u * t * t * c2x)
+                    + (t * t * t * ex)
+                let py = (u * u * u * cy)
+                    + (3.0 * u * u * t * c1y)
+                    + (3.0 * u * t * t * c2y)
+                    + (t * t * t * ey)
+                current.push((px, py))
+                s = s + 1
+            }
+            cx = ex
+            cy = ey
+            last_cubic_ctrl = .Some((c2x, c2y))
+            last_quad_ctrl = .None
+        } else if active_cmd == 83u8 || active_cmd == 115u8 { // 'S' or 's'
+            let (x2, y2) = read_svg_pair(tokens, mut idx)?
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let (c1x, c1y) = match last_cubic_ctrl {
+                .Some((px, py)) => ((2.0 * cx) - px, (2.0 * cy) - py),
+                .None => (cx, cy),
+            }
+            let is_rel = active_cmd == 115u8
+            let c2x = if is_rel { cx + x2 } else { x2 }
+            let c2y = if is_rel { cy + y2 } else { y2 }
+            let ex = if is_rel { cx + x } else { x }
+            let ey = if is_rel { cy + y } else { y }
+            if current.is_empty() {
+                current.push((cx, cy))
+            }
+            let s: u64 = 1u64
+            while s <= curve_steps {
+                let t = s.to_f64() / curve_steps.to_f64()
+                let u = 1.0 - t
+                let px = (u * u * u * cx)
+                    + (3.0 * u * u * t * c1x)
+                    + (3.0 * u * t * t * c2x)
+                    + (t * t * t * ex)
+                let py = (u * u * u * cy)
+                    + (3.0 * u * u * t * c1y)
+                    + (3.0 * u * t * t * c2y)
+                    + (t * t * t * ey)
+                current.push((px, py))
+                s = s + 1
+            }
+            cx = ex
+            cy = ey
+            last_cubic_ctrl = .Some((c2x, c2y))
+            last_quad_ctrl = .None
+        } else if active_cmd == 81u8 || active_cmd == 113u8 { // 'Q' or 'q'
+            let (x1, y1) = read_svg_pair(tokens, mut idx)?
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let is_rel = active_cmd == 113u8
+            let c1x = if is_rel { cx + x1 } else { x1 }
+            let c1y = if is_rel { cy + y1 } else { y1 }
+            let ex = if is_rel { cx + x } else { x }
+            let ey = if is_rel { cy + y } else { y }
+            if current.is_empty() {
+                current.push((cx, cy))
+            }
+            let s: u64 = 1u64
+            while s <= curve_steps {
+                let t = s.to_f64() / curve_steps.to_f64()
+                let u = 1.0 - t
+                let px = (u * u * cx) + (2.0 * u * t * c1x) + (t * t * ex)
+                let py = (u * u * cy) + (2.0 * u * t * c1y) + (t * t * ey)
+                current.push((px, py))
+                s = s + 1
+            }
+            cx = ex
+            cy = ey
+            last_quad_ctrl = .Some((c1x, c1y))
+            last_cubic_ctrl = .None
+        } else if active_cmd == 84u8 || active_cmd == 116u8 { // 'T' or 't'
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let (c1x, c1y) = match last_quad_ctrl {
+                .Some((px, py)) => ((2.0 * cx) - px, (2.0 * cy) - py),
+                .None => (cx, cy),
+            }
+            let is_rel = active_cmd == 116u8
+            let ex = if is_rel { cx + x } else { x }
+            let ey = if is_rel { cy + y } else { y }
+            if current.is_empty() {
+                current.push((cx, cy))
+            }
+            let s: u64 = 1u64
+            while s <= curve_steps {
+                let t = s.to_f64() / curve_steps.to_f64()
+                let u = 1.0 - t
+                let px = (u * u * cx) + (2.0 * u * t * c1x) + (t * t * ex)
+                let py = (u * u * cy) + (2.0 * u * t * c1y) + (t * t * ey)
+                current.push((px, py))
+                s = s + 1
+            }
+            cx = ex
+            cy = ey
+            last_quad_ctrl = .Some((c1x, c1y))
+            last_cubic_ctrl = .None
+        } else if active_cmd == 65u8 || active_cmd == 97u8 { // 'A' or 'a'
+            let rx = read_svg_num(tokens, mut idx)?
+            let ry = read_svg_num(tokens, mut idx)?
+            let x_rot_deg = read_svg_num(tokens, mut idx)?
+            let large_arc = read_svg_num(tokens, mut idx)? != 0.0
+            let sweep = read_svg_num(tokens, mut idx)? != 0.0
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let ex = if active_cmd == 97u8 { cx + x } else { x }
+            let ey = if active_cmd == 97u8 { cy + y } else { y }
+            if current.is_empty() {
+                current.push((cx, cy))
+            }
+            flatten_svg_arc(cx, cy, rx, ry, x_rot_deg, large_arc, sweep, ex, ey, curve_steps, mut current)
+            cx = ex
+            cy = ey
+            last_cubic_ctrl = .None
+            last_quad_ctrl = .None
+        } else {
+            fail svg_err("unsupported SVG path command")
+        }
+    }
+    flush_subpath(mut current, mut subpaths)
+
+    if subpaths.is_empty() {
+        fail svg_err("svg_path produced no drawable subpaths with >= 2 points")
+    }
+
+    if transform.fit_box is .Some((bx, by, bw, bh)) {
+        if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+            fail svg_err("svg_path fit_box width and height must be finite and > 0")
+        }
+        let min_x = std.f64.INFINITY
+        let min_y = std.f64.INFINITY
+        let max_x = std.f64.NEG_INFINITY
+        let max_y = std.f64.NEG_INFINITY
+        let pi: u64 = 0
+        while pi < subpaths.len() {
+            let pj: u64 = 0
+            while pj < subpaths[pi].len() {
+                let (px, py) = subpaths[pi][pj]
+                min_x = std.f64.min(min_x, px)
+                min_y = std.f64.min(min_y, py)
+                max_x = std.f64.max(max_x, px)
+                max_y = std.f64.max(max_y, py)
+                pj = pj + 1
+            }
+            pi = pi + 1
+        }
+        let src_w = std.f64.max(max_x - min_x, 1e-6)
+        let src_h = std.f64.max(max_y - min_y, 1e-6)
+        let sc = std.f64.min(bw / src_w, bh / src_h)
+        let pad_x = bx + ((bw - (src_w * sc)) * 0.5)
+        let pad_y = by + ((bh - (src_h * sc)) * 0.5)
+
+        let out_scaled = Vec.with_capacity<Vec<(f64, f64)>>(subpaths.len())
+        let si: u64 = 0
+        while si < subpaths.len() {
+            let line = Vec.with_capacity<(f64, f64)>(subpaths[si].len())
+            let sj: u64 = 0
+            while sj < subpaths[si].len() {
+                let (px, py) = subpaths[si][sj]
+                line.push((pad_x + ((px - min_x) * sc), pad_y + ((py - min_y) * sc)))
+                sj = sj + 1
+            }
+            out_scaled.push(move line)
+            si = si + 1
+        }
+        return out_scaled
+    }
+
+    let s = transform.scale ?? 1.0
+    if !s.is_finite() || s <= 0.0 {
+        fail svg_err("svg_path scale must be finite and > 0")
+    }
+    if (s - 1.0).abs() > 1e-9 || transform.offset_x.abs() > 1e-9 || transform.offset_y.abs() > 1e-9 {
+        let out_t = Vec.with_capacity<Vec<(f64, f64)>>(subpaths.len())
+        let si: u64 = 0
+        while si < subpaths.len() {
+            let line = Vec.with_capacity<(f64, f64)>(subpaths[si].len())
+            let sj: u64 = 0
+            while sj < subpaths[si].len() {
+                let (px, py) = subpaths[si][sj]
+                line.push((transform.offset_x + (px * s), transform.offset_y + (py * s)))
+                sj = sj + 1
+            }
+            out_t.push(move line)
+            si = si + 1
+        }
+        return out_t
+    }
+
+    subpaths
+}
+
+test "proto_svg_path_curves_arcs_and_fit_box" {
+    let d = "M0 10 L10 0 L20 10 Z M0 20 C5 10 15 30 20 20"
+    let paths = flatten_svg_path(
+        d,
+        SvgPathTransform {
+            fit_box: .Some((100.0, 200.0, 200.0, 200.0)),
+            curve_steps: .Some(8u64),
+        },
+    )?
+    assert paths.len() == 2u64
+    assert paths[0].len() == 4u64
+    let (x0, y0) = paths[0][0]
+    let (x3, y3) = paths[0][3]
+    assert (x0 - x3).abs() < 1e-6
+    assert (y0 - y3).abs() < 1e-6
+
+    let i: u64 = 0
+    while i < paths.len() {
+        let j: u64 = 0
+        while j < paths[i].len() {
+            let (px, py) = paths[i][j]
+            assert px >= 99.9 && px <= 300.1
+            assert py >= 199.9 && py <= 400.1
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    let circle = flatten_svg_path(
+        "M 50 10 A 40 40 0 1 1 50 90 A 40 40 0 1 1 50 10 Z",
+        SvgPathTransform {},
+    )?
+    assert circle.len() == 1u64
+    assert circle[0].len() >= 16u64
+
+    let e1: Result<Vec<Vec<(f64, f64)>>, ProtocolError> = try flatten_svg_path("   ", SvgPathTransform {})
+    assert e1.is_err()
+    let e2: Result<Vec<Vec<(f64, f64)>>, ProtocolError> = try flatten_svg_path("10 20", SvgPathTransform {})
+    assert e2.is_err()
+    let e3: Result<Vec<Vec<(f64, f64)>>, ProtocolError> = try flatten_svg_path("M 0 0", SvgPathTransform {})
+    assert e3.is_err()
+}

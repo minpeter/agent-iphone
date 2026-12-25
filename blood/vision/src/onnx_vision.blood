@@ -1,0 +1,1346 @@
+/// Optional ONNX Runtime neural vision bridge (AetherUI v6.0.1 + YOLOv8 + DBNet)
+/// and PR #44 (`20ca12f`) zero-OCR fast-path (`ElementsMode` + `should_skip_ocr`).
+///
+/// Architecture:
+/// - Raw C-ABI symbols live in `c/ort_bridge.c` (zero compile-time ORT headers;
+///   dynamic `dlopen` of `libonnxruntime.so.1.23` / `libonnxruntime.so` / `.dylib`,
+///   probing ORT C API v23..v17).
+/// - `OrtFfi` (`extern service`) is wrapped inside `pub shareable service OnnxVisionService`
+///   with `LiveOnnxVision` (production) and `NullOnnxVision` (sandbox/mock) layers so
+///   downstream layers never depend directly on `OrtFfi`.
+namespace agent_iphone_vision
+
+// ---------------------------------------------------------------------------
+// Constants & Pinned Model Registry Metadata (AetherUI v6.0.1 + PaddleOCR + OmniParser)
+// ---------------------------------------------------------------------------
+
+pub const VISION_MODEL_DIR_ENV: str = "AGENT_IPHONE_MODEL_DIR"
+pub const ONNX_THREADS_ENV: str = "AGENT_IPHONE_ONNX_THREADS"
+pub const AETHER_MAX_SIDE_ENV: str = "AGENT_IPHONE_AETHER_MAX_SIDE"
+pub const AETHER_UI_CONF_ENV: str = "AGENT_IPHONE_AETHER_CONF"
+
+pub const AETHER_DYNAMIC_STRIDE: u32 = 32u32
+pub const AETHER_DYNAMIC_MIN_SIDE: u32 = 160u32
+pub const DEFAULT_AETHER_UI_CONF: f64 = 0.45
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f64 = 0.45
+pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50
+pub const DEFAULT_AETHER_DEDUP_NESTED: f64 = 0.82
+pub const DEFAULT_DBNET_THRESH: f64 = 0.38
+pub const DEFAULT_DBNET_UNCLIP_RATIO: f64 = 1.5
+pub const DEFAULT_ORT_INTRA_THREADS: i32 = 2
+pub const PR44_HYBRID_LABELED_AX_THRESHOLD: u64 = 3u64
+
+pub const AETHER_UI_DETECT_FILENAME: str = "aether_ui_detect.onnx"
+pub const AETHER_UI_OMEGA_FILENAME: str = "aether_ui_omega_detect.onnx"
+pub const OCR_DET_FILENAME: str = "ocr_det.onnx"
+pub const KOREAN_REC_FILENAME: str = "korean_rec.onnx"
+pub const KOREAN_DICT_FILENAME: str = "korean_dict.txt"
+pub const OMNIPARSER_FILENAME: str = "omniparser_icon_detect.onnx"
+
+pub const PINNED_AETHER_COMMIT: str = "6d785bd75c00d24bce3f78d5762a50cfc4402b57"
+pub const PINNED_AETHER_FAST_URL: str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-fast.onnx"
+pub const PINNED_AETHER_FAST_SHA256: str = "9e97006d19d5ca2a931c754ba24adda4b148e546c83dfff556fabbeed23479fb"
+pub const PINNED_AETHER_OMEGA_S_URL: str = "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-omega-s.onnx"
+pub const PINNED_AETHER_OMEGA_S_SHA256: str = "3e8f4c053cbd2120400ebf6464afe25fb92ba1a5bae743791ff0fd41eac39295"
+pub const PINNED_OCR_DET_URL: str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/detection/v5/det.onnx"
+pub const PINNED_OCR_DET_SHA256: str = "61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133"
+pub const PINNED_KOREAN_REC_URL: str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/rec.onnx"
+pub const PINNED_KOREAN_REC_SHA256: str = "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa"
+pub const PINNED_KOREAN_DICT_URL: str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt"
+pub const PINNED_KOREAN_DICT_SHA256: str = "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7"
+
+/// Canonical 10-role semantic taxonomy emitted by `AetherUI-Omega`.
+pub const UI_SEMANTIC_ROLES_10: [str; 10] = [
+    "button",
+    "icon_button",
+    "nav_back_close",
+    "search_field",
+    "switch",
+    "tab",
+    "list_row",
+    "keyboard_key",
+    "media_map_control",
+    "chip_or_link",
+]
+
+/// Canonical ONNX vision model filenames tracked by the registry.
+pub const MODEL_SPECS: [str; 6] = [
+    AETHER_UI_DETECT_FILENAME,
+    AETHER_UI_OMEGA_FILENAME,
+    OCR_DET_FILENAME,
+    KOREAN_REC_FILENAME,
+    KOREAN_DICT_FILENAME,
+    OMNIPARSER_FILENAME,
+]
+
+// ---------------------------------------------------------------------------
+// Raw ONNX Runtime C-FFI (`c/ort_bridge.c`) & Clean `OnnxVisionService`
+// ---------------------------------------------------------------------------
+
+pub shareable extern service OrtFfi {
+    priv fn is_available() -> i32 = "aiph_ort_is_available"
+    priv fn version(mut out_buf: [u8]) -> i32 = "aiph_ort_version"
+    priv fn session_open(model_path: [u8], intra_threads: i32) -> u64 = "aiph_ort_session_open"
+    priv fn session_close(handle: u64) = "aiph_ort_session_close"
+    priv fn session_io_counts(
+        handle: u64,
+        mut in_count: i32,
+        mut out_count: i32,
+    ) -> i32 = "aiph_ort_session_io_counts"
+    priv fn run_f32(
+        handle: u64,
+        in_name: [u8],
+        in_shape: [i64],
+        in_data: [f32],
+        out_name: [u8],
+        mut out_data: [f32],
+        mut out_written: std.ffi.CSize,
+    ) -> i32 = "aiph_ort_run_f32"
+}
+
+/// Pure service abstraction over ONNX Runtime so downstream packages (`core`, `mcp`, `cli`)
+/// stay decoupled from raw `OrtFfi`.
+pub shareable service OnnxVisionService {
+    fn is_available() -> bool
+    fn version() -> str
+    fn session_open(model_path: str, intra_threads: i32) -> u64 fails { VisionError }
+    fn session_close(handle: u64)
+    fn session_io_counts(handle: u64) -> (i32, i32) fails { VisionError }
+    fn run_f32(
+        handle: u64,
+        in_name: str,
+        in_shape: [i64],
+        in_data: [f32],
+        out_name: str,
+        out_cap: u64,
+    ) -> Vec<f32> fails { VisionError }
+}
+
+/// Production ONNX Runtime layer backed by dynamic `dlopen` (`c/ort_bridge.c`).
+pub layer LiveOnnxVision: OnnxVisionService needs { OrtFfi } {
+    fn is_available() -> bool {
+        OrtFfi.is_available() == 1
+    }
+
+    fn version() -> str {
+        let cap: u64 = 128u64
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let n = OrtFfi.version(mut buf.slice_mut(0u64, cap))
+        if n <= 0 {
+            return ""
+        }
+        let clamped = std.num.min<u64>(n.to_u64(), cap)
+        std.text.from_utf8_slice(buf.view_of()[0u64..clamped]) ?? ""
+    }
+
+    fn session_open(model_path: str, intra_threads: i32) -> u64 fails { VisionError } {
+        let path_bytes: [u8] = model_path
+        let h = OrtFfi.session_open(path_bytes, intra_threads)
+        if h == 0u64 {
+            fail VisionError.Unavailable { message: "failed to open ONNX Runtime session for '${model_path}'" }
+        }
+        h
+    }
+
+    fn session_close(handle: u64) {
+        OrtFfi.session_close(handle)
+    }
+
+    fn session_io_counts(handle: u64) -> (i32, i32) fails { VisionError } {
+        let in_c: i32 = 0
+        let out_c: i32 = 0
+        let rc = OrtFfi.session_io_counts(handle, mut in_c, mut out_c)
+        if rc != 0 {
+            fail VisionError.Execution { message: "ORT session_io_counts failed with code ${rc}" }
+        }
+        (in_c, out_c)
+    }
+
+    fn run_f32(
+        handle: u64,
+        in_name: str,
+        in_shape: [i64],
+        in_data: [f32],
+        out_name: str,
+        out_cap: u64,
+    ) -> Vec<f32> fails { VisionError } {
+        let alloc_cap = if out_cap == 0u64 { 1u64 } else { out_cap }
+        let zero_f32: f32 = 0.0
+        let out: Vec<f32> = Vec.filled(alloc_cap, zero_f32)
+        let written = std.ffi.CSize.from_u64(0u64)
+        let in_name_bytes: [u8] = in_name
+        let out_name_bytes: [u8] = out_name
+        let rc = OrtFfi.run_f32(
+            handle,
+            in_name_bytes,
+            in_shape,
+            in_data,
+            out_name_bytes,
+            mut out.slice_mut(0u64, alloc_cap),
+            mut written,
+        )
+        if rc != 0 {
+            let need = written.to_u64()
+            fail VisionError.Execution {
+                message: "ORT run_f32 failed with code ${rc} (required=${need}, cap=${alloc_cap})",
+            }
+        }
+        let actual = std.num.min<u64>(written.to_u64(), alloc_cap)
+        out.truncate(actual)
+        out
+    }
+}
+
+/// Deterministic no-op layer for sandboxed tests or builds without ONNX Runtime.
+pub layer NullOnnxVision: OnnxVisionService {
+    fn is_available() -> bool {
+        false
+    }
+
+    fn version() -> str {
+        ""
+    }
+
+    fn session_open(model_path: str, intra_threads: i32) -> u64 fails { VisionError } {
+        let _ = intra_threads
+        fail VisionError.Unavailable { message: "ONNX Runtime disabled (NullOnnxVision): ${model_path}" }
+    }
+
+    fn session_close(handle: u64) {
+        let _ = handle
+    }
+
+    fn session_io_counts(handle: u64) -> (i32, i32) fails { VisionError } {
+        let _ = handle
+        fail VisionError.Unavailable { message: "ONNX Runtime disabled (NullOnnxVision)" }
+    }
+
+    fn run_f32(
+        handle: u64,
+        in_name: str,
+        in_shape: [i64],
+        in_data: [f32],
+        out_name: str,
+        out_cap: u64,
+    ) -> Vec<f32> fails { VisionError } {
+        let _ = handle
+        let _ = in_name
+        let _ = in_shape
+        let _ = in_data
+        let _ = out_name
+        let _ = out_cap
+        fail VisionError.Unavailable { message: "ONNX Runtime disabled (NullOnnxVision)" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR #44 (`20ca12f`): ElementsMode & Zero-OCR Fast Path
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ElementsMode {
+    None,
+    Ax,
+    Vision,
+    Hybrid,
+    VisionOcr,
+    Ocr,
+}
+
+pub fn ElementsMode.parse(raw: str) -> ElementsMode fails { VisionError } {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "none" | "off" => .None,
+        "ax" | "tree" => .Ax,
+        "vision" | "aether" | "detect" => .Vision,
+        "hybrid" | "ax+ocr" | "fused" | "auto" => .Hybrid,
+        "vision+ocr" | "vision_ocr" | "vision-ocr" => .VisionOcr,
+        "ocr" => .Ocr,
+        _ => fail VisionError.InvalidParams {
+            message: "unsupported elements_mode '${raw}'; expected none, ax, vision, hybrid, vision+ocr, or ocr",
+        },
+    }
+}
+
+pub fn ElementsMode.as_str(mode: ElementsMode) -> str {
+    match mode {
+        .None => "none",
+        .Ax => "ax",
+        .Vision => "vision",
+        .Hybrid => "hybrid",
+        .VisionOcr => "vision+ocr",
+        .Ocr => "ocr",
+    }
+}
+
+/// PR #44 (`20ca12f`) zero-OCR fast-path decision:
+/// Skip DBNet+SVTR OCR whenever icon/UI detection is enabled (`!skip_icon_detector`)
+/// AND either the caller explicitly requested `.Vision` OR `.Hybrid` already has
+/// rich accessibility labels (`labeled_ax_count >= 3`).
+pub fn should_skip_ocr(
+    mode: ElementsMode,
+    skip_icon_detector: bool,
+    labeled_ax_count: u64,
+) -> bool {
+    !skip_icon_detector
+        && (mode is .Vision || (mode is .Hybrid && labeled_ax_count >= PR44_HYBRID_LABELED_AX_THRESHOLD))
+}
+
+// ---------------------------------------------------------------------------
+// Detection Types, Letterbox Preprocessing, YOLOv8 / AetherUI / DBNet Decoders
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct VisionDetection {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub confidence: f64
+    pub class_id: u32
+    pub label: str
+}
+
+pub fn VisionDetection.bounds(d: VisionDetection) -> Bounds {
+    Bounds {
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+    }
+}
+
+pub fn VisionDetection.to_ui_element(
+    d: VisionDetection,
+    ref_id: str,
+    source: str,
+) -> UiElement {
+    UiElement.new(
+        ref_id,
+        d.label,
+        d.bounds(),
+        d.label,
+        d.confidence,
+        source,
+    )
+}
+
+@derive(Eq, Show)
+pub struct LetterboxResult {
+    pub tensor: Vec<f32>
+    pub input_w: u32
+    pub input_h: u32
+    pub new_w: u32
+    pub new_h: u32
+    pub pad_x: u32
+    pub pad_y: u32
+    pub scale_x: f64
+    pub scale_y: f64
+    pub orig_w: u32
+    pub orig_h: u32
+}
+
+/// Map a detector class index to its canonical UI role label (`UI_SEMANTIC_ROLES_10` for 10-class Omega).
+pub fn semantic_role_for_class(class_id: u32, num_classes: u32) -> str {
+    if num_classes == 10u32 && class_id < 10u32 {
+        return UI_SEMANTIC_ROLES_10[class_id.to_u64()].clone()
+    }
+    "button"
+}
+
+priv fn ceil_multiple_u32(val: u32, stride: u32) -> u32 {
+    let s = if stride == 0u32 { 1u32 } else { stride }
+    ((val + s - 1u32) / s) * s
+}
+
+/// Compute stride-aligned minimal-pad `(canvas_h, canvas_w)` preserving aspect ratio,
+/// matching `aether_ui.detector.compute_dynamic_canvas` identically.
+pub fn compute_dynamic_canvas(
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+    stride: u32,
+    min_side: u32,
+) -> (u32, u32) {
+    let eff_min = std.num.max<u32>(min_side, 1u32)
+    let eff_max = std.num.max<u32>(max_side, eff_min)
+    let max_orig = std.num.max<u32>(std.num.max<u32>(orig_w, orig_h), 1u32).to_f64()
+    let scale = eff_max.to_f64() / max_orig
+    let nw = std.num.max<u32>(1u32, std.f64.round(orig_w.to_f64() * scale).to_u32())
+    let nh = std.num.max<u32>(1u32, std.f64.round(orig_h.to_f64() * scale).to_u32())
+    let cw = std.num.clamp<u32>(ceil_multiple_u32(nw, stride), eff_min, eff_max)
+    let ch = std.num.clamp<u32>(ceil_multiple_u32(nh, stride), eff_min, eff_max)
+    (ch, cw)
+}
+
+priv fn f32_of(v: f64) -> f32 {
+    v.to_f32()
+}
+
+/// Letterbox an RGBA8 `image.Image` into a normalized `[1, 3, input_h, input_w]` NCHW `f32`
+/// tensor (`[0.0, 1.0]`, YOLOv8/AetherUI `114/255` gray padding).
+pub fn letterbox_rgb_nchw_f32(
+    img: image.Image,
+    input_w: u32,
+    input_h: u32,
+) -> LetterboxResult fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 || input_w == 0u32 || input_h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "letterbox requires positive image and target dimensions",
+        }
+    }
+    let scale = std.f64.min(
+        input_w.to_f64() / img.w.to_f64(),
+        input_h.to_f64() / img.h.to_f64(),
+    )
+    let new_w = std.num.clamp<u32>(
+        std.f64.round(img.w.to_f64() * scale).to_u32(),
+        1u32,
+        input_w,
+    )
+    let new_h = std.num.clamp<u32>(
+        std.f64.round(img.h.to_f64() * scale).to_u32(),
+        1u32,
+        input_h,
+    )
+    let pad_x = (input_w - new_w) / 2u32
+    let pad_y = (input_h - new_h) / 2u32
+    let scale_x = new_w.to_f64() / img.w.to_f64()
+    let scale_y = new_h.to_f64() / img.h.to_f64()
+
+    let resized = if img.w == new_w && img.h == new_h {
+        img.clone()
+    } else {
+        try {
+            image.resize(img, new_w, new_h)?
+        } catch {
+            e => fail image_err(e),
+        }
+    }
+
+    let hw = input_h.to_u64() * input_w.to_u64()
+    let total = 3u64 * hw
+    let pad_val: f32 = (114.0f64 / 255.0f64).to_f32()
+    let tensor: Vec<f32> = Vec.filled(total, pad_val)
+
+    let inv_255: f64 = 1.0f64 / 255.0f64
+    let y: u64 = 0u64
+    let new_h64 = new_h.to_u64()
+    let new_w64 = new_w.to_u64()
+    let in_w64 = input_w.to_u64()
+    let px64 = pad_x.to_u64()
+    let py64 = pad_y.to_u64()
+    while y < new_h64 {
+        let src_row = y * new_w64 * 4u64
+        let dst_row = (y + py64) * in_w64 + px64
+        let x: u64 = 0u64
+        while x < new_w64 {
+            let soff = src_row + x * 4u64
+            if soff + 2u64 < resized.pixels.len() {
+                let r = (resized.pixels[soff].to_f64() * inv_255).to_f32()
+                let g = (resized.pixels[soff + 1u64].to_f64() * inv_255).to_f32()
+                let b = (resized.pixels[soff + 2u64].to_f64() * inv_255).to_f32()
+                let doff = dst_row + x
+                tensor[doff] = r
+                tensor[hw + doff] = g
+                tensor[hw + hw + doff] = b
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    LetterboxResult {
+        tensor: move tensor,
+        input_w: input_w,
+        input_h: input_h,
+        new_w: new_w,
+        new_h: new_h,
+        pad_x: pad_x,
+        pad_y: pad_y,
+        scale_x: scale_x,
+        scale_y: scale_y,
+        orig_w: img.w,
+        orig_h: img.h,
+    }
+}
+
+/// Greedy IoU Non-Maximum Suppression on `VisionDetection` candidates.
+pub fn nms_detections(
+    dets: [VisionDetection],
+    iou_thresh: f64,
+) -> Vec<VisionDetection> {
+    if dets.len() == 0u64 {
+        return []
+    }
+    let sorted: Vec<VisionDetection> = []
+    for d in dets {
+        sorted.push(d.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.confidence > b.confidence { .Less }
+        else if a.confidence < b.confidence { .Greater }
+        else {
+            let area_a = a.bounds().area()
+            let area_b = b.bounds().area()
+            if area_a > area_b { .Less }
+            else if area_a < area_b { .Greater }
+            else if a.y != b.y { a.y.cmp(b.y) }
+            else { a.x.cmp(b.x) }
+        }
+    }
+
+    let kept: Vec<VisionDetection> = []
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let cand_bounds = sorted[i].bounds()
+        let suppressed = false
+        let k: u64 = 0u64
+        while k < kept.len() {
+            let iou = cand_bounds.iou(kept[k].bounds())
+            if iou >= iou_thresh {
+                suppressed = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !suppressed {
+            kept.push(sorted[i].clone())
+        }
+        i = i + 1u64
+    }
+    kept
+}
+
+/// Decode YOLOv8 / OmniParser / single-output AetherUI raw box predictions into pixel-space
+/// `VisionDetection` items with greedy IoU NMS.
+///
+/// Supports both channel-first `[1, 4 + C, N]` (`layout_channels_first = true`) and
+/// box-first `[1, N, 4 + C]` (`layout_channels_first = false`) layouts, automatically
+/// handling normalized `[0, 1]` or input-pixel `(cx, cy, w, h)` coordinates.
+pub fn decode_yolo_aether_boxes(
+    raw_output: [f32],
+    num_boxes: u64,
+    num_classes: u64,
+    layout_channels_first: bool,
+    lb: LetterboxResult,
+    conf_thresh: f64,
+    iou_thresh: f64,
+) -> Vec<VisionDetection> {
+    if num_boxes == 0u64 || num_classes == 0u64 || lb.scale_x <= 0.0 || lb.scale_y <= 0.0 {
+        return []
+    }
+    let stride = 4u64 + num_classes
+    if raw_output.len() < num_boxes * stride {
+        return []
+    }
+
+    let in_w = lb.input_w.to_f64()
+    let in_h = lb.input_h.to_f64()
+    let pad_x = lb.pad_x.to_f64()
+    let pad_y = lb.pad_y.to_f64()
+    let orig_w_f = lb.orig_w.to_f64()
+    let orig_h_f = lb.orig_h.to_f64()
+
+    let cands: Vec<VisionDetection> = []
+    let i: u64 = 0u64
+    while i < num_boxes {
+        let raw_cx: f64 = if layout_channels_first {
+            raw_output[i].to_f64()
+        } else {
+            raw_output[i * stride].to_f64()
+        }
+        let raw_cy: f64 = if layout_channels_first {
+            raw_output[num_boxes + i].to_f64()
+        } else {
+            raw_output[i * stride + 1u64].to_f64()
+        }
+        let raw_bw: f64 = if layout_channels_first {
+            raw_output[2u64 * num_boxes + i].to_f64()
+        } else {
+            raw_output[i * stride + 2u64].to_f64()
+        }
+        let raw_bh: f64 = if layout_channels_first {
+            raw_output[3u64 * num_boxes + i].to_f64()
+        } else {
+            raw_output[i * stride + 3u64].to_f64()
+        }
+
+        let best_cls: u32 = 0u32
+        let best_conf: f64 = -1.0
+        let c: u64 = 0u64
+        while c < num_classes {
+            let score = if layout_channels_first {
+                raw_output[(4u64 + c) * num_boxes + i].to_f64()
+            } else {
+                raw_output[i * stride + 4u64 + c].to_f64()
+            }
+            if score > best_conf {
+                best_conf = score
+                best_cls = c.to_u32()
+            }
+            c = c + 1u64
+        }
+
+        if std.f64.is_finite(best_conf) && best_conf >= conf_thresh {
+            let is_norm = raw_cx <= 2.0 && raw_cy <= 2.0 && raw_bw <= 2.0 && raw_bh <= 2.0
+            let cx = if is_norm { raw_cx * in_w } else { raw_cx }
+            let cy = if is_norm { raw_cy * in_h } else { raw_cy }
+            let bw = if is_norm { raw_bw * in_w } else { raw_bw }
+            let bh = if is_norm { raw_bh * in_h } else { raw_bh }
+
+            let x1 = std.f64.clamp((cx - bw * 0.5 - pad_x) / lb.scale_x, 0.0, orig_w_f)
+            let y1 = std.f64.clamp((cy - bh * 0.5 - pad_y) / lb.scale_y, 0.0, orig_h_f)
+            let x2 = std.f64.clamp((cx + bw * 0.5 - pad_x) / lb.scale_x, 0.0, orig_w_f)
+            let y2 = std.f64.clamp((cy + bh * 0.5 - pad_y) / lb.scale_y, 0.0, orig_h_f)
+            let px_w = std.f64.round(x2 - x1).to_i32()
+            let px_h = std.f64.round(y2 - y1).to_i32()
+            if px_w >= 4 && px_h >= 4 {
+                cands.push(VisionDetection {
+                    x: std.f64.round(x1).to_i32(),
+                    y: std.f64.round(y1).to_i32(),
+                    width: px_w,
+                    height: px_h,
+                    confidence: std.f64.round(best_conf * 10_000.0) / 10_000.0,
+                    class_id: best_cls,
+                    label: semantic_role_for_class(best_cls, num_classes.to_u32()),
+                })
+            }
+        }
+        i = i + 1u64
+    }
+
+    nms_detections(cands.view_of(), iou_thresh)
+}
+
+priv fn sigmoid_f64(v: f64) -> f64 {
+    let clamped = std.f64.clamp(v, -20.0, 20.0)
+    1.0 / (1.0 + std.f64.exp(-clamped))
+}
+
+/// Decode dual-output AetherUI v6.0.1 / D-FINE tensors (`logits [1, Q, C]` + `pred_boxes [1, Q, 4]`)
+/// with Omega specific-role preference and IoU NMS.
+pub fn decode_aether_dfine_boxes(
+    logits: [f32],
+    pred_boxes: [f32],
+    num_queries: u64,
+    num_classes: u64,
+    lb: LetterboxResult,
+    conf_thresh: f64,
+    iou_thresh: f64,
+) -> Vec<VisionDetection> {
+    if num_queries == 0u64
+        || num_classes == 0u64
+        || lb.scale_x <= 0.0
+        || lb.scale_y <= 0.0
+        || logits.len() < num_queries * num_classes
+        || pred_boxes.len() < num_queries * 4u64
+    {
+        return []
+    }
+
+    let in_w = lb.input_w.to_f64()
+    let in_h = lb.input_h.to_f64()
+    let pad_x = lb.pad_x.to_f64()
+    let pad_y = lb.pad_y.to_f64()
+    let orig_w_f = lb.orig_w.to_f64()
+    let orig_h_f = lb.orig_h.to_f64()
+
+    let cands: Vec<VisionDetection> = []
+    let q: u64 = 0u64
+    while q < num_queries {
+        let row_off = q * num_classes
+        let best_cls: u32 = 0u32
+        let best_prob: f64 = 0.0
+        let c: u64 = 0u64
+        while c < num_classes {
+            let p = sigmoid_f64(logits[row_off + c].to_f64())
+            if p > best_prob {
+                best_prob = p
+                best_cls = c.to_u32()
+            }
+            c = c + 1u64
+        }
+
+        // For 10-role Omega, prefer a specific semantic role (`c > 0`) over generic `"button"` (`0`)
+        // when it passes `conf_thresh` and sits within 0.08 probability of class 0.
+        if num_classes >= 2u64 && best_cls == 0u32 && best_prob >= conf_thresh {
+            let spec_cls: u32 = 0u32
+            let spec_prob: f64 = 0.0
+            let sc: u64 = 1u64
+            while sc < num_classes {
+                let p = sigmoid_f64(logits[row_off + sc].to_f64())
+                if p >= conf_thresh && p + 0.08 >= best_prob && p > spec_prob {
+                    spec_prob = p
+                    spec_cls = sc.to_u32()
+                }
+                sc = sc + 1u64
+            }
+            if spec_cls > 0u32 {
+                best_cls = spec_cls
+                best_prob = spec_prob
+            }
+        }
+
+        if best_prob >= conf_thresh {
+            let boff = q * 4u64
+            let cx = pred_boxes[boff].to_f64() * in_w
+            let cy = pred_boxes[boff + 1u64].to_f64() * in_h
+            let bw = pred_boxes[boff + 2u64].to_f64() * in_w
+            let bh = pred_boxes[boff + 3u64].to_f64() * in_h
+            let x1 = std.f64.clamp((cx - bw * 0.5 - pad_x) / lb.scale_x, 0.0, orig_w_f)
+            let y1 = std.f64.clamp((cy - bh * 0.5 - pad_y) / lb.scale_y, 0.0, orig_h_f)
+            let x2 = std.f64.clamp((cx + bw * 0.5 - pad_x) / lb.scale_x, 0.0, orig_w_f)
+            let y2 = std.f64.clamp((cy + bh * 0.5 - pad_y) / lb.scale_y, 0.0, orig_h_f)
+            let px_w = std.f64.round(x2 - x1).to_i32()
+            let px_h = std.f64.round(y2 - y1).to_i32()
+            if px_w >= 8 && px_h >= 8 {
+                cands.push(VisionDetection {
+                    x: std.f64.round(x1).to_i32(),
+                    y: std.f64.round(y1).to_i32(),
+                    width: px_w,
+                    height: px_h,
+                    confidence: std.f64.round(best_prob * 10_000.0) / 10_000.0,
+                    class_id: best_cls,
+                    label: semantic_role_for_class(best_cls, num_classes.to_u32()),
+                })
+            }
+        }
+        q = q + 1u64
+    }
+
+    nms_detections(cands.view_of(), iou_thresh)
+}
+
+/// Static-shape DBNet text-region box decoder (4-connected BFS + configurable threshold &
+/// area/perimeter unclip expansion) mapping probability maps back to original image pixels.
+pub fn decode_dbnet_static_boxes(
+    prob_map: [f32],
+    map_w: u32,
+    map_h: u32,
+    orig_w: u32,
+    orig_h: u32,
+    threshold: f64,
+    unclip_ratio: f64,
+) -> Vec<VisionDetection> {
+    if map_w == 0u32 || map_h == 0u32 || orig_w == 0u32 || orig_h == 0u32 {
+        return []
+    }
+    let mw = map_w.to_u64()
+    let mh = map_h.to_u64()
+    let total = mw * mh
+    if prob_map.len() < total {
+        return []
+    }
+
+    let thresh = if std.f64.is_finite(threshold) && threshold > 0.0 && threshold < 1.0 {
+        threshold
+    } else {
+        DEFAULT_DBNET_THRESH
+    }
+    let unclip = if std.f64.is_finite(unclip_ratio) && unclip_ratio > 0.0 {
+        unclip_ratio
+    } else {
+        DEFAULT_DBNET_UNCLIP_RATIO
+    }
+
+    let visited: Vec<bool> = Vec.filled(total, false)
+    let sx = orig_w.to_f64() / mw.to_f64()
+    let sy = orig_h.to_f64() / mh.to_f64()
+    let orig_w_f = orig_w.to_f64()
+    let orig_h_f = orig_h.to_f64()
+    let out: Vec<VisionDetection> = []
+
+    let sy_idx: u64 = 0u64
+    while sy_idx < mh {
+        let sx_idx: u64 = 0u64
+        while sx_idx < mw {
+            let start = sy_idx * mw + sx_idx
+            if !visited[start] && prob_map[start].to_f64() >= thresh {
+                visited[start] = true
+                let queue: Vec<u64> = [start]
+                let q_head: u64 = 0u64
+                let min_x = sx_idx
+                let max_x = sx_idx
+                let min_y = sy_idx
+                let max_y = sy_idx
+                let sum_prob = 0.0
+                let count: u64 = 0u64
+
+                while q_head < queue.len() {
+                    let cur = queue[q_head]
+                    q_head = q_head + 1u64
+                    let cx = cur % mw
+                    let cy = cur / mw
+                    sum_prob = sum_prob + prob_map[cur].to_f64()
+                    count = count + 1u64
+                    if cx < min_x { min_x = cx }
+                    if cx > max_x { max_x = cx }
+                    if cy < min_y { min_y = cy }
+                    if cy > max_y { max_y = cy }
+
+                    if cx > 0u64 {
+                        let nb = cy * mw + (cx - 1u64)
+                        if !visited[nb] && prob_map[nb].to_f64() >= thresh {
+                            visited[nb] = true
+                            queue.push(nb)
+                        }
+                    }
+                    if cx + 1u64 < mw {
+                        let nb = cy * mw + (cx + 1u64)
+                        if !visited[nb] && prob_map[nb].to_f64() >= thresh {
+                            visited[nb] = true
+                            queue.push(nb)
+                        }
+                    }
+                    if cy > 0u64 {
+                        let nb = (cy - 1u64) * mw + cx
+                        if !visited[nb] && prob_map[nb].to_f64() >= thresh {
+                            visited[nb] = true
+                            queue.push(nb)
+                        }
+                    }
+                    if cy + 1u64 < mh {
+                        let nb = (cy + 1u64) * mw + cx
+                        if !visited[nb] && prob_map[nb].to_f64() >= thresh {
+                            visited[nb] = true
+                            queue.push(nb)
+                        }
+                    }
+                }
+
+                let bw = (max_x - min_x + 1u64).to_f64()
+                let bh = (max_y - min_y + 1u64).to_f64()
+                let mean_prob = if count > 0u64 { sum_prob / count.to_f64() } else { 0.0 }
+                if bw >= 2.0 && bh >= 2.0 && mean_prob >= thresh {
+                    let perim = 2.0 * (bw + bh)
+                    let unclip_dist = if unclip > 1.0 && perim > 0.0 {
+                        let raw_d = ((bw * bh) * (unclip - 1.0)) / perim
+                        std.f64.clamp(raw_d, 0.5, std.f64.max(bw, bh))
+                    } else {
+                        0.0
+                    }
+                    let pad_x = unclip_dist
+                    let pad_y = unclip_dist
+                    let x1 = std.f64.clamp((min_x.to_f64() - pad_x) * sx, 0.0, orig_w_f)
+                    let y1 = std.f64.clamp((min_y.to_f64() - pad_y) * sy, 0.0, orig_h_f)
+                    let x2 = std.f64.clamp(((max_x + 1u64).to_f64() + pad_x) * sx, 0.0, orig_w_f)
+                    let y2 = std.f64.clamp(((max_y + 1u64).to_f64() + pad_y) * sy, 0.0, orig_h_f)
+                    let px_w = std.f64.round(x2 - x1).to_i32()
+                    let px_h = std.f64.round(y2 - y1).to_i32()
+                    if px_w > 4 && px_h > 4 {
+                        out.push(VisionDetection {
+                            x: std.f64.round(x1).to_i32(),
+                            y: std.f64.round(y1).to_i32(),
+                            width: px_w,
+                            height: px_h,
+                            confidence: std.f64.round(mean_prob * 10_000.0) / 10_000.0,
+                            class_id: 0u32,
+                            label: "text",
+                        })
+                    }
+                }
+            }
+            sx_idx = sx_idx + 1u64
+        }
+        sy_idx = sy_idx + 1u64
+    }
+
+    let row_band = std.num.max<i32>(16, (orig_h / 80u32).to_i32())
+    out.sort_by { a, b =>
+        let ba = div_euclid_i32(a.y, row_band)
+        let bb = div_euclid_i32(b.y, row_band)
+        if ba != bb { ba.cmp(bb) }
+        else if a.x != b.x { a.x.cmp(b.x) }
+        else { a.y.cmp(b.y) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Model Registry & Disk Status Scanner
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ModelSpec {
+    pub slot: str
+    pub filename: str
+    pub pinned_url: str
+    pub pinned_sha256: str
+    pub required: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelFileStatus {
+    pub slot: str
+    pub filename: str
+    pub path: str
+    pub present: bool
+    pub size_bytes: u64
+    pub required: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelsStatusReport {
+    pub model_dir: str
+    pub aether_ready: bool
+    pub ocr_ready: bool
+    pub omniparser_ready: bool
+    pub present_count: u64
+    pub total_count: u64
+    pub models: Vec<ModelFileStatus>
+}
+
+pub fn default_model_specs() -> Vec<ModelSpec> {
+    [
+        ModelSpec {
+            slot: "aether-ui",
+            filename: AETHER_UI_DETECT_FILENAME,
+            pinned_url: PINNED_AETHER_FAST_URL,
+            pinned_sha256: PINNED_AETHER_FAST_SHA256,
+            required: true,
+        },
+        ModelSpec {
+            slot: "aether-ui-omega",
+            filename: AETHER_UI_OMEGA_FILENAME,
+            pinned_url: PINNED_AETHER_OMEGA_S_URL,
+            pinned_sha256: PINNED_AETHER_OMEGA_S_SHA256,
+            required: false,
+        },
+        ModelSpec {
+            slot: "ocr-det",
+            filename: OCR_DET_FILENAME,
+            pinned_url: PINNED_OCR_DET_URL,
+            pinned_sha256: PINNED_OCR_DET_SHA256,
+            required: true,
+        },
+        ModelSpec {
+            slot: "korean-rec",
+            filename: KOREAN_REC_FILENAME,
+            pinned_url: PINNED_KOREAN_REC_URL,
+            pinned_sha256: PINNED_KOREAN_REC_SHA256,
+            required: true,
+        },
+        ModelSpec {
+            slot: "korean-dict",
+            filename: KOREAN_DICT_FILENAME,
+            pinned_url: PINNED_KOREAN_DICT_URL,
+            pinned_sha256: PINNED_KOREAN_DICT_SHA256,
+            required: true,
+        },
+        ModelSpec {
+            slot: "omniparser",
+            filename: OMNIPARSER_FILENAME,
+            pinned_url: "",
+            pinned_sha256: "",
+            required: false,
+        },
+    ]
+}
+
+priv fn regular_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .File && st.len > 0u64 {
+                Option<u64>.Some(st.len)
+            } else {
+                Option<u64>.None
+            }
+        }
+        .Err(_) => Option<u64>.None,
+    }
+}
+
+priv fn dir_has_any_known_model(dir: str) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < MODEL_SPECS.len() {
+        let p = std.path.join(dir, MODEL_SPECS[i])
+        if regular_file_size(p) is .Some(_) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Resolve the ONNX vision model directory:
+/// 1. `$AGENT_IPHONE_MODEL_DIR` if set and non-empty
+/// 2. First populated directory among `$XDG_CACHE_HOME/agent-iphone/models` and `$HOME/.cache/agent-iphone/models`
+/// 3. Fallback `$HOME/.cache/agent-iphone/models` (or `.cache/agent-iphone/models`).
+pub fn resolve_model_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(VISION_MODEL_DIR_ENV) is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+
+    let cands: Vec<str> = []
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let tx = xdg.trim()
+        if !tx.is_empty() {
+            cands.push(std.path.join(std.path.join(tx, "agent-iphone"), "models"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let th = home.trim()
+        if !th.is_empty() {
+            let p = std.path.join(std.path.join(std.path.join(th, ".cache"), "agent-iphone"), "models")
+            if !cands.contains(p) {
+                cands.push(move p)
+            }
+        }
+    }
+    if cands.is_empty() {
+        cands.push(std.path.join(std.path.join(".cache", "agent-iphone"), "models"))
+    }
+
+    for d in cands {
+        if dir_has_any_known_model(d) {
+            return d.clone()
+        }
+    }
+    for d in cands {
+        let ex = try { std.sys.Fs.exists(d)? } catch { std.sys.IoError { .. } => false }
+        if ex {
+            return d.clone()
+        }
+    }
+    cands[0u64].clone()
+}
+
+/// Scan `model_dir` on disk via `std.sys.Fs` and produce a structured status report.
+pub fn scan_models_report(model_dir: str) -> ModelsStatusReport needs { std.sys.Fs } {
+    let specs = default_model_specs()
+    let models: Vec<ModelFileStatus> = []
+    let present_count: u64 = 0u64
+    let has_aether = false
+    let has_aether_omega = false
+    let has_ocr_det = false
+    let has_korean_rec = false
+    let has_korean_dict = false
+    let has_omniparser = false
+
+    for sp in move specs {
+        let full_path = std.path.join(model_dir, sp.filename)
+        let sz_opt = regular_file_size(full_path)
+        let present = sz_opt is .Some(_)
+        let size_bytes = sz_opt ?? 0u64
+        if present {
+            present_count = present_count + 1u64
+            if sp.filename == AETHER_UI_DETECT_FILENAME { has_aether = true }
+            else if sp.filename == AETHER_UI_OMEGA_FILENAME { has_aether_omega = true }
+            else if sp.filename == OCR_DET_FILENAME { has_ocr_det = true }
+            else if sp.filename == KOREAN_REC_FILENAME { has_korean_rec = true }
+            else if sp.filename == KOREAN_DICT_FILENAME { has_korean_dict = true }
+            else if sp.filename == OMNIPARSER_FILENAME { has_omniparser = true }
+        }
+        models.push(ModelFileStatus {
+            slot: move sp.slot,
+            filename: move sp.filename,
+            path: move full_path,
+            present: present,
+            size_bytes: size_bytes,
+            required: sp.required,
+        })
+    }
+
+    let total_count = models.len()
+    ModelsStatusReport {
+        model_dir: model_dir.clone(),
+        aether_ready: has_aether || has_aether_omega,
+        ocr_ready: has_ocr_det && has_korean_rec && has_korean_dict,
+        omniparser_ready: has_omniparser,
+        present_count: present_count,
+        total_count: total_count,
+        models: move models,
+    }
+}
+
+/// Compact single-line JSON status of cached ONNX vision models in `model_dir`.
+pub fn models_status_json(model_dir: str) -> str needs { std.sys.Fs } {
+    let report = scan_models_report(model_dir)
+    std.json.encode(report)
+}
+
+// ---------------------------------------------------------------------------
+// High-Level AetherUI Detector Invocation (Graceful Degradation)
+// ---------------------------------------------------------------------------
+
+/// Run AetherUI / YOLOv8 ONNX object detection on `img` using `OnnxVisionService`.
+///
+/// Degrades gracefully to an empty `Vec` if ONNX Runtime is unavailable, `model_path`
+/// is missing on disk, or inference cannot complete.
+pub fn run_aether_detect_on_image(
+    model_path: str,
+    img: image.Image,
+    conf_thresh: f64,
+    iou_thresh: f64,
+) -> Vec<VisionDetection> needs { OnnxVisionService, std.sys.Fs } {
+    if !OnnxVisionService.is_available() || img.w == 0u32 || img.h == 0u32 {
+        return []
+    }
+    let .Some(file_size) = regular_file_size(model_path) else {
+        return []
+    }
+
+    let eff_conf = if std.f64.is_finite(conf_thresh) && conf_thresh > 0.0 && conf_thresh < 1.0 {
+        conf_thresh
+    } else {
+        DEFAULT_AETHER_UI_CONF
+    }
+    let eff_iou = if std.f64.is_finite(iou_thresh) && iou_thresh > 0.0 && iou_thresh <= 1.0 {
+        iou_thresh
+    } else {
+        DEFAULT_AETHER_DEDUP_IOU
+    }
+
+    // Heuristic matching Rust `resolve_dynamic_max_side_hint`: nano/fast (<28 MiB) -> 640, m/s/omega -> 768.
+    let max_side: u32 = if file_size < 28_000_000u64 { 640u32 } else { 768u32 }
+    let (canvas_h, canvas_w) = compute_dynamic_canvas(
+        img.w,
+        img.h,
+        max_side,
+        AETHER_DYNAMIC_STRIDE,
+        AETHER_DYNAMIC_MIN_SIDE,
+    )
+
+    let lb_res: Result<LetterboxResult, VisionError> = try letterbox_rgb_nchw_f32(img, canvas_w, canvas_h)
+    let .Ok(lb) = lb_res else {
+        return []
+    }
+
+    let open_res: Result<u64, VisionError> = try OnnxVisionService.session_open(model_path, DEFAULT_ORT_INTRA_THREADS)
+    let .Ok(handle) = open_res else {
+        return []
+    }
+    defer OnnxVisionService.session_close(handle)
+
+    let io_res: Result<(i32, i32), VisionError> = try OnnxVisionService.session_io_counts(handle)
+    let .Ok((in_count, out_count)) = io_res else {
+        return []
+    }
+    if in_count < 1 || out_count < 1 {
+        return []
+    }
+
+    let in_shape: Vec<i64> = [1, 3, canvas_h.to_i64(), canvas_w.to_i64()]
+
+    // Dual-output AetherUI v6 / D-FINE (`#0` = logits [1, Q, C], `#1` = pred_boxes [1, Q, 4]).
+    if out_count >= 2 {
+        let logits_res: Result<Vec<f32>, VisionError> = try OnnxVisionService.run_f32(
+            handle,
+            "",
+            in_shape.view_of(),
+            lb.tensor.view_of(),
+            "#0",
+            65536u64,
+        )
+        let boxes_res: Result<Vec<f32>, VisionError> = try OnnxVisionService.run_f32(
+            handle,
+            "",
+            in_shape.view_of(),
+            lb.tensor.view_of(),
+            "#1",
+            65536u64,
+        )
+        let .Ok(logits) = logits_res else {
+            return []
+        }
+        let .Ok(pred_boxes) = boxes_res else {
+            return []
+        }
+        let num_queries = pred_boxes.len() / 4u64
+        if num_queries > 0u64 && logits.len() >= num_queries {
+            let num_classes = logits.len() / num_queries
+            if num_classes > 0u64 {
+                return decode_aether_dfine_boxes(
+                    logits.view_of(),
+                    pred_boxes.view_of(),
+                    num_queries,
+                    num_classes,
+                    lb,
+                    eff_conf,
+                    eff_iou,
+                )
+            }
+        }
+        return []
+    }
+
+    // Single-output YOLOv8 / OmniParser (`#0` = [1, 5, N]).
+    let yolo_res: Result<Vec<f32>, VisionError> = try OnnxVisionService.run_f32(
+        handle,
+        "",
+        in_shape.view_of(),
+        lb.tensor.view_of(),
+        "#0",
+        262144u64,
+    )
+    let .Ok(raw) = yolo_res else {
+        return []
+    }
+    if raw.len() >= 5u64 && (raw.len() % 5u64) == 0u64 {
+        let num_boxes = raw.len() / 5u64
+        return decode_yolo_aether_boxes(
+            raw.view_of(),
+            num_boxes,
+            1u64,
+            true,
+            lb,
+            eff_conf,
+            eff_iou,
+        )
+    }
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Live ORT Probe Tests
+// ---------------------------------------------------------------------------
+
+@timeout(ms: 60000)
+test "vision_pr44_elements_mode_and_yolo_nms_and_live_ort_probe" {
+    // 1. PR #44 ElementsMode parsing & as_str roundtrip
+    assert ElementsMode.parse("none")? == .None
+    assert ElementsMode.parse("ax")? == .Ax
+    assert ElementsMode.parse("vision")? == .Vision
+    assert ElementsMode.parse("hybrid")? == .Hybrid
+    assert ElementsMode.parse("vision+ocr")? == .VisionOcr
+    assert ElementsMode.parse("vision_ocr")? == .VisionOcr
+    assert ElementsMode.parse("ocr")? == .Ocr
+    assert ElementsMode.None.as_str() == "none"
+    assert ElementsMode.Ax.as_str() == "ax"
+    assert ElementsMode.Vision.as_str() == "vision"
+    assert ElementsMode.Hybrid.as_str() == "hybrid"
+    assert ElementsMode.VisionOcr.as_str() == "vision+ocr"
+    assert ElementsMode.Ocr.as_str() == "ocr"
+
+    let bad_mode: Result<ElementsMode, VisionError> = try ElementsMode.parse("invalid_mode")
+    assert bad_mode.is_err()
+
+    // 2. PR #44 should_skip_ocr decision matrix
+    assert should_skip_ocr(.Vision, false, 0u64)
+    assert !should_skip_ocr(.Vision, true, 10u64)
+    assert !should_skip_ocr(.Hybrid, false, 0u64)
+    assert !should_skip_ocr(.Hybrid, false, 2u64)
+    assert should_skip_ocr(.Hybrid, false, 3u64)
+    assert should_skip_ocr(.Hybrid, false, 12u64)
+    assert !should_skip_ocr(.Hybrid, true, 10u64)
+    assert !should_skip_ocr(.VisionOcr, false, 10u64)
+    assert !should_skip_ocr(.Ocr, false, 10u64)
+    assert !should_skip_ocr(.Ax, false, 10u64)
+    assert !should_skip_ocr(.None, false, 10u64)
+
+    // 3. Letterbox RGB -> NCHW f32 preprocessing
+    let canvas_hw = compute_dynamic_canvas(390u32, 844u32, 640u32, AETHER_DYNAMIC_STRIDE, AETHER_DYNAMIC_MIN_SIDE)
+    assert canvas_hw.0 == 640u32
+    assert canvas_hw.1 >= 288u32 && (canvas_hw.1 % 32u32) == 0u32
+
+    let img = rgba_image_new(100u32, 200u32, 255u8, 0u8, 128u8, 255u8)
+    let lb = letterbox_rgb_nchw_f32(img, 100u32, 100u32)?
+    assert lb.input_w == 100u32 && lb.input_h == 100u32
+    assert lb.new_w == 50u32 && lb.new_h == 100u32
+    assert lb.pad_x == 25u32 && lb.pad_y == 0u32
+    assert lb.tensor.len() == 30000u64
+    // Top-left pixel is gray letterbox padding (~114/255 = 0.447)
+    assert std.f64.abs(lb.tensor[0u64].to_f64() - (114.0 / 255.0)) < 0.01
+    // Center pixel inside resized image has R=1.0, G=0.0, B~0.502
+    let mid_off = 50u64 * 100u64 + 50u64
+    assert lb.tensor[mid_off].to_f64() > 0.95
+    assert lb.tensor[10000u64 + mid_off].to_f64() < 0.05
+    assert std.f64.abs(lb.tensor[20000u64 + mid_off].to_f64() - (128.0 / 255.0)) < 0.02
+
+    // 4. YOLOv8 / AetherUI box decoder + greedy IoU NMS on synthetic [1, 5, 3] tensor
+    // Box 0: center (50, 50) size (20, 20) conf 0.90 -> orig x:[30,70], y:[80,120]
+    // Box 1: heavily overlapping box conf 0.70 -> suppressed by NMS
+    // Box 2: separate box at (60, 80) size (10, 10) conf 0.85 -> kept
+    let raw_yolo: Vec<f32> = [
+        f32_of(50.0), f32_of(51.0), f32_of(60.0), // cx
+        f32_of(50.0), f32_of(51.0), f32_of(80.0), // cy
+        f32_of(20.0), f32_of(20.0), f32_of(10.0), // w
+        f32_of(20.0), f32_of(20.0), f32_of(10.0), // h
+        f32_of(0.90), f32_of(0.70), f32_of(0.85), // score
+    ]
+    let yolo_dets = decode_yolo_aether_boxes(raw_yolo.view_of(), 3u64, 1u64, true, lb, 0.45, 0.50)
+    assert yolo_dets.len() == 2u64
+    assert yolo_dets[0u64].confidence >= 0.89
+    assert yolo_dets[1u64].confidence >= 0.84
+    assert yolo_dets[0u64].label == "button"
+
+    // 5. Dual-output AetherUI / D-FINE decoder on synthetic logits + pred_boxes (10-class Omega)
+    let df_logits: Vec<f32> = [
+        f32_of(2.5), f32_of(0.0), f32_of(0.0), f32_of(0.0), f32_of(2.4),
+        f32_of(0.0), f32_of(0.0), f32_of(0.0), f32_of(0.0), f32_of(0.0),
+    ]
+    let df_boxes: Vec<f32> = [f32_of(0.5), f32_of(0.5), f32_of(0.2), f32_of(0.2)]
+    let df_dets = decode_aether_dfine_boxes(df_logits.view_of(), df_boxes.view_of(), 1u64, 10u64, lb, 0.45, 0.50)
+    assert df_dets.len() == 1u64
+    // Specific role "switch" (class 4) beats generic "button" (class 0) within 0.08 prob margin
+    assert df_dets[0u64].class_id == 4u32
+    assert df_dets[0u64].label == "switch"
+
+    // 6. Static-shape DBNet decoder on synthetic 32x16 probability map with two text regions
+    let zero_f32: f32 = 0.0
+    let pmap: Vec<f32> = Vec.filled(32u64 * 16u64, zero_f32)
+    let y1: u64 = 2u64
+    while y1 <= 5u64 {
+        let x1: u64 = 2u64
+        while x1 <= 10u64 {
+            pmap[y1 * 32u64 + x1] = f32_of(0.90)
+            x1 = x1 + 1u64
+        }
+        y1 = y1 + 1u64
+    }
+    let y2: u64 = 10u64
+    while y2 <= 13u64 {
+        let x2: u64 = 18u64
+        while x2 <= 28u64 {
+            pmap[y2 * 32u64 + x2] = f32_of(0.85)
+            x2 = x2 + 1u64
+        }
+        y2 = y2 + 1u64
+    }
+    let db_boxes = decode_dbnet_static_boxes(pmap.view_of(), 32u32, 16u32, 320u32, 160u32, 0.38, 1.5)
+    assert db_boxes.len() == 2u64
+    assert db_boxes[0u64].label == "text"
+    assert db_boxes[0u64].y < db_boxes[1u64].y
+    assert db_boxes[0u64].width > 50 && db_boxes[1u64].width > 50
+
+    // 7. NullOnnxVision graceful degradation
+    provide { std.sys.Host, NullOnnxVision } {
+        assert !OnnxVisionService.is_available()
+        assert OnnxVisionService.version() == ""
+        let empty = run_aether_detect_on_image("/nonexistent/model.onnx", img, 0.45, 0.50)
+        assert empty.is_empty()
+    }
+
+    // 8. Live ORT probe + model cache scan + real AetherUI session open/io_counts/close
+    provide { std.sys.Host, OrtFfi } {
+        provide { LiveOnnxVision } {
+            let resolved_dir = resolve_model_dir()
+            assert !resolved_dir.is_empty()
+
+            let cache_dir = "/home/minpeter/.cache/agent-iphone/models"
+            let status_json = models_status_json(cache_dir)
+            assert status_json.contains("\"model_dir\"")
+            assert status_json.contains("\"aether_ui_detect.onnx\"")
+            assert !status_json.contains("\n")
+
+            let avail = OnnxVisionService.is_available()
+            if avail {
+                let ver = OnnxVisionService.version()
+                assert !ver.is_empty()
+
+                let aether_path = std.path.join(cache_dir, AETHER_UI_DETECT_FILENAME)
+                if regular_file_size(aether_path) is .Some(_) {
+                    let h = OnnxVisionService.session_open(aether_path, DEFAULT_ORT_INTRA_THREADS)?
+                    defer OnnxVisionService.session_close(h)
+                    let (in_c, out_c) = OnnxVisionService.session_io_counts(h)?
+                    assert in_c >= 1 && out_c >= 1
+                }
+            }
+        }
+    }
+}

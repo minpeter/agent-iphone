@@ -1,0 +1,201 @@
+/// UDS IPC daemon subcommands (`daemon start`, `daemon status`, `daemon stop`)
+/// and transparent CLI -> daemon forwarding.
+///
+/// Hard invariant: NEVER instantiates `MockPhoneClient` unless `--mock` is explicitly passed.
+/// In live mode (`mock == false`), routes all requests through `LiveBackendRouter`
+/// (`X86Sim`, `WdaHttp`, or `CoreDevice`) and returns `NO_DEVICE_CONNECTED` when unbound.
+namespace agent_iphone_cli
+
+pub fn run_daemon_start(
+    allow_control: bool,
+    require_human_approval: bool,
+    dry_run: bool,
+    mock: bool,
+    platform_hint: str,
+    udid: str,
+    wda_url: str,
+    x86sim_sock: str,
+    lock_policy: agent_iphone_core.LockPolicy,
+    runtime_dir: str,
+    socket_path: str,
+) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+} {
+    // Only instantiate MockPhoneClient when `--mock` is explicitly requested.
+    let router_opt: Option<agent_iphone_core.LiveBackendRouter> = if mock {
+        let r = agent_iphone_core.LiveBackendRouter.for_mock(allow_control, dry_run, runtime_dir.clone())
+        let taken = std.mem.replace(mut r.mock_client, .None)
+        if move taken is .Some(mc) {
+            mc.policy.require_human_approval = require_human_approval
+            mc.lock_policy = lock_policy
+            r.mock_client = .Some(move mc)
+        }
+        r.lock_policy = lock_policy
+        .Some(move r)
+    } else {
+        match try agent_iphone_core.LiveBackendRouter.auto_select(
+            false,
+            platform_hint,
+            udid,
+            wda_url,
+            x86sim_sock,
+            runtime_dir.clone(),
+        ) {
+            .Ok(r) => {
+                r.allow_control = allow_control
+                r.lock_policy = lock_policy
+                .Some(move r)
+            }
+            .Err(_) => .None,
+        }
+    }
+
+    let srv_res: Result<(), agent_iphone_core.CoreError> = try {
+        agent_iphone_core.ipc_serve_loop(socket_path, |line, peer| {
+            let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+            match parsed_res {
+                .Ok(req) => {
+                    let method = match req.get_view("method") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let params_json = match req.get_view("params") {
+                        .Some(v) => v.encode(),
+                        .None => "{}",
+                    }
+                    let id_json = match req.get_view("id") {
+                        .Some(v) => v.encode(),
+                        .None => "null",
+                    }
+                    let result_json = match std.mem.replace(mut router_opt, .None) {
+                        .Some(r) => {
+                            let out = r.dispatch_rpc_json(method, params_json, peer)
+                            router_opt = .Some(move r)
+                            out
+                        }
+                        .None => {
+                            // Live unbound mode: try host/stateless RPC first, else probe live devices again.
+                            match agent_iphone_core.dispatch_live_host_rpc_opt(
+                                allow_control,
+                                agent_iphone_protocol.default_hid_gate(),
+                                runtime_dir,
+                                method,
+                                params_json,
+                                peer,
+                            ) {
+                                .Some(out) => out,
+                                .None => match try agent_iphone_core.LiveBackendRouter.auto_select(
+                                    false,
+                                    platform_hint,
+                                    udid,
+                                    wda_url,
+                                    x86sim_sock,
+                                    runtime_dir.clone(),
+                                ) {
+                                    .Ok(r) => {
+                                        r.allow_control = allow_control
+                                        r.lock_policy = lock_policy
+                                        let out = r.dispatch_rpc_json(method, params_json, peer)
+                                        router_opt = .Some(move r)
+                                        out
+                                    }
+                                    .Err(err) => err.to_json_envelope(),
+                                },
+                            }
+                        }
+                    }
+                    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+                }
+                .Err(_) => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"ok\":false,\"error\":\"INVALID_JSON_RPC\"}}",
+            }
+        })?
+    }
+    match srv_res {
+        .Ok(_) => 0i32,
+        .Err(err) => {
+            cli_write_stdout_line(err.to_json_envelope())
+            1i32
+        }
+    }
+}
+
+pub fn call_daemon_rpc(
+    socket_path: str,
+    method: str,
+    params_json: str,
+) -> Result<str, agent_iphone_core.CoreError> needs { std.sys.Unix, std.sys.Net } {
+    let w = std.json.Writer.with_capacity(params_json.len() + 96u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", 1u64)
+    w.field_str("method", method)
+    w.key("params")
+    let _ = try { w.raw(params_json)? } catch { std.json.Bad { .. } => w.str("{}") }
+    w.end_object()
+    let req_line = w.finish()
+
+    let resp_res: Result<str, agent_iphone_core.CoreError> = try {
+        agent_iphone_core.ipc_call_raw(socket_path, req_line)?
+    }
+    let resp_line = match resp_res {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(resp_line)
+    match parsed_res {
+        .Ok(rv) => {
+            if rv.get_view("result") is .Some(res_v) {
+                return .Ok(res_v.encode())
+            }
+            if rv.get_view("error") is .Some(err_v) {
+                return .Ok(err_v.encode())
+            }
+            .Ok(resp_line)
+        }
+        .Err(_) => .Ok(resp_line),
+    }
+}
+
+pub fn run_daemon_status(socket_path: str) -> i32 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    match call_daemon_rpc(socket_path, "daemon_status", "{}") {
+        .Ok(resp) => {
+            cli_write_stdout_line(resp)
+            0i32
+        }
+        .Err(err) => {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_bool("running", false)
+            w.field_str("socket", socket_path)
+            w.field_str("error", err.code)
+            w.field_str("message", err.message)
+            w.end_object()
+            cli_write_stdout_line(w.finish())
+            1i32
+        }
+    }
+}
+
+pub fn run_daemon_stop(socket_path: str) -> i32 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    match call_daemon_rpc(socket_path, "daemon_shutdown", "{}") {
+        .Ok(resp) => {
+            cli_write_stdout_line(resp)
+            0i32
+        }
+        .Err(err) => {
+            cli_write_stdout_line(err.to_json_envelope())
+            1i32
+        }
+    }
+}

@@ -1,0 +1,16 @@
+/// Layer 4: Ultra-lean MCP JSON-RPC 2.0 stdio server (`agent-iphone-mcp`)
+/// exposing the 30-tool `phone_*` catalog, compact 5-tool profile, schema compiler,
+/// workflows, and daemon UDS IPC forwarding.
+Package {
+    name: "agent_iphone_mcp"
+    entry: "agent_iphone_mcp.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "agent_iphone_mux", allow_ffi: true, caps: [.Fs, .Net, .Clock] }
+        Dep { name: "agent_iphone_protocol", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Env] }
+        Dep { name: "agent_iphone_vision", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Env, .Process] }
+        Dep { name: "agent_iphone_core", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

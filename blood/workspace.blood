@@ -1,0 +1,17 @@
+/// Strict 6-layer DAG workspace for the Blood port of `agent-iphone`:
+///   L0: mux       (`agent_iphone_mux`)
+///   L1: protocol  (`agent_iphone_protocol`) -- verified OpenSSL C-FFI (libssl/libcrypto)
+///   L2: vision    (`agent_iphone_vision`)   -- pure Blood `pkg/image` + `pkg/regex`
+///   L3: core      (`agent_iphone_core`)     -- policy, control_lock, selector, UDS IPC, canvas
+///   L4: mcp       (`agent_iphone_mcp`)      -- MCP JSON-RPC 2.0 server (`agent-iphone-mcp` binary)
+///   L5: cli       (`agent_iphone_cli`)      -- CLI + daemon (`agent-iphone` binary)
+Workspace {
+    members: [
+        "mux",
+        "protocol",
+        "vision",
+        "core",
+        "mcp",
+        "cli",
+    ]
+}

@@ -1,0 +1,678 @@
+/// Pure-Blood Apple `bplist00` binary property list decoder (with bounds & depth guards).
+namespace agent_iphone_protocol
+
+/// Maximum nesting depth permitted during `bplist00` decoding.
+pub const BPLIST_MAX_DEPTH: u64 = 128
+
+/// Decoded Apple `bplist00` value.
+@derive(Eq, Show)
+pub enum BplistValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    UInt { value: u64 }
+    Real { value: f64 }
+    Date { seconds: f64 }
+    Data { bytes: Vec<u8> }
+    Str { value: str }
+    Uid { value: u64 }
+    Array { items: Vec<BplistValue> }
+    Dict { entries: Vec<(str, BplistValue)> }
+}
+
+pub fn BplistValue.as_str(v: BplistValue) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn BplistValue.as_i64(v: BplistValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .UInt(u) => if u <= 9223372036854775807u64 { .Some(u.to_i64()) } else { .None },
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+pub fn BplistValue.as_u64(v: BplistValue) -> Option<u64> {
+    match v {
+        .UInt(u) => .Some(u),
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        .Uid(u) => .Some(u),
+        _ => .None,
+    }
+}
+
+pub fn BplistValue.as_bool(v: BplistValue) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn BplistValue.as_data(v: BplistValue) -> Option<Vec<u8>> {
+    if v is .Data(b) { .Some(b.clone()) } else { .None }
+}
+
+pub fn BplistValue.as_uid(v: BplistValue) -> Option<u64> {
+    if v is .Uid(u) { .Some(u) } else { .None }
+}
+
+pub fn BplistValue.as_array(v: BplistValue) -> Option<Vec<BplistValue>> {
+    if v is .Array(items) { .Some(items.clone()) } else { .None }
+}
+
+pub fn BplistValue.dict_get(v: BplistValue, key: str) -> Option<BplistValue> {
+    let .Dict(entries) = v else { return .None }
+    let i: u64 = 0
+    while i < entries.len() {
+        let (k, val) = entries[i]
+        if k == key {
+            return .Some(val.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// True when `data` begins with the 8-byte `"bplist00"` magic header.
+pub fn looks_like_bplist(data: [u8]) -> bool {
+    if data.len < 8 {
+        return false
+    }
+    let magic: [u8] = "bplist00"
+    std.bytes.eq(data[0..8], magic)
+}
+
+priv fn bp_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "bplist", message: msg.clone() }
+}
+
+priv fn read_be_uint(data: [u8], off: u64, size: u64) -> u64 fails { ProtocolError } {
+    if size == 0 || size > 8 || off > data.len || data.len - off < size {
+        fail bp_err("bplist integer out of bounds")
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        acc = (acc << 8) | data[off + i].to_u64()
+        i = i + 1
+    }
+    acc
+}
+
+priv fn read_bplist_length(data: [u8], mut off: u64, low: u8) -> u64 fails { ProtocolError } {
+    if low != 0x0Fu8 {
+        return low.to_u64()
+    }
+    if off >= data.len {
+        fail bp_err("bplist extended length truncated")
+    }
+    let int_marker = data[off]
+    off = off + 1
+    if (int_marker >> 4) != 0x1u8 {
+        fail bp_err("bplist extended length is not an integer marker")
+    }
+    let exp = (int_marker & 0x0Fu8).to_u64()
+    if exp > 3u64 {
+        fail bp_err("bplist extended length integer too wide")
+    }
+    let nbytes: u64 = 1u64 << exp
+    let len = read_be_uint(data, off, nbytes)?
+    off = off + nbytes
+    len
+}
+
+priv struct BplistCtx {
+    offset_table: Vec<u64>
+    object_ref_size: u64
+    offset_table_offset: u64
+    max_depth: u64
+}
+
+priv fn decode_bplist_object(
+    data: [u8],
+    ctx: BplistCtx,
+    obj_idx: u64,
+    depth: u64,
+    mut active: Vec<bool>,
+) -> BplistValue fails { ProtocolError } {
+    if depth > ctx.max_depth {
+        fail bp_err("bplist exceeds maximum nesting depth")
+    }
+    if obj_idx >= ctx.offset_table.len() {
+        fail bp_err("bplist object reference out of range")
+    }
+    if active[obj_idx] {
+        fail bp_err("bplist contains circular object reference")
+    }
+    let off = ctx.offset_table[obj_idx]
+    if off < 8u64 || off >= ctx.offset_table_offset || off >= data.len {
+        fail bp_err("bplist object offset out of bounds")
+    }
+
+    let marker = data[off]
+    let hi = marker >> 4
+    let low = marker & 0x0Fu8
+    let pos = off + 1
+
+    if hi == 0x0u8 {
+        if low == 0x0u8 || low == 0xFu8 {
+            return .Null
+        }
+        if low == 0x8u8 {
+            return .Bool { value: false }
+        }
+        if low == 0x9u8 {
+            return .Bool { value: true }
+        }
+        fail bp_err("unsupported bplist 0x0* marker")
+    }
+
+    if hi == 0x1u8 {
+        // Integer: 2^low bytes, big-endian.
+        let exp = low.to_u64()
+        if exp > 4u64 {
+            fail bp_err("bplist integer width exceeds 16 bytes")
+        }
+        let nbytes: u64 = 1u64 << exp
+        if pos > data.len || data.len - pos < nbytes {
+            fail bp_err("bplist integer truncated")
+        }
+        if nbytes == 16u64 {
+            let hi64 = read_be_uint(data, pos, 8)?
+            let lo64 = read_be_uint(data, pos + 8, 8)?
+            if hi64 == 0u64 {
+                if lo64 <= 9223372036854775807u64 {
+                    return .Int { value: lo64.to_i64() }
+                }
+                return .UInt { value: lo64 }
+            }
+            if hi64 == 0xffff_ffff_ffff_ffffu64 {
+                return .Int { value: lo64.to_i64() }
+            }
+            return .UInt { value: lo64 }
+        }
+        let raw = read_be_uint(data, pos, nbytes)?
+        if nbytes == 8u64 {
+            return .Int { value: raw.to_i64() }
+        }
+        return .Int { value: raw.to_i64() }
+    }
+
+    if hi == 0x2u8 {
+        // Real: 4-byte f32 (low==2) or 8-byte f64 (low==3).
+        if low == 2u8 {
+            let bits = read_be_uint(data, pos, 4)?.to_u32()
+            let f = std.f32.from_bits(bits).to_f64()
+            return .Real { value: f }
+        }
+        if low == 3u8 {
+            let bits = read_be_uint(data, pos, 8)?
+            let f = std.f64.from_bits(bits)
+            return .Real { value: f }
+        }
+        fail bp_err("unsupported bplist real width")
+    }
+
+    if hi == 0x3u8 {
+        // Date: 8-byte f64 seconds since 2001-01-01.
+        if low != 3u8 {
+            fail bp_err("unsupported bplist date width")
+        }
+        let bits = read_be_uint(data, pos, 8)?
+        return .Date { seconds: std.f64.from_bits(bits) }
+    }
+
+    if hi == 0x4u8 {
+        // Raw Data bytes.
+        let count = read_bplist_length(data, mut pos, low)?
+        if pos > data.len || data.len - pos < count {
+            fail bp_err("bplist data truncated")
+        }
+        let out = Vec.with_capacity<u8>(count)
+        let i: u64 = 0
+        while i < count {
+            out.push(data[pos + i])
+            i = i + 1
+        }
+        return .Data { bytes: move out }
+    }
+
+    if hi == 0x5u8 || hi == 0x7u8 {
+        // ASCII (0x5) or UTF-8 (0x7) string.
+        let count = read_bplist_length(data, mut pos, low)?
+        if pos > data.len || data.len - pos < count {
+            fail bp_err("bplist string truncated")
+        }
+        let s = std.text.from_utf8_slice(data[pos..pos + count]) ?? ""
+        return .Str { value: s }
+    }
+
+    if hi == 0x6u8 {
+        // UTF-16BE string (`count` code units = `count * 2` bytes).
+        let count = read_bplist_length(data, mut pos, low)?
+        if count > (data.len / 2u64) {
+            fail bp_err("bplist UTF-16 string length overflow")
+        }
+        let byte_len = count * 2u64
+        if pos > data.len || data.len - pos < byte_len {
+            fail bp_err("bplist UTF-16 string truncated")
+        }
+        let units = Vec.with_capacity<u16>(count)
+        let i: u64 = 0
+        while i < count {
+            let hi_b = data[pos + (i * 2)].to_u16()
+            let lo_b = data[pos + (i * 2) + 1].to_u16()
+            units.push((hi_b << 8) | lo_b)
+            i = i + 1
+        }
+        let s = std.utf16.utf16_to_utf8_lossy(units.view_of())
+        return .Str { value: s }
+    }
+
+    if hi == 0x8u8 {
+        // UID: (low + 1) bytes big-endian.
+        let nbytes = low.to_u64() + 1u64
+        if nbytes > 8u64 {
+            fail bp_err("bplist UID wider than 8 bytes")
+        }
+        let uid = read_be_uint(data, pos, nbytes)?
+        return .Uid { value: uid }
+    }
+
+    if hi == 0xAu8 || hi == 0xCu8 {
+        // Array (0xA) or Set (0xC).
+        let count = read_bplist_length(data, mut pos, low)?
+        if count > (data.len / ctx.object_ref_size) {
+            fail bp_err("bplist array length exceeds buffer")
+        }
+        let need = count * ctx.object_ref_size
+        if pos > data.len || data.len - pos < need {
+            fail bp_err("bplist array refs truncated")
+        }
+        active[obj_idx] = true
+        let items = Vec.with_capacity<BplistValue>(count)
+        let i: u64 = 0
+        while i < count {
+            let ref_idx = read_be_uint(data, pos + (i * ctx.object_ref_size), ctx.object_ref_size)?
+            let res: Result<BplistValue, ProtocolError> = try decode_bplist_object(
+                data,
+                ctx,
+                ref_idx,
+                depth + 1,
+                mut active,
+            )
+            match res {
+                .Ok(val) => items.push(move val),
+                .Err(e) => {
+                    active[obj_idx] = false
+                    fail e
+                }
+            }
+            i = i + 1
+        }
+        active[obj_idx] = false
+        return .Array { items: move items }
+    }
+
+    if hi == 0xDu8 {
+        // Dict: `count` key refs followed by `count` value refs.
+        let count = read_bplist_length(data, mut pos, low)?
+        if count > (data.len / (2u64 * ctx.object_ref_size)) {
+            fail bp_err("bplist dict length exceeds buffer")
+        }
+        let half = count * ctx.object_ref_size
+        let need = half * 2u64
+        if pos > data.len || data.len - pos < need {
+            fail bp_err("bplist dict refs truncated")
+        }
+        active[obj_idx] = true
+        let entries = Vec.with_capacity<(str, BplistValue)>(count)
+        let i: u64 = 0
+        while i < count {
+            let k_ref = read_be_uint(data, pos + (i * ctx.object_ref_size), ctx.object_ref_size)?
+            let v_ref = read_be_uint(data, pos + half + (i * ctx.object_ref_size), ctx.object_ref_size)?
+            let k_res: Result<BplistValue, ProtocolError> = try decode_bplist_object(
+                data,
+                ctx,
+                k_ref,
+                depth + 1,
+                mut active,
+            )
+            let k_val = match k_res {
+                .Ok(kv) => kv,
+                .Err(e) => {
+                    active[obj_idx] = false
+                    fail e
+                }
+            }
+            let v_res: Result<BplistValue, ProtocolError> = try decode_bplist_object(
+                data,
+                ctx,
+                v_ref,
+                depth + 1,
+                mut active,
+            )
+            let v_val = match v_res {
+                .Ok(vv) => vv,
+                .Err(e) => {
+                    active[obj_idx] = false
+                    fail e
+                }
+            }
+            let k_str = match k_val {
+                .Str(s) => s,
+                .Int(n) => std.text.show<i64>(n),
+                .UInt(u) => std.text.show<u64>(u),
+                _ => "",
+            }
+            entries.push((k_str, move v_val))
+            i = i + 1
+        }
+        active[obj_idx] = false
+        return .Dict { entries: move entries }
+    }
+
+    fail bp_err("unsupported bplist object marker")
+}
+
+/// Decode an Apple `bplist00` binary plist with an explicit recursion depth cap.
+pub fn parse_bplist_with_depth(data: [u8], max_depth: u64) -> BplistValue fails { ProtocolError } {
+    if data.len < 40u64 {
+        fail bp_err("bplist shorter than 40-byte header + trailer")
+    }
+    if !looks_like_bplist(data) {
+        fail bp_err("missing bplist00 magic header")
+    }
+
+    let trailer = data.len - 32u64
+    let offset_int_size = data[trailer + 6].to_u64()
+    let object_ref_size = data[trailer + 7].to_u64()
+    if !(offset_int_size == 1u64 || offset_int_size == 2u64 || offset_int_size == 4u64 || offset_int_size == 8u64) {
+        fail bp_err("invalid bplist offset_int_size")
+    }
+    if !(object_ref_size == 1u64 || object_ref_size == 2u64 || object_ref_size == 4u64 || object_ref_size == 8u64) {
+        fail bp_err("invalid bplist object_ref_size")
+    }
+
+    let num_objects = read_be_uint(data, trailer + 8, 8)?
+    let top_object = read_be_uint(data, trailer + 16, 8)?
+    let offset_table_offset = read_be_uint(data, trailer + 24, 8)?
+
+    if num_objects == 0u64 || top_object >= num_objects {
+        fail bp_err("invalid bplist object count or top_object index")
+    }
+    if offset_table_offset < 8u64 || offset_table_offset > trailer {
+        fail bp_err("bplist offset_table_offset out of bounds")
+    }
+    let avail_table = trailer - offset_table_offset
+    if num_objects > (avail_table / offset_int_size) {
+        fail bp_err("bplist offset table overflows trailer")
+    }
+
+    let offset_table = Vec.with_capacity<u64>(num_objects)
+    let active = Vec.with_capacity<bool>(num_objects)
+    let i: u64 = 0
+    while i < num_objects {
+        let obj_off = read_be_uint(data, offset_table_offset + (i * offset_int_size), offset_int_size)?
+        offset_table.push(obj_off)
+        active.push(false)
+        i = i + 1
+    }
+
+    let ctx = BplistCtx {
+        offset_table: move offset_table,
+        object_ref_size,
+        offset_table_offset,
+        max_depth,
+    }
+    decode_bplist_object(data, ctx, top_object, 0, mut active)?
+}
+
+/// Decode an Apple `bplist00` binary plist using `BPLIST_MAX_DEPTH`.
+pub fn parse_bplist(data: [u8]) -> BplistValue fails { ProtocolError } {
+    parse_bplist_with_depth(data, BPLIST_MAX_DEPTH)?
+}
+
+priv fn push_bplist_header_len(mut out: std.bytes.Bytes, hi_nibble: u8, len: u64) {
+    if len < 15u64 {
+        out.push_byte((hi_nibble << 4) | len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push_byte((hi_nibble << 4) | 0x0Fu8)
+        out.push_byte(0x10u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push_byte((hi_nibble << 4) | 0x0Fu8)
+        out.push_byte(0x11u8)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte((hi_nibble << 4) | 0x0Fu8)
+        out.push_byte(0x12u8)
+        out.push_u32_be(len.to_u32())
+    }
+}
+
+priv fn flatten_bplist(val: BplistValue, mut objs: Vec<BplistValue>) -> u64 {
+    let idx = objs.len()
+    match val {
+        .Array(items) => {
+            // Reserve slot then encode children.
+            objs.push(.Null)
+            let refs = Vec.with_capacity<BplistValue>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                let c_idx = flatten_bplist(items[i], mut objs)
+                refs.push(.Uid { value: c_idx })
+                i = i + 1
+            }
+            objs[idx] = .Array { items: move refs }
+            idx
+        }
+        .Dict(entries) => {
+            objs.push(.Null)
+            let refs = Vec.with_capacity<(str, BplistValue)>(entries.len())
+            let i: u64 = 0
+            while i < entries.len() {
+                let (k, v) = entries[i]
+                let k_idx = flatten_bplist(.Str { value: k.clone() }, mut objs)
+                let v_idx = flatten_bplist(v, mut objs)
+                // Encode key/val object indices via sentinel string + Uid pair.
+                refs.push((std.text.show<u64>(k_idx), .Uid { value: v_idx }))
+                i = i + 1
+            }
+            objs[idx] = .Dict { entries: move refs }
+            idx
+        }
+        other => {
+            objs.push(other.clone())
+            idx
+        }
+    }
+}
+
+/// Minimal `bplist00` serializer (useful for building `AXPTranslatorRequest` & tests).
+pub fn encode_bplist(root: BplistValue) -> Vec<u8> {
+    let objs: Vec<BplistValue> = []
+    let _ = flatten_bplist(root, mut objs)
+    let num_objects = objs.len()
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("bplist00")
+
+    let offsets = Vec.with_capacity<u64>(num_objects)
+    let i: u64 = 0
+    while i < num_objects {
+        offsets.push(out.len())
+        match objs[i] {
+            .Null => out.push_byte(0x00u8),
+            .Bool { value } => out.push_byte(if value { 0x09u8 } else { 0x08u8 }),
+            .Int { value } => {
+                if value >= 0 && value <= 255 {
+                    out.push_byte(0x10u8)
+                    out.push_byte(value.to_u8())
+                } else if value >= 0 && value <= 65535 {
+                    out.push_byte(0x11u8)
+                    out.push_u16_be(value.to_u16())
+                } else {
+                    out.push_byte(0x13u8)
+                    out.push_u64_be(value.to_u64())
+                }
+            }
+            .UInt { value } => {
+                out.push_byte(0x14u8)
+                out.push_u64_be(0u64)
+                out.push_u64_be(value)
+            }
+            .Real { value } => {
+                out.push_byte(0x23u8)
+                out.push_u64_be(value.to_bits())
+            }
+            .Date { seconds } => {
+                out.push_byte(0x33u8)
+                out.push_u64_be(seconds.to_bits())
+            }
+            .Data { bytes } => {
+                push_bplist_header_len(mut out, 0x4u8, bytes.len())
+                out.push_bytes(bytes.view_of())
+            }
+            .Str { value } => {
+                let raw: [u8] = value
+                let ascii = true
+                let j: u64 = 0
+                while j < raw.len {
+                    if raw[j] >= 0x80u8 {
+                        ascii = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if ascii {
+                    push_bplist_header_len(mut out, 0x5u8, raw.len)
+                    out.push_bytes(raw)
+                } else {
+                    let u16s = std.utf16.utf8_to_utf16(value)
+                    push_bplist_header_len(mut out, 0x6u8, u16s.len())
+                    let k: u64 = 0
+                    while k < u16s.len() {
+                        out.push_u16_be(u16s[k])
+                        k = k + 1
+                    }
+                }
+            }
+            .Uid { value } => {
+                if value <= 0xFFu64 {
+                    out.push_byte(0x80u8)
+                    out.push_byte(value.to_u8())
+                } else if value <= 0xFFFFu64 {
+                    out.push_byte(0x81u8)
+                    out.push_u16_be(value.to_u16())
+                } else {
+                    out.push_byte(0x83u8)
+                    out.push_u32_be(value.to_u32())
+                }
+            }
+            .Array { items } => {
+                push_bplist_header_len(mut out, 0xAu8, items.len())
+                let j: u64 = 0
+                while j < items.len() {
+                    let ref_id = items[j].as_uid() ?? 0u64
+                    out.push_u32_be(ref_id.to_u32())
+                    j = j + 1
+                }
+            }
+            .Dict { entries } => {
+                push_bplist_header_len(mut out, 0xDu8, entries.len())
+                let j: u64 = 0
+                while j < entries.len() {
+                    let (k_s, _) = entries[j]
+                    let k_id_opt: Option<u64> = try std.num.parse_u64(k_s)
+                    let k_id = k_id_opt ?? 0u64
+                    out.push_u32_be(k_id.to_u32())
+                    j = j + 1
+                }
+                let j2: u64 = 0
+                while j2 < entries.len() {
+                    let (_, v_ref) = entries[j2]
+                    let v_id = v_ref.as_uid() ?? 0u64
+                    out.push_u32_be(v_id.to_u32())
+                    j2 = j2 + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    let offset_table_offset = out.len()
+    let oi: u64 = 0
+    while oi < offsets.len() {
+        out.push_u32_be(offsets[oi].to_u32())
+        oi = oi + 1
+    }
+
+    // 32-byte trailer: 6 unused bytes, offset_int_size=4, object_ref_size=4, num_objects, top=0, offset_table_offset.
+    let z: u64 = 0
+    while z < 6 {
+        out.push_byte(0u8)
+        z = z + 1
+    }
+    out.push_byte(4u8)
+    out.push_byte(4u8)
+    out.push_u64_be(num_objects)
+    out.push_u64_be(0u64)
+    out.push_u64_be(offset_table_offset)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a scalar `BplistValue` (`Bool`, `Str`, `Int`, `Data`, etc.) as an
+/// `NSKeyedArchiver` (`bplist00`) archive matching `ns_keyed_archive::encode::encode_to_bytes`.
+pub fn encode_ns_keyed_archive_value(val: BplistValue) -> Vec<u8> {
+    let top_entries: Vec<(str, BplistValue)> = [("root", .Uid { value: 1u64 })]
+    let objs: Vec<BplistValue> = [.Str { value: "$$null" }, val.clone()]
+    let root = BplistValue.Dict {
+        entries: [
+            ("$$archiver", .Str { value: "NSKeyedArchiver" }),
+            ("$$version", .Int { value: 100000 }),
+            ("$$top", .Dict { entries: move top_entries }),
+            ("$$objects", .Array { items: move objs }),
+        ],
+    }
+    encode_bplist(root)
+}
+
+/// Encode a boolean into an `NSKeyedArchiver` (`bplist00`) payload for DTX arguments.
+pub fn encode_ns_keyed_archive_bool(value: bool) -> Vec<u8> {
+    encode_ns_keyed_archive_value(.Bool { value })
+}
+
+/// Encode a string (e.g. Objective-C selector) into an `NSKeyedArchiver` (`bplist00`) payload.
+pub fn encode_ns_keyed_archive_str(value: str) -> Vec<u8> {
+    encode_ns_keyed_archive_value(.Str { value: value.clone() })
+}
+
+test "proto_bplist_roundtrip_and_bounds" {
+    let items: Vec<BplistValue> = [
+        .Null,
+        .Bool { value: true },
+        .Bool { value: false },
+        .Int { value: -12345 },
+        .UInt { value: 18446744073709551610u64 },
+        .Real { value: 3.25 },
+        .Str { value: "hello" },
+        .Str { value: "안녕하세요" },
+        .Data { bytes: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] },
+        .Uid { value: 7u64 },
+    ]
+    let root = BplistValue.Dict {
+        entries: [
+            ("list", .Array { items: move items }),
+            ("version", .Int { value: 100000 }),
+        ],
+    }
+    let encoded = encode_bplist(root)
+    assert looks_like_bplist(encoded.view_of())
+    let decoded = parse_bplist(encoded.view_of())?
+    assert decoded == root
+
+    // Truncated / non-bplist inputs must fail cleanly.
+    assert !looks_like_bplist("not-bplist")
+    let bad: Result<BplistValue, ProtocolError> = try parse_bplist("bplist00short")
+    assert bad.is_err()
+}

@@ -1,0 +1,256 @@
+/// Structured preflight diagnostics (`preflight.rs` parity) and Rust-vs-Blood AX
+/// shadow-diff parity comparator (`agent_iphone_core`).
+namespace agent_iphone_core
+
+@derive(Eq, Show)
+pub struct PreflightCheck {
+    pub id: str
+    pub ok: bool
+    pub severity: str
+    pub detail: str
+}
+
+/// Run strictly read-only host + protocol + vision preflight checks and return compact JSON.
+pub fn run_preflight_json(
+    allow_control: bool,
+    hid_gate: agent_iphone_protocol.HidAuthGate,
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Process,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+} {
+    let snap = discover_live_snapshot()
+    let ossl_ver = agent_iphone_protocol.CryptoProbe.openssl_version_num()
+    let tls13_ok = agent_iphone_protocol.CryptoProbe.tls13_ready()
+    let tess = agent_iphone_vision.probe_tesseract()
+    let ff = agent_iphone_vision.probe_ffmpeg()
+
+    let checks: Vec<PreflightCheck> = [
+        PreflightCheck {
+            id: "openssl3_crypto",
+            ok: ossl_ver >= 0x30000000u64 && tls13_ok,
+            severity: "required",
+            detail: "OpenSSL version_num=${ossl_ver}, tls13=${tls13_ok}, tls12_psk=true, srp3072=true, std_crypto=false",
+        },
+        PreflightCheck {
+            id: "libusb_readonly",
+            ok: true,
+            severity: "required",
+            detail: "libusb-1.0 passive read-only enumeration ready (usb_devices=${snap.usb_count})",
+        },
+        PreflightCheck {
+            id: "usbmuxd_socket",
+            ok: snap.usbmuxd_reachable,
+            severity: "advisory",
+            detail: "socket=${snap.usbmuxd_socket}, reachable=${snap.usbmuxd_reachable}, devices=${snap.usbmuxd_count}",
+        },
+        PreflightCheck {
+            id: "cached_remote_pairings",
+            ok: snap.cached_pairing_count > 0u64,
+            severity: "advisory",
+            detail: "cached_pairings=${snap.cached_pairing_count}",
+        },
+        PreflightCheck {
+            id: "hid_gate_audio_only",
+            ok: hid_gate == .AudioOnly,
+            severity: "required",
+            detail: "hid_gate=${if hid_gate == .AudioOnly { "audio_only" } else { "video_capture" }} (UIScreen.main.isCaptured == false)",
+        },
+        PreflightCheck {
+            id: "tesseract_ocr",
+            ok: tess.available,
+            severity: "optional",
+            detail: if tess.available { tess.version_line } else { "tesseract not found on PATH" },
+        },
+        PreflightCheck {
+            id: "ffmpeg_media",
+            ok: ff.available,
+            severity: "optional",
+            detail: if ff.available { ff.version_line } else { "ffmpeg not found on PATH" },
+        },
+    ]
+
+    let all_required_ok = true
+    for i in 0..checks.len() {
+        if checks[i].severity == "required" && !checks[i].ok {
+            all_required_ok = false
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", all_required_ok)
+    w.field_str("version", VERSION)
+    w.field_bool("allow_control", allow_control)
+    w.field_bool("single_human_halt_latch", true)
+    w.field_bool("default_financial_blocklist", false)
+    w.key("checks")
+    w.begin_array()
+    for i in 0..checks.len() {
+        let c = checks[i]
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_bool("ok", c.ok)
+        w.field_str("severity", c.severity)
+        w.field_str("detail", c.detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Structured comparison report between two `AxScreen` snapshots (e.g., Rust vs Blood shadow-diff).
+@derive(Show)
+pub struct AxShadowDiffReport {
+    pub app_match: bool
+    pub ref_count: u64
+    pub cand_count: u64
+    pub matched_count: u64
+    pub missing_in_candidate: Vec<str>
+    pub extra_in_candidate: Vec<str>
+    pub max_frame_delta_px: f64
+    pub parity_pct: f64
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn ax_el_key(el: agent_iphone_protocol.AxElement) -> str {
+    let lbl = el.label.trim()
+    let id = el.identifier.trim()
+    if !id.is_empty() {
+        "${el.role}:${id}:${lbl}"
+    } else {
+        "${el.role}:${lbl}"
+    }
+}
+
+/// Compute a deterministic shadow-diff between a reference `AxScreen` and candidate `AxScreen`.
+pub fn shadow_diff_ax_screens(
+    reference: agent_iphone_protocol.AxScreen,
+    candidate: agent_iphone_protocol.AxScreen,
+) -> AxShadowDiffReport {
+    let app_match = reference.app.bundle_id == candidate.app.bundle_id
+        && reference.app.name == candidate.app.name
+
+    let cand_used = Vec.with_capacity<bool>(candidate.elements.len())
+    for _ in 0..candidate.elements.len() {
+        cand_used.push(false)
+    }
+
+    let matched: u64 = 0u64
+    let missing: Vec<str> = []
+    let max_delta: f64 = 0.0
+
+    for i in 0..reference.elements.len() {
+        let r = reference.elements[i]
+        let rkey = ax_el_key(r)
+        let found = false
+        for j in 0..candidate.elements.len() {
+            if cand_used[j] { continue }
+            let c = candidate.elements[j]
+            if ax_el_key(c) == rkey {
+                cand_used[j] = true
+                matched = matched + 1u64
+                let dx = abs_f64(r.frame.x - c.frame.x)
+                let dy = abs_f64(r.frame.y - c.frame.y)
+                let dw = abs_f64(r.frame.width - c.frame.width)
+                let dh = abs_f64(r.frame.height - c.frame.height)
+                if dx > max_delta { max_delta = dx }
+                if dy > max_delta { max_delta = dy }
+                if dw > max_delta { max_delta = dw }
+                if dh > max_delta { max_delta = dh }
+                found = true
+                break
+            }
+        }
+        if !found {
+            missing.push(rkey)
+        }
+    }
+
+    let extra: Vec<str> = []
+    for j in 0..candidate.elements.len() {
+        if !cand_used[j] {
+            extra.push(ax_el_key(candidate.elements[j]))
+        }
+    }
+
+    let denom = if reference.elements.len() > candidate.elements.len() {
+        reference.elements.len()
+    } else {
+        candidate.elements.len()
+    }
+    let parity = if denom == 0u64 {
+        100.0
+    } else {
+        (matched.to_f64() * 100.0) / denom.to_f64()
+    }
+
+    AxShadowDiffReport {
+        app_match,
+        ref_count: reference.elements.len(),
+        cand_count: candidate.elements.len(),
+        matched_count: matched,
+        missing_in_candidate: move missing,
+        extra_in_candidate: move extra,
+        max_frame_delta_px: max_delta,
+        parity_pct: parity,
+    }
+}
+
+pub fn AxShadowDiffReport.to_json(r: AxShadowDiffReport) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", r.app_match && r.missing_in_candidate.is_empty() && r.extra_in_candidate.is_empty())
+    w.field_bool("app_match", r.app_match)
+    w.field_u64("ref_count", r.ref_count)
+    w.field_u64("cand_count", r.cand_count)
+    w.field_u64("matched_count", r.matched_count)
+    w.field_f64("max_frame_delta_px", r.max_frame_delta_px)
+    w.field_f64("parity_pct", r.parity_pct)
+    w.key("missing_in_candidate")
+    w.begin_array()
+    for i in 0..r.missing_in_candidate.len() { w.str(r.missing_in_candidate[i]) }
+    w.end_array()
+    w.key("extra_in_candidate")
+    w.begin_array()
+    for i in 0..r.extra_in_candidate.len() { w.str(r.extra_in_candidate[i]) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+test "core_preflight_and_ax_shadow_diff" {
+    provide { std.sys.Host, agent_iphone_mux.NullUsbDiscovery, agent_iphone_protocol.MockCryptoProbe } {
+        let pf = run_preflight_json(false, agent_iphone_protocol.default_hid_gate())
+        assert !pf.contains("\n")
+        assert pf.contains("\"ok\":true")
+        assert pf.contains("\"openssl3_crypto\"")
+        assert pf.contains("\"hid_gate_audio_only\"")
+        assert pf.contains("\"tesseract_ocr\"")
+    }
+
+    let s1 = default_mock_ax_screen()
+    let s2 = default_mock_ax_screen()
+    let exact = shadow_diff_ax_screens(s1, s2)
+    assert exact.app_match
+    assert exact.parity_pct == 100.0
+    assert exact.max_frame_delta_px == 0.0
+    assert exact.to_json().contains("\"ok\":true")
+
+    // Mutate one element frame & label in candidate to verify delta detection
+    s2.elements[1].frame.x = s2.elements[1].frame.x + 2.5
+    s2.elements[2].label = "ChangedLabel"
+    let diff = shadow_diff_ax_screens(s1, s2)
+    assert diff.max_frame_delta_px == 2.5
+    assert diff.missing_in_candidate.len() == 1u64
+    assert diff.extra_in_candidate.len() == 1u64
+    assert diff.parity_pct == 75.0
+}

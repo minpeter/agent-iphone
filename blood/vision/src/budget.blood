@@ -1,0 +1,286 @@
+/// Screenshot size budget enforcement (`<= 1.4 MiB` raw, `< 2 MiB` base64),
+/// aspect-preserving `1280px` box pre-downscaling, and fast lightweight encoding.
+namespace agent_iphone_vision
+
+/// Maximum raw encoded screenshot size (`1.4 MiB = 1,468,006` bytes).
+pub const MAX_RAW_SCREENSHOT_BYTES: u64 = 1_468_006u64
+
+/// Hard upper bound on base64-encoded screenshot payload (`2 MiB`).
+pub const MAX_BASE64_SCREENSHOT_BYTES: u64 = 2_097_152u64
+
+/// Default maximum bounding box dimension (`1280px` longest edge) for pre-downscaling.
+pub const DEFAULT_BUDGET_MAX_DIM: u32 = 1280u32
+
+/// Default JPEG quality for fast lightweight screenshot encoding.
+pub const DEFAULT_FAST_JPEG_QUALITY: u8 = 75u8
+
+priv const MIN_ADAPTIVE_DIM: u32 = 160u32
+
+/// Compute the exact base64-encoded byte length (standard padded) for a raw byte count.
+pub fn base64_encoded_len(raw_len: u64) -> u64 {
+    ((raw_len + 2u64) / 3u64) * 4u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScreenshotFormat {
+    Png
+    Jpeg
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenshotBudgetConfig {
+    pub max_bytes: u64 = MAX_RAW_SCREENSHOT_BYTES
+    pub max_dim: u32 = DEFAULT_BUDGET_MAX_DIM
+    pub preferred_format: ScreenshotFormat = .Jpeg
+    pub initial_jpeg_quality: u8 = DEFAULT_FAST_JPEG_QUALITY
+}
+
+pub fn ScreenshotBudgetConfig.default() -> ScreenshotBudgetConfig {
+    ScreenshotBudgetConfig {}
+}
+
+@derive(Eq, Show)
+pub struct EncodedScreenshot {
+    pub bytes: Vec<u8>
+    pub mime_type: str
+    pub width: u32
+    pub height: u32
+    pub original_width: u32
+    pub original_height: u32
+    pub quality: Option<u8>
+    pub downscaled: bool
+    pub fell_back_to_jpeg: bool
+    pub raw_bytes_len: u64
+    pub base64_len: u64
+}
+
+/// Compute aspect-preserving target dimensions that fit within `max_dim x max_dim`.
+/// Never upscales: if `max(w, h) <= max_dim` or `max_dim == 0`, returns `(w, h)`.
+pub fn fit_dimensions_in_box(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if max_dim == 0u32 || w == 0u32 || h == 0u32 {
+        return (w, h)
+    }
+    let longest = std.num.max<u32>(w, h)
+    if longest <= max_dim {
+        return (w, h)
+    }
+    let scale = max_dim.to_f64() / longest.to_f64()
+    let nw = std.f64.max(1.0, std.f64.round(w.to_f64() * scale)).to_u32()
+    let nh = std.f64.max(1.0, std.f64.round(h.to_f64() * scale)).to_u32()
+    (std.num.min<u32>(nw, max_dim), std.num.min<u32>(nh, max_dim))
+}
+
+/// Aspect-preserving pre-downscale into a `max_dim x max_dim` bounding box.
+pub fn downscale_to_box(img: image.Image, max_dim: u32) -> image.Image fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid image dimensions: ${img.w}x${img.h}",
+        }
+    }
+    let (nw, nh) = fit_dimensions_in_box(img.w, img.h, max_dim)
+    if nw == img.w && nh == img.h {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    try { image.resize(img, nw, nh)? } catch {
+        e => fail image_err(e)
+    }
+}
+
+priv fn encode_png_img(img: image.Image) -> Vec<u8> fails { VisionError } {
+    try { image.png_encode(img)? } catch {
+        e => fail image_err(e)
+    }
+}
+
+priv fn encode_jpeg_img(img: image.Image, quality: u8) -> Vec<u8> fails { VisionError } {
+    let q = std.num.clamp<u8>(quality, 1u8, 100u8).to_u32()
+    try { image.jpeg_encode(img, q)? } catch {
+        e => fail image_err(e)
+    }
+}
+
+/// Enforce the screenshot size budget on an already-decoded RGBA8 `image.Image`.
+pub fn enforce_image_budget(
+    img: image.Image,
+    config: ScreenshotBudgetConfig,
+) -> EncodedScreenshot fails { VisionError } {
+    if config.max_bytes == 0u64 {
+        fail VisionError.InvalidParams {
+            message: "screenshot budget max_bytes must be > 0",
+        }
+    }
+    let orig_w = img.w
+    let orig_h = img.h
+    if orig_w == 0u32 || orig_h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid image dimensions: ${orig_w}x${orig_h}",
+        }
+    }
+    let working = downscale_to_box(img, config.max_dim)?
+    let downscaled = working.w != orig_w || working.h != orig_h
+    let fell_back_to_jpeg = false
+
+    if config.preferred_format == .Png {
+        let png_bytes = encode_png_img(working)?
+        if png_bytes.len() <= config.max_bytes {
+            let raw_len = png_bytes.len()
+            return EncodedScreenshot {
+                bytes: move png_bytes,
+                mime_type: "image/png",
+                width: working.w,
+                height: working.h,
+                original_width: orig_w,
+                original_height: orig_h,
+                quality: Option<u8>.None,
+                downscaled: downscaled,
+                fell_back_to_jpeg: false,
+                raw_bytes_len: raw_len,
+                base64_len: base64_encoded_len(raw_len),
+            }
+        }
+        fell_back_to_jpeg = true
+    }
+
+    let init_q = std.num.clamp<u8>(config.initial_jpeg_quality, 1u8, 100u8)
+    let ladder: [u8; 9] = [85u8, 78u8, 70u8, 62u8, 54u8, 45u8, 35u8, 25u8, 18u8]
+    let qualities: Vec<u8> = [init_q]
+    let li: u64 = 0u64
+    while li < 9u64 {
+        if ladder[li] < init_q {
+            qualities.push(ladder[li])
+        }
+        li = li + 1u64
+    }
+
+    let best_len: u64 = 18_446_744_073_709_551_615u64
+    let best_w: u32 = working.w
+    let best_h: u32 = working.h
+    let best_q: u8 = init_q
+
+    let step: u32 = 0u32
+    while step < 24u32 {
+        let cur_w = working.w
+        let cur_h = working.h
+
+        // Fast path: check initial (highest) quality first.
+        let top_bytes = encode_jpeg_img(working, qualities[0u64])?
+        if top_bytes.len() <= config.max_bytes {
+            let raw_len = top_bytes.len()
+            return EncodedScreenshot {
+                bytes: move top_bytes,
+                mime_type: "image/jpeg",
+                width: cur_w,
+                height: cur_h,
+                original_width: orig_w,
+                original_height: orig_h,
+                quality: Option<u8>.Some(qualities[0u64]),
+                downscaled: downscaled,
+                fell_back_to_jpeg: fell_back_to_jpeg,
+                raw_bytes_len: raw_len,
+                base64_len: base64_encoded_len(raw_len),
+            }
+        }
+        if top_bytes.len() < best_len {
+            best_len = top_bytes.len()
+            best_w = cur_w
+            best_h = cur_h
+            best_q = qualities[0u64]
+        }
+
+        if qualities.len() > 1u64 {
+            let last_idx = qualities.len() - 1u64
+            let low_bytes = encode_jpeg_img(working, qualities[last_idx])?
+            if low_bytes.len() <= config.max_bytes {
+                let best_fit_bytes = move low_bytes
+                let best_fit_q = qualities[last_idx]
+                let lo: u64 = 1u64
+                let hi: u64 = if last_idx > 0u64 { last_idx - 1u64 } else { 0u64 }
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    let q = qualities[mid]
+                    let cand = encode_jpeg_img(working, q)?
+                    if cand.len() <= config.max_bytes {
+                        best_fit_bytes = move cand
+                        best_fit_q = q
+                        if mid == 0u64 {
+                            break
+                        }
+                        hi = mid - 1u64
+                    } else {
+                        lo = mid + 1u64
+                    }
+                }
+                let raw_len = best_fit_bytes.len()
+                return EncodedScreenshot {
+                    bytes: move best_fit_bytes,
+                    mime_type: "image/jpeg",
+                    width: cur_w,
+                    height: cur_h,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    quality: Option<u8>.Some(best_fit_q),
+                    downscaled: downscaled,
+                    fell_back_to_jpeg: fell_back_to_jpeg,
+                    raw_bytes_len: raw_len,
+                    base64_len: base64_encoded_len(raw_len),
+                }
+            }
+            if low_bytes.len() < best_len {
+                best_len = low_bytes.len()
+                best_w = cur_w
+                best_h = cur_h
+                best_q = qualities[last_idx]
+            }
+        }
+
+        let longest = std.num.max<u32>(cur_w, cur_h)
+        if longest <= MIN_ADAPTIVE_DIM {
+            break
+        }
+        let shrunk = std.f64.round(longest.to_f64() * 0.80).to_u32()
+        let next_max_dim = std.num.min<u32>(std.num.max<u32>(shrunk, MIN_ADAPTIVE_DIM), longest - 1u32)
+        let (nw, nh) = fit_dimensions_in_box(orig_w, orig_h, next_max_dim)
+        if nw == cur_w && nh == cur_h {
+            break
+        }
+        working = try { image.resize(img, nw, nh)? } catch {
+            e => fail image_err(e)
+        }
+        downscaled = true
+        step = step + 1u32
+    }
+
+    fail VisionError.BudgetExceeded {
+        message: "unable to fit screenshot into ${config.max_bytes} byte budget (smallest attempt was $best_len bytes at ${best_w}x${best_h} q=$best_q)",
+    }
+}
+
+/// Fast lightweight screenshot encoder over an `image.Image`: aspect-preserving box downscale
+/// + direct JPEG encoding guaranteed `<= 1.4 MiB` raw (`< 2 MiB` base64).
+pub fn encode_fast_screenshot(
+    img: image.Image,
+    max_dim: u32,
+    quality: u8,
+) -> EncodedScreenshot fails { VisionError } {
+    let eff_dim = if max_dim == 0u32 { DEFAULT_BUDGET_MAX_DIM } else { max_dim }
+    let eff_q = if quality == 0u8 { DEFAULT_FAST_JPEG_QUALITY } else { quality }
+    let cfg = ScreenshotBudgetConfig {
+        max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+        max_dim: eff_dim,
+        preferred_format: .Jpeg,
+        initial_jpeg_quality: eff_q,
+    }
+    enforce_image_budget(img, cfg)?
+}
+
+/// Decode raw image bytes (PNG/JPEG/etc.) and run `encode_fast_screenshot`.
+pub fn encode_fast_screenshot_bytes(
+    raw_bytes: [u8],
+    max_dim: u32,
+    quality: u8,
+) -> EncodedScreenshot fails { VisionError } {
+    let img = try { image.decode(raw_bytes, image.Caps.default())? } catch {
+        e => fail image_err(e)
+    }
+    encode_fast_screenshot(img, max_dim, quality)?
+}

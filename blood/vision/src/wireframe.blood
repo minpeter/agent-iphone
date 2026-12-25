@@ -1,0 +1,430 @@
+/// Blank / capture-protected screen Accessibility (AX) wireframe synthesis.
+///
+/// Renders color-coded role bounding boxes, corner ticks, `@eN` tags, and scrubbed labels
+/// directly onto an RGBA8 `image.Image` using the embedded zero-dependency 5x7 bitmap font.
+namespace agent_iphone_vision
+
+pub const DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS: u64 = 3u64
+pub const DEFAULT_WIREFRAME_IGNORE_TOP_RATIO: f64 = DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO
+
+@derive(Copy, Eq, Show)
+pub enum WireframeRole {
+    Button
+    TextField
+    Toggle
+    Text
+    Other
+}
+
+pub fn WireframeRole.short_tag(r: WireframeRole) -> str {
+    match r {
+        .Button => "BTN"
+        .TextField => "INPUT"
+        .Toggle => "TGL"
+        .Text => "TXT"
+        .Other => "EL"
+    }
+}
+
+pub fn WireframeRole.stroke_color(r: WireframeRole, dark_background: bool) -> (u8, u8, u8, u8) {
+    if dark_background {
+        match r {
+            .Button => (0u8, 229u8, 255u8, 255u8)
+            .TextField => (255u8, 193u8, 7u8, 255u8)
+            .Toggle => (0u8, 230u8, 118u8, 255u8)
+            .Text => (186u8, 152u8, 255u8, 255u8)
+            .Other => (176u8, 190u8, 197u8, 255u8)
+        }
+    } else {
+        match r {
+            .Button => (0u8, 82u8, 204u8, 255u8)
+            .TextField => (181u8, 84u8, 0u8, 255u8)
+            .Toggle => (0u8, 126u8, 51u8, 255u8)
+            .Text => (94u8, 53u8, 177u8, 255u8)
+            .Other => (69u8, 90u8, 100u8, 255u8)
+        }
+    }
+}
+
+pub fn WireframeRole.fill_color(r: WireframeRole, dark_background: bool) -> (u8, u8, u8, u8) {
+    let s = r.stroke_color(dark_background)
+    let a = if dark_background { 28u8 } else { 22u8 }
+    (s.0, s.1, s.2, a)
+}
+
+pub fn WireframeRole.pill_text_color(dark_background: bool) -> (u8, u8, u8, u8) {
+    if dark_background {
+        (10u8, 12u8, 16u8, 255u8)
+    } else {
+        (255u8, 255u8, 255u8, 255u8)
+    }
+}
+
+/// Classify a raw AX/UI role string into a `WireframeRole` color bucket.
+pub fn classify_wireframe_role(role: str) -> WireframeRole {
+    let r = ascii_lower(role.trim())
+    if r.contains("textfield")
+        || r.contains("text_field")
+        || r.contains("searchfield")
+        || r.contains("search_field")
+        || r.contains("textarea")
+        || r.contains("text_area")
+        || r.contains("input")
+    {
+        return .TextField
+    }
+    if r.contains("switch")
+        || r.contains("toggle")
+        || r.contains("checkbox")
+        || r.contains("radio")
+        || r.contains("slider")
+        || r.contains("stepper")
+    {
+        return .Toggle
+    }
+    if r.contains("button")
+        || r.contains("link")
+        || r.contains("tab")
+        || r.contains("menuitem")
+        || r.contains("cell")
+    {
+        return .Button
+    }
+    if r.contains("text") || r.contains("label") || r.contains("heading") || r.contains("title") {
+        return .Text
+    }
+    .Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct WireframeConfig {
+    pub min_labeled_elements: u64 = DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS
+    pub ignore_top_ratio: f64 = DEFAULT_WIREFRAME_IGNORE_TOP_RATIO
+    pub force_synthesize: bool = false
+    pub font_scale: i32 = 2
+    pub border_width: i32 = 2
+    pub corner_tick_len: i32 = 10
+    pub draw_header_banner: bool = true
+}
+
+pub fn WireframeConfig.default() -> WireframeConfig {
+    WireframeConfig {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DrmBlankStatus {
+    pub is_blank_frame: bool
+    pub is_black_frame: bool
+    pub labeled_element_count: u64
+    pub should_synthesize: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireframeReport {
+    pub is_blank_frame: bool
+    pub is_black_frame: bool
+    pub labeled_element_count: u64
+    pub synthesized: bool
+    pub drawn_elements: u64
+}
+
+priv fn is_sensitive_secure_role(el: UiElement) -> bool {
+    let r = ascii_lower(el.role)
+    r.contains("securetextfield")
+        || r.contains("secure_text_field")
+        || r.contains("password")
+        || r.contains("passcode")
+        || r.contains("pinfield")
+}
+
+priv fn element_display_label(el: UiElement) -> Option<str> {
+    let is_sec = is_sensitive_secure_role(el)
+    let lbl = el.label.trim()
+    if !lbl.is_empty() {
+        let scrubbed = scrub_otp_text(lbl)
+        return Option<str>.Some(if is_sec { "$scrubbed [REDACTED]" } else { scrubbed })
+    }
+    if is_sec {
+        return Option<str>.Some("[REDACTED]")
+    }
+    let val = el.value.trim()
+    if !val.is_empty() {
+        return Option<str>.Some(scrub_otp_text(val))
+    }
+    Option<str>.None
+}
+
+priv fn mean_luma_image(img: image.Image) -> f64 {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0u64 { return 0.0 }
+    let px = img.pixels.view_of()
+    let sum = 0.0
+    let i: u64 = 0u64
+    let limit = total * 4u64
+    while i + 3u64 < limit && i + 3u64 < px.len() {
+        sum = sum + 0.299 * px[i].to_f64() + 0.587 * px[i + 1u64].to_f64() + 0.114 * px[i + 2u64].to_f64()
+        i = i + 4u64
+    }
+    sum / total.to_f64()
+}
+
+priv fn draw_corner_ticks(
+    mut img: image.Image,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    tick_len: i32,
+    thickness: i32,
+    color: (u8, u8, u8, u8),
+) {
+    let box_w = std.num.max<i32>(1, x1 - x0 + 1)
+    let box_h = std.num.max<i32>(1, y1 - y0 + 1)
+    let len = std.num.max<i32>(2, std.num.min<i32>(std.num.max<i32>(2, tick_len), std.num.min<i32>(box_w / 3, box_h / 3)))
+    let t = std.num.max<i32>(1, thickness)
+    let (r, g, b, a) = color
+
+    fill_rect(mut img, x0, y0, x0 + len - 1, y0 + t - 1, r, g, b, a)
+    fill_rect(mut img, x0, y0, x0 + t - 1, y0 + len - 1, r, g, b, a)
+
+    fill_rect(mut img, x1 - len + 1, y0, x1, y0 + t - 1, r, g, b, a)
+    fill_rect(mut img, x1 - t + 1, y0, x1, y0 + len - 1, r, g, b, a)
+
+    fill_rect(mut img, x0, y1 - t + 1, x0 + len - 1, y1, r, g, b, a)
+    fill_rect(mut img, x0, y1 - len + 1, x0 + t - 1, y1, r, g, b, a)
+
+    fill_rect(mut img, x1 - len + 1, y1 - t + 1, x1, y1, r, g, b, a)
+    fill_rect(mut img, x1 - t + 1, y1 - len + 1, x1, y1, r, g, b, a)
+}
+
+priv fn clamped_rect_i32(b: Bounds, img_w: i32, img_h: i32) -> Option<(i32, i32, i32, i32)> {
+    if img_w <= 0 || img_h <= 0 || b.width <= 0 || b.height <= 0 {
+        return Option<(i32, i32, i32, i32)>.None
+    }
+    let bx1 = b.x.to_i64() + b.width.to_i64()
+    let by1 = b.y.to_i64() + b.height.to_i64()
+    if bx1 <= 0 || by1 <= 0 || b.x >= img_w || b.y >= img_h {
+        return Option<(i32, i32, i32, i32)>.None
+    }
+    let x0 = std.num.clamp<i32>(b.x, 0, img_w - 1)
+    let y0 = std.num.clamp<i32>(b.y, 0, img_h - 1)
+    let x1 = std.num.clamp<i64>(bx1 - 1, 0, (img_w - 1).to_i64()).to_i32()
+    let y1 = std.num.clamp<i64>(by1 - 1, 0, (img_h - 1).to_i64()).to_i32()
+    if x1 <= x0 || y1 <= y0 {
+        return Option<(i32, i32, i32, i32)>.None
+    }
+    Option<(i32, i32, i32, i32)>.Some((x0, y0, x1, y1))
+}
+
+priv fn rects_overlap_wf(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
+}
+
+@derive(Copy)
+priv struct DrawOrderItem {
+    idx: u64
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    area: i64
+}
+
+/// Render an AX wireframe overlay directly onto an RGBA8 `image.Image`.
+/// Returns the number of elements drawn.
+pub fn render_ax_wireframe_onto(
+    mut img: image.Image,
+    elements: [UiElement],
+    config: WireframeConfig,
+) -> u64 {
+    let img_w = img.w.to_i32()
+    let img_h = img.h.to_i32()
+    if img_w <= 0 || img_h <= 0 {
+        return 0u64
+    }
+
+    let dark_bg = mean_luma_image(img) < 128.0
+    let res_mult = std.f64.clamp(std.num.max<i32>(img_w, img_h).to_f64() / 900.0, 1.0, 3.0)
+    let font_scale = std.num.max<i32>(1, std.f64.round(std.num.max<i32>(1, config.font_scale).to_f64() * res_mult).to_i32())
+    let border_w = std.num.max<i32>(1, std.f64.round(std.num.max<i32>(1, config.border_width).to_f64() * std.f64.sqrt(res_mult)).to_i32())
+    let tick_len = std.num.max<i32>(4, std.f64.round(std.num.max<i32>(4, config.corner_tick_len).to_f64() * std.f64.sqrt(res_mult)).to_i32())
+    let pill_text_col = WireframeRole.pill_text_color(dark_bg)
+    let label_text_col = if dark_bg { (245u8, 248u8, 255u8, 255u8) } else { (18u8, 22u8, 28u8, 255u8) }
+    let label_bg_col = if dark_bg { (12u8, 16u8, 24u8, 210u8) } else { (245u8, 247u8, 250u8, 220u8) }
+
+    let banner_h: i32 = 0
+    if config.draw_header_banner {
+        let banner_text = "PROTECTED SCREEN WIREFRAME (AX)"
+        let banner_scale = std.num.min<i32>(font_scale, 3)
+        let (_, text_h) = measure_bitmap_text(banner_text, banner_scale)
+        banner_h = text_h + 8
+        let bg = if dark_bg { (24u8, 32u8, 48u8, 235u8) } else { (225u8, 232u8, 245u8, 235u8) }
+        let fg = if dark_bg { (0u8, 229u8, 255u8, 255u8) } else { (0u8, 82u8, 204u8, 255u8) }
+        fill_rect(mut img, 0, 0, img_w - 1, std.num.min<i32>(banner_h - 1, img_h - 1), bg.0, bg.1, bg.2, bg.3)
+        draw_bitmap_text(mut img, 8, 4, banner_text, banner_scale, img_w - 8, fg.0, fg.1, fg.2, fg.3)
+    }
+
+    let order: Vec<DrawOrderItem> = []
+    let ei: u64 = 0u64
+    while ei < elements.len() {
+        if clamped_rect_i32(elements[ei].bounds, img_w, img_h) is .Some(rect) {
+            let area = (rect.2 - rect.0 + 1).to_i64() * (rect.3 - rect.1 + 1).to_i64()
+            order.push(DrawOrderItem {
+                idx: ei,
+                x0: rect.0,
+                y0: rect.1,
+                x1: rect.2,
+                y1: rect.3,
+                area: area,
+            })
+        }
+        ei = ei + 1u64
+    }
+    order.sort_by { a, b =>
+        if a.area != b.area { b.area.cmp(a.area) } else { a.idx.cmp(b.idx) }
+    }
+
+    let placed_pills: Vec<(i32, i32, i32, i32)> = []
+    let drawn: u64 = 0u64
+
+    for item in order {
+        let el = elements[item.idx]
+        let x0 = item.x0
+        let y0 = item.y0
+        let x1 = item.x1
+        let y1 = item.y1
+        let role = classify_wireframe_role(el.role)
+        let stroke = role.stroke_color(dark_bg)
+        let fill = role.fill_color(dark_bg)
+
+        fill_rect(mut img, x0, y0, x1, y1, fill.0, fill.1, fill.2, fill.3)
+        draw_rect_outline(mut img, x0, y0, x1, y1, border_w, stroke.0, stroke.1, stroke.2, stroke.3)
+        draw_corner_ticks(mut img, x0, y0, x1, y1, tick_len, border_w + 1, stroke)
+
+        let trimmed_ref = el.ref_id.trim()
+        let tag = if trimmed_ref.is_empty() {
+            "@e${item.idx + 1u64}"
+        } else if trimmed_ref.starts_with("@") {
+            trimmed_ref.clone()
+        } else {
+            "@$trimmed_ref"
+        }
+
+        let (tag_w, tag_h) = measure_bitmap_text(tag, font_scale)
+        let pad_x = 3 * font_scale
+        let pad_y = 2 * font_scale
+        let pill_w = tag_w + pad_x * 2
+        let pill_h = tag_h + pad_y * 2
+        let max_px0 = std.num.max<i32>(0, img_w - pill_w)
+        let min_py0 = std.num.min<i32>(banner_h, std.num.max<i32>(0, img_h - pill_h))
+        let max_py0 = std.num.max<i32>(min_py0, img_h - pill_h)
+
+        let cands: [(i32, i32); 4] = [
+            (std.num.clamp<i32>(x0, 0, max_px0), std.num.clamp<i32>(y0 - pill_h, min_py0, max_py0)),
+            (std.num.clamp<i32>(x0, 0, max_px0), std.num.clamp<i32>(y0, min_py0, max_py0)),
+            (std.num.clamp<i32>(x1 - pill_w + 1, 0, max_px0), std.num.clamp<i32>(y0, min_py0, max_py0)),
+            (std.num.clamp<i32>(x0, 0, max_px0), std.num.clamp<i32>(y1 - pill_h + 1, min_py0, max_py0)),
+        ]
+        let pill_x0 = cands[0u64].0
+        let pill_y0 = cands[0u64].1
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let px = cands[ci].0
+            let py = cands[ci].1
+            let cand_rect = (px, py, std.num.min<i32>(px + pill_w - 1, img_w - 1), std.num.min<i32>(py + pill_h - 1, img_h - 1))
+            let hit = for p in placed_pills {
+                if rects_overlap_wf(p, cand_rect) {
+                    break true
+                }
+            } else { false }
+            if !hit {
+                pill_x0 = px
+                pill_y0 = py
+                break
+            }
+            ci = ci + 1u64
+        }
+        let pill_x1 = std.num.min<i32>(pill_x0 + pill_w - 1, img_w - 1)
+        let pill_y1 = std.num.min<i32>(pill_y0 + pill_h - 1, img_h - 1)
+        placed_pills.push((pill_x0, pill_y0, pill_x1, pill_y1))
+
+        fill_rect(mut img, pill_x0, pill_y0, pill_x1, pill_y1, stroke.0, stroke.1, stroke.2, stroke.3)
+        draw_bitmap_text(mut img, pill_x0 + pad_x, pill_y0 + pad_y, tag, font_scale, pill_x1 + 1, pill_text_col.0, pill_text_col.1, pill_text_col.2, pill_text_col.3)
+
+        if element_display_label(el) is .Some(raw_label) {
+            let label_str = "[${role.short_tag()}] $raw_label"
+            let (lw, lh) = measure_bitmap_text(label_str, font_scale)
+            let box_w = x1 - x0 + 1
+            let box_h = y1 - y0 + 1
+            let text_x = x0 + border_w + 4
+            let text_y = if pill_y0 >= y0 && pill_y0 <= y0 + pill_h && box_h > pill_h + lh + 6 {
+                pill_y1 + 3
+            } else {
+                y0 + std.num.max<i32>(border_w + 2, (box_h - lh) / 2)
+            }
+            let avail_w = (x1 - border_w - 2) - text_x
+            if avail_w >= 6 * font_scale && text_y + lh <= y1 {
+                let bg_x1 = std.num.min<i32>(text_x + lw + 4, x1 - border_w)
+                let bg_y1 = std.num.min<i32>(text_y + lh + 2, y1 - border_w)
+                if box_w > 12 {
+                    fill_rect(mut img, text_x - 2, text_y - 2, bg_x1, bg_y1, label_bg_col.0, label_bg_col.1, label_bg_col.2, label_bg_col.3)
+                }
+                draw_bitmap_text(mut img, text_x, text_y, label_str, font_scale, x1 - border_w, label_text_col.0, label_text_col.1, label_text_col.2, label_text_col.3)
+            }
+        }
+
+        drawn = drawn + 1u64
+    }
+    drawn
+}
+
+/// Synthesize a dark-canvas AX wireframe `image.Image` from an `agent_iphone_protocol.AxScreen`.
+pub fn render_ax_wireframe_image(
+    screen: agent_iphone_protocol.AxScreen,
+    width: u32,
+    height: u32,
+) -> image.Image {
+    let w = if width > 0u32 { width } else { std.num.max<u32>(1u32, std.f64.round(screen.screen_width).to_u32()) }
+    let h = if height > 0u32 { height } else { std.num.max<u32>(1u32, std.f64.round(screen.screen_height).to_u32()) }
+    let sx = if screen.screen_width > 0.0 { w.to_f64() / screen.screen_width } else { 1.0 }
+    let sy = if screen.screen_height > 0.0 { h.to_f64() / screen.screen_height } else { 1.0 }
+
+    let canvas = rgba_image_new(w, h, 14u8, 18u8, 26u8, 255u8)
+    let ui_els: Vec<UiElement> = []
+    let i: u64 = 0u64
+    while i < screen.elements.len() {
+        let ax = screen.elements[i]
+        let rid = if !ax.id.trim().is_empty() { ax.id.clone() } else { "@e${i + 1u64}" }
+        let el = ax_element_to_ui_element(ax, rid)
+        el.bounds = Bounds {
+            x: std.f64.round(ax.frame.x * sx).to_i32(),
+            y: std.f64.round(ax.frame.y * sy).to_i32(),
+            width: std.f64.round(ax.frame.width * sx).to_i32(),
+            height: std.f64.round(ax.frame.height * sy).to_i32(),
+        }
+        ui_els.push(move el)
+        i = i + 1u64
+    }
+
+    let cfg = WireframeConfig {
+        force_synthesize: true,
+        font_scale: 1,
+        border_width: 2,
+        corner_tick_len: 8,
+        draw_header_banner: true,
+    }
+    let _ = render_ax_wireframe_onto(mut canvas, ui_els.view_of(), cfg)
+    canvas
+}
+
+/// Render an AX wireframe from `screen` and encode it directly as PNG bytes via `pkg/image`.
+pub fn synthesize_ax_wireframe_png(
+    screen: agent_iphone_protocol.AxScreen,
+    width: u32,
+    height: u32,
+) -> Vec<u8> fails { VisionError } {
+    let img = render_ax_wireframe_image(screen, width, height)
+    try { image.png_encode(img)? } catch {
+        e => fail image_err(e)
+    }
+}

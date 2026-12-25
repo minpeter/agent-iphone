@@ -1,0 +1,332 @@
+/// Coordinate conversion between pixels, logical points, normalized `[0.0, 1.0]`,
+/// and CoreDevice HID `(0..=65535)`.
+namespace agent_iphone_vision
+
+pub const HID_MAX: u16 = 65535u16
+pub const HID_MAX_F64: f64 = 65535.0
+
+@derive(Copy, Eq, Show)
+pub enum CoordinateSpace {
+    Pixel
+    Point
+    Normalized
+    Hid
+}
+
+pub fn CoordinateSpace.parse(raw: str) -> CoordinateSpace fails { VisionError } {
+    let norm = ascii_lower(raw.trim())
+    if norm == "pixel" || norm == "pixels" || norm == "px" {
+        return .Pixel
+    }
+    if norm == "point" || norm == "points" || norm == "pt" || norm == "pts" {
+        return .Point
+    }
+    if norm == "normalized" || norm == "norm" {
+        return .Normalized
+    }
+    if norm == "hid" {
+        return .Hid
+    }
+    fail VisionError.InvalidParams {
+        message: "unsupported coord_space '$raw'; expected pixel, point, normalized, or hid",
+    }
+}
+
+pub fn CoordinateSpace.as_str(c: CoordinateSpace) -> str {
+    match c {
+        .Pixel => "pixel"
+        .Point => "point"
+        .Normalized => "normalized"
+        .Hid => "hid"
+    }
+}
+
+/// Device orientation compatible with external host embedders.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Portrait
+    LandscapeRight
+    PortraitUpsideDown
+    LandscapeLeft
+}
+
+pub fn Orientation.rotation_degrees(o: Orientation) -> u16 {
+    match o {
+        .Portrait => 0u16
+        .LandscapeRight => 90u16
+        .PortraitUpsideDown => 180u16
+        .LandscapeLeft => 270u16
+    }
+}
+
+pub fn Orientation.hid_rotation(o: Orientation) -> str {
+    match o {
+        .Portrait => "rot0"
+        .LandscapeRight => "rot90"
+        .PortraitUpsideDown => "rot180"
+        .LandscapeLeft => "rot270"
+    }
+}
+
+pub fn Orientation.as_canonical_str(o: Orientation) -> str {
+    match o {
+        .Portrait => "portrait"
+        .LandscapeRight => "landscape_right"
+        .PortraitUpsideDown => "portrait_upside_down"
+        .LandscapeLeft => "landscape_left"
+    }
+}
+
+pub fn Orientation.as_legacy_str(o: Orientation) -> str {
+    match o {
+        .Portrait | .PortraitUpsideDown => "portrait"
+        .LandscapeLeft | .LandscapeRight => "landscape"
+    }
+}
+
+pub fn Orientation.parse_rot(raw: str) -> Option<Orientation> {
+    let norm = ascii_lower(raw.trim())
+    if norm == "rot0" || norm == "portrait" || norm == "0" {
+        return Option<Orientation>.Some(.Portrait)
+    }
+    if norm == "rot90" || norm == "landscape_right" || norm == "landscaperight" || norm == "90" {
+        return Option<Orientation>.Some(.LandscapeRight)
+    }
+    if norm == "rot180" || norm == "portrait_upside_down" || norm == "portraitupsidedown" || norm == "180" {
+        return Option<Orientation>.Some(.PortraitUpsideDown)
+    }
+    if norm == "rot270" || norm == "landscape_left" || norm == "landscapeleft" || norm == "landscape" || norm == "270" {
+        return Option<Orientation>.Some(.LandscapeLeft)
+    }
+    Option<Orientation>.None
+}
+
+/// Rotate normalized `[0.0, 1.0]` screen coordinates into physical panel HID shares.
+pub fn transform_hid_point(sx: f64, sy: f64, orientation: Orientation) -> (f64, f64) fails { VisionError } {
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || sx < 0.0 || sx > 1.0 || sy < 0.0 || sy > 1.0 {
+        fail VisionError.InvalidParams {
+            message: "normalized coordinates out of range [0.0, 1.0]: ($sx, $sy)",
+        }
+    }
+    match orientation {
+        .Portrait => (sx, sy)
+        .LandscapeRight => (sy, 1.0 - sx)
+        .PortraitUpsideDown => (1.0 - sx, 1.0 - sy)
+        .LandscapeLeft => (1.0 - sy, sx)
+    }
+}
+
+/// Inverse of `transform_hid_point`: recover logical normalized `[0.0, 1.0]`
+/// screen coordinates from physical panel HID shares.
+pub fn inverse_transform_hid_point(hx: f64, hy: f64, orientation: Orientation) -> (f64, f64) fails { VisionError } {
+    if !std.f64.is_finite(hx) || !std.f64.is_finite(hy) || hx < 0.0 || hx > 1.0 || hy < 0.0 || hy > 1.0 {
+        fail VisionError.InvalidParams {
+            message: "normalized HID coordinates out of range [0.0, 1.0]: ($hx, $hy)",
+        }
+    }
+    match orientation {
+        .Portrait => (hx, hy)
+        .LandscapeRight => (1.0 - hy, hx)
+        .PortraitUpsideDown => (1.0 - hx, 1.0 - hy)
+        .LandscapeLeft => (hy, 1.0 - hx)
+    }
+}
+
+/// Display pixel dimensions used to convert pixel/point coordinates to 16-bit HID coordinates.
+@derive(Eq, Show, std.Json)
+pub struct ScreenGeometry {
+    pub width: u32
+    pub height: u32
+    pub orientation: str
+    pub scale: f64
+}
+
+pub fn ScreenGeometry.new(width: u32, height: u32, orientation: str, scale: f64) -> ScreenGeometry fails { VisionError } {
+    if width == 0u32 || height == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid screen dimensions: ${width}x${height}",
+        }
+    }
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail VisionError.InvalidParams {
+            message: "Invalid display scale: $scale",
+        }
+    }
+    ScreenGeometry {
+        width: width,
+        height: height,
+        orientation: orientation.clone(),
+        scale: scale,
+    }
+}
+
+pub fn ScreenGeometry.point_width(g: ScreenGeometry) -> u32 {
+    std.f64.max(1.0, std.f64.round(g.width.to_f64() / g.scale)).to_u32()
+}
+
+pub fn ScreenGeometry.point_height(g: ScreenGeometry) -> u32 {
+    std.f64.max(1.0, std.f64.round(g.height.to_f64() / g.scale)).to_u32()
+}
+
+priv fn clamp_hid(value: f64) -> u16 {
+    std.f64.clamp(std.f64.round(value), 0.0, HID_MAX_F64).to_u16()
+}
+
+/// Convert `(x, y)` in `coord_space` into CoreDevice mainTouchscreen `(0..=65535, 0..=65535)`.
+pub fn to_hid_point(
+    x: f64,
+    y: f64,
+    coord_space: CoordinateSpace,
+    geometry: Option<ScreenGeometry>,
+) -> (u16, u16) fails { VisionError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail VisionError.InvalidParams {
+            message: "Coordinates must be finite, got ($x, $y)",
+        }
+    }
+    match coord_space {
+        .Hid => {
+            if x < 0.0 || x > HID_MAX_F64 || y < 0.0 || y > HID_MAX_F64 {
+                fail VisionError.InvalidParams {
+                    message: "HID coordinates out of range (0..=$HID_MAX): ($x, $y)",
+                }
+            }
+            (clamp_hid(x), clamp_hid(y))
+        }
+        .Normalized => {
+            if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 {
+                fail VisionError.InvalidParams {
+                    message: "Normalized coordinates must be in [0.0, 1.0], got ($x, $y)",
+                }
+            }
+            (clamp_hid(x * HID_MAX_F64), clamp_hid(y * HID_MAX_F64))
+        }
+        .Point => {
+            let .Some(geom) = geometry else {
+                fail VisionError.InvalidParams {
+                    message: "ScreenGeometry (width, height, scale) is required for point coordinates.",
+                }
+            }
+            let pw = geom.point_width().to_f64()
+            let ph = geom.point_height().to_f64()
+            if x < 0.0 || x > pw || y < 0.0 || y > ph {
+                fail VisionError.InvalidParams {
+                    message: "Point coordinates ($x, $y) out of logical bounds ${geom.point_width()}x${geom.point_height()}.",
+                }
+            }
+            let w = geom.width.to_f64()
+            let h = geom.height.to_f64()
+            let px = std.f64.min(x * geom.scale, w)
+            let py = std.f64.min(y * geom.scale, h)
+            let hx = if geom.width > 1u32 {
+                (px / std.f64.max(1.0, w - 1.0)) * HID_MAX_F64
+            } else {
+                0.0
+            }
+            let hy = if geom.height > 1u32 {
+                (py / std.f64.max(1.0, h - 1.0)) * HID_MAX_F64
+            } else {
+                0.0
+            }
+            (clamp_hid(hx), clamp_hid(hy))
+        }
+        .Pixel => {
+            let .Some(geom) = geometry else {
+                fail VisionError.InvalidParams {
+                    message: "ScreenGeometry (width, height) is required for pixel coordinates.",
+                }
+            }
+            let w = geom.width.to_f64()
+            let h = geom.height.to_f64()
+            if x < 0.0 || x > w || y < 0.0 || y > h {
+                fail VisionError.InvalidParams {
+                    message: "Pixel coordinates ($x, $y) out of screen bounds ${geom.width}x${geom.height}.",
+                }
+            }
+            let hx = if geom.width > 1u32 {
+                (x / std.f64.max(1.0, w - 1.0)) * HID_MAX_F64
+            } else {
+                0.0
+            }
+            let hy = if geom.height > 1u32 {
+                (y / std.f64.max(1.0, h - 1.0)) * HID_MAX_F64
+            } else {
+                0.0
+            }
+            (clamp_hid(hx), clamp_hid(hy))
+        }
+    }
+}
+
+/// Convert logical coordinates into physical-panel HID `(0..=65535)` coordinates
+/// applying `geometry.orientation` rotation via `transform_hid_point`.
+pub fn to_oriented_hid_point(
+    x: f64,
+    y: f64,
+    coord_space: CoordinateSpace,
+    geometry: Option<ScreenGeometry>,
+) -> (u16, u16) fails { VisionError } {
+    let (hx, hy) = to_hid_point(x, y, coord_space, geometry)?
+    if coord_space == .Hid {
+        return (hx, hy)
+    }
+    let orient: Orientation = match geometry {
+        .Some(g) => Orientation.parse_rot(g.orientation) ?? Orientation.Portrait
+        .None => Orientation.Portrait
+    }
+    if orient == .Portrait {
+        return (hx, hy)
+    }
+    let (rx, ry) = transform_hid_point(
+        hx.to_f64() / HID_MAX_F64,
+        hy.to_f64() / HID_MAX_F64,
+        orient,
+    )?
+    (clamp_hid(rx * HID_MAX_F64), clamp_hid(ry * HID_MAX_F64))
+}
+
+/// Inverse conversion from physical-panel HID `(hx, hy)` back into logical coordinates
+/// in the requested `coord_space` (undoing `geometry.orientation` when provided).
+pub fn from_hid_point(
+    hx: u16,
+    hy: u16,
+    coord_space: CoordinateSpace,
+    geometry: Option<ScreenGeometry>,
+) -> (f64, f64) fails { VisionError } {
+    if coord_space == .Hid {
+        return (hx.to_f64(), hy.to_f64())
+    }
+    let orient: Orientation = match geometry {
+        .Some(g) => Orientation.parse_rot(g.orientation) ?? Orientation.Portrait
+        .None => Orientation.Portrait
+    }
+    let (nx, ny) = inverse_transform_hid_point(
+        hx.to_f64() / HID_MAX_F64,
+        hy.to_f64() / HID_MAX_F64,
+        orient,
+    )?
+    match coord_space {
+        .Normalized => (nx, ny)
+        .Pixel => {
+            let .Some(geom) = geometry else {
+                fail VisionError.InvalidParams {
+                    message: "ScreenGeometry (width, height) is required for pixel coordinates.",
+                }
+            }
+            let px = if geom.width > 1u32 { nx * (geom.width.to_f64() - 1.0) } else { 0.0 }
+            let py = if geom.height > 1u32 { ny * (geom.height.to_f64() - 1.0) } else { 0.0 }
+            (px, py)
+        }
+        .Point => {
+            let .Some(geom) = geometry else {
+                fail VisionError.InvalidParams {
+                    message: "ScreenGeometry (width, height, scale) is required for point coordinates.",
+                }
+            }
+            let px = if geom.width > 1u32 { nx * (geom.width.to_f64() - 1.0) } else { 0.0 }
+            let py = if geom.height > 1u32 { ny * (geom.height.to_f64() - 1.0) } else { 0.0 }
+            (px / geom.scale, py / geom.scale)
+        }
+        .Hid => (hx.to_f64(), hy.to_f64())
+    }
+}

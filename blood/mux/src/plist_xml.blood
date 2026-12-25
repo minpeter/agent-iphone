@@ -1,0 +1,626 @@
+/// Pure-Blood Apple XML plist parser/serializer and `usbmuxd` UDS packet codec.
+///
+/// Uses `pkg/xml` (`xml.Scanner`, `xml.decode`, `xml.escape_text`) for bounded,
+/// entity-safe XML 1.0 scanning with zero external DTD loading.
+namespace agent_iphone_mux
+
+/// Maximum nesting depth allowed when parsing XML plists.
+pub const MAX_PLIST_DEPTH: u64 = 64
+
+/// Standard `usbmuxd` binary frame constants (16-byte little-endian header).
+pub const USBMUXD_HEADER_LEN: u64 = 16
+pub const USBMUXD_VERSION_PLIST: u32 = 1
+pub const USBMUXD_MSG_PLIST: u32 = 8
+pub const USBMUXD_MAX_FRAME_LEN: u64 = 4194304
+
+/// Parsed Apple XML property list value.
+@derive(Eq, Show)
+pub enum PlistValue {
+    Dict { entries: Vec<(str, PlistValue)> }
+    Array { items: Vec<PlistValue> }
+    Str { value: str }
+    Int { value: i64 }
+    Real { value: f64 }
+    Bool { value: bool }
+    Data { bytes: Vec<u8> }
+}
+
+pub fn PlistValue.dict_get(v: PlistValue, key: str) -> Option<PlistValue> {
+    let .Dict(entries) = v else { return .None }
+    let i: u64 = 0
+    while i < entries.len() {
+        let (k, val) = entries[i]
+        if k == key {
+            return .Some(val.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn PlistValue.as_str(v: PlistValue) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn PlistValue.as_int(v: PlistValue) -> Option<i64> {
+    if v is .Int(n) { .Some(n) } else { .None }
+}
+
+pub fn PlistValue.as_real(v: PlistValue) -> Option<f64> {
+    match v {
+        .Real(f) => .Some(f),
+        .Int(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn PlistValue.as_bool(v: PlistValue) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn PlistValue.as_data(v: PlistValue) -> Option<Vec<u8>> {
+    if v is .Data(b) { .Some(b.clone()) } else { .None }
+}
+
+pub fn PlistValue.as_array(v: PlistValue) -> Option<Vec<PlistValue>> {
+    if v is .Array(items) { .Some(items.clone()) } else { .None }
+}
+
+priv enum XmlEvent {
+    Start { name: str }
+    End { name: str }
+    Empty { name: str }
+    Text { text: str }
+}
+
+priv fn scan_xml_events(input: [u8]) -> Vec<XmlEvent> fails { MuxError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(input)
+    scanner.finish()
+    let events: Vec<XmlEvent> = []
+    loop {
+        let step_res: Result<xml.Step, xml.Error> = try scanner.next()
+        let step = match step_res {
+            .Ok(st) => st,
+            .Err(_) => fail mux_error("xml_scan", "malformed XML plist input"),
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name_bytes = token.local(buf)
+                        let name = std.text.from_utf8_slice(name_bytes) ?? ""
+                        events.push(.Start { name })
+                    }
+                    .EndTag => {
+                        let name_bytes = token.local(buf)
+                        let name = std.text.from_utf8_slice(name_bytes) ?? ""
+                        events.push(.End { name })
+                    }
+                    .EmptyTag => {
+                        let name_bytes = token.local(buf)
+                        let name = std.text.from_utf8_slice(name_bytes) ?? ""
+                        events.push(.Empty { name })
+                    }
+                    .Text => {
+                        let decoded = xml.decode(token.content(buf))
+                        events.push(.Text { text: decoded })
+                    }
+                    .Cdata => {
+                        let raw = std.text.from_utf8_slice(token.content(buf)) ?? ""
+                        events.push(.Text { text: raw })
+                    }
+                    .Comment | .Pi | .Declaration => {}
+                }
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+    events
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn is_blank_str(s: str) -> bool {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len {
+        if !is_ascii_ws(bytes[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn skip_ws_events(events: [XmlEvent], mut idx: u64) {
+    while idx < events.len {
+        if events[idx] is .Text { text } {
+            if is_blank_str(text) {
+                idx = idx + 1
+                continue
+            }
+        }
+        break
+    }
+}
+
+priv fn read_text_until_end(events: [XmlEvent], mut idx: u64, expected_end: str) -> str fails { MuxError } {
+    let out = std.bytes.Bytes.new()
+    while idx < events.len {
+        match events[idx] {
+            .Text { text } => {
+                out.push_str(text)
+                idx = idx + 1
+            }
+            .End { name } => {
+                if name != expected_end {
+                    fail mux_error("xml_plist", "mismatched closing tag in XML plist")
+                }
+                idx = idx + 1
+                return out.to_str() ?? ""
+            }
+            _ => fail mux_error("xml_plist", "unexpected nested tag inside scalar plist element"),
+        }
+    }
+    fail mux_error("xml_plist", "unterminated scalar element in XML plist")
+}
+
+priv fn strip_base64_ws(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let cleaned = Vec.with_capacity<u8>(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if !is_ascii_ws(b) {
+            cleaned.push(b)
+        }
+        i = i + 1
+    }
+    cleaned
+}
+
+priv fn parse_plist_node(events: [XmlEvent], mut idx: u64, depth: u64) -> PlistValue fails { MuxError } {
+    if depth > MAX_PLIST_DEPTH {
+        fail mux_error("xml_plist_depth", "XML plist exceeds maximum nesting depth")
+    }
+    skip_ws_events(events, mut idx)
+    if idx >= events.len {
+        fail mux_error("xml_plist", "unexpected end of XML plist")
+    }
+    match events[idx] {
+        .Empty { name } => {
+            idx = idx + 1
+            if name == "true" {
+                return .Bool { value: true }
+            }
+            if name == "false" {
+                return .Bool { value: false }
+            }
+            if name == "dict" {
+                return .Dict { entries: [] }
+            }
+            if name == "array" {
+                return .Array { items: [] }
+            }
+            if name == "string" || name == "date" {
+                return .Str { value: "" }
+            }
+            if name == "data" {
+                return .Data { bytes: [] }
+            }
+            fail mux_error("xml_plist", "unsupported empty XML plist tag")
+        }
+        .Start { name } => {
+            idx = idx + 1
+            if name == "true" {
+                let _ = read_text_until_end(events, mut idx, "true")?
+                return .Bool { value: true }
+            }
+            if name == "false" {
+                let _ = read_text_until_end(events, mut idx, "false")?
+                return .Bool { value: false }
+            }
+            if name == "string" || name == "date" {
+                let text = read_text_until_end(events, mut idx, name)?
+                return .Str { value: text }
+            }
+            if name == "integer" {
+                let text = read_text_until_end(events, mut idx, "integer")?.trim()
+                let parsed: Option<i64> = try std.num.parse_i64(text)
+                match parsed {
+                    .Some(n) => return .Int { value: n },
+                    .None => fail mux_error("xml_plist", "invalid <integer> value"),
+                }
+            }
+            if name == "real" {
+                let text = read_text_until_end(events, mut idx, "real")?.trim()
+                let parsed: Result<f64, std.Malformed> = try std.num.parse_f64(text)
+                match parsed {
+                    .Ok(f) => return .Real { value: f },
+                    .Err(_) => fail mux_error("xml_plist", "invalid <real> value"),
+                }
+            }
+            if name == "data" {
+                let text = read_text_until_end(events, mut idx, "data")?
+                let cleaned = strip_base64_ws(text)
+                if cleaned.is_empty() {
+                    return .Data { bytes: [] }
+                }
+                let dec: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(
+                    cleaned.view_of(),
+                    .Standard,
+                )
+                match dec {
+                    .Ok(raw) => return .Data { bytes: move raw },
+                    .Err(_) => fail mux_error("xml_plist", "invalid base64 in <data> element"),
+                }
+            }
+            if name == "array" {
+                let items: Vec<PlistValue> = []
+                loop {
+                    skip_ws_events(events, mut idx)
+                    if idx >= events.len {
+                        fail mux_error("xml_plist", "unterminated <array> in XML plist")
+                    }
+                    if events[idx] is .End { name: end_name } {
+                        if end_name != "array" {
+                            fail mux_error("xml_plist", "mismatched closing tag inside <array>")
+                        }
+                        idx = idx + 1
+                        break
+                    }
+                    let item = parse_plist_node(events, mut idx, depth + 1)?
+                    items.push(move item)
+                }
+                return .Array { items: move items }
+            }
+            if name == "dict" {
+                let entries: Vec<(str, PlistValue)> = []
+                loop {
+                    skip_ws_events(events, mut idx)
+                    if idx >= events.len {
+                        fail mux_error("xml_plist", "unterminated <dict> in XML plist")
+                    }
+                    if events[idx] is .End { name: end_name } {
+                        if end_name != "dict" {
+                            fail mux_error("xml_plist", "mismatched closing tag inside <dict>")
+                        }
+                        idx = idx + 1
+                        break
+                    }
+                    let key_str = match events[idx] {
+                        .Start { name: ktag } => {
+                            if ktag != "key" {
+                                fail mux_error("xml_plist", "expected <key> inside <dict>")
+                            }
+                            idx = idx + 1
+                            read_text_until_end(events, mut idx, "key")?
+                        }
+                        .Empty { name: ktag } => {
+                            if ktag != "key" {
+                                fail mux_error("xml_plist", "expected <key> inside <dict>")
+                            }
+                            idx = idx + 1
+                            ""
+                        }
+                        _ => fail mux_error("xml_plist", "expected <key> inside <dict>"),
+                    }
+                    let val = parse_plist_node(events, mut idx, depth + 1)?
+                    entries.push((key_str, move val))
+                }
+                return .Dict { entries: move entries }
+            }
+            fail mux_error("xml_plist", "unsupported XML plist tag")
+        }
+        _ => fail mux_error("xml_plist", "unexpected token while parsing XML plist"),
+    }
+}
+
+/// Parse an Apple XML 1.0 property list (`<plist>...</plist>`) into a `PlistValue`.
+pub fn parse_xml_plist(input: [u8]) -> PlistValue fails { MuxError } {
+    let events = scan_xml_events(input)?
+    let ev_slice = events.view_of()
+    let idx: u64 = 0
+    skip_ws_events(ev_slice, mut idx)
+    if idx >= ev_slice.len {
+        fail mux_error("xml_plist", "empty XML plist document")
+    }
+    if ev_slice[idx] is .Start { name } {
+        if name == "plist" {
+            idx = idx + 1
+            let val = parse_plist_node(ev_slice, mut idx, 0)?
+            skip_ws_events(ev_slice, mut idx)
+            if idx < ev_slice.len {
+                if ev_slice[idx] is .End { name: end_name } {
+                    if end_name != "plist" {
+                        fail mux_error("xml_plist", "expected </plist> closing tag")
+                    }
+                }
+            }
+            return val
+        }
+    }
+    parse_plist_node(ev_slice, mut idx, 0)?
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i: u64 = 0
+    while i < depth {
+        out.push_str("\t")
+        i = i + 1
+    }
+}
+
+priv fn encode_plist_node(val: PlistValue, mut out: std.bytes.Bytes, depth: u64) {
+    match val {
+        .Bool { value } => {
+            push_indent(mut out, depth)
+            if value {
+                out.push_str("<true/>\n")
+            } else {
+                out.push_str("<false/>\n")
+            }
+        }
+        .Int { value } => {
+            push_indent(mut out, depth)
+            out.push_str("<integer>")
+            out.push_i64(value)
+            out.push_str("</integer>\n")
+        }
+        .Real { value } => {
+            push_indent(mut out, depth)
+            out.push_str("<real>")
+            out.push_str(std.text.show<f64>(value))
+            out.push_str("</real>\n")
+        }
+        .Str { value } => {
+            push_indent(mut out, depth)
+            out.push_str("<string>")
+            xml.escape_text(mut out, value)
+            out.push_str("</string>\n")
+        }
+        .Data { bytes } => {
+            push_indent(mut out, depth)
+            out.push_str("<data>")
+            out.push_str(std.enc.base64_str(bytes.view_of(), .Standard))
+            out.push_str("</data>\n")
+        }
+        .Array { items } => {
+            push_indent(mut out, depth)
+            if items.is_empty() {
+                out.push_str("<array/>\n")
+                return
+            }
+            out.push_str("<array>\n")
+            let i: u64 = 0
+            while i < items.len() {
+                encode_plist_node(items[i], mut out, depth + 1)
+                i = i + 1
+            }
+            push_indent(mut out, depth)
+            out.push_str("</array>\n")
+        }
+        .Dict { entries } => {
+            push_indent(mut out, depth)
+            if entries.is_empty() {
+                out.push_str("<dict/>\n")
+                return
+            }
+            out.push_str("<dict>\n")
+            let i: u64 = 0
+            while i < entries.len() {
+                let (k, v) = entries[i]
+                push_indent(mut out, depth + 1)
+                out.push_str("<key>")
+                xml.escape_text(mut out, k)
+                out.push_str("</key>\n")
+                encode_plist_node(v, mut out, depth + 1)
+                i = i + 1
+            }
+            push_indent(mut out, depth)
+            out.push_str("</dict>\n")
+        }
+    }
+}
+
+/// Serialize a `PlistValue` to an Apple XML 1.0 property list string.
+pub fn encode_xml_plist(val: PlistValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    encode_plist_node(val, mut out, 0)
+    out.push_str("</plist>\n")
+    out.to_str() ?? ""
+}
+
+/// 16-byte little-endian `usbmuxd` packet header.
+@derive(Copy, Eq, Show)
+pub struct UsbmuxdHeader {
+    pub length: u32
+    pub version: u32
+    pub msg_type: u32
+    pub tag: u32
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+/// Frame an XML plist payload into a `usbmuxd` binary packet (16-byte LE header + XML body).
+pub fn encode_usbmuxd_packet(tag: u32, plist_xml: str) -> Vec<u8> {
+    let xml_bytes: [u8] = plist_xml
+    let total_len = (USBMUXD_HEADER_LEN + xml_bytes.len).to_u32()
+    let b = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    b.push_u32_le(total_len)
+    b.push_u32_le(USBMUXD_VERSION_PLIST)
+    b.push_u32_le(USBMUXD_MSG_PLIST)
+    b.push_u32_le(tag)
+    b.push_bytes(xml_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decode a 16-byte little-endian `usbmuxd` packet header.
+pub fn decode_usbmuxd_header(buf: [u8]) -> UsbmuxdHeader fails { MuxError } {
+    if buf.len < USBMUXD_HEADER_LEN {
+        fail mux_error("usbmuxd_short_header", "usbmuxd header shorter than 16 bytes")
+    }
+    let length = read_u32_le(buf, 0)
+    let version = read_u32_le(buf, 4)
+    let msg_type = read_u32_le(buf, 8)
+    let tag = read_u32_le(buf, 12)
+    if length.to_u64() < USBMUXD_HEADER_LEN || length.to_u64() > USBMUXD_MAX_FRAME_LEN {
+        fail mux_error("usbmuxd_bad_length", "usbmuxd header length out of bounds")
+    }
+    UsbmuxdHeader { length, version, msg_type, tag }
+}
+
+/// Build the `ListDevices` XML plist request for `usbmuxd`.
+pub fn build_list_devices_xml() -> str {
+    let entries: Vec<(str, PlistValue)> = [
+        ("ClientVersionString", .Str { value: "agent-iphone-blood" }),
+        ("MessageType", .Str { value: "ListDevices" }),
+        ("ProgName", .Str { value: "agent-iphone" }),
+    ]
+    encode_xml_plist(.Dict { entries: move entries })
+}
+
+/// Build the `Connect` XML plist request for `usbmuxd`.
+/// `port_network_order` is the TCP port already byte-swapped to big-endian (network byte order).
+pub fn build_connect_xml(device_id: i64, port_network_order: u16) -> str {
+    let entries: Vec<(str, PlistValue)> = [
+        ("ClientVersionString", .Str { value: "agent-iphone-blood" }),
+        ("DeviceID", .Int { value: device_id }),
+        ("MessageType", .Str { value: "Connect" }),
+        ("PortNumber", .Int { value: port_network_order.to_i64() }),
+        ("ProgName", .Str { value: "agent-iphone" }),
+    ]
+    encode_xml_plist(.Dict { entries: move entries })
+}
+
+/// Build the `ReadPairRecord` XML plist request for `usbmuxd`.
+pub fn build_read_pair_record_xml(udid: str) -> str {
+    let entries: Vec<(str, PlistValue)> = [
+        ("ClientVersionString", .Str { value: "agent-iphone-blood" }),
+        ("MessageType", .Str { value: "ReadPairRecord" }),
+        ("PairRecordID", .Str { value: udid.clone() }),
+        ("ProgName", .Str { value: "agent-iphone" }),
+    ]
+    encode_xml_plist(.Dict { entries: move entries })
+}
+
+/// Summary of one attached iOS device returned by `usbmuxd` `ListDevices`.
+@derive(Eq, Show)
+pub struct UsbmuxdDeviceEntry {
+    pub device_id: i64
+    pub udid: str
+    pub product_id: i64
+    pub connection_type: str
+}
+
+priv fn recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, target_len: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while buf.len() < target_len {
+        let want = target_len - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if n == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn probe_usbmuxd_devices_inner(socket_path: str) -> Vec<UsbmuxdDeviceEntry> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let fd = std.sys.Unix.connect(socket_path)?
+    let req = encode_usbmuxd_packet(1u32, build_list_devices_xml())
+    let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, req.view_of())
+    if send_res is .Err(e) {
+        let _ = try std.sys.Net.close(move fd)
+        fail e
+    }
+    let hdr_buf = std.bytes.Bytes.with_capacity(USBMUXD_HEADER_LEN)
+    let got_hdr_res: Result<bool, std.sys.IoError> = try recv_exact(fd, mut hdr_buf, USBMUXD_HEADER_LEN)
+    let got_hdr = match got_hdr_res {
+        .Ok(ok) => ok,
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move fd)
+            fail e
+        }
+    }
+    if !got_hdr {
+        let _ = try std.sys.Net.close(move fd)
+        return []
+    }
+    let hdr_res: Result<UsbmuxdHeader, MuxError> = try decode_usbmuxd_header(hdr_buf.view_of())
+    let hdr = match hdr_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move fd)
+            fail e
+        }
+    }
+    let body_len = hdr.length.to_u64() - USBMUXD_HEADER_LEN
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    let got_body_res: Result<bool, std.sys.IoError> = try recv_exact(fd, mut body_buf, body_len)
+    let _ = try std.sys.Net.close(move fd)
+    let got_body = match got_body_res {
+        .Ok(ok) => ok,
+        .Err(e) => fail e,
+    }
+    if !got_body {
+        return []
+    }
+    let plist = parse_xml_plist(body_buf.view_of())?
+    let .Some(list_val) = plist.dict_get("DeviceList") else { return [] }
+    let .Some(items) = list_val.as_array() else { return [] }
+    let out: Vec<UsbmuxdDeviceEntry> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i]
+        let dev_id = match item.dict_get("DeviceID") {
+            .Some(v) => v.as_int() ?? 0,
+            .None => 0,
+        }
+        let udid = ""
+        let product_id: i64 = 0
+        let conn_type = ""
+        if item.dict_get("Properties") is .Some(props) {
+            if props.dict_get("SerialNumber") is .Some(sn) {
+                udid = sn.as_str() ?? ""
+            }
+            if props.dict_get("ProductID") is .Some(pid) {
+                product_id = pid.as_int() ?? 0
+            }
+            if props.dict_get("ConnectionType") is .Some(ct) {
+                conn_type = ct.as_str() ?? ""
+            }
+        }
+        if !udid.is_empty() {
+            out.push(UsbmuxdDeviceEntry {
+                device_id: dev_id,
+                udid,
+                product_id,
+                connection_type: conn_type,
+            })
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Non-failing probe of attached iOS devices via a `usbmuxd` Unix-domain socket
+/// (e.g. `"/var/run/usbmuxd"`). Returns an empty list if `usbmuxd` is absent or unreachable.
+pub fn probe_usbmuxd_devices(socket_path: str) -> Vec<UsbmuxdDeviceEntry> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        probe_usbmuxd_devices_inner(socket_path)?
+    } catch {
+        std.sys.IoError { .. } => [],
+        MuxError { .. } => [],
+    }
+}

@@ -1,0 +1,101 @@
+/// Shared canonical types for `agent_iphone_protocol` consumed across Vision, Core, MCP, and CLI.
+namespace agent_iphone_protocol
+
+@derive(Eq, Show)
+pub struct ProtocolError {
+    pub code: str
+    pub message: str
+}
+
+/// Screen rectangle in iOS logical points (or pixels depending on coordinate space).
+@derive(Copy, Eq, Show, std.Json)
+pub struct AxRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn AxRect.center_x(r: AxRect) -> f64 {
+    r.x + (r.width / 2.0)
+}
+
+pub fn AxRect.center_y(r: AxRect) -> f64 {
+    r.y + (r.height / 2.0)
+}
+
+pub fn AxRect.area(r: AxRect) -> f64 {
+    let w = if r.width > 0.0 { r.width } else { 0.0 }
+    let h = if r.height > 0.0 { r.height } else { 0.0 }
+    w * h
+}
+
+/// One accessibility element from iOS `remoteAXService`.
+@derive(Eq, Show, std.Json)
+pub struct AxElement {
+    pub id: str = ""
+    pub role: str = "element"
+    pub label: str = ""
+    pub value: str = ""
+    pub hint: str = ""
+    pub identifier: str = ""
+    pub traits: Vec<str> = []
+    pub frame: AxRect = AxRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub enabled: bool = true
+    pub focused: bool = false
+    pub selected: bool = false
+    pub visible: bool = true
+    pub depth: u64 = 0
+    pub parent_index: i64 = -1
+    pub sibling_hash: str = ""
+}
+
+/// Foreground app metadata observed in an AX screen dump.
+@derive(Eq, Show, std.Json)
+pub struct AxAppInfo {
+    pub name: str = ""
+    pub bundle_id: str = ""
+    pub pid: i64 = 0
+}
+
+/// Complete accessibility screen snapshot built from one or more `remoteAXService` dumps.
+@derive(Eq, Show, std.Json)
+pub struct AxScreen {
+    pub app: AxAppInfo = AxAppInfo {}
+    pub elements: Vec<AxElement> = []
+    pub total_raw_nodes: u64 = 0
+    pub screen_width: f64 = 390.0
+    pub screen_height: f64 = 844.0
+}
+
+/// Basic physical or mock iOS device metadata.
+@derive(Eq, Show, std.Json)
+pub struct PhysicalDeviceInfo {
+    pub udid: str
+    pub device_name: str
+    pub product_type: str
+    pub ios_version: str
+    pub build_version: str
+    pub tunnel_mode: str
+}
+
+/// Installed app entry returned by `apps` / `phone_apps`.
+@derive(Eq, Show, std.Json)
+pub struct AppInfoEntry {
+    pub bundle_id: str
+    pub name: str
+    pub version: str = "1.0"
+    pub app_type: str = "User"
+    pub hidden: bool = false
+}
+
+/// HID hardware authentication gate mode (Hard invariant: default MUST remain `AudioOnly`).
+@derive(Copy, Eq, Show)
+pub enum HidAuthGate {
+    AudioOnly
+    VideoCapture
+}
+
+pub fn default_hid_gate() -> HidAuthGate {
+    .AudioOnly
+}

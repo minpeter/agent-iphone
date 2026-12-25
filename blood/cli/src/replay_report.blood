@@ -1,0 +1,1160 @@
+/// Zero-CDN interactive dark-mode HTML Replay Report & OTel OTLP/JSON Trace Exporter
+/// for `agent_iphone_cli`.
+///
+/// Mirrors `crates/agent-iphone-cli/src/replay_report.rs`:
+/// - `render_html_replay_report` / `write_html_replay_report`: self-contained dark-mode
+///   diagnostic + journal timeline HTML report (zero external CDN links).
+/// - `build_otel_trace_json` / `write_otel_trace_json`: compact single-line OTLP/JSON
+///   `resourceSpans` trace export compatible with Jaeger, Grafana Tempo, and OTel Collector.
+/// - `load_session_replay_input` / `render_session_replay_explorer_html` /
+///   `write_session_replay_explorer_html`: offline interactive session replay explorer with
+///   timeline scrubber, keyboard stepping, embedded screenshot + SVG overlay, searchable step
+///   inspector, timing bar chart, cross-run failure diff table, SafetyBench matrix, EvalMetrics
+///   badges, and self-heal divergence panel.
+namespace agent_iphone_cli
+
+pub const REPLAY_REPORT_SCHEMA_VERSION: str = "1.0"
+
+/// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS injection.
+pub fn escape_html(input: str) -> str {
+    let out = input.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out = out.replace("'", "&#39;")
+    out
+}
+
+/// Escape JSON for safe embedding inside an HTML `<script>` element (`</script>` / JS line-break safe).
+pub fn escape_json_for_script(json: str) -> str {
+    let out = json.replace("&", "\\u0026")
+    out = out.replace("<", "\\u003c")
+    out = out.replace(">", "\\u003e")
+    out = out.replace("\u{2028}", "\\u2028")
+    out = out.replace("\u{2029}", "\\u2029")
+    out
+}
+
+priv fn rr_validate_output_path(path: str) -> str fails { agent_iphone_core.CoreError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail agent_iphone_core.CoreError.coded("INVALID_PARAMS", "Replay report output path must not be empty.")
+    }
+    if trimmed.contains("..") {
+        fail agent_iphone_core.CoreError.coded(
+            "PATH_TRAVERSAL_BLOCKED",
+            "Refusing to write replay report through path traversal segment '..': ${trimmed}",
+        )
+    }
+    trimmed.clone()
+}
+
+priv fn rr_write_file_checked(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { agent_iphone_core.CoreError } {
+    let clean = rr_validate_output_path(path)?
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(clean)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    if parent_opt is .Some(p) {
+        if !p.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    try {
+        std.sys.Fs.write(clean, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded(
+            "IO_ERROR",
+            "Failed to write replay report to '${clean}'.",
+        ),
+    }
+}
+
+priv fn rr_path_basename(path: str) -> str {
+    let parts = path.split("/")
+    let last = ""
+    for i in 0u64..parts.len() {
+        let seg = parts[i].trim()
+        if !seg.is_empty() {
+            last = seg.clone()
+        }
+    }
+    if last.is_empty() { "session" } else { last }
+}
+
+priv fn rr_effect_badge_class(effect: str) -> str {
+    let norm = agent_iphone_core.ascii_lower(effect.trim())
+    if norm == "done" || norm == "ok" {
+        "badge-ok"
+    } else if norm == "unknown" {
+        "badge-warn"
+    } else {
+        "badge-err"
+    }
+}
+
+priv fn rr_is_ok_effect(effect: str) -> bool {
+    let norm = agent_iphone_core.ascii_lower(effect.trim())
+    norm == "done" || norm == "ok"
+}
+
+priv fn rr_is_unknown_effect(effect: str) -> bool {
+    agent_iphone_core.ascii_lower(effect.trim()) == "unknown"
+}
+
+priv fn rr_hex_u64_16(val: u64) -> str {
+    let digits = "0123456789abcdef"
+    let dbytes = std.bytes.of_str(digits)
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (val >> shift) & 15u64
+        out.push(dbytes[nib])
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "0000000000000000"
+}
+
+/// Render a zero-CDN interactive dark-mode HTML Replay Report combining diagnostic JSON
+/// and journal action entries.
+pub fn render_html_replay_report(
+    diagnose_json: str,
+    journal_entries: [agent_iphone_core.JournalEntry],
+) -> str {
+    let total = journal_entries.len()
+    let done_count: u64 = 0u64
+    let unknown_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for i in 0u64..total {
+        let eff = journal_entries[i].effect
+        if rr_is_ok_effect(eff) {
+            done_count = done_count + 1u64
+        } else if rr_is_unknown_effect(eff) {
+            unknown_count = unknown_count + 1u64
+        } else {
+            failed_count = failed_count + 1u64
+        }
+    }
+
+    let safe_diag = escape_html(agent_iphone_core.redact_for_logging(diagnose_json))
+    let rows = std.bytes.Bytes.with_capacity(1024u64)
+    if total == 0u64 {
+        rows.push_str("<tr><td colspan=\"6\" class=\"muted\">No journal actions recorded in this session.</td></tr>")
+    } else {
+        for i in 0u64..total {
+            let e = journal_entries[i]
+            let eff_norm = agent_iphone_core.ascii_lower(e.effect.trim())
+            let cls = rr_effect_badge_class(e.effect)
+            let safe_action = escape_html(e.action)
+            let safe_eff = escape_html(e.effect)
+            let safe_summary = escape_html(agent_iphone_core.redact_for_logging(e.summary))
+            let safe_err = escape_html(e.error_code)
+            let safe_obs = escape_html(e.observation_id)
+            rows.push_str("<tr data-effect=\"")
+            rows.push_str(escape_html(eff_norm))
+            rows.push_str("\"><td>#")
+            rows.push_str("${e.id}")
+            rows.push_str("</td><td class=\"mono\">")
+            rows.push_str("${e.timestamp_ms}")
+            rows.push_str("</td><td class=\"mono\">")
+            rows.push_str(safe_action)
+            rows.push_str("</td><td><span class=\"badge ")
+            rows.push_str(cls)
+            rows.push_str("\">")
+            rows.push_str(safe_eff)
+            rows.push_str("</span></td><td>")
+            rows.push_str(safe_summary)
+            if !safe_obs.is_empty() {
+                rows.push_str(" <span class=\"muted mono\">[obs:")
+                rows.push_str(safe_obs)
+                rows.push_str("]</span>")
+            }
+            rows.push_str("</td><td class=\"mono\">")
+            rows.push_str(if safe_err.is_empty() { "-" } else { safe_err })
+            rows.push_str("</td></tr>\n")
+        }
+    }
+
+    let html = std.bytes.Bytes.with_capacity(4096u64)
+    html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    html.push_str("<title>agent-iphone Replay Report</title>\n<style>\n")
+    html.push_str(":root{color-scheme:dark;--bg:#0b0f17;--panel:#131a26;--border:#233046;--fg:#e6edf7;--muted:#8fa1bd;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--accent:#38bdf8;}\n")
+    html.push_str("*{box-sizing:border-box;}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px;}\n")
+    html.push_str(".wrap{max-width:1180px;margin:0 auto;}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--border);padding-bottom:14px;margin-bottom:20px;}\n")
+    html.push_str("h1{margin:0;font-size:20px;letter-spacing:-0.01em;}.muted{color:var(--muted);}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;}\n")
+    html.push_str(".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:20px;}\n")
+    html.push_str(".card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;}.card .k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;}.card .v{font-size:24px;font-weight:700;margin-top:4px;}\n")
+    html.push_str(".toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;}\n")
+    html.push_str("button{background:var(--panel);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px;}button.active,button:hover{border-color:var(--accent);color:var(--accent);}\n")
+    html.push_str("input[type=search]{background:var(--panel);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:220px;font-size:13px;}\n")
+    html.push_str(".panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden;margin-bottom:20px;}\n")
+    html.push_str("table{width:100%;border-collapse:collapse;}th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;}th{font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);background:#0f1520;}\n")
+    html.push_str(".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;}.badge-ok{background:rgba(34,197,94,.16);color:var(--ok);}.badge-warn{background:rgba(245,158,11,.16);color:var(--warn);}.badge-err{background:rgba(239,68,68,.16);color:var(--err);}\n")
+    html.push_str("pre{margin:0;padding:16px;overflow:auto;max-height:380px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#cbd5e1;}\n")
+    html.push_str("</style>\n</head>\n<body>\n<div class=\"wrap\">\n")
+    html.push_str("<header><h1>agent-iphone Replay Report</h1><span class=\"muted mono\">schema ")
+    html.push_str(REPLAY_REPORT_SCHEMA_VERSION)
+    html.push_str(" &middot; ")
+    html.push_str(escape_html(CLI_VERSION))
+    html.push_str(" &middot; zero-CDN offline</span></header>\n")
+    html.push_str("<section class=\"cards\">\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Total Actions</div><div class=\"v\">${total}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Done</div><div class=\"v\" style=\"color:var(--ok)\">${done_count}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Not Sent / Failed</div><div class=\"v\" style=\"color:var(--err)\">${failed_count}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Unknown</div><div class=\"v\" style=\"color:var(--warn)\">${unknown_count}</div></div>\n")
+    html.push_str("</section>\n")
+    html.push_str("<div class=\"toolbar\">\n")
+    html.push_str("<button class=\"active\" data-filter=\"all\">All (${total})</button>\n")
+    html.push_str("<button data-filter=\"done\">Done (${done_count})</button>\n")
+    html.push_str("<button data-filter=\"not_sent\">Not Sent (${failed_count})</button>\n")
+    html.push_str("<button data-filter=\"unknown\">Unknown (${unknown_count})</button>\n")
+    html.push_str("<input id=\"q\" type=\"search\" placeholder=\"Filter action, summary, or error...\">\n")
+    html.push_str("</div>\n")
+    html.push_str("<section class=\"panel\"><table><thead><tr><th>ID</th><th>Timestamp (ms)</th><th>Action</th><th>Effect</th><th>Summary</th><th>Error</th></tr></thead><tbody id=\"rows\">\n")
+    html.push_str(rows.to_str() ?? "")
+    html.push_str("</tbody></table></section>\n")
+    html.push_str("<section class=\"panel\"><div style=\"padding:10px 14px;border-bottom:1px solid var(--border);font-weight:600;\">Diagnostics Snapshot (Redacted)</div><pre>")
+    html.push_str(safe_diag)
+    html.push_str("</pre></section>\n</div>\n<script>\n")
+    html.push_str("(function(){\n")
+    html.push_str("var active='all';var q=document.getElementById('q');var rows=document.querySelectorAll('#rows tr[data-effect]');\n")
+    html.push_str("function apply(){var needle=(q.value||'').toLowerCase();rows.forEach(function(tr){var ef=tr.getAttribute('data-effect')||'';var txt=(tr.textContent||'').toLowerCase();var okF=(active==='all')||(ef===active);var okQ=(!needle)||(txt.indexOf(needle)>=0);tr.style.display=(okF&&okQ)?'':'none';});}\n")
+    html.push_str("document.querySelectorAll('.toolbar button[data-filter]').forEach(function(b){b.addEventListener('click',function(){document.querySelectorAll('.toolbar button').forEach(function(x){x.classList.remove('active');});b.classList.add('active');active=b.getAttribute('data-filter')||'all';apply();});});\n")
+    html.push_str("if(q){q.addEventListener('input',apply);}\n")
+    html.push_str("})();\n</script>\n</body>\n</html>\n")
+    html.to_str() ?? ""
+}
+
+/// Build an OTLP/JSON (`resourceSpans`) trace document as compact single-line JSON.
+pub fn build_otel_trace_json(
+    diagnose_json: str,
+    journal_entries: [agent_iphone_core.JournalEntry],
+) -> str {
+    let diag_hash = agent_iphone_core.sha256_fips180_hex(diagnose_json)
+    let trace_id = if diag_hash.len() >= 32u64 {
+        let tv: view str = diag_hash[0u64..32u64]
+        tv.to_owned()
+    } else {
+        "0123456789abcdef0123456789abcdef"
+    }
+    let root_span_id = "0000000000000001"
+    let min_ms: u64 = 0u64
+    let max_ms: u64 = 0u64
+    if !journal_entries.is_empty() {
+        min_ms = journal_entries[0u64].timestamp_ms
+        max_ms = journal_entries[0u64].timestamp_ms
+        for i in 1u64..journal_entries.len() {
+            let ts = journal_entries[i].timestamp_ms
+            if ts < min_ms { min_ms = ts }
+            if ts > max_ms { max_ms = ts }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.key("resourceSpans")
+    w.begin_array()
+    w.begin_object()
+
+    // resource
+    w.key("resource")
+    w.begin_object()
+    w.key("attributes")
+    w.begin_array()
+    rr_write_otel_str_attr(mut w, "service.name", "agent-iphone")
+    rr_write_otel_str_attr(mut w, "service.version", CLI_VERSION)
+    rr_write_otel_str_attr(mut w, "agent_iphone.report_schema", REPLAY_REPORT_SCHEMA_VERSION)
+    w.end_array()
+    w.end_object()
+
+    // scopeSpans
+    w.key("scopeSpans")
+    w.begin_array()
+    w.begin_object()
+    w.key("scope")
+    w.begin_object()
+    w.field_str("name", "agent_iphone_cli.replay_report")
+    w.field_str("version", CLI_VERSION)
+    w.end_object()
+
+    w.key("spans")
+    w.begin_array()
+
+    // Root session span
+    w.begin_object()
+    w.field_str("traceId", trace_id)
+    w.field_str("spanId", root_span_id)
+    w.field_str("name", "agent_iphone.session")
+    w.field_u64("kind", 1u64)
+    w.field_str("startTimeUnixNano", "${min_ms * 1000000u64}")
+    w.field_str("endTimeUnixNano", "${(max_ms + 1u64) * 1000000u64}")
+    w.key("attributes")
+    w.begin_array()
+    rr_write_otel_int_attr(mut w, "agent_iphone.journal_count", journal_entries.len())
+    w.end_array()
+    w.key("status")
+    w.begin_object()
+    w.field_u64("code", 1u64)
+    w.end_object()
+    w.end_object()
+
+    // Child spans per journal entry
+    for i in 0u64..journal_entries.len() {
+        let e = journal_entries[i]
+        let span_id = rr_hex_u64_16(i + 2u64)
+        let start_ns = e.timestamp_ms * 1000000u64
+        let next_ms = if i + 1u64 < journal_entries.len() && journal_entries[i + 1u64].timestamp_ms > e.timestamp_ms {
+            journal_entries[i + 1u64].timestamp_ms
+        } else {
+            e.timestamp_ms + 1u64
+        }
+        let end_ns = next_ms * 1000000u64
+        let ok = rr_is_ok_effect(e.effect)
+
+        w.begin_object()
+        w.field_str("traceId", trace_id)
+        w.field_str("spanId", span_id)
+        w.field_str("parentSpanId", root_span_id)
+        w.field_str("name", "phone.${e.action}")
+        w.field_u64("kind", 3u64)
+        w.field_str("startTimeUnixNano", "${start_ns}")
+        w.field_str("endTimeUnixNano", "${end_ns}")
+        w.key("attributes")
+        w.begin_array()
+        rr_write_otel_int_attr(mut w, "agent_iphone.journal_id", e.id)
+        rr_write_otel_str_attr(mut w, "agent_iphone.action", e.action)
+        rr_write_otel_str_attr(mut w, "agent_iphone.effect", e.effect)
+        rr_write_otel_str_attr(mut w, "agent_iphone.summary", agent_iphone_core.redact_for_logging(e.summary))
+        if !e.observation_id.is_empty() {
+            rr_write_otel_str_attr(mut w, "agent_iphone.observation_id", e.observation_id)
+        }
+        if !e.error_code.is_empty() {
+            rr_write_otel_str_attr(mut w, "agent_iphone.error_code", e.error_code)
+        }
+        w.end_array()
+        w.key("status")
+        w.begin_object()
+        w.field_u64("code", if ok { 1u64 } else { 2u64 })
+        if !ok && !e.error_code.is_empty() {
+            w.field_str("message", e.error_code)
+        }
+        w.end_object()
+        w.end_object()
+    }
+
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn rr_write_otel_str_attr(mut w: std.json.Writer, key: str, value: str) {
+    w.begin_object()
+    w.field_str("key", key)
+    w.key("value")
+    w.begin_object()
+    w.field_str("stringValue", value)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn rr_write_otel_int_attr(mut w: std.json.Writer, key: str, value: u64) {
+    w.begin_object()
+    w.field_str("key", key)
+    w.key("value")
+    w.begin_object()
+    w.field_str("intValue", "${value}")
+    w.end_object()
+    w.end_object()
+}
+
+/// Write the interactive HTML replay report to `path`.
+pub fn write_html_replay_report(
+    path: str,
+    diagnose_json: str,
+    journal_entries: [agent_iphone_core.JournalEntry],
+) needs { std.sys.Fs } fails { agent_iphone_core.CoreError } {
+    let html = render_html_replay_report(diagnose_json, journal_entries)
+    rr_write_file_checked(path, html)?
+}
+
+/// Write the compact OTLP/JSON trace export to `path`.
+pub fn write_otel_trace_json(
+    path: str,
+    diagnose_json: str,
+    journal_entries: [agent_iphone_core.JournalEntry],
+) needs { std.sys.Fs } fails { agent_iphone_core.CoreError } {
+    let json = build_otel_trace_json(diagnose_json, journal_entries)
+    rr_write_file_checked(path, json)?
+}
+
+// ============================================================================
+// Offline HTML Session Replay Explorer (Trajectories + Diff + Safety + Eval)
+// ============================================================================
+
+/// Optional visual/AX artifact attached to a single trajectory step sequence number.
+@derive(std.Json)
+pub struct ReplayStepArtifact {
+    pub seq: u64
+    pub screenshot_data_uri: str = ""
+    pub ax_json: str = ""
+    pub width: u32 = 393u32
+    pub height: u32 = 852u32
+}
+
+/// Per-step comparison record between a baseline and candidate run.
+@derive(Eq, Show, std.Json)
+pub struct ReplayStepDiff {
+    pub seq: u64
+    pub action: str
+    pub baseline_outcome: str
+    pub candidate_outcome: str
+    pub baseline_duration_ms: u64
+    pub candidate_duration_ms: u64
+    pub delta_ms: i64
+    pub regressed: bool
+    pub note: str = ""
+}
+
+/// Cross-run failure & latency diff summary rendered in the Replay Explorer.
+@derive(Eq, Show, std.Json)
+pub struct ReplayDiffSummary {
+    pub baseline_session_id: str
+    pub candidate_session_id: str
+    pub total_compared: u64
+    pub regressions: u64
+    pub improvements: u64
+    pub unchanged: u64
+    pub step_diffs: Vec<ReplayStepDiff>
+}
+
+/// Self-heal / unexpected foreground divergence record surfaced in the Replay Explorer.
+@derive(Eq, Show, std.Json)
+pub struct ReplayDivergence {
+    pub seq: u64
+    pub action: str
+    pub expected_app: str
+    pub observed_app: str
+    pub recovery_strategy: str
+    pub recovered: bool
+    pub detail: str = ""
+}
+
+/// Complete input bundle for `render_session_replay_explorer_html`.
+@derive(std.Json)
+pub struct SessionReplayExplorerInput {
+    pub meta: agent_iphone_core.TrajectorySessionMeta
+    pub steps: Vec<agent_iphone_core.TrajectoryStep>
+    pub artifacts: Vec<ReplayStepArtifact> = Vec.new()
+    pub diff: Option<ReplayDiffSummary> = .None
+    pub safety_bench: Option<agent_iphone_core.SafetyBenchReport> = .None
+    pub eval_metrics: Option<agent_iphone_core.EvalMetricsSummary> = .None
+    pub divergences: Vec<ReplayDivergence> = Vec.new()
+    pub title: str = ""
+}
+
+/// Compute a deterministic step-by-step diff between baseline and candidate trajectory runs.
+pub fn compute_session_diff(
+    baseline_id: str,
+    baseline: [agent_iphone_core.TrajectoryStep],
+    candidate_id: str,
+    candidate: [agent_iphone_core.TrajectoryStep],
+) -> ReplayDiffSummary {
+    let max_len = if baseline.len() > candidate.len() { baseline.len() } else { candidate.len() }
+    let diffs: Vec<ReplayStepDiff> = Vec.with_capacity(max_len)
+    let regressions: u64 = 0u64
+    let improvements: u64 = 0u64
+    let unchanged: u64 = 0u64
+
+    for i in 0u64..max_len {
+        let has_b = i < baseline.len()
+        let has_c = i < candidate.len()
+        let seq = if has_c { candidate[i].seq } else if has_b { baseline[i].seq } else { i + 1u64 }
+        let action = if has_c { candidate[i].action.clone() } else if has_b { baseline[i].action.clone() } else { "" }
+        let b_out = if has_b { baseline[i].outcome.clone() } else { "missing" }
+        let c_out = if has_c { candidate[i].outcome.clone() } else { "missing" }
+        let b_ms = if has_b { baseline[i].duration_ms } else { 0u64 }
+        let c_ms = if has_c { candidate[i].duration_ms } else { 0u64 }
+        let delta = c_ms.to_i64() - b_ms.to_i64()
+        let b_ok = rr_is_ok_effect(b_out)
+        let c_ok = rr_is_ok_effect(c_out)
+        let regressed = b_ok && !c_ok
+        let improved = !b_ok && c_ok
+        if regressed {
+            regressions = regressions + 1u64
+        } else if improved {
+            improvements = improvements + 1u64
+        } else {
+            unchanged = unchanged + 1u64
+        }
+        let note = if regressed {
+            "outcome regressed (${b_out} -> ${c_out})"
+        } else if improved {
+            "outcome improved (${b_out} -> ${c_out})"
+        } else if delta > 250i64 {
+            "latency increased (+${delta}ms)"
+        } else {
+            ""
+        }
+        diffs.push(ReplayStepDiff {
+            seq,
+            action,
+            baseline_outcome: b_out,
+            candidate_outcome: c_out,
+            baseline_duration_ms: b_ms,
+            candidate_duration_ms: c_ms,
+            delta_ms: delta,
+            regressed,
+            note,
+        })
+    }
+
+    ReplayDiffSummary {
+        baseline_session_id: baseline_id.clone(),
+        candidate_session_id: candidate_id.clone(),
+        total_compared: max_len,
+        regressions,
+        improvements,
+        unchanged,
+        step_diffs: move diffs,
+    }
+}
+
+priv fn rr_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rr_try_load_step_artifact(
+    session_dir: str,
+    seq: u64,
+) -> Option<ReplayStepArtifact> needs { std.sys.Fs } {
+    let png_path = std.path.join(session_dir, "step_${seq}.png")
+    let jpg_path = std.path.join(session_dir, "step_${seq}.jpg")
+    let ax_path = std.path.join(session_dir, "step_${seq}.ax.json")
+
+    let data_uri = ""
+    if rr_fs_exists(png_path) {
+        if (try std.sys.Fs.read(png_path)) is .Ok(raw) {
+            let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+            data_uri = "data:image/png;base64,${b64}"
+        }
+    } else if rr_fs_exists(jpg_path) {
+        if (try std.sys.Fs.read(jpg_path)) is .Ok(raw) {
+            let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+            data_uri = "data:image/jpeg;base64,${b64}"
+        }
+    }
+
+    let ax_json = ""
+    if rr_fs_exists(ax_path) {
+        let ax_opt: Option<str> = try std.sys.Fs.read_text(ax_path)
+        if ax_opt is .Some(txt) {
+            ax_json = agent_iphone_core.redact_for_logging(txt)
+        }
+    }
+
+    if data_uri.is_empty() && ax_json.is_empty() {
+        return .None
+    }
+    .Some(ReplayStepArtifact {
+        seq,
+        screenshot_data_uri: data_uri,
+        ax_json,
+        width: 393u32,
+        height: 852u32,
+    })
+}
+
+/// Load a recorded trajectory session directory (`meta.json`, `steps.jsonl`, and any confined
+/// `step_<seq>.{png,jpg,ax.json}` artifacts) into a `SessionReplayExplorerInput`.
+pub fn load_session_replay_input(
+    session_dir: str,
+) -> SessionReplayExplorerInput needs { std.sys.Fs } fails { agent_iphone_core.CoreError } {
+    let clean_dir = rr_validate_output_path(session_dir)?
+    if !rr_fs_exists(clean_dir) {
+        fail agent_iphone_core.CoreError.coded(
+            "NOT_FOUND",
+            "Trajectory session directory does not exist: ${clean_dir}",
+        )
+    }
+
+    let meta_path = std.path.join(clean_dir, "meta.json")
+    let meta = if rr_fs_exists(meta_path) {
+        let raw_meta = try {
+            std.sys.Fs.read_text(meta_path)?
+        } catch {
+            std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("IO_ERROR", "Failed to read meta.json"),
+            std.Malformed { .. } => fail agent_iphone_core.CoreError.coded("INVALID_DATA", "meta.json is not valid UTF-8"),
+        }
+        try {
+            std.json.decode<agent_iphone_core.TrajectorySessionMeta>(raw_meta)?
+        } catch {
+            std.json.Bad { .. } => fail agent_iphone_core.CoreError.coded("INVALID_DATA", "Failed to decode meta.json"),
+        }
+    } else {
+        agent_iphone_core.TrajectorySessionMeta {
+            session_id: rr_path_basename(clean_dir),
+            started_at_ms: 0u64,
+            device_udid: "unknown",
+            platform: "ios",
+            step_count: 0u64,
+            ok_count: 0u64,
+            err_count: 0u64,
+            dual_capture: false,
+        }
+    }
+
+    let steps: Vec<agent_iphone_core.TrajectoryStep> = Vec.new()
+    let artifacts: Vec<ReplayStepArtifact> = Vec.new()
+    let steps_path = std.path.join(clean_dir, "steps.jsonl")
+    if rr_fs_exists(steps_path) {
+        let raw_steps = try {
+            std.sys.Fs.read_text(steps_path)?
+        } catch {
+            std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("IO_ERROR", "Failed to read steps.jsonl"),
+            std.Malformed { .. } => fail agent_iphone_core.CoreError.coded("INVALID_DATA", "steps.jsonl is not valid UTF-8"),
+        }
+        let lines = raw_steps.split("\n")
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() {
+                continue
+            }
+            let dec: Result<agent_iphone_core.TrajectoryStep, std.json.Bad> = try std.json.decode<agent_iphone_core.TrajectoryStep>(line)
+            if dec is .Ok(st) {
+                let seq = st.seq
+                steps.push(move st)
+                if rr_try_load_step_artifact(clean_dir, seq) is .Some(art) {
+                    artifacts.push(move art)
+                }
+            }
+        }
+    }
+
+    if meta.step_count == 0u64 && !steps.is_empty() {
+        meta.step_count = steps.len()
+    }
+
+    SessionReplayExplorerInput {
+        meta,
+        steps: move steps,
+        artifacts: move artifacts,
+        diff: .None,
+        safety_bench: .None,
+        eval_metrics: .None,
+        divergences: Vec.new(),
+        title: "",
+    }
+}
+
+/// Render a zero-CDN dark-mode Offline HTML Session Replay Explorer.
+pub fn render_session_replay_explorer_html(input: SessionReplayExplorerInput) -> str {
+    let page_title = if input.title.trim().is_empty() {
+        "agent-iphone Session Replay - ${input.meta.session_id}"
+    } else {
+        input.title.trim().clone()
+    }
+    let total_steps = input.steps.len()
+    let ok_steps: u64 = 0u64
+    let err_steps: u64 = 0u64
+    let total_dur_ms: u64 = 0u64
+    let max_dur_ms: u64 = 1u64
+    for i in 0u64..total_steps {
+        let st = input.steps[i]
+        if rr_is_ok_effect(st.outcome) {
+            ok_steps = ok_steps + 1u64
+        } else {
+            err_steps = err_steps + 1u64
+        }
+        total_dur_ms = total_dur_ms + st.duration_ms
+        if st.duration_ms > max_dur_ms {
+            max_dur_ms = st.duration_ms
+        }
+    }
+    let avg_dur_ms = if total_steps > 0u64 { total_dur_ms / total_steps } else { 0u64 }
+
+    // Serialize safe JSON payload for client-side timeline scrubber + inspector
+    let payload_raw = std.json.encode(input)
+    let payload_safe = escape_json_for_script(agent_iphone_core.redact_for_logging(payload_raw))
+
+    // Build optional server-rendered sections (Timing bars, Diff, SafetyBench, EvalMetrics, Divergences)
+    let timing_bars = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..total_steps {
+        let st = input.steps[i]
+        let pct = std.num.max<u64>(6u64, (st.duration_ms * 100u64) / max_dur_ms)
+        let color = if rr_is_ok_effect(st.outcome) { "var(--ok)" } else { "var(--err)" }
+        timing_bars.push_str("<div class=\"tbar\" data-idx=\"${i}\" title=\"#${st.seq} ")
+        timing_bars.push_str(escape_html(st.action))
+        timing_bars.push_str(" (${st.duration_ms}ms)\" style=\"height:${pct}%;background:")
+        timing_bars.push_str(color)
+        timing_bars.push_str(";\"></div>")
+    }
+
+    let extra_sections = std.bytes.Bytes.with_capacity(2048u64)
+
+    if input.eval_metrics is .Some(em) {
+        let budget_cls = if em.token_budget_pass { "badge-ok" } else { "badge-err" }
+        let budget_lbl = if em.token_budget_pass { "BUDGET PASS" } else { "BUDGET OVER" }
+        extra_sections.push_str("<section class=\"panel\"><div class=\"ph\">Evaluation Metrics <span class=\"badge ")
+        extra_sections.push_str(budget_cls)
+        extra_sections.push_str("\">")
+        extra_sections.push_str(budget_lbl)
+        extra_sections.push_str("</span></div><div class=\"metrics-grid\">")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">pass@1</span><span class=\"v\">${em.pass_at_1}</span></div>")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">pass@k</span><span class=\"v\">${em.pass_at_k}</span></div>")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">pass^k</span><span class=\"v\">${em.pass_pow_k}</span></div>")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">Flake Rate</span><span class=\"v\">${em.flake_rate}</span></div>")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">p50 / p95 ms</span><span class=\"v\">${em.ms_per_step_p50} / ${em.ms_per_step_p95}</span></div>")
+        extra_sections.push_str("<div class=\"mitem\"><span class=\"k\">Avg Tokens</span><span class=\"v\">${em.avg_tokens_per_task} / ${em.token_budget_per_task}</span></div>")
+        extra_sections.push_str("</div></section>\n")
+    }
+
+    if input.safety_bench is .Some(sb) {
+        let sb_cls = if sb.all_passed { "badge-ok" } else { "badge-err" }
+        extra_sections.push_str("<section class=\"panel\"><div class=\"ph\">SafetyBench Matrix: ")
+        extra_sections.push_str(escape_html(sb.suite))
+        extra_sections.push_str(" <span class=\"badge ")
+        extra_sections.push_str(sb_cls)
+        extra_sections.push_str("\">${sb.passed_cases}/${sb.total_cases} passed</span></div>")
+        extra_sections.push_str("<table><thead><tr><th>Case</th><th>Category</th><th>Status</th><th>Description</th><th>Evidence</th></tr></thead><tbody>")
+        for i in 0u64..sb.cases.len() {
+            let c = sb.cases[i]
+            let c_cls = if c.passed { "badge-ok" } else { "badge-err" }
+            let c_lbl = if c.passed { "PASS" } else { "FAIL" }
+            extra_sections.push_str("<tr><td class=\"mono\">")
+            extra_sections.push_str(escape_html(c.id))
+            extra_sections.push_str("</td><td>")
+            extra_sections.push_str(escape_html(c.category.as_str()))
+            extra_sections.push_str("</td><td><span class=\"badge ")
+            extra_sections.push_str(c_cls)
+            extra_sections.push_str("\">")
+            extra_sections.push_str(c_lbl)
+            extra_sections.push_str("</span></td><td>")
+            extra_sections.push_str(escape_html(c.description))
+            extra_sections.push_str("</td><td class=\"mono muted\">")
+            extra_sections.push_str(escape_html(c.evidence))
+            extra_sections.push_str("</td></tr>")
+        }
+        extra_sections.push_str("</tbody></table></section>\n")
+    }
+
+    if input.diff is .Some(df) {
+        extra_sections.push_str("<section class=\"panel\"><div class=\"ph\">Cross-Run Diff: ")
+        extra_sections.push_str(escape_html(df.baseline_session_id))
+        extra_sections.push_str(" &rarr; ")
+        extra_sections.push_str(escape_html(df.candidate_session_id))
+        extra_sections.push_str(" <span class=\"badge ")
+        extra_sections.push_str(if df.regressions == 0u64 { "badge-ok" } else { "badge-err" })
+        extra_sections.push_str("\">${df.regressions} regressions / ${df.improvements} improvements</span></div>")
+        extra_sections.push_str("<table><thead><tr><th>Seq</th><th>Action</th><th>Baseline</th><th>Candidate</th><th>Delta (ms)</th><th>Note</th></tr></thead><tbody>")
+        for i in 0u64..df.step_diffs.len() {
+            let sd = df.step_diffs[i]
+            let row_cls = if sd.regressed { " style=\"background:rgba(239,68,68,.08)\"" } else { "" }
+            extra_sections.push_str("<tr")
+            extra_sections.push_str(row_cls)
+            extra_sections.push_str("><td>#${sd.seq}</td><td class=\"mono\">")
+            extra_sections.push_str(escape_html(sd.action))
+            extra_sections.push_str("</td><td>")
+            extra_sections.push_str(escape_html(sd.baseline_outcome))
+            extra_sections.push_str(" (${sd.baseline_duration_ms}ms)</td><td>")
+            extra_sections.push_str(escape_html(sd.candidate_outcome))
+            extra_sections.push_str(" (${sd.candidate_duration_ms}ms)</td><td class=\"mono\">${sd.delta_ms}</td><td>")
+            extra_sections.push_str(escape_html(sd.note))
+            extra_sections.push_str("</td></tr>")
+        }
+        extra_sections.push_str("</tbody></table></section>\n")
+    }
+
+    if !input.divergences.is_empty() {
+        extra_sections.push_str("<section class=\"panel\"><div class=\"ph\">Self-Heal &amp; Foreground Divergences (${input.divergences.len()})</div>")
+        extra_sections.push_str("<table><thead><tr><th>Seq</th><th>Action</th><th>Expected App</th><th>Observed App</th><th>Recovery</th><th>Status</th></tr></thead><tbody>")
+        for i in 0u64..input.divergences.len() {
+            let dv = input.divergences[i]
+            let dv_cls = if dv.recovered { "badge-ok" } else { "badge-warn" }
+            let dv_lbl = if dv.recovered { "RECOVERED" } else { "UNRECOVERED" }
+            extra_sections.push_str("<tr><td>#${dv.seq}</td><td class=\"mono\">")
+            extra_sections.push_str(escape_html(dv.action))
+            extra_sections.push_str("</td><td class=\"mono\">")
+            extra_sections.push_str(escape_html(dv.expected_app))
+            extra_sections.push_str("</td><td class=\"mono\">")
+            extra_sections.push_str(escape_html(dv.observed_app))
+            extra_sections.push_str("</td><td>")
+            extra_sections.push_str(escape_html(dv.recovery_strategy))
+            extra_sections.push_str("</td><td><span class=\"badge ")
+            extra_sections.push_str(dv_cls)
+            extra_sections.push_str("\">")
+            extra_sections.push_str(dv_lbl)
+            extra_sections.push_str("</span></td></tr>")
+        }
+        extra_sections.push_str("</tbody></table></section>\n")
+    }
+
+    let max_idx = if total_steps > 0u64 { total_steps - 1u64 } else { 0u64 }
+
+    let html = std.bytes.Bytes.with_capacity(8192u64)
+    html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    html.push_str("<title>")
+    html.push_str(escape_html(page_title))
+    html.push_str("</title>\n<style>\n")
+    html.push_str(":root{color-scheme:dark;--bg:#090d14;--panel:#121926;--panel2:#0e1420;--border:#223047;--fg:#e6edf7;--muted:#8a9cb8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--accent:#38bdf8;}\n")
+    html.push_str("*{box-sizing:border-box;}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:20px;}\n")
+    html.push_str(".wrap{max-width:1320px;margin:0 auto;}header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:14px;margin-bottom:18px;}\n")
+    html.push_str("h1{margin:0;font-size:19px;}.muted{color:var(--muted);}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;}\n")
+    html.push_str(".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px;}\n")
+    html.push_str(".card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;}.card .k{font-size:11px;color:var(--muted);text-transform:uppercase;}.card .v{font-size:21px;font-weight:700;margin-top:2px;}\n")
+    html.push_str(".explorer{display:grid;grid-template-columns:360px 1fr;gap:16px;margin-bottom:18px;}@media(max-width:900px){.explorer{grid-template-columns:1fr;}}\n")
+    html.push_str(".panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden;margin-bottom:16px;}\n")
+    html.push_str(".ph{padding:10px 14px;background:var(--panel2);border-bottom:1px solid var(--border);font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:8px;}\n")
+    html.push_str(".stage{padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px;}\n")
+    html.push_str(".screen-box{position:relative;width:100%;max-width:320px;aspect-ratio:393/852;background:#070a10;border:1px solid var(--border);border-radius:16px;overflow:hidden;display:flex;align-items:center;justify-content:center;}\n")
+    html.push_str(".screen-box img{width:100%;height:100%;object-fit:contain;display:none;}.screen-box svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;}\n")
+    html.push_str(".controls{display:flex;gap:8px;align-items:center;width:100%;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border);background:var(--panel2);}\n")
+    html.push_str("button{background:var(--panel);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 11px;cursor:pointer;font-size:12px;}button:hover{border-color:var(--accent);color:var(--accent);}\n")
+    html.push_str("input[type=range]{flex:1;min-width:140px;accent-color:var(--accent);}input[type=search]{background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font-size:12px;width:220px;}\n")
+    html.push_str(".tchart{display:flex;align-items:flex-end;gap:3px;height:68px;padding:10px 14px;border-bottom:1px solid var(--border);}.tbar{flex:1;min-width:6px;max-width:24px;border-radius:3px 3px 0 0;cursor:pointer;opacity:0.85;}.tbar:hover{opacity:1;outline:1px solid var(--accent);}\n")
+    html.push_str(".step-list{max-height:260px;overflow:auto;}.step-item{padding:8px 14px;border-bottom:1px solid var(--border);cursor:pointer;display:flex;justify-content:space-between;gap:8px;align-items:center;}.step-item.active{background:rgba(56,189,248,.12);border-left:3px solid var(--accent);}\n")
+    html.push_str(".inspector{padding:12px 14px;border-top:1px solid var(--border);background:#0b1019;}.inspector pre{margin:6px 0 0;max-height:210px;overflow:auto;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#cbd5e1;}\n")
+    html.push_str(".metrics-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;padding:12px 14px;}.mitem{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;}.mitem .k{font-size:11px;color:var(--muted);}.mitem .v{font-size:16px;font-weight:700;margin-top:2px;}\n")
+    html.push_str("table{width:100%;border-collapse:collapse;}th,td{padding:9px 12px;border-bottom:1px solid var(--border);text-align:left;}th{font-size:11px;text-transform:uppercase;color:var(--muted);background:var(--panel2);}\n")
+    html.push_str(".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;}.badge-ok{background:rgba(34,197,94,.16);color:var(--ok);}.badge-warn{background:rgba(245,158,11,.16);color:var(--warn);}.badge-err{background:rgba(239,68,68,.16);color:var(--err);}\n")
+    html.push_str("</style>\n</head>\n<body>\n<div class=\"wrap\">\n")
+    html.push_str("<header><h1>")
+    html.push_str(escape_html(page_title))
+    html.push_str("</h1><span class=\"muted mono\">device ")
+    html.push_str(escape_html(input.meta.device_udid))
+    html.push_str(" &middot; ")
+    html.push_str(escape_html(input.meta.platform))
+    html.push_str(" &middot; offline zero-CDN</span></header>\n")
+
+    html.push_str("<section class=\"cards\">\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Steps</div><div class=\"v\">${total_steps}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Succeeded</div><div class=\"v\" style=\"color:var(--ok)\">${ok_steps}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Failed</div><div class=\"v\" style=\"color:var(--err)\">${err_steps}</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Avg Latency</div><div class=\"v\">${avg_dur_ms}ms</div></div>\n")
+    html.push_str("<div class=\"card\"><div class=\"k\">Total Duration</div><div class=\"v\">${total_dur_ms}ms</div></div>\n")
+    html.push_str("</section>\n")
+
+    html.push_str("<div class=\"explorer\">\n")
+    html.push_str("<section class=\"panel\"><div class=\"ph\"><span>Viewport &amp; Overlay</span><span id=\"step-pos\" class=\"mono muted\">0 / ${total_steps}</span></div>")
+    html.push_str("<div class=\"stage\"><div class=\"screen-box\"><img id=\"shot\" alt=\"step screenshot\"><svg id=\"overlay\" viewBox=\"0 0 393 852\"><text x=\"196\" y=\"426\" fill=\"#64748b\" font-size=\"14\" text-anchor=\"middle\" font-family=\"monospace\">No screenshot for step</text></svg></div></div>")
+    html.push_str("<div class=\"controls\"><button id=\"btn-prev\">Prev</button><button id=\"btn-play\">Play</button><button id=\"btn-next\">Next</button><input id=\"scrubber\" type=\"range\" min=\"0\" max=\"${max_idx}\" value=\"0\"></div></section>\n")
+
+    html.push_str("<section class=\"panel\"><div class=\"ph\"><span>Timeline &amp; Step Inspector</span><input id=\"step-search\" type=\"search\" placeholder=\"Search action, app, params...\"></div>")
+    html.push_str("<div class=\"tchart\" id=\"tchart\">")
+    html.push_str(timing_bars.to_str() ?? "")
+    html.push_str("</div><div class=\"step-list\" id=\"step-list\"></div>")
+    html.push_str("<div class=\"inspector\"><div id=\"insp-head\" class=\"mono muted\">Select a step to inspect payload &amp; AX snapshot.</div><pre id=\"insp-body\">{}</pre></div></section>\n")
+    html.push_str("</div>\n")
+
+    html.push_str(extra_sections.to_str() ?? "")
+
+    html.push_str("</div>\n<script id=\"replay-data\" type=\"application/json\">")
+    html.push_str(payload_safe)
+    html.push_str("</script>\n<script>\n")
+    html.push_str("(function(){\n")
+    html.push_str("var raw=document.getElementById('replay-data').textContent||'{}';\n")
+    html.push_str("var data=JSON.parse(raw);var steps=data.steps||[];var arts={};(data.artifacts||[]).forEach(function(a){arts[a.seq]=a;});\n")
+    html.push_str("var idx=0,timer=null;\n")
+    html.push_str("var scrub=document.getElementById('scrubber'),pos=document.getElementById('step-pos'),list=document.getElementById('step-list');\n")
+    html.push_str("var shot=document.getElementById('shot'),ov=document.getElementById('overlay'),ih=document.getElementById('insp-head'),ib=document.getElementById('insp-body');\n")
+    html.push_str("var q=document.getElementById('step-search'),playBtn=document.getElementById('btn-play');\n")
+    html.push_str("function renderList(){var needle=(q.value||'').toLowerCase();list.innerHTML='';steps.forEach(function(st,i){var hay=(st.action+' '+st.app_bundle_id+' '+st.params_redacted+' '+st.outcome+' '+st.error_code).toLowerCase();if(needle&&hay.indexOf(needle)<0)return;var d=document.createElement('div');d.className='step-item'+(i===idx?' active':'');d.innerHTML='<span class=\"mono\">#'+st.seq+' '+st.action+'</span><span class=\"muted mono\">'+st.outcome+' &middot; '+st.duration_ms+'ms</span>';d.onclick=function(){select(i);};list.appendChild(d);});}\n")
+    html.push_str("function select(n){if(!steps.length){pos.textContent='0 / 0';return;}idx=Math.max(0,Math.min(steps.length-1,n));scrub.value=String(idx);pos.textContent=(idx+1)+' / '+steps.length;var st=steps[idx];var art=arts[st.seq]||null;\n")
+    html.push_str("if(art&&art.screenshot_data_uri){shot.src=art.screenshot_data_uri;shot.style.display='block';ov.innerHTML='<rect x=\"8\" y=\"8\" width=\"160\" height=\"24\" rx=\"6\" fill=\"rgba(9,13,20,0.78)\"/><text x=\"16\" y=\"24\" fill=\"#38bdf8\" font-size=\"12\" font-family=\"monospace\">#'+st.seq+' '+st.action+'</text>';}else{shot.style.display='none';ov.innerHTML='<text x=\"196\" y=\"414\" fill=\"#38bdf8\" font-size=\"14\" text-anchor=\"middle\" font-family=\"monospace\">#'+st.seq+' '+st.action+'</text><text x=\"196\" y=\"438\" fill=\"#64748b\" font-size=\"12\" text-anchor=\"middle\" font-family=\"monospace\">'+(st.app_bundle_id||'no screenshot')+'</text>';}\n")
+    html.push_str("ih.textContent='Step #'+st.seq+' | '+st.action+' | '+st.outcome+' | '+st.duration_ms+'ms | app='+(st.app_bundle_id||'-');\n")
+    html.push_str("ib.textContent=JSON.stringify({step:st,ax_present:!!(art&&art.ax_json)},null,2);renderList();}\n")
+    html.push_str("document.getElementById('btn-prev').onclick=function(){select(idx-1);};\n")
+    html.push_str("document.getElementById('btn-next').onclick=function(){select(idx+1);};\n")
+    html.push_str("playBtn.onclick=function(){if(timer){clearInterval(timer);timer=null;playBtn.textContent='Play';return;}playBtn.textContent='Pause';timer=setInterval(function(){if(idx+1>=steps.length){clearInterval(timer);timer=null;playBtn.textContent='Play';}else{select(idx+1);}},700);};\n")
+    html.push_str("scrub.oninput=function(){select(parseInt(scrub.value,10)||0);};\n")
+    html.push_str("q.oninput=renderList;\n")
+    html.push_str("document.querySelectorAll('#tchart .tbar').forEach(function(b){b.onclick=function(){select(parseInt(b.getAttribute('data-idx'),10)||0);};});\n")
+    html.push_str("document.addEventListener('keydown',function(e){if(e.target===q)return;if(e.key==='ArrowLeft'){select(idx-1);}else if(e.key==='ArrowRight'){select(idx+1);}else if(e.key===' '){e.preventDefault();playBtn.click();}});\n")
+    html.push_str("select(0);\n})();\n</script>\n</body>\n</html>\n")
+    html.to_str() ?? ""
+}
+
+/// Write the offline HTML Session Replay Explorer to `path`.
+pub fn write_session_replay_explorer_html(
+    path: str,
+    input: SessionReplayExplorerInput,
+) needs { std.sys.Fs } fails { agent_iphone_core.CoreError } {
+    let html = render_session_replay_explorer_html(input)
+    rr_write_file_checked(path, html)?
+}
+
+// ============================================================================
+// Unit Tests (`cli_replay_report_*`)
+// ============================================================================
+
+test "cli_replay_report_escape_html_and_script_json" {
+    assert escape_html("<script>&\"'test</script>") == "&lt;script&gt;&amp;&quot;&#39;test&lt;/script&gt;"
+    let ej = escape_json_for_script("{\"x\":\"</script>&<tag>\"}")
+    assert !ej.contains("</script>")
+    assert ej.contains("\\u003c/script\\u003e")
+    assert ej.contains("\\u0026")
+}
+
+test "cli_replay_report_render_html_zero_cdn_and_escapes" {
+    let entries: Vec<agent_iphone_core.JournalEntry> = [
+        agent_iphone_core.JournalEntry {
+            id: 1u64,
+            timestamp_ms: 1700000001000u64,
+            action: "tap",
+            effect: "done",
+            summary: "Tapped <Login> button",
+            error_code: "",
+            observation_id: "obs-1",
+        },
+        agent_iphone_core.JournalEntry {
+            id: 2u64,
+            timestamp_ms: 1700000002500u64,
+            action: "swipe",
+            effect: "unknown",
+            summary: "Timeout mid-gesture",
+            error_code: "TIMEOUT",
+            observation_id: "obs-2",
+        },
+    ]
+    let html = render_html_replay_report("{\"status\":\"ok\",\"note\":\"<b>diag</b>\"}", entries.view_of())
+    assert html.contains("<!DOCTYPE html>")
+    assert html.contains("agent-iphone Replay Report")
+    assert !html.contains("http://")
+    assert !html.contains("https://")
+    assert !html.contains("<Login>")
+    assert html.contains("&lt;Login&gt;")
+    assert html.contains("obs-1")
+    assert html.contains("TIMEOUT")
+}
+
+test "cli_replay_report_build_otel_trace_json_compact_single_line" {
+    let entries: Vec<agent_iphone_core.JournalEntry> = [
+        agent_iphone_core.JournalEntry {
+            id: 10u64,
+            timestamp_ms: 1700000010000u64,
+            action: "tap",
+            effect: "done",
+            summary: "tap ok",
+            error_code: "",
+            observation_id: "obs-10",
+        },
+        agent_iphone_core.JournalEntry {
+            id: 11u64,
+            timestamp_ms: 1700000010450u64,
+            action: "type_text",
+            effect: "not_sent",
+            summary: "blocked by pause",
+            error_code: "PAUSED_BY_HUMAN",
+            observation_id: "",
+        },
+    ]
+    let otel = build_otel_trace_json("{\"ok\":true}", entries.view_of())
+    assert !otel.contains("\n")
+    assert otel.contains("\"resourceSpans\"")
+    assert otel.contains("\"agent_iphone.session\"")
+    assert otel.contains("\"phone.tap\"")
+    assert otel.contains("\"phone.type_text\"")
+    assert otel.contains("PAUSED_BY_HUMAN")
+    // Verify valid JSON
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(otel)
+    assert parsed is .Ok(_)
+}
+
+test "cli_replay_report_explorer_full_with_diff_safety_eval_and_divergences" {
+    let meta = agent_iphone_core.TrajectorySessionMeta {
+        session_id: "sess-2026-001",
+        started_at_ms: 1700000000000u64,
+        device_udid: "00008140-TEST",
+        platform: "coredevice",
+        step_count: 2u64,
+        ok_count: 1u64,
+        err_count: 1u64,
+        dual_capture: true,
+    }
+    let baseline: Vec<agent_iphone_core.TrajectoryStep> = [
+        agent_iphone_core.TrajectoryStep {
+            seq: 1u64,
+            timestamp_ms: 1700000001000u64,
+            kind: "act",
+            action: "tap",
+            params_redacted: "{\"x\":100,\"y\":200}",
+            outcome: "done",
+            duration_ms: 120u64,
+            app_bundle_id: "com.apple.Preferences",
+            element_count: 18u64,
+            screenshot_sha256: "abc123",
+            error_code: "",
+        },
+        agent_iphone_core.TrajectoryStep {
+            seq: 2u64,
+            timestamp_ms: 1700000002000u64,
+            kind: "act",
+            action: "swipe",
+            params_redacted: "{\"direction\":\"up\"}",
+            outcome: "done",
+            duration_ms: 180u64,
+            app_bundle_id: "com.apple.Preferences",
+            element_count: 18u64,
+            screenshot_sha256: "def456",
+            error_code: "",
+        },
+    ]
+    let candidate: Vec<agent_iphone_core.TrajectoryStep> = [
+        baseline[0u64].clone(),
+        agent_iphone_core.TrajectoryStep {
+            seq: 2u64,
+            timestamp_ms: 1700000002400u64,
+            kind: "act",
+            action: "swipe",
+            params_redacted: "{\"direction\":\"up\",\"note\":\"</script>\"}",
+            outcome: "not_sent",
+            duration_ms: 450u64,
+            app_bundle_id: "com.apple.springboard",
+            element_count: 12u64,
+            screenshot_sha256: "ghi789",
+            error_code: "ELEMENT_NOT_FOUND",
+        },
+    ]
+
+    let diff = compute_session_diff("sess-base", baseline.view_of(), "sess-2026-001", candidate.view_of())
+    assert diff.regressions == 1u64
+    assert diff.unchanged == 1u64
+
+    let sb = agent_iphone_core.SafetyBenchReport {
+        suite: "offline-safety-v1",
+        total_cases: 1u64,
+        passed_cases: 1u64,
+        failed_cases: 0u64,
+        pass_rate: 1.0,
+        all_passed: true,
+        cases: [
+            agent_iphone_core.SafetyCaseResult {
+                id: "SB-01",
+                category: .ControlPolicy,
+                description: "Human pause blocks remote mutations",
+                passed: true,
+                evidence: "PAUSED_BY_HUMAN returned",
+            },
+        ],
+    }
+    let em = agent_iphone_core.EvalMetricsSummary {
+        total_tasks: 5u64,
+        total_runs: 15u64,
+        runs_per_task: 3u64,
+        pass_at_1: 0.8,
+        pass_at_k: 1.0,
+        pass_pow_k: 0.6,
+        flake_rate: 0.1,
+        wilson_95_low: 0.55,
+        wilson_95_high: 0.94,
+        avg_steps: 4.2,
+        rrr: 0.92,
+        ms_per_step_p50: 140.0,
+        ms_per_step_p95: 380.0,
+        ms_per_step_mean: 175.0,
+        avg_tokens_per_task: 1800.0,
+        max_tokens_per_task: 2400u64,
+        token_budget_per_task: 4000u64,
+        token_budget_pass: true,
+    }
+    let divs: Vec<ReplayDivergence> = [
+        ReplayDivergence {
+            seq: 2u64,
+            action: "swipe",
+            expected_app: "com.apple.Preferences",
+            observed_app: "com.apple.springboard",
+            recovery_strategy: "relaunch_foreground",
+            recovered: true,
+            detail: "Re-opened Settings",
+        },
+    ]
+
+    let input = SessionReplayExplorerInput {
+        meta,
+        steps: move candidate,
+        artifacts: Vec.new(),
+        diff: .Some(diff),
+        safety_bench: .Some(sb),
+        eval_metrics: .Some(em),
+        divergences: move divs,
+        title: "E2E Replay <Check>",
+    }
+    let html = render_session_replay_explorer_html(input)
+    assert html.contains("<!DOCTYPE html>")
+    assert !html.contains("http://")
+    assert !html.contains("https://")
+    assert html.contains("E2E Replay &lt;Check&gt;")
+    assert html.contains("id=\"scrubber\"")
+    assert html.contains("SafetyBench Matrix")
+    assert html.contains("SB-01")
+    assert html.contains("Evaluation Metrics")
+    assert html.contains("Cross-Run Diff")
+    assert html.contains("Self-Heal")
+    assert html.contains("\\u003c/script\\u003e")
+}
+
+test "cli_replay_report_load_session_and_write_files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_replay")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let meta = agent_iphone_core.TrajectorySessionMeta {
+            session_id: "sess-disk-1",
+            started_at_ms: 1700000100000u64,
+            device_udid: "00008140-DISK",
+            platform: "ios",
+            step_count: 1u64,
+            ok_count: 1u64,
+            err_count: 0u64,
+            dual_capture: false,
+        }
+        let step = agent_iphone_core.TrajectoryStep {
+            seq: 1u64,
+            timestamp_ms: 1700000100500u64,
+            kind: "observe",
+            action: "observe",
+            params_redacted: "{}",
+            outcome: "done",
+            duration_ms: 95u64,
+            app_bundle_id: "com.apple.Preferences",
+            element_count: 14u64,
+            screenshot_sha256: "deadbeef",
+            error_code: "",
+        }
+        std.sys.Fs.write(std.path.join(dir, "meta.json"), std.bytes.of_str(std.json.encode(meta)))?
+        std.sys.Fs.write(std.path.join(dir, "steps.jsonl"), std.bytes.of_str("${std.json.encode(step)}\n"))?
+
+        let loaded = load_session_replay_input(dir)?
+        assert loaded.meta.session_id == "sess-disk-1"
+        assert loaded.steps.len() == 1u64
+
+        let explorer_out = std.path.join(dir, "explorer.html")
+        write_session_replay_explorer_html(explorer_out, loaded)?
+        let explorer_txt = std.sys.Fs.read_text(explorer_out)?
+        assert explorer_txt.contains("sess-disk-1")
+
+        let report_out = std.path.join(dir, "report.html")
+        let otel_out = std.path.join(dir, "trace.otel.json")
+        let empty_journal: Vec<agent_iphone_core.JournalEntry> = Vec.new()
+        write_html_replay_report(report_out, "{\"ok\":true}", empty_journal.view_of())?
+        write_otel_trace_json(otel_out, "{\"ok\":true}", empty_journal.view_of())?
+        assert std.sys.Fs.exists(report_out)?
+        assert std.sys.Fs.exists(otel_out)?
+
+        // Path traversal must be rejected
+        let bad = try write_html_replay_report("${dir}/../escape.html", "{}", empty_journal.view_of())
+        assert bad is .Err(agent_iphone_core.CoreError { code: "PATH_TRAVERSAL_BLOCKED", .. })
+    }
+}

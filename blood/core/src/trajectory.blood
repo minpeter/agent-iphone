@@ -1,0 +1,1341 @@
+/// PR #45 strictly opt-in redacted agent trajectory recorder & management suite (`agent_iphone_core`).
+///
+/// Safety & Privacy Contract:
+/// - Opt-in fail-closed (`TrajectoryConfig.enabled = false` by default).
+/// - All recorded parameters and metadata are auto-redacted via `redact_text_secrets` / `redact_for_logging`.
+/// - Disk I/O failures during step capture are fail-open so trajectory writes never interrupt or taint device actions.
+/// - Compact single-line JSON outputs across `list`, `stats`, `inspect`, `prune`, and `replay`.
+namespace agent_iphone_core
+
+pub const TRAJECTORY_SCHEMA_VERSION: str = "agent-trajectory/v1"
+pub const TRAJECTORY_CAPTURE_ENV: str = "AGENT_IPHONE_TRAJECTORY_CAPTURE"
+pub const TRAJECTORY_DIR_ENV: str = "AGENT_IPHONE_TRAJECTORY_DIR"
+pub const TRAJECTORY_DUAL_CAPTURE_ENV: str = "AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE"
+pub const TRAJECTORY_STEPS_FILENAME: str = "steps.jsonl"
+pub const TRAJECTORY_META_FILENAME: str = "meta.json"
+pub const DEFAULT_TRAJECTORY_MAX_SESSIONS: u64 = 100u64
+pub const DEFAULT_TRAJECTORY_MAX_BYTES: u64 = 536_870_912u64
+
+/// Alias delegating to `redact_for_logging` so trajectory and journal callers share one scrubber.
+pub fn redact_text_secrets(input: str) -> str {
+    redact_for_logging(input)
+}
+
+/// Configuration for opt-in trajectory recording and retention.
+@derive(Eq, Show, std.Json)
+pub struct TrajectoryConfig {
+    pub enabled: bool = false
+    pub dual_capture: bool = false
+    pub dir: str = ""
+    pub max_sessions: u64 = DEFAULT_TRAJECTORY_MAX_SESSIONS
+    pub max_bytes: u64 = DEFAULT_TRAJECTORY_MAX_BYTES
+}
+
+pub fn TrajectoryConfig.default() -> TrajectoryConfig {
+    TrajectoryConfig {}
+}
+
+priv fn traj_is_strict_true(raw: str) -> bool {
+    let low = ascii_lower(raw.trim())
+    low == "1" || low == "true"
+}
+
+/// Resolve the trajectory root directory (`custom_dir` -> `$AGENT_IPHONE_TRAJECTORY_DIR` -> `<runtime_dir>/trajectories`).
+pub fn resolve_trajectory_dir(custom_dir: str) -> str needs { std.sys.Env } {
+    let trimmed = custom_dir.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if std.sys.Env.var(TRAJECTORY_DIR_ENV) is .Some(env_dir) {
+        let env_trimmed = env_dir.trim()
+        if !env_trimmed.is_empty() {
+            return env_trimmed
+        }
+    }
+    std.path.join(resolve_runtime_dir(), "trajectories")
+}
+
+/// Resolve `TrajectoryConfig` fail-closed from explicit CLI dir or strict env vars.
+pub fn TrajectoryConfig.resolve_from_env(custom_dir: str) -> TrajectoryConfig needs { std.sys.Env } {
+    let dual = match std.sys.Env.var(TRAJECTORY_DUAL_CAPTURE_ENV) {
+        .Some(v) => traj_is_strict_true(v),
+        .None => false,
+    }
+    let trimmed = custom_dir.trim()
+    if !trimmed.is_empty() {
+        return TrajectoryConfig {
+            enabled: true,
+            dual_capture: dual,
+            dir: trimmed,
+            max_sessions: DEFAULT_TRAJECTORY_MAX_SESSIONS,
+            max_bytes: DEFAULT_TRAJECTORY_MAX_BYTES,
+        }
+    }
+    let env_enabled = match std.sys.Env.var(TRAJECTORY_CAPTURE_ENV) {
+        .Some(v) => traj_is_strict_true(v),
+        .None => false,
+    }
+    if env_enabled {
+        if std.sys.Env.var(TRAJECTORY_DIR_ENV) is .Some(env_dir) {
+            let env_trimmed = env_dir.trim()
+            if !env_trimmed.is_empty() {
+                return TrajectoryConfig {
+                    enabled: true,
+                    dual_capture: dual,
+                    dir: env_trimmed,
+                    max_sessions: DEFAULT_TRAJECTORY_MAX_SESSIONS,
+                    max_bytes: DEFAULT_TRAJECTORY_MAX_BYTES,
+                }
+            }
+        }
+    }
+    TrajectoryConfig {
+        enabled: false,
+        dual_capture: dual,
+        dir: "",
+        max_sessions: DEFAULT_TRAJECTORY_MAX_SESSIONS,
+        max_bytes: DEFAULT_TRAJECTORY_MAX_BYTES,
+    }
+}
+
+/// Single redacted JSONL trajectory step record.
+@derive(Eq, Show, std.Json)
+pub struct TrajectoryStep {
+    pub seq: u64
+    pub timestamp_ms: u64
+    pub kind: str
+    pub action: str
+    pub params_redacted: str
+    pub outcome: str
+    pub duration_ms: u64
+    pub app_bundle_id: str
+    pub element_count: u64
+    pub screenshot_sha256: str
+    pub error_code: str
+}
+
+/// Session-level trajectory metadata persisted in `<dir>/<session_id>/meta.json`.
+@derive(Eq, Show, std.Json)
+pub struct TrajectorySessionMeta {
+    pub session_id: str
+    pub started_at_ms: u64
+    pub device_udid: str
+    pub platform: str
+    pub step_count: u64 = 0u64
+    pub ok_count: u64 = 0u64
+    pub err_count: u64 = 0u64
+    pub dual_capture: bool = false
+}
+
+/// Active trajectory recorder appending redacted JSONL steps and updating `meta.json`.
+pub struct TrajectoryRecorder {
+    pub config: TrajectoryConfig
+    pub meta: TrajectorySessionMeta
+    pub session_dir: str
+    pub next_seq: u64 = 1u64
+}
+
+priv fn traj_validate_session_id(session_id: str) -> str fails { CoreError } {
+    let trimmed = session_id.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        fail CoreError.coded("INVALID_SESSION_ID", "Trajectory session_id must be 1-128 characters.")
+    }
+    if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.starts_with(".") {
+        fail CoreError.coded("INVALID_SESSION_ID", "Trajectory session_id contains disallowed path characters.")
+    }
+    let raw: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch = raw[i]
+        let ok = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 45u8
+            || ch == 95u8
+            || ch == 46u8
+        if !ok {
+            fail CoreError.coded("INVALID_SESSION_ID", "Trajectory session_id must match [A-Za-z0-9._-].")
+        }
+        i = i + 1u64
+    }
+    trimmed
+}
+
+priv fn traj_ensure_dir(dir: str) needs { std.sys.Fs } {
+    if dir.trim().is_empty() {
+        return
+    }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn traj_normalize_kind(kind: str) -> str {
+    let low = ascii_lower(kind.trim())
+    match low {
+        "observe" => "observe",
+        "act" => "act",
+        "dual_observe" => "dual_observe",
+        "wait" => "wait",
+        _ => "act",
+    }
+}
+
+priv fn traj_write_meta(session_dir: str, meta: TrajectorySessionMeta) needs { std.sys.Fs } {
+    if session_dir.trim().is_empty() {
+        return
+    }
+    traj_ensure_dir(session_dir)
+    let path = std.path.join(session_dir, TRAJECTORY_META_FILENAME)
+    let encoded = std.json.encode(meta)
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(encoded))? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn traj_append_step_jsonl(session_dir: str, step: TrajectoryStep) needs { std.sys.Fs } {
+    if session_dir.trim().is_empty() {
+        return
+    }
+    traj_ensure_dir(session_dir)
+    let path = std.path.join(session_dir, TRAJECTORY_STEPS_FILENAME)
+    let existing = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.read_text(path)?
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let line = std.json.encode(step)
+    let next_body = if existing.is_empty() {
+        "${line}\n"
+    } else {
+        "${existing}${line}\n"
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(next_body))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Start a trajectory recording session under `<config.dir>/<session_id>/`.
+/// When `config.enabled == false`, performs zero filesystem writes.
+pub fn TrajectoryRecorder.start(
+    config: TrajectoryConfig,
+    session_id: str,
+    device_udid: str,
+    platform: str,
+) -> TrajectoryRecorder needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let safe_id = traj_validate_session_id(session_id)?
+    let now_ms = wall_epoch_ms()
+    let meta = TrajectorySessionMeta {
+        session_id: safe_id.clone(),
+        started_at_ms: now_ms,
+        device_udid: device_udid.trim(),
+        platform: if platform.trim().is_empty() { "ios" } else { platform.trim() },
+        step_count: 0u64,
+        ok_count: 0u64,
+        err_count: 0u64,
+        dual_capture: config.dual_capture,
+    }
+    let sess_dir = if config.enabled && !config.dir.trim().is_empty() {
+        std.path.join(config.dir.trim(), safe_id)
+    } else {
+        ""
+    }
+    if config.enabled && !sess_dir.is_empty() {
+        traj_write_meta(sess_dir, meta.clone())
+    }
+    TrajectoryRecorder {
+        config: config.clone(),
+        meta,
+        session_dir: sess_dir,
+        next_seq: 1u64,
+    }
+}
+
+/// Record one redacted trajectory step (appending to `steps.jsonl` and updating `meta.json` when enabled).
+pub fn TrajectoryRecorder.record_step(
+    mut rec: TrajectoryRecorder,
+    kind: str,
+    action: str,
+    params_raw: str,
+    outcome: str,
+    duration_ms: u64,
+    app_bundle_id: str,
+    element_count: u64,
+    screenshot_sha256: str,
+    error_code: str,
+) -> TrajectoryStep needs { std.sys.Fs, std.sys.Clock } {
+    let seq = rec.next_seq
+    rec.next_seq = rec.next_seq + 1u64
+    let norm_kind = traj_normalize_kind(kind)
+    let scrubbed_params = redact_text_secrets(params_raw)
+    let scrubbed_action = redact_text_secrets(action)
+    let norm_outcome = ascii_lower(outcome.trim())
+    let eff_outcome = if norm_outcome.is_empty() { "done" } else { norm_outcome }
+    let step = TrajectoryStep {
+        seq,
+        timestamp_ms: wall_epoch_ms(),
+        kind: norm_kind,
+        action: scrubbed_action,
+        params_redacted: scrubbed_params,
+        outcome: eff_outcome.clone(),
+        duration_ms,
+        app_bundle_id: app_bundle_id.trim(),
+        element_count,
+        screenshot_sha256: screenshot_sha256.trim(),
+        error_code: error_code.trim(),
+    }
+    rec.meta.step_count = rec.meta.step_count + 1u64
+    let is_err = !step.error_code.is_empty() || eff_outcome == "error" || eff_outcome == "unknown" || eff_outcome == "failed"
+    if is_err {
+        rec.meta.err_count = rec.meta.err_count + 1u64
+    } else {
+        rec.meta.ok_count = rec.meta.ok_count + 1u64
+    }
+    if rec.config.enabled && !rec.session_dir.is_empty() {
+        traj_append_step_jsonl(rec.session_dir, step.clone())
+        traj_write_meta(rec.session_dir, rec.meta.clone())
+    }
+    step
+}
+
+/// Dual-capture support: record a pre/post AX + visual hash pair (`kind = "dual_observe"`).
+pub fn TrajectoryRecorder.record_dual_observation(
+    mut rec: TrajectoryRecorder,
+    action: str,
+    app_bundle_id: str,
+    pre_ax_sha256: str,
+    pre_visual_sha256: str,
+    post_ax_sha256: str,
+    post_visual_sha256: str,
+    element_count: u64,
+    duration_ms: u64,
+) -> TrajectoryStep needs { std.sys.Fs, std.sys.Clock } {
+    rec.meta.dual_capture = true
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("pre_ax_sha256", pre_ax_sha256.trim())
+    w.field_str("pre_visual_sha256", pre_visual_sha256.trim())
+    w.field_str("post_ax_sha256", post_ax_sha256.trim())
+    w.field_str("post_visual_sha256", post_visual_sha256.trim())
+    w.field_bool("ax_changed", pre_ax_sha256.trim() != post_ax_sha256.trim())
+    w.field_bool("visual_changed", pre_visual_sha256.trim() != post_visual_sha256.trim())
+    w.end_object()
+    let pair_json = w.finish()
+    rec.record_step(
+        "dual_observe",
+        action,
+        pair_json,
+        "done",
+        duration_ms,
+        app_bundle_id,
+        element_count,
+        post_visual_sha256,
+        "",
+    )
+}
+
+priv struct TrajSessionRecord {
+    meta: TrajectorySessionMeta
+    session_dir: str
+    bytes: u64
+}
+
+priv fn traj_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn traj_session_bytes(session_dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    let rd_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(session_dir)
+    if rd_res is .Ok(entries) {
+        for i in 0..entries.len() {
+            let p = std.path.join(session_dir, entries[i].name)
+            total = total + traj_file_size(p)
+        }
+    }
+    total
+}
+
+priv fn traj_read_session_meta(session_dir: str) -> Option<TrajectorySessionMeta> needs { std.sys.Fs } {
+    let meta_path = std.path.join(session_dir, TRAJECTORY_META_FILENAME)
+    let raw = try {
+        std.sys.Fs.read_text(meta_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.json.decode<TrajectorySessionMeta>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn traj_read_steps(session_dir: str) -> Vec<TrajectoryStep> needs { std.sys.Fs } {
+    let steps_path = std.path.join(session_dir, TRAJECTORY_STEPS_FILENAME)
+    let raw = try {
+        std.sys.Fs.read_text(steps_path)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let out = Vec.new<TrajectoryStep>()
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let dec: Result<TrajectoryStep, std.json.Bad> = try std.json.decode<TrajectoryStep>(line)
+        if dec is .Ok(step) {
+            out.push(step)
+        }
+    }
+    out
+}
+
+priv fn traj_session_is_newer(a: TrajSessionRecord, b: TrajSessionRecord) -> bool {
+    if a.meta.started_at_ms != b.meta.started_at_ms {
+        a.meta.started_at_ms > b.meta.started_at_ms
+    } else {
+        std.text.cmp(a.meta.session_id, b.meta.session_id) is .Greater
+    }
+}
+
+/// Load all valid sessions under `dir`, sorted newest-first.
+priv fn traj_load_all_sessions(dir: str) -> Vec<TrajSessionRecord> needs { std.sys.Fs } {
+    let out = Vec.new<TrajSessionRecord>()
+    if dir.trim().is_empty() {
+        return out
+    }
+    let rd_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries = match move rd_res {
+        .Ok(list) => move list,
+        .Err(_) => return out,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let sdir = std.path.join(dir, entry.name)
+        if traj_read_session_meta(sdir) is .Some(meta) {
+            let bytes = traj_session_bytes(sdir)
+            out.push(TrajSessionRecord {
+                meta,
+                session_dir: sdir,
+                bytes,
+            })
+        }
+    }
+    // Stable insertion sort newest-first (deterministic across platforms).
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            if traj_session_is_newer(out[j], out[j - 1u64]) {
+                let tmp = out[j - 1u64].clone()
+                let cur = out[j].clone()
+                let _ = std.mem.replace(mut out[j - 1u64], move cur)
+                let _ = std.mem.replace(mut out[j], move tmp)
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Compact single-line JSON listing all trajectory sessions under `dir` (newest first).
+pub fn trajectory_list_json(dir: str) -> str needs { std.sys.Fs } {
+    let sessions = traj_load_all_sessions(dir)
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", TRAJECTORY_SCHEMA_VERSION)
+    w.field_str("dir", dir)
+    w.field_u64("count", sessions.len())
+    w.key("sessions")
+    w.begin_array()
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        w.begin_object()
+        w.field_str("session_id", s.meta.session_id)
+        w.field_u64("started_at_ms", s.meta.started_at_ms)
+        w.field_str("device_udid", s.meta.device_udid)
+        w.field_str("platform", s.meta.platform)
+        w.field_u64("step_count", s.meta.step_count)
+        w.field_u64("ok_count", s.meta.ok_count)
+        w.field_u64("err_count", s.meta.err_count)
+        w.field_bool("dual_capture", s.meta.dual_capture)
+        w.field_u64("bytes", s.bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Compact single-line JSON aggregating session, step, error, dual-capture, and storage stats.
+pub fn trajectory_stats_json(dir: str) -> str needs { std.sys.Fs } {
+    let sessions = traj_load_all_sessions(dir)
+    let total_steps: u64 = 0u64
+    let total_ok: u64 = 0u64
+    let total_err: u64 = 0u64
+    let dual_sessions: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        total_steps = total_steps + s.meta.step_count
+        total_ok = total_ok + s.meta.ok_count
+        total_err = total_err + s.meta.err_count
+        if s.meta.dual_capture {
+            dual_sessions = dual_sessions + 1u64
+        }
+        total_bytes = total_bytes + s.bytes
+    }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", TRAJECTORY_SCHEMA_VERSION)
+    w.field_str("dir", dir)
+    w.field_u64("session_count", sessions.len())
+    w.field_u64("total_steps", total_steps)
+    w.field_u64("total_ok", total_ok)
+    w.field_u64("total_err", total_err)
+    w.field_u64("dual_capture_sessions", dual_sessions)
+    w.field_u64("total_bytes", total_bytes)
+    w.end_object()
+    w.finish()
+}
+
+/// Compact single-line JSON inspecting one trajectory session (`meta` + full redacted `steps`).
+pub fn trajectory_inspect_json(dir: str, session_id: str) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_id = traj_validate_session_id(session_id)?
+    let sess_dir = std.path.join(dir, safe_id)
+    let .Some(meta) = traj_read_session_meta(sess_dir) else {
+        fail CoreError.coded("TRAJECTORY_NOT_FOUND", "Trajectory session '${safe_id}' not found in '${dir}'.")
+    }
+    let steps = traj_read_steps(sess_dir)
+    let bytes = traj_session_bytes(sess_dir)
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", TRAJECTORY_SCHEMA_VERSION)
+    w.field("meta", meta)
+    w.field_u64("bytes", bytes)
+    w.field_u64("step_count", steps.len())
+    w.key("steps")
+    w.begin_array()
+    for i in 0..steps.len() {
+        w.value(steps[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Prune older trajectory sessions beyond `keep_last` (newest kept), with `dry_run` preview support.
+pub fn trajectory_prune_json(dir: str, keep_last: u64, dry_run: bool) -> str needs { std.sys.Fs } {
+    let sessions = traj_load_all_sessions(dir)
+    let pruned_ids = Vec.new<str>()
+    let freed_bytes: u64 = 0u64
+    let kept_count: u64 = 0u64
+    for i in 0..sessions.len() {
+        if i < keep_last {
+            kept_count = kept_count + 1u64
+        } else {
+            let s = sessions[i]
+            pruned_ids.push(s.meta.session_id.clone())
+            freed_bytes = freed_bytes + s.bytes
+            if !dry_run {
+                let _ = try { std.sys.Fs.remove_tree(s.session_dir)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("dir", dir)
+    w.field_bool("dry_run", dry_run)
+    w.field_u64("keep_last", keep_last)
+    w.field_u64("kept_count", kept_count)
+    w.field_u64("pruned_count", pruned_ids.len())
+    w.field_u64("freed_bytes", freed_bytes)
+    w.key("pruned_sessions")
+    w.begin_array()
+    for i in 0..pruned_ids.len() {
+        w.str(pruned_ids[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Extract a deterministic action replay sequence with inter-step timing deltas (`delta_ms`).
+pub fn trajectory_replay_plan_json(dir: str, session_id: str) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_id = traj_validate_session_id(session_id)?
+    let sess_dir = std.path.join(dir, safe_id)
+    let .Some(meta) = traj_read_session_meta(sess_dir) else {
+        fail CoreError.coded("TRAJECTORY_NOT_FOUND", "Trajectory session '${safe_id}' not found in '${dir}'.")
+    }
+    let steps = traj_read_steps(sess_dir)
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", TRAJECTORY_SCHEMA_VERSION)
+    w.field_str("session_id", meta.session_id)
+    w.field_str("device_udid", meta.device_udid)
+    w.field_str("platform", meta.platform)
+    w.key("plan")
+    w.begin_array()
+    let prev_ts: u64 = 0u64
+    let replay_count: u64 = 0u64
+    let total_delta_ms: u64 = 0u64
+    for i in 0..steps.len() {
+        let st = steps[i]
+        let delta_ms: u64 = if prev_ts == 0u64 || st.timestamp_ms <= prev_ts {
+            0u64
+        } else {
+            st.timestamp_ms - prev_ts
+        }
+        prev_ts = st.timestamp_ms
+        if st.kind == "act" || st.kind == "wait" {
+            total_delta_ms = total_delta_ms + delta_ms
+            w.begin_object()
+            w.field_u64("index", replay_count)
+            w.field_u64("seq", st.seq)
+            w.field_str("kind", st.kind)
+            w.field_str("action", st.action)
+            w.field_str("params_redacted", st.params_redacted)
+            w.field_str("app_bundle_id", st.app_bundle_id)
+            w.field_u64("delta_ms", delta_ms)
+            w.field_u64("duration_ms", st.duration_ms)
+            w.field_str("expected_outcome", st.outcome)
+            w.end_object()
+            replay_count = replay_count + 1u64
+        }
+    }
+    w.end_array()
+    w.field_u64("replay_steps", replay_count)
+    w.field_u64("total_steps", steps.len())
+    w.field_u64("estimated_elapsed_ms", total_delta_ms)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Trajectory Flywheel: Compile -> Maestro YAML, Diff, HTML Viewer, GC & PII Redaction
+// ---------------------------------------------------------------------------
+
+/// Redact both secrets (tokens/keys/passwords) and PII/NER spans (cards/RRN/SSN/email/phone).
+pub fn redact_trajectory_pii(input: str) -> str {
+    let s1 = redact_text_secrets(input)
+    redact_pii_text(s1)
+}
+
+priv fn traj_parse_jsonl_steps(jsonl: str) -> Vec<TrajectoryStep> {
+    let out: Vec<TrajectoryStep> = Vec.new()
+    let lines = jsonl.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        let dec: Result<TrajectoryStep, std.json.Bad> = try std.json.decode<TrajectoryStep>(line)
+        match move dec {
+            .Ok(st) => out.push(move st),
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
+priv fn traj_is_excluded_from_compile(st: TrajectoryStep) -> bool {
+    let k = ascii_lower(st.kind.trim())
+    let a = ascii_lower(st.action.trim())
+    if st.outcome != "done" || st.error_code.trim().len() > 0u64 {
+        return true
+    }
+    if k == "observe" || k == "dual_observe" || k == "wait" {
+        return true
+    }
+    if a == "observe" || a == "observe_after_tap" || a == "status" || a == "screenshot"
+        || a == "wait" || a == "wait_stable" || a == "sleep"
+        || a == "fill_secret" || a == "type_secret" || a == "auth" || a == "unlock"
+    {
+        return true
+    }
+    false
+}
+
+priv fn traj_extract_json_string_field(raw_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw_json.trim())
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(bytes.view_of(), 32u64)
+    match move res {
+        .Ok(jv) => match jv {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if keys.get(i) == field && i < values.len() {
+                        match values.get(i) {
+                            .Str { value } => return .Some(value.clone()),
+                            _ => return .None,
+                        }
+                    }
+                }
+                .None
+            },
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Compile a trajectory JSONL trace into a clean, parameterized, Maestro-compatible YAML flow
+/// wrapped in compact single-line JSON. Skips observe/wait/failed/secret/sensitive steps.
+pub fn compile_trajectory_jsonl(jsonl: str) -> str {
+    let steps = traj_parse_jsonl_steps(jsonl)
+    let app_id: str = ""
+    let compiled_actions: Vec<str> = Vec.new()
+    let compiled_targets: Vec<str> = Vec.new()
+    let compiled_params: Vec<str> = Vec.new()
+    let param_names: Vec<str> = Vec.new()
+    let param_defaults: Vec<str> = Vec.new()
+
+    let skipped: u64 = 0u64
+    let sensitive_skipped: u64 = 0u64
+
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        if app_id.len() == 0u64 && st.app_bundle_id.trim().len() > 0u64 {
+            app_id = st.app_bundle_id.trim().clone()
+        }
+        let act_low = ascii_lower(st.action.trim())
+        if act_low == "fill_secret" || act_low == "type_secret" || act_low == "auth" || act_low == "unlock"
+            || is_sensitive_surface_text(st.params_redacted)
+        {
+            skipped = skipped + 1u64
+            sensitive_skipped = sensitive_skipped + 1u64
+            continue
+        }
+        if traj_is_excluded_from_compile(st) {
+            skipped = skipped + 1u64
+            continue
+        }
+
+        let safe_params = redact_trajectory_pii(st.params_redacted)
+        let target: str = if traj_extract_json_string_field(safe_params, "label") is .Some(lbl) {
+            lbl
+        } else if traj_extract_json_string_field(safe_params, "target") is .Some(tgt) {
+            tgt
+        } else if traj_extract_json_string_field(safe_params, "direction") is .Some(dir) {
+            dir
+        } else if traj_extract_json_string_field(safe_params, "bundle_id") is .Some(bid) {
+            bid
+        } else {
+            ""
+        }
+
+        if act_low == "type" || act_low == "fill" || act_low == "input_text" {
+            let p_idx = param_names.len() + 1u64
+            let p_name = "input_${p_idx}"
+            let def_val = match traj_extract_json_string_field(safe_params, "text") {
+                .Some(t) => redact_trajectory_pii(t),
+                .None => "",
+            }
+            param_names.push(p_name.clone())
+            param_defaults.push(move def_val)
+            compiled_actions.push(act_low)
+            compiled_targets.push("$${${p_name}}")
+            compiled_params.push(move safe_params)
+        } else {
+            compiled_actions.push(act_low)
+            compiled_targets.push(move target)
+            compiled_params.push(move safe_params)
+        }
+    }
+
+    let yaml = std.text.with_capacity(512u64)
+    let eff_app = if app_id.len() > 0u64 { app_id.clone() } else { "com.apple.springboard" }
+    yaml.push("appId: ${eff_app}\n")
+    yaml.push("---\n")
+    yaml.push("- launchApp\n")
+    for i in 0u64..compiled_actions.len() {
+        let act = compiled_actions[i]
+        let tgt = compiled_targets[i]
+        if act == "tap" || act == "double_tap" || act == "long_press" {
+            let q = std.json.encode(tgt)
+            yaml.push("- tapOn: ${q}\n")
+        } else if act == "type" || act == "fill" || act == "input_text" {
+            let q = std.json.encode(tgt)
+            yaml.push("- inputText: ${q}\n")
+        } else if act == "swipe" || act == "scroll" {
+            let dir_s = if tgt.len() > 0u64 { tgt } else { "up" }
+            yaml.push("- scroll: ${dir_s}\n")
+        } else if act == "home" {
+            yaml.push("- pressKey: Home\n")
+        } else if act == "launch" || act == "open" {
+            let q = std.json.encode(if tgt.len() > 0u64 { tgt } else { eff_app })
+            yaml.push("- launchApp: ${q}\n")
+        } else {
+            let q = std.json.encode(act)
+            yaml.push("- action: ${q}\n")
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("format", "maestro-yaml-v1")
+    w.field_str("app_id", eff_app)
+    w.field_u64("source_step_count", steps.len())
+    w.field_u64("compiled_step_count", compiled_actions.len())
+    w.field_u64("skipped_step_count", skipped)
+    w.field_u64("redacted_or_tainted_skipped", sensitive_skipped)
+    w.key("parameters")
+    w.begin_array()
+    for i in 0u64..param_names.len() {
+        w.begin_object()
+        w.field_str("name", param_names[i])
+        w.field_str("default_redacted", param_defaults[i])
+        w.end_object()
+    }
+    w.end_array()
+    w.key("steps")
+    w.begin_array()
+    for i in 0u64..compiled_actions.len() {
+        w.begin_object()
+        w.field_u64("index", i)
+        w.field_str("action", compiled_actions[i])
+        w.field_str("target", compiled_targets[i])
+        w.field_str("params_redacted", compiled_params[i])
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("yaml", yaml)
+    w.end_object()
+    w.finish()
+}
+
+/// Compare two JSONL trajectories step-by-step, isolating the first divergence,
+/// latency regression, and failure root cause as compact single-line JSON.
+pub fn diff_trajectories_jsonl(a_jsonl: str, b_jsonl: str) -> str {
+    let a = traj_parse_jsonl_steps(a_jsonl)
+    let b = traj_parse_jsonl_steps(b_jsonl)
+    let max_n = std.num.max<u64>(a.len(), b.len())
+
+    let total_a_ms: u64 = 0u64
+    let total_b_ms: u64 = 0u64
+    for i in 0u64..a.len() {
+        total_a_ms = total_a_ms + a[i].duration_ms
+    }
+    for i in 0u64..b.len() {
+        total_b_ms = total_b_ms + b[i].duration_ms
+    }
+    let latency_regression_ms: i64 = total_b_ms.to_i64() - total_a_ms.to_i64()
+
+    let first_div: i64 = -1i64
+    let overall_cause: str = "none"
+    let matched_count: u64 = 0u64
+    let diverged_count: u64 = 0u64
+
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("steps_a", a.len())
+    w.field_u64("steps_b", b.len())
+    w.field_u64("total_duration_a_ms", total_a_ms)
+    w.field_u64("total_duration_b_ms", total_b_ms)
+    w.field_i64("latency_regression_ms", latency_regression_ms)
+    w.key("step_diffs")
+    w.begin_array()
+
+    for i in 0u64..max_n {
+        w.begin_object()
+        w.field_u64("index", i)
+        if i < a.len() && i < b.len() {
+            let sa = a[i]
+            let sb = b[i]
+            let dur_delta = sb.duration_ms.to_i64() - sa.duration_ms.to_i64()
+            let cause: str = if sa.error_code.len() == 0u64 && sb.error_code.len() > 0u64 {
+                "error_introduced"
+            } else if sa.error_code.len() > 0u64 && sb.error_code.len() == 0u64 {
+                "error_resolved"
+            } else if sa.action != sb.action {
+                "action_mismatch"
+            } else if sa.outcome != sb.outcome {
+                "outcome_mismatch"
+            } else if sa.app_bundle_id != sb.app_bundle_id {
+                "app_drift"
+            } else if sa.screenshot_sha256.len() > 0u64
+                && sb.screenshot_sha256.len() > 0u64
+                && sa.screenshot_sha256 != sb.screenshot_sha256
+            {
+                "screen_drift"
+            } else {
+                "none"
+            }
+            let status: str = if cause == "none" { "match" } else { "diverged" }
+            if status == "match" {
+                matched_count = matched_count + 1u64
+            } else {
+                diverged_count = diverged_count + 1u64
+                if first_div < 0i64 {
+                    first_div = i.to_i64()
+                    overall_cause = cause.clone()
+                }
+            }
+            w.field_str("status", status)
+            w.field_str("root_cause", cause)
+            w.field_str("action_a", sa.action)
+            w.field_str("action_b", sb.action)
+            w.field_str("outcome_a", sa.outcome)
+            w.field_str("outcome_b", sb.outcome)
+            w.field_str("error_a", sa.error_code)
+            w.field_str("error_b", sb.error_code)
+            w.field_i64("duration_delta_ms", dur_delta)
+        } else if i < a.len() {
+            let sa = a[i]
+            diverged_count = diverged_count + 1u64
+            if first_div < 0i64 {
+                first_div = i.to_i64()
+                overall_cause = "step_count_mismatch"
+            }
+            w.field_str("status", "only_in_a")
+            w.field_str("root_cause", "step_count_mismatch")
+            w.field_str("action_a", sa.action)
+            w.field_str("action_b", "")
+            w.field_str("outcome_a", sa.outcome)
+            w.field_str("outcome_b", "")
+            w.field_str("error_a", sa.error_code)
+            w.field_str("error_b", "")
+            w.field_i64("duration_delta_ms", 0i64 - sa.duration_ms.to_i64())
+        } else {
+            let sb = b[i]
+            diverged_count = diverged_count + 1u64
+            if first_div < 0i64 {
+                first_div = i.to_i64()
+                overall_cause = "step_count_mismatch"
+            }
+            w.field_str("status", "only_in_b")
+            w.field_str("root_cause", "step_count_mismatch")
+            w.field_str("action_a", "")
+            w.field_str("action_b", sb.action)
+            w.field_str("outcome_a", "")
+            w.field_str("outcome_b", sb.outcome)
+            w.field_str("error_a", "")
+            w.field_str("error_b", sb.error_code)
+            w.field_i64("duration_delta_ms", sb.duration_ms.to_i64())
+        }
+        w.end_object()
+    }
+
+    w.end_array()
+    if overall_cause == "none" && latency_regression_ms > 500i64 {
+        overall_cause = "latency_regression"
+    }
+    w.field_bool("identical", diverged_count == 0u64)
+    w.field_u64("matched_steps", matched_count)
+    w.field_u64("diverged_steps", diverged_count)
+    w.field_i64("first_divergence_index", first_div)
+    w.field_str("root_cause", overall_cause)
+    w.end_object()
+    w.finish()
+}
+
+priv fn traj_html_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 16u64)
+    for ch: u32 in s.chars() {
+        if ch == 38u32 {
+            out.push("&amp;")
+        } else if ch == 60u32 {
+            out.push("&lt;")
+        } else if ch == 62u32 {
+            out.push("&gt;")
+        } else if ch == 34u32 {
+            out.push("&quot;")
+        } else if ch == 39u32 {
+            out.push("&#39;")
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+/// Render a self-contained, zero-CDN dark-mode HTML5 trace viewer for a JSONL trajectory.
+pub fn render_trajectory_html(jsonl: str, title: str) -> str {
+    let steps = traj_parse_jsonl_steps(jsonl)
+    let ok_n: u64 = 0u64
+    let err_n: u64 = 0u64
+    let total_ms: u64 = 0u64
+    let max_dur: u64 = 1u64
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        total_ms = total_ms + st.duration_ms
+        if st.duration_ms > max_dur {
+            max_dur = st.duration_ms
+        }
+        if st.error_code.trim().len() == 0u64 && st.outcome == "done" {
+            ok_n = ok_n + 1u64
+        } else {
+            err_n = err_n + 1u64
+        }
+    }
+
+    let safe_title = traj_html_escape(if title.trim().len() > 0u64 { title.trim().clone() } else { "agent-iphone Trajectory Trace" })
+    let out = std.text.with_capacity(2048u64 + steps.len() * 256u64)
+    out.push("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push("<title>${safe_title}</title><style>")
+    out.push("body{margin:0;padding:24px;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;}")
+    out.push("h1{margin:0 0 8px;font-size:20px;} .meta{display:flex;gap:16px;margin-bottom:16px;color:#8b949e;font-size:13px;}")
+    out.push("input{width:100%;max-width:420px;padding:8px 12px;margin-bottom:16px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#e6edf3;}")
+    out.push("table{width:100%;border-collapse:collapse;font-size:13px;} th,td{padding:8px 10px;border-bottom:1px solid #21262d;text-align:left;vertical-align:top;}")
+    out.push("th{color:#8b949e;font-weight:600;} .ok{color:#3fb950;} .err{color:#f85149;} code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;}")
+    out.push(".bar{height:6px;border-radius:3px;background:#58a6ff;margin-top:4px;}")
+    out.push("</style></head><body>")
+    out.push("<h1>${safe_title}</h1>")
+    out.push("<div class=\"meta\"><span>Steps: <strong>${steps.len()}</strong></span><span class=\"ok\">OK: <strong>${ok_n}</strong></span><span class=\"err\">Errors: <strong>${err_n}</strong></span><span>Total: <strong>${total_ms} ms</strong></span></div>")
+    out.push("<input id=\"q\" type=\"search\" placeholder=\"Filter steps by action, app, or outcome...\">")
+    out.push("<table><thead><tr><th>#</th><th>Kind</th><th>Action</th><th>App</th><th>Outcome</th><th>Duration</th><th>Params (Redacted)</th></tr></thead><tbody id=\"rows\">")
+
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        let is_ok = st.error_code.trim().len() == 0u64 && st.outcome == "done"
+        let cls = if is_ok { "ok" } else { "err" }
+        let pct = std.num.min<u64>(100u64, (st.duration_ms * 100u64) / max_dur)
+        let esc_kind = traj_html_escape(st.kind)
+        let esc_act = traj_html_escape(st.action)
+        let esc_app = traj_html_escape(st.app_bundle_id)
+        let esc_out = traj_html_escape(if st.error_code.len() > 0u64 { "${st.outcome} (${st.error_code})" } else { st.outcome.clone() })
+        let esc_params = traj_html_escape(redact_trajectory_pii(st.params_redacted))
+        out.push("<tr><td>${st.seq}</td><td>${esc_kind}</td><td><code>${esc_act}</code></td><td><code>${esc_app}</code></td><td class=\"${cls}\">${esc_out}</td><td>${st.duration_ms} ms<div class=\"bar\" style=\"width:${pct}%\"></div></td><td><code>${esc_params}</code></td></tr>")
+    }
+
+    out.push("</tbody></table><script>")
+    out.push("const q=document.getElementById('q'),rows=Array.from(document.querySelectorAll('#rows tr'));")
+    out.push("q.addEventListener('input',()=>{const v=q.value.toLowerCase();rows.forEach(r=>{r.style.display=r.textContent.toLowerCase().includes(v)?'':'none';});});")
+    out.push("</script></body></html>")
+    out
+}
+
+/// Garbage-collect trajectory sessions exceeding `max_sessions` OR `max_bytes` disk budget.
+/// Keeps newest sessions first; returns compact single-line JSON report.
+pub fn gc_trajectory_dir_json(
+    dir: str,
+    max_sessions: u64,
+    max_bytes: u64,
+    dry_run: bool,
+) -> str needs { std.sys.Fs } {
+    let sessions = traj_load_all_sessions(dir)
+    let kept_count: u64 = 0u64
+    let kept_bytes: u64 = 0u64
+    let deleted_count: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    let deleted_ids: Vec<str> = Vec.new()
+
+    for i in 0u64..sessions.len() {
+        let s = sessions[i]
+        let over_count = max_sessions > 0u64 && kept_count >= max_sessions
+        let over_bytes = max_bytes > 0u64 && (kept_bytes + s.bytes) > max_bytes && kept_count > 0u64
+        if over_count || over_bytes {
+            deleted_count = deleted_count + 1u64
+            freed_bytes = freed_bytes + s.bytes
+            deleted_ids.push(s.meta.session_id.clone())
+            if !dry_run {
+                let _ = try { std.sys.Fs.remove_tree(s.session_dir)? } catch { std.sys.IoError { .. } => () }
+            }
+        } else {
+            kept_count = kept_count + 1u64
+            kept_bytes = kept_bytes + s.bytes
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("dir", dir)
+    w.field_bool("dry_run", dry_run)
+    w.field_u64("max_sessions", max_sessions)
+    w.field_u64("max_bytes", max_bytes)
+    w.field_u64("kept_count", kept_count)
+    w.field_u64("deleted_count", deleted_count)
+    w.field_u64("freed_bytes", freed_bytes)
+    w.field_u64("remaining_bytes", kept_bytes)
+    w.key("deleted_session_ids")
+    w.begin_array()
+    for i in 0u64..deleted_ids.len() {
+        w.str(deleted_ids[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+test "core_trajectory_pr45_capture_stats_inspect_prune_and_redaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_traj")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        assert resolve_trajectory_dir(dir) == dir
+        assert !TrajectoryConfig.default().enabled
+
+        let cfg = TrajectoryConfig {
+            enabled: true,
+            dual_capture: true,
+            dir: dir.clone(),
+            max_sessions: 10u64,
+            max_bytes: DEFAULT_TRAJECTORY_MAX_BYTES,
+        }
+
+        // Session 1: verify secret redaction + dual capture + error counting
+        let r1 = TrajectoryRecorder.start(cfg.clone(), "sess-001", "00008140-TEST-1", "ios")?
+        let fake_scheme = "Bearer"
+        let fake_bearer_tok = "supersecret987654321"
+        let fake_key_pfx = "sk"
+        let fake_key_val = "${fake_key_pfx}-proj-1234567890abcdefghij"
+        let s1_params = "{\"header\":\"${fake_scheme} ${fake_bearer_tok}\",\"api_key\":\"${fake_key_val}\"}"
+        let s1 = r1.record_step(
+            "observe",
+            "observe",
+            s1_params,
+            "done",
+            45u64,
+            "com.apple.Preferences",
+            12u64,
+            "aaaa1111",
+            "",
+        )
+        assert s1.seq == 1u64
+        assert !s1.params_redacted.contains(fake_bearer_tok)
+        assert !s1.params_redacted.contains(fake_key_val)
+
+        let s2 = r1.record_step(
+            "act",
+            "tap",
+            "{\"label\":\"General\",\"password\":\"hunter2secret\"}",
+            "done",
+            120u64,
+            "com.apple.Preferences",
+            12u64,
+            "bbbb2222",
+            "",
+        )
+        assert s2.seq == 2u64
+        assert !s2.params_redacted.contains("hunter2secret")
+
+        let s3 = r1.record_dual_observation(
+            "observe_after_tap",
+            "com.apple.Preferences",
+            "ax-pre-111",
+            "vis-pre-111",
+            "ax-post-222",
+            "vis-post-222",
+            14u64,
+            88u64,
+        )
+        assert s3.kind == "dual_observe"
+        assert s3.params_redacted.contains("\"ax_changed\":true")
+        assert s3.params_redacted.contains("\"visual_changed\":true")
+        assert s3.screenshot_sha256 == "vis-post-222"
+
+        let s4 = r1.record_step(
+            "act",
+            "swipe",
+            "{\"direction\":\"up\"}",
+            "unknown",
+            300u64,
+            "com.apple.Preferences",
+            14u64,
+            "",
+            "HID_INTERRUPTED",
+        )
+        assert s4.error_code == "HID_INTERRUPTED"
+        assert r1.meta.step_count == 4u64
+        assert r1.meta.ok_count == 3u64
+        assert r1.meta.err_count == 1u64
+
+        // Session 2 and Session 3 for list/stats/prune verification
+        let r2 = TrajectoryRecorder.start(cfg.clone(), "sess-002", "00008140-TEST-1", "ios")?
+        let _ = r2.record_step("act", "home", "{}", "done", 30u64, "com.apple.springboard", 5u64, "", "")
+        let r3 = TrajectoryRecorder.start(cfg.clone(), "sess-003", "00008140-TEST-1", "ios")?
+        let _ = r3.record_step("wait", "wait_stable", "{\"timeout_ms\":500}", "done", 200u64, "com.apple.springboard", 5u64, "", "")
+
+        // List & Stats
+        let list_j = trajectory_list_json(dir)
+        assert !list_j.contains("\n")
+        assert list_j.contains("\"count\":3")
+        assert list_j.contains("\"sess-001\"")
+        assert list_j.contains("\"sess-003\"")
+
+        let stats_j = trajectory_stats_json(dir)
+        assert !stats_j.contains("\n")
+        assert stats_j.contains("\"session_count\":3")
+        assert stats_j.contains("\"total_steps\":6")
+        assert stats_j.contains("\"total_ok\":5")
+        assert stats_j.contains("\"total_err\":1")
+
+        // Inspect & zero-secret check on disk
+        let insp_j = trajectory_inspect_json(dir, "sess-001")?
+        assert !insp_j.contains("\n")
+        assert insp_j.contains("\"step_count\":4")
+        assert !insp_j.contains("supersecret987654321")
+        assert !insp_j.contains("hunter2secret")
+
+        // Replay plan extracts act + wait steps with timing deltas
+        let replay_j = trajectory_replay_plan_json(dir, "sess-001")?
+        assert !replay_j.contains("\n")
+        assert replay_j.contains("\"replay_steps\":2")
+        assert replay_j.contains("\"action\":\"tap\"")
+        assert replay_j.contains("\"action\":\"swipe\"")
+
+        // Prune dry-run does not delete; real prune keeps newest 1
+        let dry_j = trajectory_prune_json(dir, 1u64, true)
+        assert dry_j.contains("\"dry_run\":true")
+        assert dry_j.contains("\"pruned_count\":2")
+        assert trajectory_list_json(dir).contains("\"count\":3")
+
+        let real_j = trajectory_prune_json(dir, 1u64, false)
+        assert real_j.contains("\"dry_run\":false")
+        assert real_j.contains("\"pruned_count\":2")
+        assert real_j.contains("\"kept_count\":1")
+        assert trajectory_list_json(dir).contains("\"count\":1")
+
+        // Path traversal refused
+        let bad_id = try trajectory_inspect_json(dir, "../escape")
+        assert bad_id is .Err(CoreError { code: "INVALID_SESSION_ID", .. })
+    }
+}
+
+test "core_trajectory_v050_compile_diff_html_and_gc" {
+    // 1. Build synthetic JSONL trajectory A (with observe, tap, type, secret step)
+    let st1 = TrajectoryStep {
+        seq: 1u64,
+        timestamp_ms: 1000u64,
+        kind: "observe",
+        action: "observe",
+        params_redacted: "{}",
+        outcome: "done",
+        duration_ms: 40u64,
+        app_bundle_id: "com.apple.Preferences",
+        element_count: 10u64,
+        screenshot_sha256: "aaaa1111",
+        error_code: "",
+    }
+    let st2 = TrajectoryStep {
+        seq: 2u64,
+        timestamp_ms: 1100u64,
+        kind: "act",
+        action: "tap",
+        params_redacted: "{\"label\":\"General\"}",
+        outcome: "done",
+        duration_ms: 120u64,
+        app_bundle_id: "com.apple.Preferences",
+        element_count: 10u64,
+        screenshot_sha256: "bbbb2222",
+        error_code: "",
+    }
+    let st3 = TrajectoryStep {
+        seq: 3u64,
+        timestamp_ms: 1250u64,
+        kind: "act",
+        action: "type",
+        params_redacted: "{\"text\":\"alice@example.com\"}",
+        outcome: "done",
+        duration_ms: 90u64,
+        app_bundle_id: "com.apple.Preferences",
+        element_count: 10u64,
+        screenshot_sha256: "cccc3333",
+        error_code: "",
+    }
+    let st4 = TrajectoryStep {
+        seq: 4u64,
+        timestamp_ms: 1400u64,
+        kind: "act",
+        action: "fill_secret",
+        params_redacted: "{\"handle\":\"sec-1\"}",
+        outcome: "done",
+        duration_ms: 80u64,
+        app_bundle_id: "com.apple.Preferences",
+        element_count: 10u64,
+        screenshot_sha256: "dddd4444",
+        error_code: "",
+    }
+    let jsonl_a = "${std.json.encode(st1)}\n${std.json.encode(st2)}\n${std.json.encode(st3)}\n${std.json.encode(st4)}\n"
+
+    // Compile filters observe + fill_secret and parameterizes type text without leaking PII
+    let compiled = compile_trajectory_jsonl(jsonl_a)
+    assert !compiled.contains("\n")
+    assert compiled.contains("\"compiled_step_count\":2")
+    assert compiled.contains("\"redacted_or_tainted_skipped\":1")
+    assert !compiled.contains("alice@example.com")
+    assert compiled.contains("tapOn")
+    assert compiled.contains("inputText")
+
+    // Diff detects error_introduced at step index 1
+    let st2_err = TrajectoryStep {
+        seq: 2u64,
+        timestamp_ms: 1100u64,
+        kind: "act",
+        action: "tap",
+        params_redacted: "{\"label\":\"General\"}",
+        outcome: "failed",
+        duration_ms: 420u64,
+        app_bundle_id: "com.apple.Preferences",
+        element_count: 10u64,
+        screenshot_sha256: "bbbb2222",
+        error_code: "ELEMENT_NOT_FOUND",
+    }
+    let jsonl_b = "${std.json.encode(st1)}\n${std.json.encode(st2_err)}\n"
+    let diff_j = diff_trajectories_jsonl(jsonl_a, jsonl_b)
+    assert !diff_j.contains("\n")
+    assert diff_j.contains("\"first_divergence_index\":1")
+    assert diff_j.contains("\"root_cause\":\"error_introduced\"")
+    assert diff_j.contains("\"identical\":false")
+
+    // HTML viewer is self-contained, zero-CDN, HTML-escaped, and PII-redacted
+    let html = render_trajectory_html(jsonl_a, "Run <script>alert(1)</script>")
+    assert html.starts_with("<!DOCTYPE html>")
+    assert !html.contains("<script>alert(1)</script>")
+    assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !html.contains("alice@example.com")
+    assert !html.contains("https://cdn.")
+
+    // Disk GC respects max_sessions & max_bytes
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_gc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let cfg = TrajectoryConfig {
+            enabled: true,
+            dual_capture: false,
+            dir: dir.clone(),
+            max_sessions: 10u64,
+            max_bytes: DEFAULT_TRAJECTORY_MAX_BYTES,
+        }
+        let r1 = TrajectoryRecorder.start(cfg.clone(), "gc-001", "UDID-1", "ios")?
+        let _ = r1.record_step("act", "tap", "{}", "done", 10u64, "com.apple.Preferences", 5u64, "", "")
+        let r2 = TrajectoryRecorder.start(cfg.clone(), "gc-002", "UDID-1", "ios")?
+        let _ = r2.record_step("act", "tap", "{}", "done", 10u64, "com.apple.Preferences", 5u64, "", "")
+        let r3 = TrajectoryRecorder.start(cfg.clone(), "gc-003", "UDID-1", "ios")?
+        let _ = r3.record_step("act", "tap", "{}", "done", 10u64, "com.apple.Preferences", 5u64, "", "")
+
+        let dry = gc_trajectory_dir_json(dir, 2u64, 0u64, true)
+        assert dry.contains("\"deleted_count\":1")
+        assert dry.contains("\"dry_run\":true")
+        let real = gc_trajectory_dir_json(dir, 1u64, 0u64, false)
+        assert real.contains("\"deleted_count\":2")
+        assert real.contains("\"kept_count\":1")
+    }
+}

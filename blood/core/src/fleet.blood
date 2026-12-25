@@ -1,0 +1,907 @@
+/// Multi-device fleet registry, routing, health aggregation, and per-device runtime directory
+/// isolation for `agent_iphone_core`.
+///
+/// Mirrors `crates/agent-iphone-core/src/fleet.rs` while preserving compatibility with the
+/// lightweight `FleetDevice` / `FleetRegistry` / `DeviceFleetRouter` types in `workflows_extra.blood`.
+///
+/// Key invariants:
+/// - Strict UDID validation (`[A-Za-z0-9._:-]{3,64}`, zero path traversal).
+/// - Deterministic filesystem path sanitization (`:` -> `_`).
+/// - Case-insensitive directory convergence (N5) so mixed-case UDIDs on case-sensitive Linux
+///   filesystems never split pause/lock/journal state across two directories.
+/// - Default slot convergence (N4) via `known_default_udid` so implicit default routing and
+///   explicit UDID routing share the exact same runtime directory when referring to the same device.
+namespace agent_iphone_core
+
+pub const DEFAULT_DEVICE_SLOT: str = "default"
+pub const FLEET_DEVICES_SUBDIR: str = "devices"
+pub const UDID_MIN_LEN: u64 = 3u64
+pub const UDID_MAX_LEN: u64 = 64u64
+
+priv fn flt_is_allowed_udid_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)       // 0-9
+        || (b >= 65u8 && b <= 90u8)  // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 45u8                 // -
+        || b == 95u8                 // _
+        || b == 46u8                 // .
+        || b == 58u8                 // :
+}
+
+priv fn flt_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn flt_eq_ci(a: str, b: str) -> bool {
+    ascii_lower(a.trim()) == ascii_lower(b.trim())
+}
+
+/// Validate a device UDID for safe use in routing keys and runtime directory paths.
+/// Accepts `[A-Za-z0-9._:-]{3,64}` and rejects path traversal (`..`, `/`, `\`, leading `.`).
+pub fn validate_udid(raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    let len = trimmed.len()
+    if len < UDID_MIN_LEN || len > UDID_MAX_LEN {
+        fail CoreError.coded(
+            "INVALID_UDID",
+            "Device UDID must be ${UDID_MIN_LEN}..=${UDID_MAX_LEN} characters (got ${len}).",
+        )
+    }
+    if trimmed.starts_with(".") || trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+        fail CoreError.coded(
+            "INVALID_UDID",
+            "Device UDID '${trimmed}' contains forbidden path traversal characters.",
+        )
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0u64..bytes.len() {
+        if !flt_is_allowed_udid_byte(bytes[i]) {
+            fail CoreError.coded(
+                "INVALID_UDID",
+                "Device UDID '${trimmed}' contains an invalid character at byte offset ${i}.",
+            )
+        }
+    }
+    trimmed.clone()
+}
+
+/// Sanitize a validated UDID for cross-platform filesystem paths (`:` -> `_`).
+pub fn sanitize_udid_for_path(udid: str) -> str fails { CoreError } {
+    let valid = validate_udid(udid)?
+    valid.replace(":", "_")
+}
+
+/// Compute the isolated per-device runtime directory `<base_runtime_dir>/devices/<sanitized_udid>`.
+///
+/// N5 fix: If the exact-case directory does not exist yet but `<base_runtime_dir>/devices`
+/// already contains an entry matching case-insensitively, converge onto that existing directory
+/// so mixed-case UDID invocations never split pause/lock state on Linux.
+pub fn device_runtime_dir_for(
+    base_runtime_dir: str,
+    udid: str,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe = sanitize_udid_for_path(udid)?
+    let devices_root = std.path.join(base_runtime_dir, FLEET_DEVICES_SUBDIR)
+    let canonical = std.path.join(devices_root, safe)
+    if flt_exists(canonical) {
+        return canonical
+    }
+    if flt_exists(devices_root) {
+        let lower_safe = ascii_lower(safe)
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(devices_root)
+        if entries_res is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                let ename = entries[i].name
+                if ascii_lower(ename) == lower_safe {
+                    return std.path.join(devices_root, ename)
+                }
+            }
+        }
+    }
+    canonical
+}
+
+/// Health classification for a managed fleet device.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FleetHealthState {
+    Healthy
+    Degraded
+    Offline
+    Estopped
+    Paused
+}
+
+pub fn FleetHealthState.as_str(s: FleetHealthState) -> str {
+    match s {
+        .Healthy => "healthy",
+        .Degraded => "degraded",
+        .Offline => "offline",
+        .Estopped => "estopped",
+        .Paused => "paused",
+    }
+}
+
+pub fn FleetHealthState.parse(raw: str) -> Option<FleetHealthState> {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "healthy" | "ok" | "online" | "ready" => .Some(.Healthy),
+        "degraded" | "warn" | "warning" => .Some(.Degraded),
+        "offline" | "disconnected" | "down" => .Some(.Offline),
+        "estopped" | "estop" | "halted" => .Some(.Estopped),
+        "paused" | "human_takeover" => .Some(.Paused),
+        _ => .None,
+    }
+}
+
+pub fn FleetHealthState.is_usable(s: FleetHealthState) -> bool {
+    match s {
+        .Healthy | .Degraded => true,
+        .Offline | .Estopped | .Paused => false,
+    }
+}
+
+/// Rich managed device entry tracked by `MultiDeviceFleetRouter`.
+@derive(Eq, Show, std.Json)
+pub struct FleetDeviceRecord {
+    pub udid: str
+    pub name: str = ""
+    pub alias: str = ""
+    pub platform: str = "ios"
+    pub transport: str = "coredevice"
+    pub tags: Vec<str> = Vec.new()
+    pub health: FleetHealthState = .Healthy
+    pub runtime_dir: str = ""
+    pub endpoint: str = ""
+    pub paused: bool = false
+    pub estopped: bool = false
+    pub locked_by: str = ""
+    pub last_seen_ms: u64 = 0u64
+}
+
+pub fn FleetDeviceRecord.new(
+    udid: str,
+    name: str,
+    alias: str,
+    platform: str,
+    transport: str,
+) -> FleetDeviceRecord {
+    FleetDeviceRecord {
+        udid: udid.trim().clone(),
+        name: name.trim().clone(),
+        alias: alias.trim().clone(),
+        platform: if platform.trim().is_empty() { "ios" } else { ascii_lower(platform.trim()) },
+        transport: if transport.trim().is_empty() { "coredevice" } else { ascii_lower(transport.trim()) },
+        tags: Vec.new(),
+        health: .Healthy,
+        runtime_dir: "",
+        endpoint: "",
+        paused: false,
+        estopped: false,
+        locked_by: "",
+        last_seen_ms: 0u64,
+    }
+}
+
+pub fn FleetDeviceRecord.has_tag(rec: FleetDeviceRecord, tag: str) -> bool {
+    let needle = ascii_lower(tag.trim())
+    if needle.is_empty() {
+        return false
+    }
+    for i in 0u64..rec.tags.len() {
+        if ascii_lower(rec.tags[i].trim()) == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FleetDeviceRecord.with_tag(move rec: FleetDeviceRecord, tag: str) -> FleetDeviceRecord {
+    let clean = tag.trim()
+    if !clean.is_empty() && !rec.has_tag(clean) {
+        rec.tags.push(clean.clone())
+    }
+    rec
+}
+
+/// Filter selector for matching fleet devices by UDID, name, alias, tag, platform, transport,
+/// and operational readiness flags.
+@derive(Eq, Show, std.Json)
+pub struct FleetSelector {
+    pub udid: str = ""
+    pub name: str = ""
+    pub alias: str = ""
+    pub tag: str = ""
+    pub platform: str = ""
+    pub transport: str = ""
+    pub healthy_only: bool = false
+    pub exclude_paused: bool = false
+    pub exclude_estopped: bool = false
+}
+
+pub fn FleetSelector.empty() -> FleetSelector {
+    FleetSelector {}
+}
+
+priv fn flt_split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx = try {
+        s.find(sep)?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let lhs_v: view str = s[0u64..idx]
+    let rhs_v: view str = s[(idx + sep.len())..s.len()]
+    .Some((lhs_v.to_owned(), rhs_v.to_owned()))
+}
+
+/// Parse a compact selector string such as `"tag:qa,platform:ios,healthy:true"` or a bare
+/// token (e.g. `"iphone-lab"` matched against udid/alias/name/tag).
+pub fn FleetSelector.parse(raw: str) -> FleetSelector {
+    let sel = FleetSelector.empty()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return sel
+    }
+    let normalized = trimmed.replace(",", " ")
+    let parts = normalized.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        if flt_split_once(tok, ":") is .Some((raw_k, raw_v)) {
+            let k = ascii_lower(raw_k.trim())
+            let v = raw_v.trim().clone()
+            if k == "udid" || k == "id" {
+                sel.udid = v
+            } else if k == "name" {
+                sel.name = v
+            } else if k == "alias" {
+                sel.alias = v
+            } else if k == "tag" {
+                sel.tag = v
+            } else if k == "platform" || k == "os" {
+                sel.platform = ascii_lower(v)
+            } else if k == "transport" {
+                sel.transport = ascii_lower(v)
+            } else if k == "healthy" || k == "healthy_only" {
+                let lv = ascii_lower(v)
+                sel.healthy_only = lv == "1" || lv == "true" || lv == "yes"
+            } else if k == "exclude_paused" || k == "unpaused" {
+                let lv = ascii_lower(v)
+                sel.exclude_paused = lv == "1" || lv == "true" || lv == "yes"
+            } else if k == "exclude_estopped" || k == "active" {
+                let lv = ascii_lower(v)
+                sel.exclude_estopped = lv == "1" || lv == "true" || lv == "yes"
+            } else {
+                // Unknown key with colon (e.g. IPv6 or MAC-like UDID) -> treat as udid filter
+                sel.udid = tok.clone()
+            }
+        } else {
+            // Bare token -> set alias/name/udid fallback via `name` when unset
+            if sel.alias.is_empty() && sel.udid.is_empty() && sel.name.is_empty() {
+                sel.alias = tok.clone()
+            } else if sel.tag.is_empty() {
+                sel.tag = tok.clone()
+            }
+        }
+    }
+    sel
+}
+
+/// Evaluate whether `rec` satisfies all active criteria in `sel`.
+pub fn FleetSelector.matches(sel: FleetSelector, rec: FleetDeviceRecord) -> bool {
+    if !sel.udid.trim().is_empty() && !flt_eq_ci(rec.udid, sel.udid) {
+        return false
+    }
+    if !sel.name.trim().is_empty() {
+        let needle = ascii_lower(sel.name.trim())
+        let rname = ascii_lower(rec.name)
+        let ralias = ascii_lower(rec.alias)
+        if !rname.contains(needle) && ralias != needle {
+            return false
+        }
+    }
+    if !sel.alias.trim().is_empty() {
+        let a = sel.alias.trim()
+        let hit = flt_eq_ci(rec.alias, a)
+            || flt_eq_ci(rec.udid, a)
+            || flt_eq_ci(rec.name, a)
+            || rec.has_tag(a)
+        if !hit {
+            return false
+        }
+    }
+    if !sel.tag.trim().is_empty() && !rec.has_tag(sel.tag) {
+        return false
+    }
+    if !sel.platform.trim().is_empty() && !flt_eq_ci(rec.platform, sel.platform) {
+        return false
+    }
+    if !sel.transport.trim().is_empty() && !flt_eq_ci(rec.transport, sel.transport) {
+        return false
+    }
+    if sel.healthy_only && rec.health != .Healthy {
+        return false
+    }
+    if sel.exclude_paused && (rec.paused || rec.health == .Paused) {
+        return false
+    }
+    if sel.exclude_estopped && (rec.estopped || rec.health == .Estopped) {
+        return false
+    }
+    true
+}
+
+/// Aggregated health snapshot across all registered fleet devices.
+@derive(Eq, Show, std.Json)
+pub struct FleetHealthSummary {
+    pub total: u64 = 0u64
+    pub healthy: u64 = 0u64
+    pub degraded: u64 = 0u64
+    pub offline: u64 = 0u64
+    pub estopped: u64 = 0u64
+    pub paused: u64 = 0u64
+    pub ready_for_control: u64 = 0u64
+    pub all_healthy: bool = false
+    pub udids: Vec<str> = Vec.new()
+}
+
+/// Multi-device fleet router with UDID/alias/name/tag routing, default-slot convergence,
+/// isolated per-UDID runtime directories, and fleet health aggregation.
+pub struct MultiDeviceFleetRouter {
+    pub default_udid: Option<str> = .None
+    pub known_default_udid: Option<str> = .None
+    pub base_runtime_dir: str
+    pub devices: Vec<FleetDeviceRecord>
+}
+
+pub fn MultiDeviceFleetRouter.new(base_runtime_dir: str) -> MultiDeviceFleetRouter {
+    MultiDeviceFleetRouter {
+        default_udid: .None,
+        known_default_udid: .None,
+        base_runtime_dir: base_runtime_dir.clone(),
+        devices: Vec.new(),
+    }
+}
+
+pub fn MultiDeviceFleetRouter.with_default(
+    base_runtime_dir: str,
+    default_udid: str,
+) -> MultiDeviceFleetRouter fails { CoreError } {
+    let valid = validate_udid(default_udid)?
+    MultiDeviceFleetRouter {
+        default_udid: .Some(valid.clone()),
+        known_default_udid: .Some(valid),
+        base_runtime_dir: base_runtime_dir.clone(),
+        devices: Vec.new(),
+    }
+}
+
+/// Record the physical UDID backing the implicit `default` slot so subsequent explicit
+/// requests for that UDID converge onto `base_runtime_dir` instead of splitting state.
+pub fn MultiDeviceFleetRouter.set_known_default_udid(
+    mut router: MultiDeviceFleetRouter,
+    udid: str,
+) fails { CoreError } {
+    let valid = validate_udid(udid)?
+    router.known_default_udid = .Some(valid)
+}
+
+priv fn flt_is_default_udid(router: MultiDeviceFleetRouter, udid: str) -> bool {
+    if router.default_udid is .Some(d) {
+        if flt_eq_ci(d, udid) {
+            return true
+        }
+    }
+    if router.known_default_udid is .Some(kd) {
+        if flt_eq_ci(kd, udid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compute the isolated runtime directory for `udid` (or the default slot when `.None`
+/// or matching `default_udid`/`known_default_udid`).
+pub fn MultiDeviceFleetRouter.device_runtime_dir(
+    router: MultiDeviceFleetRouter,
+    udid: Option<str>,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    match udid {
+        .None => router.base_runtime_dir.clone(),
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || ascii_lower(trimmed) == DEFAULT_DEVICE_SLOT {
+                return router.base_runtime_dir.clone()
+            }
+            let valid = validate_udid(trimmed)?
+            if flt_is_default_udid(router, valid) {
+                return router.base_runtime_dir.clone()
+            }
+            device_runtime_dir_for(router.base_runtime_dir, valid)?
+        }
+    }
+}
+
+/// Register or update a device in the fleet, assigning its isolated runtime directory.
+pub fn MultiDeviceFleetRouter.register_device(
+    mut router: MultiDeviceFleetRouter,
+    move rec: FleetDeviceRecord,
+) -> FleetDeviceRecord needs { std.sys.Fs } fails { CoreError } {
+    let valid_udid = validate_udid(rec.udid)?
+    let rt_dir = if rec.runtime_dir.trim().is_empty() {
+        router.device_runtime_dir(.Some(valid_udid.clone()))?
+    } else {
+        rec.runtime_dir.trim().clone()
+    }
+    let normalized = FleetDeviceRecord {
+        udid: valid_udid.clone(),
+        name: rec.name.trim().clone(),
+        alias: rec.alias.trim().clone(),
+        platform: if rec.platform.trim().is_empty() { "ios" } else { ascii_lower(rec.platform.trim()) },
+        transport: if rec.transport.trim().is_empty() { "coredevice" } else { ascii_lower(rec.transport.trim()) },
+        tags: rec.tags.clone(),
+        health: rec.health,
+        runtime_dir: rt_dir,
+        endpoint: rec.endpoint.trim().clone(),
+        paused: rec.paused,
+        estopped: rec.estopped,
+        locked_by: rec.locked_by.trim().clone(),
+        last_seen_ms: rec.last_seen_ms,
+    }
+    for i in 0u64..router.devices.len() {
+        if flt_eq_ci(router.devices[i].udid, valid_udid) {
+            let _ = std.mem.replace(mut router.devices[i], normalized.clone())
+            return normalized
+        }
+    }
+    router.devices.push(normalized.clone())
+    normalized
+}
+
+/// Remove a registered device by UDID (case-insensitive). Returns `true` if removed.
+pub fn MultiDeviceFleetRouter.remove_device(
+    mut router: MultiDeviceFleetRouter,
+    udid: str,
+) -> bool {
+    let needle = udid.trim()
+    let kept: Vec<FleetDeviceRecord> = Vec.with_capacity(router.devices.len())
+    let removed = false
+    for i in 0u64..router.devices.len() {
+        if flt_eq_ci(router.devices[i].udid, needle) {
+            removed = true
+        } else {
+            kept.push(router.devices[i].clone())
+        }
+    }
+    if removed {
+        router.devices = move kept
+    }
+    removed
+}
+
+/// Resolve an optional routing key (UDID, alias, name, or `default`) into a canonical UDID
+/// (or `.None` when targeting the unpinned default slot).
+pub fn MultiDeviceFleetRouter.resolve_udid(
+    router: MultiDeviceFleetRouter,
+    requested: Option<str>,
+) -> Option<str> fails { CoreError } {
+    match requested {
+        .None => match router.default_udid {
+            .Some(d) => .Some(d.clone()),
+            .None => match router.known_default_udid {
+                .Some(kd) => .Some(kd.clone()),
+                .None => .None,
+            },
+        },
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || ascii_lower(trimmed) == DEFAULT_DEVICE_SLOT {
+                return match router.default_udid {
+                    .Some(d) => .Some(d.clone()),
+                    .None => match router.known_default_udid {
+                        .Some(kd) => .Some(kd.clone()),
+                        .None => .None,
+                    },
+                }
+            }
+            // 1. Exact/case-insensitive UDID match among registered devices
+            for i in 0u64..router.devices.len() {
+                if flt_eq_ci(router.devices[i].udid, trimmed) {
+                    return .Some(router.devices[i].udid.clone())
+                }
+            }
+            // 2. Alias match
+            for i in 0u64..router.devices.len() {
+                if !router.devices[i].alias.is_empty() && flt_eq_ci(router.devices[i].alias, trimmed) {
+                    return .Some(router.devices[i].udid.clone())
+                }
+            }
+            // 3. Name match (exact case-insensitive)
+            for i in 0u64..router.devices.len() {
+                if !router.devices[i].name.is_empty() && flt_eq_ci(router.devices[i].name, trimmed) {
+                    return .Some(router.devices[i].udid.clone())
+                }
+            }
+            // 4. Direct validated UDID (for dynamically discovered devices not yet registered)
+            let valid = validate_udid(trimmed)?
+            .Some(valid)
+        }
+    }
+}
+
+/// Resolve a routing key (UDID, alias, name, or default) to a registered `FleetDeviceRecord`.
+pub fn MultiDeviceFleetRouter.resolve_device(
+    router: MultiDeviceFleetRouter,
+    requested: Option<str>,
+) -> FleetDeviceRecord fails { CoreError } {
+    let target_udid_opt = router.resolve_udid(requested)?
+    match target_udid_opt {
+        .Some(udid) => {
+            for i in 0u64..router.devices.len() {
+                if flt_eq_ci(router.devices[i].udid, udid) {
+                    return router.devices[i].clone()
+                }
+            }
+            fail CoreError.coded("FLEET_DEVICE_NOT_FOUND", "No registered fleet device matches '${udid}'.")
+        }
+        .None => {
+            if router.devices.len() == 1u64 {
+                return router.devices[0u64].clone()
+            }
+            fail CoreError.coded(
+                "FLEET_DEVICE_NOT_FOUND",
+                "No default fleet device configured and ${router.devices.len()} devices registered.",
+            )
+        }
+    }
+}
+
+/// Return all registered fleet devices matching `sel`.
+pub fn MultiDeviceFleetRouter.select_devices(
+    router: MultiDeviceFleetRouter,
+    sel: FleetSelector,
+) -> Vec<FleetDeviceRecord> {
+    let out: Vec<FleetDeviceRecord> = Vec.new()
+    for i in 0u64..router.devices.len() {
+        if sel.matches(router.devices[i]) {
+            out.push(router.devices[i].clone())
+        }
+    }
+    out
+}
+
+/// Resolve a `FleetSelector` to the single highest-priority matching device (preferring healthy).
+pub fn MultiDeviceFleetRouter.resolve_by_selector(
+    router: MultiDeviceFleetRouter,
+    sel: FleetSelector,
+) -> FleetDeviceRecord fails { CoreError } {
+    let matched = router.select_devices(sel)
+    if matched.is_empty() {
+        fail CoreError.coded("FLEET_DEVICE_NOT_FOUND", "No fleet device matched the requested selector.")
+    }
+    for i in 0u64..matched.len() {
+        if matched[i].health == .Healthy && !matched[i].paused && !matched[i].estopped {
+            return matched[i].clone()
+        }
+    }
+    matched[0u64].clone()
+}
+
+/// Return a deterministically sorted list of active UDIDs in the fleet.
+pub fn MultiDeviceFleetRouter.list_active_udids(router: MultiDeviceFleetRouter) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(router.devices.len())
+    for i in 0u64..router.devices.len() {
+        out.push(router.devices[i].udid.clone())
+    }
+    for i in 1u64..out.len() {
+        let j = i
+        while j > 0u64 && (std.text.cmp(out[j - 1u64], out[j]) is .Greater) {
+            let cur = out[j].clone()
+            let prev = out[j - 1u64].clone()
+            let _ = std.mem.replace(mut out[j], move prev)
+            let _ = std.mem.replace(mut out[j - 1u64], move cur)
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+/// Update the health state of a registered device by UDID.
+pub fn MultiDeviceFleetRouter.set_health(
+    mut router: MultiDeviceFleetRouter,
+    udid: str,
+    health: FleetHealthState,
+) -> bool {
+    for i in 0u64..router.devices.len() {
+        if flt_eq_ci(router.devices[i].udid, udid) {
+            router.devices[i].health = health
+            router.devices[i].paused = health == .Paused
+            router.devices[i].estopped = health == .Estopped
+            return true
+        }
+    }
+    false
+}
+
+/// Synchronize per-device pause and control-lock status from each device's isolated runtime dir.
+pub fn MultiDeviceFleetRouter.refresh_runtime_states(
+    mut router: MultiDeviceFleetRouter,
+) needs { std.sys.Fs, std.sys.Clock, SessionHasher } {
+    for i in 0u64..router.devices.len() {
+        let rt = router.devices[i].runtime_dir.clone()
+        if rt.is_empty() {
+            continue
+        }
+        let ps = load_pause_state(rt)
+        router.devices[i].paused = ps.paused
+        if ps.paused && router.devices[i].health != .Offline && router.devices[i].health != .Estopped {
+            router.devices[i].health = .Paused
+        } else if !ps.paused && router.devices[i].health == .Paused {
+            router.devices[i].health = .Healthy
+        }
+        let lock = ControlLock.for_runtime_dir(rt)
+        let st_res: Result<Option<PublicLease>, CoreError> = try lock.status(.None)
+        if st_res is .Ok(.Some(lease)) {
+            router.devices[i].locked_by = lease.owner.clone()
+        } else {
+            router.devices[i].locked_by = ""
+        }
+    }
+}
+
+/// Aggregate fleet health counts and control readiness across all registered devices.
+pub fn MultiDeviceFleetRouter.aggregate_health(router: MultiDeviceFleetRouter) -> FleetHealthSummary {
+    let healthy: u64 = 0u64
+    let degraded: u64 = 0u64
+    let offline: u64 = 0u64
+    let estopped: u64 = 0u64
+    let paused: u64 = 0u64
+    let ready: u64 = 0u64
+    for i in 0u64..router.devices.len() {
+        let d = router.devices[i]
+        match d.health {
+            .Healthy => {
+                healthy = healthy + 1u64
+                if !d.paused && !d.estopped {
+                    ready = ready + 1u64
+                }
+            }
+            .Degraded => {
+                degraded = degraded + 1u64
+                if !d.paused && !d.estopped {
+                    ready = ready + 1u64
+                }
+            }
+            .Offline => offline = offline + 1u64,
+            .Estopped => estopped = estopped + 1u64,
+            .Paused => paused = paused + 1u64,
+        }
+    }
+    let total = router.devices.len()
+    FleetHealthSummary {
+        total,
+        healthy,
+        degraded,
+        offline,
+        estopped,
+        paused,
+        ready_for_control: ready,
+        all_healthy: total > 0u64 && healthy == total && paused == 0u64 && estopped == 0u64,
+        udids: router.list_active_udids(),
+    }
+}
+
+/// Render full fleet status as compact single-line JSON.
+pub fn MultiDeviceFleetRouter.status_json(router: MultiDeviceFleetRouter) -> str {
+    let summary = router.aggregate_health()
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("base_runtime_dir", router.base_runtime_dir)
+    if router.default_udid is .Some(d) {
+        w.field_str("default_udid", d)
+    }
+    if router.known_default_udid is .Some(kd) {
+        w.field_str("known_default_udid", kd)
+    }
+    w.field_u64("total", summary.total)
+    w.field_u64("healthy", summary.healthy)
+    w.field_u64("degraded", summary.degraded)
+    w.field_u64("offline", summary.offline)
+    w.field_u64("paused", summary.paused)
+    w.field_u64("estopped", summary.estopped)
+    w.field_u64("ready_for_control", summary.ready_for_control)
+    w.field_bool("all_healthy", summary.all_healthy)
+    w.key("devices")
+    w.begin_array()
+    for i in 0u64..router.devices.len() {
+        let d = router.devices[i]
+        w.begin_object()
+        w.field_str("udid", d.udid)
+        w.field_str("name", d.name)
+        w.field_str("alias", d.alias)
+        w.field_str("platform", d.platform)
+        w.field_str("transport", d.transport)
+        w.field_str("health", d.health.as_str())
+        w.field_str("runtime_dir", d.runtime_dir)
+        if !d.endpoint.is_empty() {
+            w.field_str("endpoint", d.endpoint)
+        }
+        w.field_bool("paused", d.paused)
+        w.field_bool("estopped", d.estopped)
+        if !d.locked_by.is_empty() {
+            w.field_str("locked_by", d.locked_by)
+        }
+        w.key("tags")
+        w.begin_array()
+        for t in 0u64..d.tags.len() {
+            w.str(d.tags[t])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Render aggregated fleet health summary as compact single-line JSON.
+pub fn MultiDeviceFleetRouter.health_json(router: MultiDeviceFleetRouter) -> str {
+    let summary = router.aggregate_health()
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("total", summary.total)
+    w.field_u64("healthy", summary.healthy)
+    w.field_u64("degraded", summary.degraded)
+    w.field_u64("offline", summary.offline)
+    w.field_u64("paused", summary.paused)
+    w.field_u64("estopped", summary.estopped)
+    w.field_u64("ready_for_control", summary.ready_for_control)
+    w.field_bool("all_healthy", summary.all_healthy)
+    w.key("udids")
+    w.begin_array()
+    for i in 0u64..summary.udids.len() {
+        w.str(summary.udids[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Unit Tests (`core_fleet_*`)
+// ============================================================================
+
+test "core_fleet_validate_udid_and_sanitize" {
+    assert validate_udid("00008140-001A2B3C4D5E6F00")? == "00008140-001A2B3C4D5E6F00"
+    assert validate_udid("  sim:127.0.0.1:8100  ")? == "sim:127.0.0.1:8100"
+    assert sanitize_udid_for_path("sim:127.0.0.1:8100")? == "sim_127.0.0.1_8100"
+
+    assert (try validate_udid("ab")) is .Err(CoreError { code: "INVALID_UDID", .. })
+    assert (try validate_udid("../etc/passwd")) is .Err(CoreError { code: "INVALID_UDID", .. })
+    assert (try validate_udid("foo/bar")) is .Err(CoreError { code: "INVALID_UDID", .. })
+    assert (try validate_udid("foo\\bar")) is .Err(CoreError { code: "INVALID_UDID", .. })
+    assert (try validate_udid(".hidden-device")) is .Err(CoreError { code: "INVALID_UDID", .. })
+    assert (try validate_udid("bad udid space")) is .Err(CoreError { code: "INVALID_UDID", .. })
+}
+
+test "core_fleet_device_runtime_dir_case_insensitive_convergence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_fleet_n5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+
+        let upper_dir = device_runtime_dir_for(base, "00008140-AABBCCDD")?
+        std.sys.Fs.make_dir_all(upper_dir)?
+
+        // Lowercase request must converge onto the existing uppercase directory (N5)
+        let lower_dir = device_runtime_dir_for(base, "00008140-aabbccdd")?
+        assert lower_dir == upper_dir
+    }
+}
+
+test "core_fleet_router_default_and_known_default_convergence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_fleet_def")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+
+        let router = MultiDeviceFleetRouter.new(base)
+        router.set_known_default_udid("00008140-DEFAULT-01")?
+
+        // Implicit default and explicit matching UDID (any case) share `base`
+        assert router.device_runtime_dir(.None)? == base
+        assert router.device_runtime_dir(.Some("default"))? == base
+        assert router.device_runtime_dir(.Some("00008140-default-01"))? == base
+
+        // A second device receives its own isolated directory under `<base>/devices/`
+        let secondary_dir = router.device_runtime_dir(.Some("00008140-SECOND-02"))?
+        assert secondary_dir != base
+        assert secondary_dir.contains("devices")
+        assert secondary_dir.contains("00008140-SECOND-02")
+    }
+}
+
+test "core_fleet_routing_by_udid_alias_name_and_selector" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_fleet_route")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+
+        let router = MultiDeviceFleetRouter.with_default(base, "00008140-MAIN-01")?
+
+        let d1 = FleetDeviceRecord.new("00008140-MAIN-01", "iPhone 16 Pro", "main", "ios", "wifi")
+            .with_tag("qa")
+            .with_tag("primary")
+        let _ = router.register_device(move d1)?
+
+        let d2 = FleetDeviceRecord.new("00008140-LAB-02", "iPhone 15 Mini", "lab", "ios", "usb")
+            .with_tag("qa")
+            .with_tag("bench")
+        let _ = router.register_device(move d2)?
+
+        let d3 = FleetDeviceRecord.new("x86sim-ci-03", "Sim CI", "sim", "x86sim", "unix")
+            .with_tag("ci")
+        let _ = router.register_device(move d3)?
+
+        assert router.resolve_device(.Some("00008140-lab-02"))?.alias == "lab"
+        assert router.resolve_device(.Some("lab"))?.udid == "00008140-LAB-02"
+        assert router.resolve_device(.Some("iPhone 16 Pro"))?.udid == "00008140-MAIN-01"
+        assert router.resolve_device(.None)?.udid == "00008140-MAIN-01"
+
+        let sel_qa = FleetSelector.parse("tag:qa,platform:ios")
+        assert router.select_devices(sel_qa).len() == 2u64
+
+        let sel_usb = FleetSelector.parse("tag:qa,transport:usb")
+        let chosen = router.resolve_by_selector(sel_usb)?
+        assert chosen.udid == "00008140-LAB-02"
+
+        let active = router.list_active_udids()
+        assert active.len() == 3u64
+        assert active[0u64] == "00008140-LAB-02"
+        assert active[1u64] == "00008140-MAIN-01"
+        assert active[2u64] == "x86sim-ci-03"
+    }
+}
+
+test "core_fleet_health_aggregation_and_isolated_pause" {
+    provide { std.sys.Host, PureSha256Hasher } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_fleet_health")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+
+        let router = MultiDeviceFleetRouter.new(base)
+        let r1 = router.register_device(FleetDeviceRecord.new("00008140-AAA-01", "Phone A", "a", "ios", "usb"))?
+        let r2 = router.register_device(FleetDeviceRecord.new("00008140-BBB-02", "Phone B", "b", "ios", "wifi"))?
+        assert r1.runtime_dir != r2.runtime_dir
+
+        // Pausing device A must NOT pause device B
+        let _ = set_human_pause(r1.runtime_dir, "operator inspection")?
+        router.refresh_runtime_states()
+
+        let sum = router.aggregate_health()
+        assert sum.total == 2u64
+        assert sum.paused == 1u64
+        assert sum.healthy == 1u64
+        assert sum.ready_for_control == 1u64
+        assert !sum.all_healthy
+
+        // Exclude paused selector should only return device B
+        let ready_sel = FleetSelector.parse("exclude_paused:true,healthy:true")
+        let ready_devs = router.select_devices(ready_sel)
+        assert ready_devs.len() == 1u64
+        assert ready_devs[0u64].udid == "00008140-BBB-02"
+
+        let status = router.status_json()
+        assert !status.contains("\n")
+        assert status.contains("\"ready_for_control\":1")
+        let health = router.health_json()
+        assert !health.contains("\n")
+        assert health.contains("\"paused\":1")
+
+        assert router.remove_device("00008140-AAA-01")
+        assert router.aggregate_health().all_healthy
+    }
+}

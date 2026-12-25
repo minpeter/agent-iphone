@@ -1,0 +1,918 @@
+/// Apple RemotePairing protocol (wire v19): `RpPairingRecord` loader/discovery
+/// (compatible with both `idevice` and `pymobiledevice3` `remote_<UDID>.plist`),
+/// `RPPairing` JSON envelope codec, full Pair-Verify (X25519 + HKDF-SHA512 + Ed25519
+/// + ChaCha20-Poly1305) & Pair-Setup (SRP-6a 3072-bit SHA-512) state machines,
+/// and CDTunnel handshake over verified OpenSSL 3.x TLS 1.2 PSK.
+///
+/// SECURITY INVARIANT: Every cryptographic primitive routes strictly through
+/// OpenSSL 3.x (`ossl_*` in `ossl.blood`). Never use Blood `std.crypto` or `pkg/tls`.
+namespace agent_iphone_protocol
+
+/// Magic prefix for `RPPairing` TCP/socket control envelopes.
+pub const RPPAIRING_MAGIC: str = "RPPairing"
+/// Apple RemotePairing wire protocol version.
+pub const RP_WIRE_PROTOCOL_VERSION: u64 = 19u64
+/// Default Wi-Fi RemotePairing TCP listener port.
+pub const DEFAULT_WIFI_PAIRING_PORT: u16 = 49152u16
+/// Magic prefix for CDTunnel TLS-PSK tunnel handshakes.
+pub const CDTUNNEL_MAGIC: str = "CDTunnel"
+/// Default CDTunnel MTU.
+pub const DEFAULT_CDTUNNEL_MTU: u16 = 16000u16
+
+priv fn rp_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn rp_crypto_err(e: CryptoError) -> ProtocolError {
+    ProtocolError { code: "rp_crypto", message: e.message.clone() }
+}
+
+/// Persistent RemotePairing credential record (compatible with `idevice` and `pymobiledevice3`).
+@derive(Eq, Show)
+pub struct RpPairingRecord {
+    pub udid: str
+    pub identifier: str
+    pub ed25519_private_key: Vec<u8>
+    pub ed25519_public_key: Vec<u8>
+    pub alt_irk: Vec<u8>
+    pub peer_ed25519_public_key: Vec<u8>
+}
+
+/// Compute the deterministic uppercase UUIDv3 host identifier matching
+/// `pymobiledevice3.remote.common.generate_host_id()` (`uuid3(NAMESPACE_DNS, hostname).upper()`)
+/// and `crates/agent-iphone-protocol/src/pairing.rs::default_host_identifier()`.
+pub fn compute_uuid3_dns_upper(hostname: str) -> str needs { OpenSsl } fails { ProtocolError } {
+    let ns_dns: [u8; 16] = [
+        0x6Bu8, 0xA7u8, 0xB8u8, 0x10u8,
+        0x9Du8, 0xADu8, 0x11u8, 0xD1u8,
+        0x80u8, 0xB4u8, 0x00u8, 0xC0u8,
+        0x4Fu8, 0xD4u8, 0x30u8, 0xC8u8,
+    ]
+    let host_bytes: [u8] = hostname
+    let input = std.bytes.Bytes.with_capacity(16u64 + host_bytes.len)
+    input.push_bytes(ns_dns)
+    input.push_bytes(host_bytes)
+    let md_res: Result<Vec<u8>, CryptoError> = try ossl_md5(input.view_of())
+    let d = match md_res {
+        .Ok(v) => v,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    d[6] = (d[6] & 0x0Fu8) | 0x30u8
+    d[8] = (d[8] & 0x3Fu8) | 0x80u8
+    let hex_up: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let b = d[i].to_u64()
+        out.push_byte(hex_up[b / 16u64])
+        out.push_byte(hex_up[b % 16u64])
+        i = i + 1u64
+    }
+    out.to_str() ?? "AGENT-IPHONE-HOST"
+}
+
+/// Resolve the local system hostname (matching `pairing.rs::system_hostname`).
+pub fn system_hostname_for_pairing() -> str needs { std.sys.Fs, std.sys.Env } {
+    let proc_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/sys/kernel/hostname")
+    if proc_res is .Ok(raw) {
+        let s = (std.text.from_utf8_slice(raw.view_of()) ?? "").trim()
+        if !s.is_empty() {
+            return s
+        }
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if std.sys.Env.var("COMPUTERNAME") is .Some(c) {
+        let t = c.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    "localhost"
+}
+
+/// Compute the default `pymobiledevice3`-compatible UUIDv3 host identifier for this machine.
+pub fn default_host_identifier_uuid3() -> str needs { std.sys.Fs, std.sys.Env, OpenSsl } fails { ProtocolError } {
+    compute_uuid3_dns_upper(system_hostname_for_pairing())?
+}
+
+/// Parse an XML plist `remote_<UDID>.plist` in either `idevice` (`identifier`, `alt_irk`,
+/// `private_key`/`e_private_key`) or `pymobiledevice3` (`host_identifier`, `peer_alt_irk`,
+/// `remote_unlock_host_key`) format, using `fallback_host_id` when no explicit identifier is stored.
+pub fn parse_rp_pairing_xml_with_fallback(
+    udid: str,
+    xml_bytes: [u8],
+    fallback_host_id: str,
+) -> RpPairingRecord fails { ProtocolError } {
+    let plist_res: Result<agent_iphone_mux.PlistValue, agent_iphone_mux.MuxError> =
+        try agent_iphone_mux.parse_xml_plist(xml_bytes)
+    let plist = match plist_res {
+        .Ok(p) => p,
+        .Err(e) => fail rp_err("rp_plist_parse", e.message),
+    }
+
+    let identifier = match plist.dict_get("identifier") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match plist.dict_get("host_identifier") {
+            .Some(v2) => v2.as_str() ?? "",
+            .None => "",
+        },
+    }
+    let final_id = if identifier.trim().is_empty() {
+        if fallback_host_id.trim().is_empty() { "AGENT-IPHONE-HOST" } else { fallback_host_id.trim() }
+    } else {
+        identifier.trim()
+    }
+
+    let alt_irk = match plist.dict_get("alt_irk") {
+        .Some(v) => v.as_data() ?? [],
+        .None => match plist.dict_get("peer_alt_irk") {
+            .Some(v2) => v2.as_data() ?? [],
+            .None => [],
+        },
+    }
+
+    let priv_key = match plist.dict_get("e_private_key") {
+        .Some(v) => v.as_data() ?? [],
+        .None => match plist.dict_get("private_key") {
+            .Some(v2) => v2.as_data() ?? [],
+            .None => match plist.dict_get("client_private_key") {
+                .Some(v3) => v3.as_data() ?? [],
+                .None => [],
+            },
+        },
+    }
+
+    let pub_key = match plist.dict_get("e_public_key") {
+        .Some(v) => v.as_data() ?? [],
+        .None => match plist.dict_get("public_key") {
+            .Some(v2) => v2.as_data() ?? [],
+            .None => [],
+        },
+    }
+
+    let peer_pub = match plist.dict_get("peer_public_key") {
+        .Some(v) => v.as_data() ?? [],
+        .None => [],
+    }
+
+    RpPairingRecord {
+        udid: udid.clone(),
+        identifier: final_id.clone(),
+        ed25519_private_key: move priv_key,
+        ed25519_public_key: move pub_key,
+        alt_irk: move alt_irk,
+        peer_ed25519_public_key: move peer_pub,
+    }
+}
+
+/// Parse an XML plist `remote_<UDID>.plist` in either `idevice` or `pymobiledevice3` format.
+pub fn parse_rp_pairing_xml(udid: str, xml_bytes: [u8]) -> RpPairingRecord fails { ProtocolError } {
+    parse_rp_pairing_xml_with_fallback(udid, xml_bytes, "AGENT-IPHONE-HOST")?
+}
+
+/// Load a cached `remote_<UDID>.plist` from disk using an explicit hostname (no `std.sys.Env` needed),
+/// computing the exact `pymobiledevice3` UUIDv3 host identifier (`uuid3(NAMESPACE_DNS, hostname).upper()`).
+pub fn load_rp_pairing_file_for_host(
+    udid: str,
+    path: str,
+    hostname: str,
+) -> RpPairingRecord needs { std.sys.Fs, OpenSsl } fails { ProtocolError } {
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let raw = match raw_res {
+        .Ok(b) => b,
+        .Err(_) => fail rp_err("rp_read", "Failed reading RemotePairing plist '${path}'"),
+    }
+    let eff_host = if hostname.trim().is_empty() {
+        let proc_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/sys/kernel/hostname")
+        match proc_res {
+            .Ok(hb) => {
+                let s = (std.text.from_utf8_slice(hb.view_of()) ?? "").trim()
+                if s.is_empty() { "localhost" } else { s }
+            }
+            .Err(_) => "localhost",
+        }
+    } else {
+        hostname.trim()
+    }
+    let fallback_id = compute_uuid3_dns_upper(eff_host)?
+    parse_rp_pairing_xml_with_fallback(udid, raw.view_of(), fallback_id)?
+}
+
+/// Load a cached `remote_<UDID>.plist` from disk, computing the exact `pymobiledevice3`
+/// UUIDv3 host identifier (`uuid3(NAMESPACE_DNS, hostname).upper()`) when omitted.
+pub fn load_rp_pairing_file(
+    udid: str,
+    path: str,
+) -> RpPairingRecord needs { std.sys.Fs, std.sys.Env, OpenSsl } fails { ProtocolError } {
+    load_rp_pairing_file_for_host(udid, path, system_hostname_for_pairing())?
+}
+
+/// Serialize an `RpPairingRecord` to canonical Apple XML plist bytes (`remote_<UDID>.plist`).
+pub fn encode_rp_pairing_xml(rec: RpPairingRecord) -> str {
+    let entries: Vec<(str, agent_iphone_mux.PlistValue)> = [
+        ("identifier", .Str { value: rec.identifier.clone() }),
+        ("e_private_key", .Data { bytes: rec.ed25519_private_key.clone() }),
+        ("e_public_key", .Data { bytes: rec.ed25519_public_key.clone() }),
+        ("alt_irk", .Data { bytes: rec.alt_irk.clone() }),
+        ("peer_public_key", .Data { bytes: rec.peer_ed25519_public_key.clone() }),
+    ]
+    agent_iphone_mux.encode_xml_plist(.Dict { entries: move entries })
+}
+
+/// Cached pairing entry discovered on disk (`remote_<UDID>.plist`).
+@derive(Eq, Show)
+pub struct CachedPairingEntry {
+    pub udid: str
+    pub path: str
+}
+
+/// Candidate directories searched for cached `remote_<UDID>.plist` files, matching `pairing.rs`.
+pub fn remote_pairing_search_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("AGENT_IPHONE_PAIRING_DIR") is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        out.push("${home}/.config/agent-iphone/pairings")
+        out.push("${home}/.local/share/pymobiledevice3")
+        out.push("${home}/.pymobiledevice3")
+    }
+    out
+}
+
+/// Discover cached `remote_<UDID>.plist` records across standard pairing directories.
+pub fn discover_cached_remote_pairings() -> Vec<CachedPairingEntry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<CachedPairingEntry> = []
+    let seen: Vec<str> = []
+    let dirs = remote_pairing_search_dirs()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        let rd_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+        if rd_res is .Ok(entries) {
+            let j: u64 = 0u64
+            while j < entries.len() {
+                let name = entries[j].name.clone()
+                if name.starts_with("remote_") && name.ends_with(".plist") && name.len() > 13u64 {
+                    let raw: [u8] = name
+                    let udid = std.text.from_utf8_slice(raw[7..raw.len - 6u64]) ?? ""
+                    if !udid.is_empty() {
+                        let dup = false
+                        let k: u64 = 0u64
+                        while k < seen.len() {
+                            if seen[k] == udid {
+                                dup = true
+                                break
+                            }
+                            k = k + 1u64
+                        }
+                        if !dup {
+                            seen.push(udid.clone())
+                            out.push(CachedPairingEntry {
+                                udid,
+                                path: std.path.join(dir, name),
+                            })
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ============================================================================
+// RPPairing Wire Framing (`"RPPairing"` + u16 BE length + JSON body)
+// ============================================================================
+
+/// Encode an `RPPairing` wire frame (`"RPPairing"` + 2-byte BE length + JSON payload).
+pub fn encode_rppairing_frame(json_body: str) -> Vec<u8> fails { ProtocolError } {
+    let raw: [u8] = json_body
+    if raw.len > 65535u64 {
+        fail rp_err("rp_frame_too_large", "RPPairing JSON frame exceeds 65535 bytes")
+    }
+    let out = std.bytes.Bytes.with_capacity(9u64 + 2u64 + raw.len)
+    out.push_str(RPPAIRING_MAGIC)
+    out.push_u16_be(raw.len.to_u16())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one `RPPairing` wire frame, returning `(json_body, bytes_consumed)`.
+pub fn decode_rppairing_frame(buf: [u8]) -> (str, u64) fails { ProtocolError } {
+    if buf.len < 11u64 {
+        fail rp_err("rp_short_frame", "RPPairing frame shorter than 11-byte header")
+    }
+    let magic = std.text.from_utf8_slice(buf[0..9]) ?? ""
+    if magic != RPPAIRING_MAGIC {
+        fail rp_err("rp_bad_magic", "RPPairing frame magic mismatch")
+    }
+    let body_len = ((buf[9].to_u64() << 8) | buf[10].to_u64())
+    let total = 11u64 + body_len
+    if buf.len < total {
+        fail rp_err("rp_truncated_frame", "RPPairing frame truncated")
+    }
+    let body = std.text.from_utf8_slice(buf[11..total]) ?? ""
+    (body, total)
+}
+
+/// Wrap a plain RemotePairing JSON message inside the wire v19 envelope.
+pub fn build_rppairing_plain_envelope(originated_by: str, seq: u64, inner_json: str) -> str {
+    "{\"message\":{\"plain\":{\"_0\":${inner_json}}},\"originatedBy\":\"${originated_by}\",\"sequenceNumber\":${seq}}"
+}
+
+/// Wrap an encrypted RemotePairing control-channel payload (`streamEncrypted._0` Base64).
+pub fn build_rppairing_encrypted_envelope(originated_by: str, seq: u64, ciphertext: [u8]) -> str {
+    let b64 = std.enc.base64_str(ciphertext, .Standard)
+    "{\"message\":{\"streamEncrypted\":{\"_0\":\"${b64}\"}},\"originatedBy\":\"${originated_by}\",\"sequenceNumber\":${seq}}"
+}
+
+/// Build the plaintext JSON for `createListener` (`transportProtocolType: "tcp"`).
+pub fn build_create_listener_request_json(tunnel_psk: [u8]) -> str {
+    let b64 = std.enc.base64_str(tunnel_psk, .Standard)
+    "{\"request\":{\"_0\":{\"createListener\":{\"key\":\"${b64}\",\"transportProtocolType\":\"tcp\"}}}}"
+}
+
+/// Build the 12-byte RemotePairing main-channel ChaCha20-Poly1305 nonce (`u64_le || 0,0,0,0`).
+pub fn build_rp_main_nonce(encrypted_seq: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    out.push_u64_le(encrypted_seq)
+    out.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extract Base64-decoded ciphertext bytes from a `streamEncrypted` RPPairing response JSON.
+pub fn extract_rppairing_stream_encrypted(rppairing_json: str) -> Vec<u8> fails { ProtocolError } {
+    let root = try { std.json.Value.parse(rppairing_json)? } catch {
+        std.json.Bad { .. } => fail rp_err("rp_json", "Invalid streamEncrypted JSON"),
+    }
+    let .Some(msg) = root.get_view("message") else { fail rp_err("rp_json", "Missing message") }
+    let .Some(se) = msg.get_view("streamEncrypted") else { fail rp_err("rp_json", "Missing streamEncrypted") }
+    let .Some(s0) = se.get_view("_0") else { fail rp_err("rp_json", "Missing streamEncrypted._0") }
+    let b64 = s0.as_str() ?? ""
+    if b64.is_empty() {
+        fail rp_err("rp_b64", "Empty streamEncrypted._0")
+    }
+    try { std.enc.base64_decode_vec(b64, .Standard)? } catch {
+        std.Malformed { .. } => fail rp_err("rp_b64", "Invalid base64 in streamEncrypted._0"),
+    }
+}
+
+/// Extract `response._1.createListener.port` from a decrypted `createListener` response JSON.
+pub fn parse_create_listener_port(decrypted_json: str) -> u16 fails { ProtocolError } {
+    let root = try { std.json.Value.parse(decrypted_json)? } catch {
+        std.json.Bad { .. } => fail rp_err("rp_listener_json", "Invalid createListener decrypted JSON"),
+    }
+    let .Some(resp) = root.get_view("response") else { fail rp_err("rp_listener", "Missing response") }
+    let .Some(r1) = resp.get_view("_1") else { fail rp_err("rp_listener", "Missing response._1") }
+    let .Some(cl) = r1.get_view("createListener") else { fail rp_err("rp_listener", "Missing createListener") }
+    let .Some(pv) = cl.get_view("port") else { fail rp_err("rp_listener", "Missing createListener.port") }
+    let p = pv.as_u64() ?? 0u64
+    if p == 0u64 || p > 65535u64 {
+        fail rp_err("rp_listener_port", "Invalid createListener port ${p}")
+    }
+    p.to_u16()
+}
+
+/// Build the initial `attemptPairVerify` wire v19 handshake request JSON.
+pub fn build_attempt_pair_verify_json(seq: u64) -> str {
+    let inner = "{\"request\":{\"_0\":{\"handshake\":{\"_0\":{\"hostOptions\":{\"attemptPairVerify\":true},\"wireProtocolVersion\":${RP_WIRE_PROTOCOL_VERSION}}}}}}"
+    build_rppairing_plain_envelope("host", seq, inner)
+}
+
+/// Build a `pairingData` event envelope (Base64-encoded TLV8 payload).
+pub fn build_pairing_data_json(
+    seq: u64,
+    kind: str,
+    tlv_bytes: [u8],
+    start_new_session: bool,
+    sending_host: str,
+) -> str {
+    let b64 = std.enc.base64_str(tlv_bytes, .Standard)
+    let start_s = if start_new_session { "true" } else { "false" }
+    let host_part = if sending_host.is_empty() { "" } else { ",\"sendingHost\":\"${sending_host}\"" }
+    let inner = "{\"event\":{\"_0\":{\"pairingData\":{\"_0\":{\"data\":\"${b64}\",\"kind\":\"${kind}\",\"startNewSession\":${start_s}${host_part}}}}}}"
+    build_rppairing_plain_envelope("host", seq, inner)
+}
+
+// ============================================================================
+// Pair-Verify State Machine (X25519 + HKDF-SHA512 + Ed25519 + ChaCha20-Poly1305)
+// ============================================================================
+
+/// Established RemotePairing main-channel directional ChaCha20-Poly1305 keys + tunnel PSK.
+pub struct RemotePairingSessionKeys {
+    pub tunnel_psk: Vec<u8>
+    pub client_encrypt_key: Vec<u8>
+    pub server_encrypt_key: Vec<u8>
+}
+
+/// Derive Apple RemotePairing `ClientEncrypt-main` and `ServerEncrypt-main` 32-byte keys
+/// from the X25519 or SRP shared secret using verified OpenSSL HKDF-SHA512.
+pub fn derive_rp_main_keys(shared_secret: [u8]) -> RemotePairingSessionKeys needs { OpenSsl } fails { ProtocolError } {
+    let empty_salt: [u8; 0] = []
+    let c_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha512(
+        shared_secret,
+        empty_salt,
+        "ClientEncrypt-main",
+        32u64,
+    )
+    let client_encrypt_key = match c_res {
+        .Ok(k) => k,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let s_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha512(
+        shared_secret,
+        empty_salt,
+        "ServerEncrypt-main",
+        32u64,
+    )
+    let server_encrypt_key = match s_res {
+        .Ok(k) => k,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let psk = Vec.with_capacity<u8>(shared_secret.len)
+    let i: u64 = 0u64
+    while i < shared_secret.len {
+        psk.push(shared_secret[i])
+        i = i + 1u64
+    }
+    RemotePairingSessionKeys {
+        tunnel_psk: move psk,
+        client_encrypt_key: move client_encrypt_key,
+        server_encrypt_key: move server_encrypt_key,
+    }
+}
+
+/// Client-side Pair-Verify ephemeral state holding our X25519 keypair.
+pub struct PairVerifyClient {
+    pub ephemeral_priv: Vec<u8>
+    pub ephemeral_pub: Vec<u8>
+}
+
+/// Step 1 (M1): Generate ephemeral X25519 keypair via OpenSSL and encode Pair-Verify M1 TLV8.
+pub fn PairVerifyClient.start() -> (PairVerifyClient, Vec<u8>) needs { OpenSsl } fails { ProtocolError } {
+    let kp_res: Result<X25519Keypair, CryptoError> = try ossl_x25519_keygen()
+    let kp = match kp_res {
+        .Ok(k) => k,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_STATE, value: [0x01u8] },
+        TlvItem { tag: TLV_PUBLIC_KEY, value: kp.pub_key.clone() },
+    ]
+    let m1 = encode_tlv8(items.view_of())
+    let cli = PairVerifyClient {
+        ephemeral_priv: move kp.priv_key,
+        ephemeral_pub: move kp.pub_key,
+    }
+    (cli, m1)
+}
+
+/// Step 2 (M2 -> M3): Process device's Pair-Verify M2 TLV8, compute X25519 shared secret +
+/// HKDF-SHA512(`Pair-Verify-Encrypt-Salt`/`Pair-Verify-Encrypt-Info`), sign
+/// `client_pub || identifier || device_pub` with Ed25519, encrypt M3 with ChaCha20-Poly1305
+/// (`\x00\x00\x00\x00PV-Msg03`), and return `(m3_tlv8, derived_session_keys)`.
+pub fn PairVerifyClient.finish_m2_build_m3(
+    cli: PairVerifyClient,
+    m2_tlv: [u8],
+    pairing: RpPairingRecord,
+) -> (Vec<u8>, RemotePairingSessionKeys) needs { OpenSsl } fails { ProtocolError } {
+    let items = decode_tlv8(m2_tlv)?
+    if tlv8_find(items.view_of(), TLV_ERROR).is_some() {
+        fail rp_err("pair_verify_failed", "device returned TLV_ERROR in Pair-Verify M2")
+    }
+    let .Some(dev_pub) = tlv8_find(items.view_of(), TLV_PUBLIC_KEY) else {
+        fail rp_err("pair_verify_missing_pk", "missing device public key in Pair-Verify M2")
+    }
+    if dev_pub.len() != 32u64 {
+        fail rp_err("pair_verify_bad_pk", "device X25519 public key must be 32 bytes")
+    }
+
+    let ss_res: Result<Vec<u8>, CryptoError> = try ossl_x25519_derive(
+        cli.ephemeral_priv.view_of(),
+        dev_pub.view_of(),
+    )
+    let shared_secret = match ss_res {
+        .Ok(s) => s,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+
+    let enc_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha512(
+        shared_secret.view_of(),
+        "Pair-Verify-Encrypt-Salt",
+        "Pair-Verify-Encrypt-Info",
+        32u64,
+    )
+    let pv_key = match enc_res {
+        .Ok(k) => k,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+
+    // Build Ed25519 transcript: host_x25519_pub (32B) || identifier || device_x25519_pub (32B)
+    let id_bytes: [u8] = pairing.identifier
+    let signbuf = std.bytes.Bytes.with_capacity(64u64 + id_bytes.len)
+    signbuf.push_bytes(cli.ephemeral_pub.view_of())
+    signbuf.push_bytes(id_bytes)
+    signbuf.push_bytes(dev_pub.view_of())
+
+    let sig_res: Result<Vec<u8>, CryptoError> = try ossl_ed25519_sign(
+        pairing.ed25519_private_key.view_of(),
+        signbuf.view_of(),
+    )
+    let sig = match sig_res {
+        .Ok(s) => s,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+
+    let inner_items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_IDENTIFIER, value: std.bytes.of_str(pairing.identifier) },
+        TlvItem { tag: TLV_SIGNATURE, value: move sig },
+    ]
+    let pt = encode_tlv8(inner_items.view_of())
+
+    // Exact 12-byte Apple Pair-Verify M3 nonce: "\x00\x00\x00\x00PV-Msg03"
+    let nonce: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x50u8, 0x56u8, 0x2Du8, 0x4Du8, 0x73u8, 0x67u8, 0x30u8, 0x33u8,
+    ]
+    let empty_aad: [u8; 0] = []
+    let ct_res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_seal(
+        pv_key.view_of(),
+        nonce,
+        empty_aad,
+        pt.view_of(),
+    )
+    let ct = match ct_res {
+        .Ok(c) => c,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+
+    let m3_items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_STATE, value: [0x03u8] },
+        TlvItem { tag: TLV_ENCRYPTED_DATA, value: move ct },
+    ]
+    let m3 = encode_tlv8(m3_items.view_of())
+    let keys = derive_rp_main_keys(shared_secret.view_of())?
+    (m3, keys)
+}
+
+/// Peer/device-side Pair-Verify M3 verifier (used in end-to-end cryptographic verification).
+pub fn verify_pair_verify_m3(
+    dev_x25519_priv: [u8],
+    dev_x25519_pub: [u8],
+    host_x25519_pub: [u8],
+    host_ed25519_pub: [u8],
+    m3_tlv: [u8],
+) -> (str, RemotePairingSessionKeys) needs { OpenSsl } fails { ProtocolError } {
+    let items = decode_tlv8(m3_tlv)?
+    let .Some(ct) = tlv8_find(items.view_of(), TLV_ENCRYPTED_DATA) else {
+        fail rp_err("pair_verify_missing_ct", "missing TLV_ENCRYPTED_DATA in M3")
+    }
+    let ss_res: Result<Vec<u8>, CryptoError> = try ossl_x25519_derive(dev_x25519_priv, host_x25519_pub)
+    let shared_secret = match ss_res {
+        .Ok(s) => s,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let enc_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha512(
+        shared_secret.view_of(),
+        "Pair-Verify-Encrypt-Salt",
+        "Pair-Verify-Encrypt-Info",
+        32u64,
+    )
+    let pv_key = match enc_res {
+        .Ok(k) => k,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let nonce: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x50u8, 0x56u8, 0x2Du8, 0x4Du8, 0x73u8, 0x67u8, 0x30u8, 0x33u8,
+    ]
+    let empty_aad: [u8; 0] = []
+    let pt_res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_open(
+        pv_key.view_of(),
+        nonce,
+        empty_aad,
+        ct.view_of(),
+    )
+    let pt = match pt_res {
+        .Ok(p) => p,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let inner = decode_tlv8(pt.view_of())?
+    let .Some(id_bytes) = tlv8_find(inner.view_of(), TLV_IDENTIFIER) else {
+        fail rp_err("pair_verify_missing_id", "missing TLV_IDENTIFIER in M3")
+    }
+    let .Some(sig) = tlv8_find(inner.view_of(), TLV_SIGNATURE) else {
+        fail rp_err("pair_verify_missing_sig", "missing TLV_SIGNATURE in M3")
+    }
+    let signbuf = std.bytes.Bytes.with_capacity(64u64 + id_bytes.len())
+    signbuf.push_bytes(host_x25519_pub)
+    signbuf.push_bytes(id_bytes.view_of())
+    signbuf.push_bytes(dev_x25519_pub)
+    if !ossl_ed25519_verify(host_ed25519_pub, signbuf.view_of(), sig.view_of()) {
+        fail rp_err("pair_verify_bad_sig", "Ed25519 signature verification failed in Pair-Verify M3")
+    }
+    let id_str = std.text.from_utf8_slice(id_bytes.view_of()) ?? ""
+    let keys = derive_rp_main_keys(shared_secret.view_of())?
+    (id_str, keys)
+}
+
+// ============================================================================
+// Pair-Setup SRP-6a State Machine (RFC 5054 3072-bit SHA-512 via OpenSSL)
+// ============================================================================
+
+/// Build Pair-Setup M1 TLV8 (`Method=0x00, State=0x01`).
+pub fn build_pair_setup_m1_tlv8() -> Vec<u8> {
+    let items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_METHOD, value: [0x00u8] },
+        TlvItem { tag: TLV_STATE, value: [0x01u8] },
+    ]
+    encode_tlv8(items.view_of())
+}
+
+/// Output of Pair-Setup M2->M3 SRP-6a step.
+pub struct PairSetupM3Result {
+    pub m3_tlv: Vec<u8>
+    pub srp_session_key: Vec<u8>
+    pub expected_server_m2: Vec<u8>
+}
+
+/// Process Pair-Setup M2 TLV8 (`Salt`, `PublicKey` B) with PIN (default `"000000"` on iOS),
+/// compute SRP-6a-3072-SHA512 via OpenSSL, and encode M3 TLV8 (`State=0x03`, fragmented `A`, `Proof` M1).
+pub fn pair_setup_process_m2_build_m3(
+    m2_tlv: [u8],
+    pin: str,
+) -> PairSetupM3Result needs { OpenSsl } fails { ProtocolError } {
+    let items = decode_tlv8(m2_tlv)?
+    if tlv8_find(items.view_of(), TLV_ERROR).is_some() {
+        fail rp_err("pair_setup_error", "device returned TLV_ERROR in Pair-Setup M2")
+    }
+    let .Some(salt) = tlv8_find(items.view_of(), TLV_SALT) else {
+        fail rp_err("pair_setup_no_salt", "missing TLV_SALT in Pair-Setup M2")
+    }
+    let .Some(b_pub) = tlv8_find(items.view_of(), TLV_PUBLIC_KEY) else {
+        fail rp_err("pair_setup_no_b", "missing TLV_PUBLIC_KEY in Pair-Setup M2")
+    }
+    let a_priv_res: Result<Vec<u8>, CryptoError> = try ossl_rand_bytes(32u64)
+    let a_priv = match a_priv_res {
+        .Ok(v) => v,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let a_pub_res: Result<Vec<u8>, CryptoError> = try ossl_srp3072_client_public(a_priv.view_of())
+    let a_pub = match a_pub_res {
+        .Ok(v) => v,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let srp_res: Result<SrpClientResult, CryptoError> = try ossl_srp3072_client_process(
+        a_priv.view_of(),
+        "Pair-Setup",
+        pin,
+        salt.view_of(),
+        b_pub.view_of(),
+    )
+    let srp = match srp_res {
+        .Ok(v) => v,
+        .Err(e) => fail rp_crypto_err(e),
+    }
+    let m3_items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_STATE, value: [0x03u8] },
+        TlvItem { tag: TLV_PUBLIC_KEY, value: move a_pub },
+        TlvItem { tag: TLV_PROOF, value: move srp.client_proof_m1 },
+    ]
+    let m3_tlv = encode_tlv8(m3_items.view_of())
+    PairSetupM3Result {
+        m3_tlv: move m3_tlv,
+        srp_session_key: move srp.session_key,
+        expected_server_m2: move srp.expected_server_m2,
+    }
+}
+
+/// Verify Pair-Setup M4 server proof (`TLV_PROOF` == `expected_server_m2`) in constant time.
+pub fn pair_setup_verify_m4(
+    m4_tlv: [u8],
+    expected_server_m2: [u8],
+) needs { OpenSsl } fails { ProtocolError } {
+    let items = decode_tlv8(m4_tlv)?
+    if tlv8_find(items.view_of(), TLV_ERROR).is_some() {
+        fail rp_err("pair_setup_m4_error", "device returned TLV_ERROR in Pair-Setup M4")
+    }
+    let .Some(srv_proof) = tlv8_find(items.view_of(), TLV_PROOF) else {
+        fail rp_err("pair_setup_missing_m2", "missing server proof in Pair-Setup M4")
+    }
+    if !ossl_ct_eq(srv_proof.view_of(), expected_server_m2) {
+        fail rp_err("srp_server_auth_failed", "SRP server M2 proof mismatch")
+    }
+}
+
+// ============================================================================
+// CDTunnel Wire Handshake over OpenSSL TLS 1.2 PSK
+// ============================================================================
+
+/// Parsed CDTunnel endpoint parameters returned by iOS `remoted`.
+@derive(Eq, Show)
+pub struct CdTunnelInfo {
+    pub client_address: str
+    pub netmask: str
+    pub server_address: str
+    pub mtu: u16
+    pub server_rsd_port: u16
+}
+
+/// Encode a CDTunnel `clientHandshakeRequest` packet (`"CDTunnel"` + u16 BE len + JSON).
+pub fn encode_cdtunnel_handshake_request(mtu: u16) -> Vec<u8> {
+    let eff_mtu = if mtu == 0u16 { DEFAULT_CDTUNNEL_MTU } else { mtu }
+    let body = "{\"type\":\"clientHandshakeRequest\",\"mtu\":${eff_mtu}}"
+    let raw: [u8] = body
+    let out = std.bytes.Bytes.with_capacity(10u64 + raw.len)
+    out.push_str(CDTUNNEL_MAGIC)
+    out.push_u16_be(raw.len.to_u16())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a CDTunnel server handshake response (for loopback/server testing).
+pub fn encode_cdtunnel_handshake_response(info: CdTunnelInfo) -> Vec<u8> {
+    let body = "{\"clientParameters\":{\"address\":\"${info.client_address}\",\"mtu\":${info.mtu},\"netmask\":\"${info.netmask}\"},\"serverAddress\":\"${info.server_address}\",\"serverRSDPort\":${info.server_rsd_port}}"
+    let raw: [u8] = body
+    let out = std.bytes.Bytes.with_capacity(10u64 + raw.len)
+    out.push_str(CDTUNNEL_MAGIC)
+    out.push_u16_be(raw.len.to_u16())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a CDTunnel server handshake response packet into `CdTunnelInfo`.
+pub fn decode_cdtunnel_handshake_response(buf: [u8]) -> CdTunnelInfo fails { ProtocolError } {
+    if buf.len < 10u64 {
+        fail rp_err("cdtunnel_short", "CDTunnel response shorter than 10-byte header")
+    }
+    let magic = std.text.from_utf8_slice(buf[0..8]) ?? ""
+    if magic != CDTUNNEL_MAGIC {
+        fail rp_err("cdtunnel_magic", "CDTunnel response missing CDTunnel magic")
+    }
+    let body_len = ((buf[8].to_u64() << 8) | buf[9].to_u64())
+    if buf.len < 10u64 + body_len {
+        fail rp_err("cdtunnel_truncated", "CDTunnel response body truncated")
+    }
+    let body_str = std.text.from_utf8_slice(buf[10..10u64 + body_len]) ?? ""
+    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body_str)
+    let .Ok(v) = parsed_res else {
+        fail rp_err("cdtunnel_json", "CDTunnel response JSON malformed")
+    }
+    let .Some(cp) = v.get_view("clientParameters") else {
+        fail rp_err("cdtunnel_missing_cp", "CDTunnel response missing clientParameters")
+    }
+    let client_address = match cp.get_view("address") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let netmask = match cp.get_view("netmask") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let mtu = match cp.get_view("mtu") { .Some(x) => (x.as_u64() ?? 1500u64).to_u16(), .None => 1500u16 }
+    let server_address = match v.get_view("serverAddress") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let server_rsd_port = match v.get_view("serverRSDPort") {
+        .Some(x) => (x.as_u64() ?? 0u64).to_u16(),
+        .None => 0u16,
+    }
+    if client_address.is_empty() || server_address.is_empty() {
+        fail rp_err("cdtunnel_missing_addr", "CDTunnel response missing client/server IPv6 address")
+    }
+    CdTunnelInfo {
+        client_address,
+        netmask,
+        server_address,
+        mtu,
+        server_rsd_port,
+    }
+}
+
+test "proto_remote_pairing_full_pair_verify_srp_and_cdtunnel_tls_psk" {
+    provide { OpenSsl } {
+        // 1. RpPairingRecord XML round-trip (both idevice and pymobiledevice3 schemas).
+        let ed = ossl_ed25519_keygen()?
+        let rec = RpPairingRecord {
+            udid: "00008140-TEST01",
+            identifier: "HOST-UUID-0001",
+            ed25519_private_key: ed.priv_key.clone(),
+            ed25519_public_key: ed.pub_key.clone(),
+            alt_irk: [1u8, 2u8, 3u8, 4u8],
+            peer_ed25519_public_key: [],
+        }
+        let xml_str = encode_rp_pairing_xml(rec)
+        let parsed_rec = parse_rp_pairing_xml("00008140-TEST01", xml_str)?
+        assert parsed_rec == rec
+
+        // 2. RPPairing wire v19 framing round-trip.
+        let hs_json = build_attempt_pair_verify_json(0u64)
+        let hs_wire = encode_rppairing_frame(hs_json)?
+        let (hs_dec, consumed) = decode_rppairing_frame(hs_wire.view_of())?
+        assert consumed == hs_wire.len()
+        assert hs_dec == hs_json
+        assert hs_dec.contains("\"wireProtocolVersion\":19")
+
+        // 3. Full Pair-Verify M1 -> M2 -> M3 -> M4 cryptographic round-trip via OpenSSL!
+        let (pv_cli, m1_tlv) = PairVerifyClient.start()?
+        let m1_items = decode_tlv8(m1_tlv.view_of())?
+        let .Some(host_xpub) = tlv8_find(m1_items.view_of(), TLV_PUBLIC_KEY) else { assert false; return }
+
+        let dev_xkp = ossl_x25519_keygen()?
+        let m2_items: Vec<TlvItem> = [
+            TlvItem { tag: TLV_STATE, value: [0x02u8] },
+            TlvItem { tag: TLV_PUBLIC_KEY, value: dev_xkp.pub_key.clone() },
+        ]
+        let m2_tlv = encode_tlv8(m2_items.view_of())
+
+        let (m3_tlv, host_keys) = pv_cli.finish_m2_build_m3(m2_tlv.view_of(), rec)?
+        let (verified_id, dev_keys) = verify_pair_verify_m3(
+            dev_xkp.priv_key.view_of(),
+            dev_xkp.pub_key.view_of(),
+            host_xpub.view_of(),
+            ed.pub_key.view_of(),
+            m3_tlv.view_of(),
+        )?
+        assert verified_id == "HOST-UUID-0001"
+        assert host_keys.tunnel_psk == dev_keys.tunnel_psk
+        assert host_keys.client_encrypt_key == dev_keys.client_encrypt_key
+        assert host_keys.server_encrypt_key == dev_keys.server_encrypt_key
+
+        // 4. Full Pair-Setup SRP-6a M1 -> M2 -> M3 -> M4 via OpenSSL!
+        let ps_m1 = build_pair_setup_m1_tlv8()
+        assert decode_tlv8(ps_m1.view_of())?.len() == 2u64
+        let salt = ossl_rand_bytes(16u64)?
+        let b_priv = ossl_rand_bytes(32u64)?
+        let b_pub = ossl_srp3072_server_public(b_priv.view_of(), "Pair-Setup", "000000", salt.view_of())?
+        let ps_m2 = encode_tlv8([
+            TlvItem { tag: TLV_STATE, value: [0x02u8] },
+            TlvItem { tag: TLV_SALT, value: salt.clone() },
+            TlvItem { tag: TLV_PUBLIC_KEY, value: move b_pub },
+        ])
+        let ps_m3_res = pair_setup_process_m2_build_m3(ps_m2.view_of(), "000000")?
+        let m3_dec = decode_tlv8(ps_m3_res.m3_tlv.view_of())?
+        let .Some(a_pub) = tlv8_find(m3_dec.view_of(), TLV_PUBLIC_KEY) else { assert false; return }
+        let .Some(cli_m1) = tlv8_find(m3_dec.view_of(), TLV_PROOF) else { assert false; return }
+        let srv_ver = ossl_srp3072_server_verify(
+            b_priv.view_of(),
+            "Pair-Setup",
+            "000000",
+            salt.view_of(),
+            a_pub.view_of(),
+            cli_m1.view_of(),
+        )?
+        assert srv_ver.session_key == ps_m3_res.srp_session_key
+        let ps_m4 = encode_tlv8([
+            TlvItem { tag: TLV_STATE, value: [0x04u8] },
+            TlvItem { tag: TLV_PROOF, value: move srv_ver.server_proof_m2 },
+        ])
+        pair_setup_verify_m4(ps_m4.view_of(), ps_m3_res.expected_server_m2.view_of())?
+
+        // 5. CDTunnel handshake encrypted inside real OpenSSL TLS 1.2 PSK using Pair-Verify PSK!
+        let tls_c = OpenSslTlsPskSession.new_client(host_keys.tunnel_psk.view_of())?
+        let tls_s = OpenSslTlsPskSession.new_server(dev_keys.tunnel_psk.view_of())?
+        let r: u64 = 0u64
+        while (!tls_c.is_ready() || !tls_s.is_ready()) && r < 16u64 {
+            let _ = tls_c.do_handshake()?
+            let c2s = tls_c.drain_net()?
+            if !c2s.is_empty() { tls_s.feed_net(c2s.view_of())? }
+            let _ = tls_s.do_handshake()?
+            let s2c = tls_s.drain_net()?
+            if !s2c.is_empty() { tls_c.feed_net(s2c.view_of())? }
+            r = r + 1u64
+        }
+        assert tls_c.is_ready() && tls_s.is_ready()
+
+        let req_pkt = encode_cdtunnel_handshake_request(16000u16)
+        let _ = tls_c.write_app(req_pkt.view_of())?
+        let req_ct = tls_c.drain_net()?
+        tls_s.feed_net(req_ct.view_of())?
+        let req_pt = tls_s.read_app(4096u64)?
+        assert req_pt == req_pkt
+
+        let expected_info = CdTunnelInfo {
+            client_address: "fd12:3456:789a::1",
+            netmask: "ffff:ffff:ffff:ffff::",
+            server_address: "fd12:3456:789a::2",
+            mtu: 16000u16,
+            server_rsd_port: 58783u16,
+        }
+        let resp_pkt = encode_cdtunnel_handshake_response(expected_info)
+        let _ = tls_s.write_app(resp_pkt.view_of())?
+        let resp_ct = tls_s.drain_net()?
+        tls_c.feed_net(resp_ct.view_of())?
+        let resp_pt = tls_c.read_app(4096u64)?
+        let parsed_info = decode_cdtunnel_handshake_response(resp_pt.view_of())?
+        assert parsed_info == expected_info
+
+        tls_c.close()
+        tls_s.close()
+    }
+}

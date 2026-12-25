@@ -1,0 +1,368 @@
+/// Native-resolution crop-and-zoom ("glimpse") with exact coordinate mapping back to
+/// full-screen space and optional Adaptive SoM v2 overlay.
+///
+/// Pure-Blood port of `crates/agent-iphone-vision/src/glimpse.rs`.
+namespace agent_iphone_vision
+
+/// Minimum crop width/height in source pixels.
+pub const GLIMPSE_MIN_CROP_SIDE_PX: u32 = 16u32
+
+/// Default zoom factor when cropping a target element or region.
+pub const GLIMPSE_DEFAULT_ZOOM: f64 = 2.0
+
+/// Maximum zoom factor permitted to prevent runaway upscaling.
+pub const GLIMPSE_MAX_ZOOM: f64 = 4.0
+
+/// Default padding (in source pixels) around an element target crop.
+pub const GLIMPSE_DEFAULT_PADDING_PX: u32 = 32u32
+
+/// Default maximum dimension for the returned zoomed glimpse image.
+pub const GLIMPSE_DEFAULT_MAX_DIM: u32 = 1024u32
+
+/// Target specification for `crop_and_zoom_glimpse`.
+@derive(Eq, Show)
+pub enum GlimpseTarget {
+    /// Exact source-pixel bounding box.
+    Rect { bounds: Bounds }
+    /// Normalized `(x, y, width, height)` box in `[0.0, 1.0]`.
+    NormalizedRect { x: f64, y: f64, width: f64, height: f64 }
+    /// Center point `(cx, cy)` and `(width, height)` in source pixels.
+    CenterBox { cx: i32, cy: i32, width: u32, height: u32 }
+}
+
+/// Configuration for generating a high-detail cropped glimpse.
+@derive(Copy, Eq, Show)
+pub struct GlimpseSpec {
+    pub zoom: f64 = GLIMPSE_DEFAULT_ZOOM
+    pub padding_px: u32 = GLIMPSE_DEFAULT_PADDING_PX
+    pub max_dim: u32 = GLIMPSE_DEFAULT_MAX_DIM
+    pub format: ScreenshotFormat = .Png
+    pub jpeg_quality: u8 = 85u8
+    pub overlay_som: bool = false
+}
+
+pub fn GlimpseSpec.default() -> GlimpseSpec {
+    GlimpseSpec {}
+}
+
+/// Exact affine transform between full-screen source pixels and zoomed glimpse pixels.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GlimpseTransform {
+    pub source_width: u32
+    pub source_height: u32
+    pub crop_x: u32
+    pub crop_y: u32
+    pub crop_width: u32
+    pub crop_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub scale_x: f64
+    pub scale_y: f64
+}
+
+/// Map a glimpse-space point `(gx, gy)` back to full-screen source pixels `(sx, sy)`.
+pub fn GlimpseTransform.glimpse_to_source(t: GlimpseTransform, gx: f64, gy: f64) -> (f64, f64) {
+    let sx = t.crop_x.to_f64() + (if t.scale_x > 0.0 { gx / t.scale_x } else { gx })
+    let sy = t.crop_y.to_f64() + (if t.scale_y > 0.0 { gy / t.scale_y } else { gy })
+    (
+        std.f64.clamp(sx, 0.0, std.f64.max(0.0, (t.source_width.to_f64()) - 1.0)),
+        std.f64.clamp(sy, 0.0, std.f64.max(0.0, (t.source_height.to_f64()) - 1.0)),
+    )
+}
+
+/// Map a full-screen source point `(sx, sy)` into glimpse-space pixels `(gx, gy)`.
+pub fn GlimpseTransform.source_to_glimpse(t: GlimpseTransform, sx: f64, sy: f64) -> (f64, f64) {
+    (
+        (sx - t.crop_x.to_f64()) * t.scale_x,
+        (sy - t.crop_y.to_f64()) * t.scale_y,
+    )
+}
+
+/// Project a full-screen `Bounds` into glimpse-space `Bounds`, returning `.None` if completely outside.
+pub fn GlimpseTransform.project_bounds_to_glimpse(t: GlimpseTransform, b: Bounds) -> Option<Bounds> {
+    let cx0 = t.crop_x.to_i32()
+    let cy0 = t.crop_y.to_i32()
+    let cx1 = cx0 + t.crop_width.to_i32()
+    let cy1 = cy0 + t.crop_height.to_i32()
+
+    let ix0 = std.num.max<i32>(b.x, cx0)
+    let iy0 = std.num.max<i32>(b.y, cy0)
+    let ix1 = std.num.min<i32>(b.x + b.width, cx1)
+    let iy1 = std.num.min<i32>(b.y + b.height, cy1)
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return .None
+    }
+    let gx0 = std.f64.round((ix0 - cx0).to_f64() * t.scale_x).to_i32()
+    let gy0 = std.f64.round((iy0 - cy0).to_f64() * t.scale_y).to_i32()
+    let gx1 = std.f64.round((ix1 - cx0).to_f64() * t.scale_x).to_i32()
+    let gy1 = std.f64.round((iy1 - cy0).to_f64() * t.scale_y).to_i32()
+    .Some(Bounds {
+        x: gx0,
+        y: gy0,
+        width: std.num.max<i32>(1, gx1 - gx0),
+        height: std.num.max<i32>(1, gy1 - gy0),
+    })
+}
+
+/// True when the transform dimensions and scales are self-consistent and in bounds.
+pub fn GlimpseTransform.is_consistent(t: GlimpseTransform) -> bool {
+    t.source_width > 0u32
+        && t.source_height > 0u32
+        && t.crop_width > 0u32
+        && t.crop_height > 0u32
+        && t.output_width > 0u32
+        && t.output_height > 0u32
+        && t.crop_x + t.crop_width <= t.source_width
+        && t.crop_y + t.crop_height <= t.source_height
+        && t.scale_x > 0.0
+        && t.scale_y > 0.0
+}
+
+/// Encoded output of `crop_and_zoom_glimpse`.
+@derive(Eq, Show, std.Json)
+pub struct GlimpseResult {
+    pub mime_type: str
+    pub data_base64: str
+    pub byte_len: u64
+    pub transform: GlimpseTransform
+    pub projected_element_count: u64
+}
+
+/// Resolve and clamp a `GlimpseTarget` + `padding_px` into an in-bounds `(x, y, w, h)` source rect.
+pub fn resolve_glimpse_crop_rect(
+    source_w: u32,
+    source_h: u32,
+    target: GlimpseTarget,
+    padding_px: u32,
+) -> (u32, u32, u32, u32) fails { VisionError } {
+    if source_w == 0u32 || source_h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid source image dimensions: ${source_w}x${source_h}",
+        }
+    }
+    let sw = source_w.to_i32()
+    let sh = source_h.to_i32()
+    let pad = padding_px.to_i32()
+
+    let (rx0, ry0, rx1, ry1) = match target {
+        .Rect { bounds } => {
+            if bounds.width <= 0 || bounds.height <= 0 {
+                fail VisionError.InvalidParams {
+                    message: "glimpse rect must have positive width and height",
+                }
+            }
+            (bounds.x - pad, bounds.y - pad, bounds.x + bounds.width + pad, bounds.y + bounds.height + pad)
+        }
+        .NormalizedRect { x, y, width, height } => {
+            if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite()
+                || width <= 0.0 || height <= 0.0
+            {
+                fail VisionError.InvalidParams {
+                    message: "glimpse normalized rect must have finite positive dimensions",
+                }
+            }
+            let x0 = std.f64.floor(std.f64.clamp(x, 0.0, 1.0) * source_w.to_f64()).to_i32() - pad
+            let y0 = std.f64.floor(std.f64.clamp(y, 0.0, 1.0) * source_h.to_f64()).to_i32() - pad
+            let x1 = std.f64.ceil(std.f64.clamp(x + width, 0.0, 1.0) * source_w.to_f64()).to_i32() + pad
+            let y1 = std.f64.ceil(std.f64.clamp(y + height, 0.0, 1.0) * source_h.to_f64()).to_i32() + pad
+            (x0, y0, x1, y1)
+        }
+        .CenterBox { cx, cy, width, height } => {
+            if width == 0u32 || height == 0u32 {
+                fail VisionError.InvalidParams {
+                    message: "glimpse center box must have positive width and height",
+                }
+            }
+            let hw = (width.to_i32() / 2) + pad
+            let hh = (height.to_i32() / 2) + pad
+            (cx - hw, cy - hh, cx + hw, cy + hh)
+        }
+    }
+
+    let x0 = std.num.clamp<i32>(rx0, 0, sw - 1)
+    let y0 = std.num.clamp<i32>(ry0, 0, sh - 1)
+    let x1 = std.num.clamp<i32>(rx1, x0 + 1, sw)
+    let y1 = std.num.clamp<i32>(ry1, y0 + 1, sh)
+
+    // Enforce minimum crop side where source dimensions permit.
+    let min_w = std.num.min<i32>(GLIMPSE_MIN_CROP_SIDE_PX.to_i32(), sw)
+    let min_h = std.num.min<i32>(GLIMPSE_MIN_CROP_SIDE_PX.to_i32(), sh)
+    let fx0 = x0
+    let fx1 = x1
+    if fx1 - fx0 < min_w {
+        let deficit = min_w - (fx1 - fx0)
+        fx0 = std.num.max<i32>(0, fx0 - (deficit / 2))
+        fx1 = std.num.min<i32>(sw, fx0 + min_w)
+        fx0 = std.num.max<i32>(0, fx1 - min_w)
+    }
+    let fy0 = y0
+    let fy1 = y1
+    if fy1 - fy0 < min_h {
+        let deficit = min_h - (fy1 - fy0)
+        fy0 = std.num.max<i32>(0, fy0 - (deficit / 2))
+        fy1 = std.num.min<i32>(sh, fy0 + min_h)
+        fy0 = std.num.max<i32>(0, fy1 - min_h)
+    }
+
+    (fx0.to_u32(), fy0.to_u32(), (fx1 - fx0).to_u32(), (fy1 - fy0).to_u32())
+}
+
+/// Crop and zoom an RGBA8 `image.Image` according to `target` and `spec`, optionally drawing
+/// Adaptive SoM v2 badges for elements intersecting the cropped viewport.
+pub fn crop_and_zoom_glimpse_image(
+    img: image.Image,
+    target: GlimpseTarget,
+    spec: GlimpseSpec,
+    elements: [UiElement],
+) -> (image.Image, GlimpseTransform, u64) fails { VisionError } {
+    let (cx, cy, cw, ch) = resolve_glimpse_crop_rect(img.w, img.h, target, spec.padding_px)?
+    let (cropped, _rect) = crop_region(img, cx, cy, cw, ch)?
+
+    let zoom = if spec.zoom.is_finite() && spec.zoom > 0.0 {
+        std.f64.clamp(spec.zoom, 0.25, GLIMPSE_MAX_ZOOM)
+    } else {
+        GLIMPSE_DEFAULT_ZOOM
+    }
+    let desired_w = std.f64.max(1.0, std.f64.round(cw.to_f64() * zoom)).to_u32()
+    let desired_h = std.f64.max(1.0, std.f64.round(ch.to_f64() * zoom)).to_u32()
+    let max_dim = clamp_mcp_inline_max_dim(if spec.max_dim == 0u32 { GLIMPSE_DEFAULT_MAX_DIM } else { spec.max_dim })
+    let (out_w, out_h) = fit_dimensions_in_box(desired_w, desired_h, max_dim)
+
+    let zoomed = if out_w == cropped.w && out_h == cropped.h {
+        move cropped
+    } else {
+        try { image.resize(cropped, out_w, out_h)? } catch {
+            e => fail image_err(e)
+        }
+    }
+
+    let xform = GlimpseTransform {
+        source_width: img.w,
+        source_height: img.h,
+        crop_x: cx,
+        crop_y: cy,
+        crop_width: cw,
+        crop_height: ch,
+        output_width: zoomed.w,
+        output_height: zoomed.h,
+        scale_x: zoomed.w.to_f64() / cw.to_f64(),
+        scale_y: zoomed.h.to_f64() / ch.to_f64(),
+    }
+
+    let projected: Vec<UiElement> = []
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        if xform.project_bounds_to_glimpse(el.bounds) is .Some(gb) {
+            projected.push(UiElement {
+                ref_id: el.ref_id.clone(),
+                text: el.text.clone(),
+                label: el.label.clone(),
+                role: el.role.clone(),
+                bounds: gb,
+                confidence: el.confidence,
+                source: el.source.clone(),
+                enabled: el.enabled,
+                identifier: el.identifier.clone(),
+                value: el.value.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+
+    let proj_count = projected.len()
+    let final_img = if spec.overlay_som && proj_count > 0u64 {
+        let (marked, _rep) = draw_som_markup_v2_rgba(zoomed, projected.view_of(), SomRenderOptions.default())
+        move marked
+    } else {
+        move zoomed
+    }
+
+    (move final_img, xform, proj_count)
+}
+
+/// Crop, zoom, optionally annotate, and budget-encode a glimpse from raw image bytes.
+pub fn crop_and_zoom_glimpse(
+    image_bytes: [u8],
+    target: GlimpseTarget,
+    spec: GlimpseSpec,
+    elements: [UiElement],
+) -> GlimpseResult fails { VisionError } {
+    let decoded = try { image.decode(image_bytes, image.Caps.default())? } catch {
+        e => fail image_err(e)
+    }
+    let (img_out, xform, proj_count) = crop_and_zoom_glimpse_image(decoded, target, spec, elements)?
+    let cfg = ScreenshotBudgetConfig {
+        max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+        max_dim: clamp_mcp_inline_max_dim(if spec.max_dim == 0u32 { GLIMPSE_DEFAULT_MAX_DIM } else { spec.max_dim }),
+        preferred_format: spec.format,
+        initial_jpeg_quality: if spec.jpeg_quality == 0u8 { 85u8 } else { spec.jpeg_quality },
+    }
+    let encoded = enforce_image_budget(img_out, cfg)?
+    // Re-sync transform if budget enforcement had to downscale further.
+    let final_xform = GlimpseTransform {
+        source_width: xform.source_width,
+        source_height: xform.source_height,
+        crop_x: xform.crop_x,
+        crop_y: xform.crop_y,
+        crop_width: xform.crop_width,
+        crop_height: xform.crop_height,
+        output_width: encoded.width,
+        output_height: encoded.height,
+        scale_x: encoded.width.to_f64() / xform.crop_width.to_f64(),
+        scale_y: encoded.height.to_f64() / xform.crop_height.to_f64(),
+    }
+    let b64 = std.enc.base64_str(encoded.bytes.view_of(), std.enc.Base64.Standard)
+    GlimpseResult {
+        mime_type: encoded.mime_type,
+        data_base64: move b64,
+        byte_len: encoded.raw_bytes_len,
+        transform: final_xform,
+        projected_element_count: proj_count,
+    }
+}
+
+test "vision_glimpse_crop_zoom_and_coordinate_roundtrip" {
+    let screen = make_mock_screen_image(390u32, 844u32)
+    let els: Vec<UiElement> = [
+        UiElement.new("@e1", "Continue", Bounds { x: 20, y: 400, width: 200, height: 44 }, "button", 1.0, "ax"),
+        UiElement.new("@e2", "Far Away", Bounds { x: 20, y: 20, width: 80, height: 24 }, "text", 1.0, "ax"),
+    ]
+    let spec = GlimpseSpec {
+        zoom: 2.0,
+        padding_px: 10u32,
+        max_dim: 1024u32,
+        format: .Png,
+        jpeg_quality: 85u8,
+        overlay_som: true,
+    }
+    let (zoomed, xform, proj_cnt) = crop_and_zoom_glimpse_image(
+        screen,
+        .Rect { bounds: Bounds { x: 20, y: 400, width: 200, height: 44 } },
+        spec,
+        els.view_of(),
+    )?
+    assert xform.is_consistent()
+    assert xform.crop_x == 10u32 && xform.crop_y == 390u32
+    assert xform.crop_width == 220u32 && xform.crop_height == 64u32
+    assert zoomed.w == 440u32 && zoomed.h == 128u32
+    assert proj_cnt == 1u64
+
+    // Exact source <-> glimpse coordinate roundtrip.
+    let (gx, gy) = xform.source_to_glimpse(120.0, 422.0)
+    assert std.f64.abs(gx - 220.0) < 0.01 && std.f64.abs(gy - 64.0) < 0.01
+    let (sx, sy) = xform.glimpse_to_source(gx, gy)
+    assert std.f64.abs(sx - 120.0) < 0.01 && std.f64.abs(sy - 422.0) < 0.01
+
+    // Encoded bytes roundtrip via `crop_and_zoom_glimpse`.
+    let raw_png = try { image.png_encode(screen)? } catch { e => fail image_err(e) }
+    let res = crop_and_zoom_glimpse(
+        raw_png.view_of(),
+        .NormalizedRect { x: 0.1, y: 0.45, width: 0.5, height: 0.1 },
+        GlimpseSpec.default(),
+        els.view_of(),
+    )?
+    assert res.transform.is_consistent()
+    assert res.byte_len > 0u64
+    assert !res.data_base64.is_empty()
+}

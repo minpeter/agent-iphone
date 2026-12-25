@@ -1,0 +1,785 @@
+/// End-to-end live CoreDevice TCP + OpenSSL TLS 1.2 PSK (`CDTunnel`) + RemotePairing v19
+/// + RemoteXPC/HTTP2 (`RSD`) + DTX (`remoteAXService`) + CoreDevice HID session transport
+/// and `ConnectionSupervisor` (`agent_iphone_protocol`).
+///
+/// Mirrors `crates/agent-iphone-protocol/src/session.rs` and `connection_supervisor.rs`.
+namespace agent_iphone_protocol
+
+/// Lifecycle states of a supervised CoreDevice transport connection.
+@derive(Copy, Eq, Show)
+pub enum ConnectionState {
+    Disconnected,
+    Pairing,
+    Tunneling,
+    Ready,
+    Reconnecting,
+    HaltedUnknownOutcome,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SupervisorConfig {
+    pub initial_backoff_ms: u64 = 250u64
+    pub max_backoff_ms: u64 = 15000u64
+    pub max_consecutive_failures: u32 = 8u32
+}
+
+/// Deterministic exponential-backoff supervisor that enforces the hard invariant:
+/// NEVER auto-retry after an ambiguous `outcome: "unknown"` fault.
+@derive(Eq, Show)
+pub struct ConnectionSupervisor {
+    pub config: SupervisorConfig
+    pub state: ConnectionState = .Disconnected
+    pub consecutive_failures: u32 = 0u32
+    pub total_reconnects: u64 = 0u64
+    pub unknown_outcome_latched: bool = false
+    pub last_error: str = ""
+}
+
+pub fn ConnectionSupervisor.new(config: SupervisorConfig) -> ConnectionSupervisor {
+    ConnectionSupervisor { config }
+}
+
+pub fn ConnectionSupervisor.mark_ready(mut sup: ConnectionSupervisor) {
+    sup.state = .Ready
+    sup.consecutive_failures = 0u32
+    sup.last_error = ""
+}
+
+pub fn ConnectionSupervisor.record_unknown_outcome(mut sup: ConnectionSupervisor, reason: str) {
+    sup.unknown_outcome_latched = true
+    sup.state = .HaltedUnknownOutcome
+    sup.last_error = reason.clone()
+}
+
+pub fn ConnectionSupervisor.clear_unknown_after_observe(mut sup: ConnectionSupervisor) {
+    sup.unknown_outcome_latched = false
+    if sup.state == .HaltedUnknownOutcome {
+        sup.state = .Ready
+    }
+}
+
+/// Record a transport failure and compute the next reconnect delay (ms).
+/// Returns `.None` when auto-retry is forbidden (unknown outcome latch or budget exhausted).
+pub fn ConnectionSupervisor.record_transport_failure(
+    mut sup: ConnectionSupervisor,
+    err: str,
+) -> Option<u64> {
+    sup.last_error = err.clone()
+    if sup.unknown_outcome_latched {
+        sup.state = .HaltedUnknownOutcome
+        return .None
+    }
+    sup.consecutive_failures = sup.consecutive_failures + 1u32
+    if sup.consecutive_failures > sup.config.max_consecutive_failures {
+        sup.state = .Disconnected
+        return .None
+    }
+    sup.state = .Reconnecting
+    sup.total_reconnects = sup.total_reconnects + 1u64
+    let shift = if sup.consecutive_failures <= 1u32 { 0u32 } else { sup.consecutive_failures - 1u32 }
+    let capped_shift = if shift > 10u32 { 10u32 } else { shift }
+    let delay = sup.config.initial_backoff_ms << capped_shift
+    let clamped = if delay > sup.config.max_backoff_ms { sup.config.max_backoff_ms } else { delay }
+    .Some(clamped)
+}
+
+// ============================================================================
+// Live TCP Framed & OpenSSL TLS 1.2 PSK Encrypted Record Transport
+// ============================================================================
+
+priv fn sess_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn sess_read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1u64].to_u32() << 16)
+        | (buf[off + 2u64].to_u32() << 8)
+        | buf[off + 3u64].to_u32()
+}
+
+/// Receive exactly `target_len` bytes from a connected TCP/UDS socket `fd`.
+pub fn tcp_recv_exact(
+    fd: std.os.Fd,
+    target_len: u64,
+) -> Vec<u8> needs { std.sys.Net } fails { ProtocolError } {
+    let buf = std.bytes.Bytes.with_capacity(target_len)
+    while buf.len() < target_len {
+        let want = target_len - buf.len()
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+        match n_res {
+            .Ok(0u64) => fail sess_err("tcp_eof", "Unexpected EOF reading ${target_len} bytes"),
+            .Ok(_) => (),
+            .Err(_) => fail sess_err("tcp_io", "I/O error reading from socket"),
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Send all bytes on `fd`.
+pub fn tcp_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { ProtocolError } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, data)
+    if res is .Err(_) {
+        fail sess_err("tcp_send", "I/O error sending bytes on socket")
+    }
+}
+
+/// Send a 4-byte BE length-prefixed wire chunk over TCP (used for both pre-TLS frames and TLS BIO chunks).
+pub fn tcp_send_chunk(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { ProtocolError } {
+    let frame = std.bytes.Bytes.with_capacity(4u64 + payload.len)
+    frame.push_u32_be(payload.len.to_u32())
+    frame.push_bytes(payload)
+    tcp_send_all(fd, frame.view_of())?
+}
+
+/// Receive one 4-byte BE length-prefixed wire chunk over TCP.
+pub fn tcp_recv_chunk(fd: std.os.Fd, max_len: u64) -> Vec<u8> needs { std.sys.Net } fails { ProtocolError } {
+    let hdr = tcp_recv_exact(fd, 4u64)?
+    let n = sess_read_u32_be(hdr.view_of(), 0u64).to_u64()
+    if n > max_len {
+        fail sess_err("chunk_too_large", "Incoming TCP chunk ${n} exceeds max ${max_len}")
+    }
+    if n == 0u64 {
+        return []
+    }
+    tcp_recv_exact(fd, n)?
+}
+
+/// Drive a live OpenSSL 3.x TLS 1.2 PSK client handshake over an already-connected TCP `fd`.
+pub fn tls_psk_client_handshake_tcp(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+) needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let rounds: u64 = 0u64
+    while !tls.is_ready() && rounds < 32u64 {
+        let _ = try { tls.do_handshake()? } catch { CryptoError { message, .. } => fail sess_err("tls_hs", message) }
+        let out = try { tls.drain_net()? } catch { CryptoError { message, .. } => fail sess_err("tls_drain", message) }
+        if !out.is_empty() {
+            tcp_send_chunk(fd, out.view_of())?
+        }
+        if tls.is_ready() {
+            break
+        }
+        let incoming = tcp_recv_chunk(fd, 262144u64)?
+        if !incoming.is_empty() {
+            try { tls.feed_net(incoming.view_of())? } catch { CryptoError { message, .. } => fail sess_err("tls_feed", message) }
+        }
+        rounds = rounds + 1u64
+    }
+    if !tls.is_ready() {
+        fail sess_err("tls_hs_incomplete", "OpenSSL TLS 1.2 PSK client handshake did not complete")
+    }
+}
+
+/// Drive a live OpenSSL 3.x TLS 1.2 PSK server handshake over an accepted TCP `fd`.
+pub fn tls_psk_server_handshake_tcp(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+) needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let rounds: u64 = 0u64
+    while !tls.is_ready() && rounds < 32u64 {
+        let incoming = tcp_recv_chunk(fd, 262144u64)?
+        if !incoming.is_empty() {
+            try { tls.feed_net(incoming.view_of())? } catch { CryptoError { message, .. } => fail sess_err("tls_feed", message) }
+        }
+        let _ = try { tls.do_handshake()? } catch { CryptoError { message, .. } => fail sess_err("tls_hs", message) }
+        let out = try { tls.drain_net()? } catch { CryptoError { message, .. } => fail sess_err("tls_drain", message) }
+        if !out.is_empty() {
+            tcp_send_chunk(fd, out.view_of())?
+        }
+        rounds = rounds + 1u64
+    }
+    if !tls.is_ready() {
+        fail sess_err("tls_hs_incomplete", "OpenSSL TLS 1.2 PSK server handshake did not complete")
+    }
+}
+
+/// Encrypt and transmit one length-prefixed application message through an OpenSSL TLS-PSK tunnel.
+pub fn tls_psk_send_app_frame(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    app_payload: [u8],
+) needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let framed = std.bytes.Bytes.with_capacity(4u64 + app_payload.len)
+    framed.push_u32_be(app_payload.len.to_u32())
+    framed.push_bytes(app_payload)
+    let view = framed.view_of()
+    let sent: u64 = 0u64
+    while sent < view.len {
+        let end = if sent + 12000u64 < view.len { sent + 12000u64 } else { view.len }
+        let n = try { tls.write_app(view[sent..end])? } catch { CryptoError { message, .. } => fail sess_err("tls_write", message) }
+        if n == 0u64 {
+            fail sess_err("tls_write_zero", "OpenSSL TLS write_app returned 0")
+        }
+        sent = sent + n
+        let wire = try { tls.drain_net()? } catch { CryptoError { message, .. } => fail sess_err("tls_drain", message) }
+        if !wire.is_empty() {
+            tcp_send_chunk(fd, wire.view_of())?
+        }
+    }
+}
+
+/// Receive and decrypt one length-prefixed application message from an OpenSSL TLS-PSK tunnel.
+pub fn tls_psk_recv_app_frame(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    max_len: u64,
+) -> Vec<u8> needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let plain = std.bytes.Bytes.with_capacity(256u64)
+    while plain.len() < 4u64 {
+        let chunk = try { tls.read_app(16384u64)? } catch { CryptoError { message, .. } => fail sess_err("tls_read", message) }
+        if !chunk.is_empty() {
+            plain.push_bytes(chunk.view_of())
+        } else {
+            let wire = tcp_recv_chunk(fd, 262144u64)?
+            try { tls.feed_net(wire.view_of())? } catch { CryptoError { message, .. } => fail sess_err("tls_feed", message) }
+        }
+    }
+    let want_len = sess_read_u32_be(plain.view_of(), 0u64).to_u64()
+    if want_len > max_len {
+        fail sess_err("tls_frame_too_large", "Decrypted frame ${want_len} exceeds max ${max_len}")
+    }
+    let total = 4u64 + want_len
+    while plain.len() < total {
+        let chunk = try { tls.read_app(16384u64)? } catch { CryptoError { message, .. } => fail sess_err("tls_read", message) }
+        if !chunk.is_empty() {
+            plain.push_bytes(chunk.view_of())
+        } else {
+            let wire = tcp_recv_chunk(fd, 262144u64)?
+            try { tls.feed_net(wire.view_of())? } catch { CryptoError { message, .. } => fail sess_err("tls_feed", message) }
+        }
+    }
+    let all = std.bytes.Bytes.into_vec(move plain)
+    let out = Vec.with_capacity<u8>(want_len)
+    for i in 4..total {
+        out.push(all[i])
+    }
+    out
+}
+
+priv fn sess_parse_ipv4(host: str, port: u16) -> std.sys.SocketAddr fails { ProtocolError } {
+    let h = host.trim()
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+        return .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port }
+    }
+    let parts = h.split(".")
+    if parts.len() != 4u64 {
+        fail sess_err("bad_host", "Invalid IPv4 tunnel host '${h}'")
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let octet = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } => fail sess_err("bad_host", "Invalid IPv4 octet in '${h}'"),
+            std.Overflow { .. } => fail sess_err("bad_host", "IPv4 octet overflow in '${h}'"),
+        }
+        if octet > 255u64 {
+            fail sess_err("bad_host", "IPv4 octet out of range in '${h}'")
+        }
+        acc = (acc << 8u32) | octet.to_u32()
+        i = i + 1u64
+    }
+    .V4 { ip: std.sys.Ipv4Addr { addr: acc }, port }
+}
+
+/// Shareable non-FFI service wrapping OpenSSL 3.x TLS 1.2 PSK CDTunnel operations
+/// (DTX `remoteAXService` fetch and RemoteXPC HID frame streaming) so downstream crates
+/// (`agent_iphone_core`, `agent_iphone_mcp`, `agent_iphone_cli`) stay cleanly decoupled
+/// from `extern service OpenSsl`.
+pub shareable service CoreDeviceTunnelOps {
+    fn fetch_ax_over_tls_psk(
+        host: str,
+        port: u16,
+        psk: [u8],
+        req_id: u32,
+    ) -> AxScreen fails { ProtocolError }
+    fn send_xpc_frames_over_tls_psk(
+        host: str,
+        port: u16,
+        psk: [u8],
+        frames: Vec<XpcValue>,
+        start_msg_id: u64,
+        step_delay_ms: u64,
+    ) -> u64 fails { ProtocolError }
+    fn probe_wifi_rsd(
+        udid: str,
+        host: str,
+        control_port: u16,
+        pairing_path: str,
+    ) -> LiveCoreDeviceProbeResult fails { ProtocolError }
+    fn fetch_wifi_ax(
+        udid: str,
+        host: str,
+        control_port: u16,
+        pairing_path: str,
+        include_offscreen: bool,
+        want_full: bool,
+        timeout_ms: u64,
+    ) -> LiveCoreDeviceAxResult fails { ProtocolError }
+}
+
+/// Production `CoreDeviceTunnelOps` layer backed by OpenSSL 3.x TLS 1.2 PSK + DTX + RemoteXPC.
+pub layer OpenSslCoreDeviceTunnelOps: CoreDeviceTunnelOps needs { std.sys.Fs, std.sys.Net, std.sys.Clock, OpenSsl } {
+    fn fetch_ax_over_tls_psk(
+        host: str,
+        port: u16,
+        psk: [u8],
+        req_id: u32,
+    ) -> AxScreen fails { ProtocolError } {
+        let addr = sess_parse_ipv4(host, port)?
+        let cfd = try {
+            std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+        } catch {
+            std.sys.IoError { .. } => fail sess_err("tcp_connect", "Failed connecting to CoreDevice tunnel for DTX AX."),
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+
+        let cli_tls = try {
+            OpenSslTlsPskSession.new_client(psk)?
+        } catch {
+            CryptoError { message, .. } => fail sess_err("tls_psk_init", message),
+        }
+
+        let ax_res: Result<AxScreen, ProtocolError> = try {
+            tls_psk_client_handshake_tcp(cfd, mut cli_tls)?
+            let no_aux: [DtxAuxValue; 0] = []
+            let no_data: [u8; 0] = []
+            let dtx_req = encode_dtx_message(req_id, 1i32, true, no_aux, no_data)
+            tls_psk_send_app_frame(cfd, mut cli_tls, dtx_req.view_of())?
+            let dtx_resp = tls_psk_recv_app_frame(cfd, mut cli_tls, 2_097_152u64)?
+            let (dtx_msg, _) = decode_dtx_stream_message(dtx_resp.view_of())?
+            let dumps: Vec<Vec<u8>> = []
+            let i: u64 = 0u64
+            while i < dtx_msg.aux.len() {
+                if dtx_msg.aux[i] is .Archived { bytes } {
+                    dumps.push(bytes.clone())
+                }
+                i = i + 1u64
+            }
+            if dumps.is_empty() {
+                fail sess_err("ax_empty", "remoteAXService returned zero bplist dumps.")
+            }
+            build_screen_from_dumps(dumps)?
+        }
+        cli_tls.close()
+        match ax_res {
+            .Ok(screen) => screen,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn send_xpc_frames_over_tls_psk(
+        host: str,
+        port: u16,
+        psk: [u8],
+        frames: Vec<XpcValue>,
+        start_msg_id: u64,
+        step_delay_ms: u64,
+    ) -> u64 fails { ProtocolError } {
+        let addr = sess_parse_ipv4(host, port)?
+        let cfd = try {
+            std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+        } catch {
+            std.sys.IoError { .. } => fail sess_err("tcp_connect", "Failed connecting to CoreDevice tunnel for HID."),
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+
+        let cli_tls = try {
+            OpenSslTlsPskSession.new_client(psk)?
+        } catch {
+            CryptoError { message, .. } => fail sess_err("tls_psk_init", message),
+        }
+
+        let next_id = start_msg_id
+        let send_res: Result<u64, ProtocolError> = try {
+            tls_psk_client_handshake_tcp(cfd, mut cli_tls)?
+            let i: u64 = 0u64
+            while i < frames.len() {
+                let msg_id = next_id
+                next_id = next_id + 1u64
+                let wire = encode_xpc_message(XpcMessage {
+                    flags: XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA,
+                    message_id: msg_id,
+                    body: .Some(frames[i].clone()),
+                })?
+                tls_psk_send_app_frame(cfd, mut cli_tls, wire.view_of())?
+                if step_delay_ms > 0u64 && i + 1u64 < frames.len() {
+                    std.sys.Clock.sleep(std.time.millis(step_delay_ms.to_i64()))
+                }
+                i = i + 1u64
+            }
+            next_id
+        }
+        cli_tls.close()
+        match send_res {
+            .Ok(final_id) => final_id,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn probe_wifi_rsd(
+        udid: str,
+        host: str,
+        control_port: u16,
+        pairing_path: str,
+    ) -> LiveCoreDeviceProbeResult fails { ProtocolError } {
+        probe_wifi_coredevice_rsd(udid, host, control_port, pairing_path)?
+    }
+
+    fn fetch_wifi_ax(
+        udid: str,
+        host: str,
+        control_port: u16,
+        pairing_path: str,
+        include_offscreen: bool,
+        want_full: bool,
+        timeout_ms: u64,
+    ) -> LiveCoreDeviceAxResult fails { ProtocolError } {
+        fetch_wifi_coredevice_ax(
+            udid,
+            host,
+            control_port,
+            pairing_path,
+            include_offscreen,
+            want_full,
+            timeout_ms,
+        )?
+    }
+}
+
+/// Summary of an end-to-end encrypted CoreDevice session execution.
+@derive(Eq, Show)
+pub struct CoreDeviceSessionSummary {
+    pub tunnel_address: str
+    pub tunnel_mtu: u16
+    pub rsd_service_count: u64
+    pub ax_app_name: str
+    pub ax_element_count: u64
+    pub hid_gate_audio_only: bool
+    pub hid_events_acked: u64
+}
+
+priv fn read_session_fixture(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../tests/fixtures/${rel}"
+    if (try { std.sys.Fs.exists(p1)? } catch { std.sys.IoError { .. } => false }) {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/${rel}"
+    std.sys.Fs.read(p2)?
+}
+
+priv fn extract_pairing_data_tlv(rppairing_json: str) -> Vec<u8> fails { ProtocolError } {
+    let root = try { std.json.Value.parse(rppairing_json)? } catch { std.json.Bad { .. } => fail sess_err("rp_json", "Invalid RPPairing JSON") }
+    let .Some(msg) = root.get_view("message") else { fail sess_err("rp_json", "Missing message") }
+    let .Some(plain) = msg.get_view("plain") else { fail sess_err("rp_json", "Missing plain") }
+    let .Some(p0) = plain.get_view("_0") else { fail sess_err("rp_json", "Missing plain._0") }
+    let .Some(ev) = p0.get_view("event") else { fail sess_err("rp_json", "Missing event") }
+    let .Some(e0) = ev.get_view("_0") else { fail sess_err("rp_json", "Missing event._0") }
+    let .Some(pd) = e0.get_view("pairingData") else { fail sess_err("rp_json", "Missing pairingData") }
+    let .Some(pd0) = pd.get_view("_0") else { fail sess_err("rp_json", "Missing pairingData._0") }
+    let b64 = match pd0.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
+    try { std.enc.base64_decode_vec(b64, .Standard)? } catch { std.Malformed { .. } => fail sess_err("rp_b64", "Invalid base64 in pairingData") }
+}
+
+priv fn run_e2e_mock_server(
+    port_ch: std.sync.Channel<u16>,
+    host_id: str,
+    srv_host_pub: [u8],
+) needs { std.sys.Fs, std.sys.Net, OpenSsl } fails { ProtocolError } {
+    errdefer { let _ = port_ch.try_send(0u16) }
+    let srv_calc_init = try { read_session_fixture("iphone_cli/calculator-initial.bin")? } catch {
+        std.sys.IoError { .. } => fail sess_err("fixture_io", "Failed reading calculator-initial.bin"),
+    }
+    let srv_calc_add = try { read_session_fixture("iphone_cli/calculator-additional.bin")? } catch {
+        std.sys.IoError { .. } => fail sess_err("fixture_io", "Failed reading calculator-additional.bin"),
+    }
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port: 0u16 },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail sess_err("tcp_listen", "TCP listen failed"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => fail sess_err("tcp_port", "local_port failed"),
+    }
+    let _ = port_ch.try_send(port)
+    let sfd = try { std.sys.Net.accept(listener)? } catch {
+        std.sys.IoError { .. } => fail sess_err("tcp_accept", "TCP accept failed"),
+    }
+    defer { let _ = try std.sys.Net.close(move sfd) }
+
+    // Stage A: RPPairing v19 Pair-Verify M1 -> M2 -> M3 over TCP
+    let m1_frame = tcp_recv_chunk(sfd, 65536u64)?
+    let (m1_json, _) = decode_rppairing_frame(m1_frame.view_of())?
+    let m1_raw = extract_pairing_data_tlv(m1_json)?
+    let m1_tlv = decode_tlv8(m1_raw.view_of())?
+    let cli_x25519_pub = tlv8_find(m1_tlv.view_of(), TLV_PUBLIC_KEY) ?? []
+
+    let dev_x = try { ossl_x25519_keygen()? } catch {
+        CryptoError { message, .. } => fail sess_err("crypto", message),
+    }
+    let m2_tlv = encode_tlv8([
+        TlvItem { tag: TLV_STATE, value: [2u8] },
+        TlvItem { tag: TLV_PUBLIC_KEY, value: dev_x.pub_key.clone() },
+    ])
+    let m2_wire = encode_rppairing_frame(
+        build_pairing_data_json(2u64, "verifyManual", m2_tlv.view_of(), false, ""),
+    )?
+    tcp_send_chunk(sfd, m2_wire.view_of())?
+
+    let m3_frame = tcp_recv_chunk(sfd, 65536u64)?
+    let (m3_json, _) = decode_rppairing_frame(m3_frame.view_of())?
+    let m3_tlv = extract_pairing_data_tlv(m3_json)?
+    let (verified_host, srv_keys) = verify_pair_verify_m3(
+        dev_x.priv_key.view_of(),
+        dev_x.pub_key.view_of(),
+        cli_x25519_pub.view_of(),
+        srv_host_pub,
+        m3_tlv.view_of(),
+    )?
+    if verified_host != host_id {
+        fail sess_err("pv_host_mismatch", "Verified host ID mismatch")
+    }
+
+    // Stage B: Upgrade TCP stream to OpenSSL 3.x TLS 1.2 PSK CDTunnel!
+    let srv_tls = try { OpenSslTlsPskSession.new_server(srv_keys.tunnel_psk.view_of())? } catch {
+        CryptoError { message, .. } => fail sess_err("tls_srv", message),
+    }
+    tls_psk_server_handshake_tcp(sfd, mut srv_tls)?
+
+    // Exchange CDTunnel handshake inside TLS-PSK
+    let _cd_req = tls_psk_recv_app_frame(sfd, mut srv_tls, 65536u64)?
+    let cd_resp = encode_cdtunnel_handshake_response(CdTunnelInfo {
+        client_address: "fd00:e2e::2",
+        netmask: "ffff:ffff:ffff:ffff::",
+        server_address: "fd00:e2e::1",
+        mtu: 16000u16,
+        server_rsd_port: 58783u16,
+    })
+    tls_psk_send_app_frame(sfd, mut srv_tls, cd_resp.view_of())?
+
+    // Stage C: RemoteXPC HTTP/2 + RSD service discovery inside TLS-PSK
+    let _xpc_burst = tls_psk_recv_app_frame(sfd, mut srv_tls, 65536u64)?
+    let rsd_xpc = XpcValue.Dict {
+        entries: [
+            ("MessageType", .String { value: "Handshake" }),
+            ("MessagingProtocolVersion", .UInt64 { value: 7u64 }),
+            ("UUID", .String { value: "00008140-E2E-TEST-0001" }),
+            (
+                "Services",
+                .Dict {
+                    entries: [
+                        (
+                            RSD_SVC_REMOTE_AX,
+                            .Dict {
+                                entries: [
+                                    ("Entitlement", .String { value: "com.apple.accessibility.axAuditDaemon" }),
+                                    ("Port", .String { value: "51001" }),
+                                    ("Properties", .Dict { entries: [("UsesRemoteXPC", .Bool { value: false })] }),
+                                ],
+                            },
+                        ),
+                        (
+                            RSD_SVC_UNIVERSAL_HID,
+                            .Dict {
+                                entries: [
+                                    ("Entitlement", .String { value: "com.apple.coredevice.hid" }),
+                                    ("Port", .String { value: "51002" }),
+                                    ("Properties", .Dict { entries: [("UsesRemoteXPC", .Bool { value: true })] }),
+                                ],
+                            },
+                        ),
+                    ],
+                },
+            ),
+        ],
+    }
+    let rsd_msg = encode_xpc_message(XpcMessage {
+        flags: 0x00000101u32,
+        message_id: 1u64,
+        body: .Some(rsd_xpc),
+    })?
+    tls_psk_send_app_frame(sfd, mut srv_tls, rsd_msg.view_of())?
+
+    // Stage D: DTX `remoteAXService` delivering REAL iPhone 16 Pro Calculator bplist00
+    let _dtx_req = tls_psk_recv_app_frame(sfd, mut srv_tls, 65536u64)?
+    let dtx_resp = encode_dtx_message(
+        1u32,
+        1i32,
+        false,
+        [
+            .Archived { bytes: srv_calc_init },
+            .Archived { bytes: srv_calc_add },
+        ],
+        [],
+    )
+    tls_psk_send_app_frame(sfd, mut srv_tls, dtx_resp.view_of())?
+
+    // Stage E: CoreDevice HID tap XPC envelope receive & ACK
+    let hid_xpc_wire = tls_psk_recv_app_frame(sfd, mut srv_tls, 65536u64)?
+    let (hid_xpc_msg, _) = decode_xpc_message(hid_xpc_wire.view_of())?
+    if hid_xpc_msg.message_id != 2u64 {
+        fail sess_err("hid_msg_id", "Unexpected HID XPC message id")
+    }
+    let ack_xpc = encode_xpc_message(XpcMessage {
+        flags: 0x00000101u32,
+        message_id: 2u64,
+        body: .Some(.Dict { entries: [("ok", .Bool { value: true })] }),
+    })?
+    tls_psk_send_app_frame(sfd, mut srv_tls, ack_xpc.view_of())?
+
+    srv_tls.close()
+}
+
+test "proto_session_e2e_tcp_remote_pairing_tls_psk_xpc_dtx_ax_and_hid" {
+    // 1. ConnectionSupervisor exponential backoff & unknown-outcome zero-retry invariant
+    let sup = ConnectionSupervisor.new(SupervisorConfig {
+        initial_backoff_ms: 200u64,
+        max_backoff_ms: 1000u64,
+        max_consecutive_failures: 4u32,
+    })
+    assert sup.record_transport_failure("reset") == .Some(200u64)
+    assert sup.record_transport_failure("reset") == .Some(400u64)
+    assert sup.record_transport_failure("reset") == .Some(800u64)
+    assert sup.record_transport_failure("reset") == .Some(1000u64)
+    assert sup.record_transport_failure("exhausted") == .None
+    sup.mark_ready()
+    assert sup.state == .Ready
+    sup.record_unknown_outcome("HID_TIMEOUT_IN_FLIGHT")
+    assert sup.state == .HaltedUnknownOutcome
+    assert sup.record_transport_failure("retry?") == .None
+    sup.clear_unknown_after_observe()
+    assert sup.state == .Ready
+
+    // 2. Full live TCP loopback session:
+    //    RPPairing v19 Pair-Verify -> OpenSSL TLS 1.2 PSK CDTunnel -> RemoteXPC RSD
+    //    -> DTX remoteAXService (real iPhone 16 Pro Calculator bplist00) -> CoreDevice HID (AudioOnly)
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl } {
+        let host_ed = ossl_ed25519_keygen()?
+        let dev_ed = ossl_ed25519_keygen()?
+        let host_id = "blood-e2e-host-001"
+        let dev_id = "00008140-E2E-LOOPBACK"
+
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let srv_host_pub = host_ed.pub_key.clone()
+
+        scope {
+            let server = fork {
+                run_e2e_mock_server(
+                    port_ch,
+                    host_id,
+                    srv_host_pub.view_of(),
+                )?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            let port = port_ch.recv()?
+            assert port > 0u16
+
+            // ---- CLIENT SIDE ----
+            let cfd = std.sys.Net.connect(
+                .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port },
+                .None,
+            )?
+            defer { let _ = try std.sys.Net.close(move cfd) }
+
+            // Stage A: Pair-Verify M1 -> M2 -> M3
+            let (pv, m1_tlv) = PairVerifyClient.start()?
+            let m1_wire = encode_rppairing_frame(
+                build_pairing_data_json(1u64, "verifyManual", m1_tlv.view_of(), true, host_id),
+            )?
+            tcp_send_chunk(cfd, m1_wire.view_of())?
+
+            let m2_wire = tcp_recv_chunk(cfd, 65536u64)?
+            let (m2_json, _) = decode_rppairing_frame(m2_wire.view_of())?
+            let m2_tlv = extract_pairing_data_tlv(m2_json)?
+
+            let host_rec = RpPairingRecord {
+                udid: dev_id.clone(),
+                identifier: host_id.clone(),
+                ed25519_private_key: host_ed.priv_key.clone(),
+                ed25519_public_key: host_ed.pub_key.clone(),
+                alt_irk: [],
+                peer_ed25519_public_key: dev_ed.pub_key.clone(),
+            }
+            let (m3_tlv, cli_keys) = pv.finish_m2_build_m3(m2_tlv.view_of(), host_rec)?
+            let m3_wire = encode_rppairing_frame(
+                build_pairing_data_json(3u64, "verifyManual", m3_tlv.view_of(), false, host_id),
+            )?
+            tcp_send_chunk(cfd, m3_wire.view_of())?
+
+            // Stage B: OpenSSL 3.x TLS 1.2 PSK CDTunnel
+            let cli_tls = OpenSslTlsPskSession.new_client(cli_keys.tunnel_psk.view_of())?
+            tls_psk_client_handshake_tcp(cfd, mut cli_tls)?
+            assert cli_tls.is_ready()
+
+            let cd_req = encode_cdtunnel_handshake_request(16000u16)
+            tls_psk_send_app_frame(cfd, mut cli_tls, cd_req.view_of())?
+            let cd_resp_wire = tls_psk_recv_app_frame(cfd, mut cli_tls, 65536u64)?
+            let cd_info = decode_cdtunnel_handshake_response(cd_resp_wire.view_of())?
+            assert cd_info.server_address == "fd00:e2e::1"
+            assert cd_info.mtu == 16000u16
+
+            // Stage C: RemoteXPC HTTP/2 + RSD service discovery
+            let xpc_burst = build_remotexpc_handshake_bytes()?
+            tls_psk_send_app_frame(cfd, mut cli_tls, xpc_burst.view_of())?
+            let rsd_wire = tls_psk_recv_app_frame(cfd, mut cli_tls, 65536u64)?
+            let (rsd_msg, _) = decode_xpc_message(rsd_wire.view_of())?
+            let rsd_root = match rsd_msg.body {
+                .Some(v) => v,
+                .None => fail sess_err("rsd_empty", "missing RSD handshake body"),
+            }
+            let rsd = parse_rsd_handshake_xpc(rsd_root)?
+            assert rsd.find_service(RSD_SVC_REMOTE_AX).is_some()
+            assert rsd.find_service(RSD_SVC_UNIVERSAL_HID).is_some()
+
+            // Stage D: DTX `remoteAXService` fetch & parse real iPhone 16 Pro Calculator AX tree
+            let dtx_req = encode_dtx_message(1u32, 1i32, true, [], [])
+            tls_psk_send_app_frame(cfd, mut cli_tls, dtx_req.view_of())?
+            let dtx_resp_wire = tls_psk_recv_app_frame(cfd, mut cli_tls, 1048576u64)?
+            let (dtx_msg, _) = decode_dtx_stream_message(dtx_resp_wire.view_of())?
+            assert dtx_msg.aux.len() == 2u64
+            let dump_a = match dtx_msg.aux[0] { .Archived { bytes } => bytes.clone(), _ => [] }
+            let dump_b = match dtx_msg.aux[1] { .Archived { bytes } => bytes.clone(), _ => [] }
+            let live_screen = build_screen_from_dumps([move dump_a, move dump_b])?
+            assert live_screen.app.name == "계산기" || live_screen.app.name == "Calculator"
+            assert live_screen.elements.len() >= 15u64
+
+            // Stage E: CoreDevice HID guarded by `AudioOnly` invariant
+            let gate = default_hid_auth_gate_mode()
+            assert gate.preserves_uncaptured_screen()
+            let blocked: Result<(), ProtocolError> = try check_hid_auth_gate(gate, false)
+            assert blocked.is_err()
+            check_hid_auth_gate(gate, true)?
+
+            let touch_report = build_touchscreen_report(1u8, 16384u16, 16384u16, 1000u64)
+            let hid_body = build_universal_hid_send_report_xpc(1u64, touch_report)
+            let hid_wire = encode_xpc_message(XpcMessage {
+                flags: 0x00000101u32,
+                message_id: 2u64,
+                body: .Some(hid_body),
+            })?
+            tls_psk_send_app_frame(cfd, mut cli_tls, hid_wire.view_of())?
+            let ack_wire = tls_psk_recv_app_frame(cfd, mut cli_tls, 65536u64)?
+            let (ack_msg, _) = decode_xpc_message(ack_wire.view_of())?
+            let ack_body = match ack_msg.body {
+                .Some(v) => v,
+                .None => fail sess_err("ack_empty", "missing HID ACK body"),
+            }
+            let ok_v = match ack_body.dict_get("ok") {
+                .Some(v) => v,
+                .None => fail sess_err("ack_no_ok", "missing ok field in HID ACK"),
+            }
+            assert (ok_v.as_bool() ?? false)
+
+            cli_tls.close()
+            assert server.join() is .Ok(_)
+        }
+    }
+}

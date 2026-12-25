@@ -1,0 +1,240 @@
+/// Zero-decode HEVC byte-size `MotionMeter` for millisecond animation-settle detection.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/motion_meter.rs`.
+namespace agent_iphone_protocol
+
+pub const DEFAULT_MOTION_WINDOW_FRAMES: u64 = 30
+pub const DEFAULT_MOTION_FLOOR_PERCENTILE: f64 = 0.10
+pub const DEFAULT_MOTION_RATIO: f64 = 2.5
+pub const DEFAULT_MOTION_MIN_DELTA_BYTES: u64 = 400
+pub const DEFAULT_MOTION_SETTLE_FRAMES: u64 = 3
+pub const DEFAULT_MOTION_MIN_BASELINE_SAMPLES: u64 = 4
+
+/// Configuration for `MotionMeter`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MotionMeterConfig {
+    pub window_size: u64 = DEFAULT_MOTION_WINDOW_FRAMES
+    pub floor_percentile: f64 = DEFAULT_MOTION_FLOOR_PERCENTILE
+    pub motion_ratio: f64 = DEFAULT_MOTION_RATIO
+    pub min_delta_bytes: u64 = DEFAULT_MOTION_MIN_DELTA_BYTES
+    pub settle_frames: u64 = DEFAULT_MOTION_SETTLE_FRAMES
+    pub min_baseline_samples: u64 = DEFAULT_MOTION_MIN_BASELINE_SAMPLES
+}
+
+/// High-level animation motion state derived from HEVC frame sizes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MotionState {
+    WarmingUp
+    Moving
+    Settled
+}
+
+/// Point-in-time reading emitted by `MotionMeter.observe`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MotionReading {
+    pub state: MotionState
+    pub frame_bytes: u64
+    pub floor_bytes: u64
+    pub threshold_bytes: u64
+    pub is_keyframe: bool
+    pub frame_is_moving: bool
+    pub consecutive_quiet_frames: u64
+    pub total_frames: u64
+}
+
+/// Zero-decode HEVC byte-size motion & animation-settle detector.
+pub struct MotionMeter {
+    pub config: MotionMeterConfig
+    priv window: Vec<u64>
+    priv cur_state: MotionState
+    priv consecutive_quiet_frames: u64
+    priv frames_seen: u64
+    priv last: Option<MotionReading>
+}
+
+pub fn MotionMeter.new(config: MotionMeterConfig) -> MotionMeter {
+    let window_cap = if config.window_size < 1u64 { 1u64 } else { config.window_size }
+    let pct = std.f64.clamp(config.floor_percentile, 0.0, 1.0)
+    let ratio = if config.motion_ratio.is_finite() && config.motion_ratio >= 1.0 {
+        config.motion_ratio
+    } else {
+        DEFAULT_MOTION_RATIO
+    }
+    let settle = if config.settle_frames < 1u64 { 1u64 } else { config.settle_frames }
+    let min_base = if config.min_baseline_samples < 1u64 { 1u64 } else { config.min_baseline_samples }
+    MotionMeter {
+        config: MotionMeterConfig {
+            window_size: window_cap,
+            floor_percentile: pct,
+            motion_ratio: ratio,
+            min_delta_bytes: config.min_delta_bytes,
+            settle_frames: settle,
+            min_baseline_samples: min_base,
+        },
+        window: Vec.with_capacity<u64>(window_cap),
+        cur_state: .WarmingUp,
+        consecutive_quiet_frames: 0,
+        frames_seen: 0,
+        last: .None,
+    }
+}
+
+pub fn MotionMeter.default_meter() -> MotionMeter {
+    MotionMeter.new(MotionMeterConfig {})
+}
+
+pub fn MotionMeter.state(m: MotionMeter) -> MotionState {
+    m.cur_state
+}
+
+pub fn MotionMeter.is_settled(m: MotionMeter) -> bool {
+    m.cur_state is .Settled
+}
+
+pub fn MotionMeter.total_frames(m: MotionMeter) -> u64 {
+    m.frames_seen
+}
+
+pub fn MotionMeter.last_reading(m: MotionMeter) -> Option<MotionReading> {
+    m.last
+}
+
+/// Compute the current rolling 10th-percentile byte-size floor.
+pub fn MotionMeter.floor_bytes(m: MotionMeter) -> u64 {
+    if m.window.is_empty() {
+        return 0u64
+    }
+    let sorted = m.window.clone()
+    sorted.sort()
+    let raw_idx = ((sorted.len() - 1u64).to_f64() * m.config.floor_percentile).floor().to_u64()
+    let idx = if raw_idx >= sorted.len() { sorted.len() - 1u64 } else { raw_idx }
+    sorted[idx]
+}
+
+/// Compute the active motion threshold: `max(ceil(floor * ratio), floor + min_delta_bytes)`.
+pub fn MotionMeter.threshold_bytes(m: MotionMeter) -> u64 {
+    let floor = m.floor_bytes()
+    let by_ratio = (floor.to_f64() * m.config.motion_ratio).ceil().to_u64()
+    let by_delta = floor.saturating_add(m.config.min_delta_bytes)
+    if by_ratio > by_delta { by_ratio } else { by_delta }
+}
+
+/// Observe one encoded HEVC frame's byte size (zero decode).
+pub fn MotionMeter.observe(mut m: MotionMeter, frame_bytes: u64, is_keyframe: bool) -> MotionReading {
+    m.frames_seen = m.frames_seen.saturating_add(1u64)
+
+    if !is_keyframe {
+        if m.window.len() >= m.config.window_size {
+            // Drop oldest sample from front of rolling window.
+            let next = Vec.with_capacity<u64>(m.config.window_size)
+            let i: u64 = 1u64
+            while i < m.window.len() {
+                next.push(m.window[i])
+                i = i + 1
+            }
+            m.window = move next
+        }
+        m.window.push(frame_bytes)
+    }
+
+    let floor_bytes = m.floor_bytes()
+    let threshold_bytes = m.threshold_bytes()
+
+    if m.window.len() < m.config.min_baseline_samples {
+        m.cur_state = .WarmingUp
+        m.consecutive_quiet_frames = 0u64
+        let reading = MotionReading {
+            state: m.cur_state,
+            frame_bytes,
+            floor_bytes,
+            threshold_bytes,
+            is_keyframe,
+            frame_is_moving: false,
+            consecutive_quiet_frames: 0u64,
+            total_frames: m.frames_seen,
+        }
+        m.last = .Some(reading)
+        return reading
+    }
+
+    let frame_is_moving = if is_keyframe {
+        false
+    } else {
+        frame_bytes >= threshold_bytes
+    }
+
+    if frame_is_moving {
+        m.consecutive_quiet_frames = 0u64
+        m.cur_state = .Moving
+    } else if !is_keyframe {
+        m.consecutive_quiet_frames = m.consecutive_quiet_frames.saturating_add(1u64)
+        if m.consecutive_quiet_frames >= m.config.settle_frames {
+            m.cur_state = .Settled
+        }
+    }
+
+    let reading = MotionReading {
+        state: m.cur_state,
+        frame_bytes,
+        floor_bytes,
+        threshold_bytes,
+        is_keyframe,
+        frame_is_moving,
+        consecutive_quiet_frames: m.consecutive_quiet_frames,
+        total_frames: m.frames_seen,
+    }
+    m.last = .Some(reading)
+    reading
+}
+
+/// Reset all rolling history and state.
+pub fn MotionMeter.reset(mut m: MotionMeter) {
+    m.window.clear()
+    m.cur_state = .WarmingUp
+    m.consecutive_quiet_frames = 0u64
+    m.frames_seen = 0u64
+    m.last = .None
+}
+
+test "proto_motion_meter_p10_floor_and_settle" {
+    let meter = MotionMeter.default_meter()
+    let i: u64 = 0
+    while i < 5u64 {
+        let _ = meter.observe(180u64, false)
+        i = i + 1
+    }
+    assert meter.floor_bytes() == 180u64
+    assert meter.threshold_bytes() == 580u64
+
+    let r = meter.observe(185u64, false)
+    assert r.state == .Settled
+    assert meter.is_settled()
+
+    let r_move = meter.observe(2400u64, false)
+    assert r_move.frame_is_moving
+    assert r_move.state == .Moving
+    assert !meter.is_settled()
+
+    // Keyframe spike must not poison P-frame floor.
+    let r_idr = meter.observe(45000u64, true)
+    assert !r_idr.frame_is_moving
+    assert meter.floor_bytes() == 180u64
+
+    // 3 quiet frames settle again.
+    assert meter.observe(190u64, false).state == .Moving
+    assert meter.observe(185u64, false).state == .Moving
+    assert meter.observe(180u64, false).state == .Settled
+    assert meter.is_settled()
+
+    // Min delta floor prevents jitter false positives.
+    let tiny = MotionMeter.default_meter()
+    let j: u64 = 0
+    while j < 8u64 {
+        let _ = tiny.observe(50u64, false)
+        j = j + 1
+    }
+    assert tiny.threshold_bytes() == 450u64
+    let jitter = tiny.observe(200u64, false)
+    assert !jitter.frame_is_moving
+    assert jitter.state == .Settled
+}

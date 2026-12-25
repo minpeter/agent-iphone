@@ -1,0 +1,961 @@
+/// Pure-Blood `#3A5CFF` Electric Cobalt Set-of-Mark (`@eN` / `0001..00NN`) renderer,
+/// built-in 5x7 crisp bitmap font (zero external font dependency), pixel coordinate grid,
+/// synthetic mock iPhone UI generator, and compact inline JPEG/PNG encoder.
+namespace agent_iphone_vision
+
+/// Editorial Cobalt Set-of-Mark palette (`#3A5CFF`).
+pub const SOM_COBALT: (u8, u8, u8) = (0x3Au8, 0x5Cu8, 0xFFu8)
+pub const SOM_SWITCH_ON: (u8, u8, u8) = (16u8, 138u8, 72u8)
+pub const SOM_SWITCH_OFF: (u8, u8, u8) = (71u8, 85u8, 105u8)
+pub const SOM_WHITE: (u8, u8, u8) = (255u8, 255u8, 255u8)
+pub const SOM_HALO_DARK: (u8, u8, u8) = (15u8, 23u8, 42u8)
+pub const SOM_HALO_LIGHT: (u8, u8, u8) = (255u8, 255u8, 255u8)
+
+pub const DEFAULT_INLINE_IMAGE_MAX_DIM: u32 = 1024u32
+pub const MAX_MCP_INLINE_IMAGE_DIM: u32 = 1920u32
+pub const DEFAULT_INLINE_IMAGE_QUALITY: u8 = 82u8
+
+/// Clamp an MCP inline image `max_dim` to `<= MAX_MCP_INLINE_IMAGE_DIM` (`1920px`).
+/// When `requested == 0`, defaults to `MAX_MCP_INLINE_IMAGE_DIM`.
+pub fn clamp_mcp_inline_max_dim(requested: u32) -> u32 {
+    if requested == 0u32 {
+        MAX_MCP_INLINE_IMAGE_DIM
+    } else {
+        std.num.min<u32>(requested, MAX_MCP_INLINE_IMAGE_DIM)
+    }
+}
+
+/// Label format for Adaptive SoM v2 badges (`@e1` vs bare numeric `1`).
+@derive(Copy, Eq, Show)
+pub enum SomIndexStyle {
+    RefId
+    Numeric
+}
+
+/// Element inclusion policy for Adaptive SoM v2 overlays.
+@derive(Copy, Eq, Show)
+pub enum SomFilterMode {
+    All
+    InteractiveOnly
+}
+
+/// Rendering options for Adaptive SoM v2 (`draw_som_markup_v2_rgba` / `draw_som_markup_v2`).
+@derive(Copy, Eq, Show)
+pub struct SomRenderOptions {
+    pub index_style: SomIndexStyle = .RefId
+    pub filter_mode: SomFilterMode = .All
+    pub show_bounding_boxes: bool = true
+    pub draw_contrast_halo: bool = true
+    pub show_switch_state: bool = true
+    pub max_badges: u64 = 120u64
+}
+
+pub fn SomRenderOptions.default() -> SomRenderOptions {
+    SomRenderOptions {}
+}
+
+/// Adaptive SoM v2 preset: interactive controls only, compact numeric badges (`1..N`), contrast halo.
+pub fn SomRenderOptions.adaptive_v2_interactive() -> SomRenderOptions {
+    SomRenderOptions {
+        index_style: .Numeric,
+        filter_mode: .InteractiveOnly,
+        show_bounding_boxes: true,
+        draw_contrast_halo: true,
+        show_switch_state: true,
+        max_badges: 120u64,
+    }
+}
+
+/// One rendered badge placement emitted by `draw_som_markup_v2_rgba`.
+@derive(Eq, Show, std.Json)
+pub struct SomBadgePlacement {
+    pub ref_id: str
+    pub badge_text: str
+    pub element_bounds: Bounds
+    pub badge_bounds: Bounds
+    pub interactive: bool
+}
+
+/// Diagnostic summary returned by Adaptive SoM v2 rendering.
+@derive(Eq, Show, std.Json)
+pub struct SomRenderReport {
+    pub total_elements: u64
+    pub rendered_count: u64
+    pub skipped_non_interactive: u64
+    pub skipped_tiny: u64
+    pub placements: Vec<SomBadgePlacement>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InlineImageBlock {
+    pub mime_type: str
+    pub data_base64: str
+    pub width: u32
+    pub height: u32
+    pub byte_len: u64
+}
+
+/// Alpha-blend one RGBA pixel onto `img` at `(x, y)`.
+pub fn alpha_blend_pixel(mut img: image.Image, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 { return }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= img.w || uy >= img.h { return }
+    if a == 0u8 { return }
+    let idx = (uy.to_u64() * img.w.to_u64() + ux.to_u64()) * 4u64
+    if idx + 3u64 >= img.pixels.len() { return }
+    if a == 255u8 {
+        img.pixels[idx] = r
+        img.pixels[idx + 1u64] = g
+        img.pixels[idx + 2u64] = b
+        img.pixels[idx + 3u64] = 255u8
+        return
+    }
+    let af = a.to_f64() / 255.0
+    let inv = 1.0 - af
+    let nr = std.f64.clamp(std.f64.round(r.to_f64() * af + img.pixels[idx].to_f64() * inv), 0.0, 255.0).to_u8()
+    let ng = std.f64.clamp(std.f64.round(g.to_f64() * af + img.pixels[idx + 1u64].to_f64() * inv), 0.0, 255.0).to_u8()
+    let nb = std.f64.clamp(std.f64.round(b.to_f64() * af + img.pixels[idx + 2u64].to_f64() * inv), 0.0, 255.0).to_u8()
+    img.pixels[idx] = nr
+    img.pixels[idx + 1u64] = ng
+    img.pixels[idx + 2u64] = nb
+    img.pixels[idx + 3u64] = 255u8
+}
+
+/// Fill an inclusive rectangle `[x0..=x1] x [y0..=y1]` with alpha-blended `(r, g, b, a)`.
+pub fn fill_rect(mut img: image.Image, x0: i32, y0: i32, x1: i32, y1: i32, r: u8, g: u8, b: u8, a: u8) {
+    if img.w == 0u32 || img.h == 0u32 || a == 0u8 { return }
+    let min_x = std.num.max<i32>(x0, 0)
+    let min_y = std.num.max<i32>(y0, 0)
+    let max_x = std.num.min<i32>(x1, img.w.to_i32() - 1)
+    let max_y = std.num.min<i32>(y1, img.h.to_i32() - 1)
+    if min_x > max_x || min_y > max_y { return }
+    let y = min_y
+    while y <= max_y {
+        let x = min_x
+        while x <= max_x {
+            alpha_blend_pixel(mut img, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+/// Stroke an inclusive rectangle outline of thickness `thickness`.
+pub fn draw_rect_outline(
+    mut img: image.Image,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let w = std.num.max<i32>(thickness, 1)
+    fill_rect(mut img, x0, y0, x1, y0 + w - 1, r, g, b, a)
+    fill_rect(mut img, x0, y1 - w + 1, x1, y1, r, g, b, a)
+    fill_rect(mut img, x0, y0, x0 + w - 1, y1, r, g, b, a)
+    fill_rect(mut img, x1 - w + 1, y0, x1, y1, r, g, b, a)
+}
+
+/// Built-in crisp 5x7 bitmap font glyph rows (MSB = bit 4 on left, 7 rows).
+/// Covers `@`, `0..9`, `A..Z` (case-insensitive), punctuation, and hollow box fallback for non-ASCII.
+pub fn bitmap_glyph_5x7(ch: u32) -> [u8; 7] {
+    let c = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
+    match c {
+        48u32 => [0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8] // '0'
+        49u32 => [0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8] // '1'
+        50u32 => [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8] // '2'
+        51u32 => [0x1Eu8, 0x01u8, 0x01u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8] // '3'
+        52u32 => [0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8] // '4'
+        53u32 => [0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8] // '5'
+        54u32 => [0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8] // '6'
+        55u32 => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8] // '7'
+        56u32 => [0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8] // '8'
+        57u32 => [0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8] // '9'
+        65u32 => [0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8] // 'A'
+        66u32 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8] // 'B'
+        67u32 => [0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8] // 'C'
+        68u32 => [0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8] // 'D'
+        69u32 => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8] // 'E'
+        70u32 => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8] // 'F'
+        71u32 => [0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8] // 'G'
+        72u32 => [0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8] // 'H'
+        73u32 => [0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8] // 'I'
+        74u32 => [0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x12u8, 0x0Cu8] // 'J'
+        75u32 => [0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8] // 'K'
+        76u32 => [0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8] // 'L'
+        77u32 => [0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8] // 'M'
+        78u32 => [0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8] // 'N'
+        79u32 => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8] // 'O'
+        80u32 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8] // 'P'
+        81u32 => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8] // 'Q'
+        82u32 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8] // 'R'
+        83u32 => [0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8] // 'S'
+        84u32 => [0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8] // 'T'
+        85u32 => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8] // 'U'
+        86u32 => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8] // 'V'
+        87u32 => [0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8] // 'W'
+        88u32 => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8] // 'X'
+        89u32 => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8] // 'Y'
+        90u32 => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8] // 'Z'
+        64u32 => [0x0Eu8, 0x11u8, 0x17u8, 0x15u8, 0x17u8, 0x10u8, 0x0Eu8] // '@'
+        91u32 => [0x0Eu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x0Eu8] // '['
+        93u32 => [0x0Eu8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x0Eu8] // ']'
+        40u32 => [0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8, 0x04u8, 0x02u8] // '('
+        41u32 => [0x08u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8] // ')'
+        58u32 => [0x00u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8, 0x04u8, 0x00u8] // ':'
+        47u32 => [0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x10u8] // '/'
+        45u32 => [0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8] // '-'
+        95u32 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8] // '_'
+        46u32 | 183u32 => [0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8] // '.' / '·'
+        44u32 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x08u8] // ','
+        43u32 => [0x00u8, 0x04u8, 0x04u8, 0x1Fu8, 0x04u8, 0x04u8, 0x00u8] // '+'
+        42u32 => [0x00u8, 0x15u8, 0x0Eu8, 0x1Fu8, 0x0Eu8, 0x15u8, 0x00u8] // '*'
+        35u32 => [0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x00u8] // '#'
+        37u32 => [0x18u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x03u8] // '%'
+        33u32 => [0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8] // '!'
+        63u32 => [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8] // '?'
+        32u32 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] // ' '
+        _ => [0x1Fu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x1Fu8]
+    }
+}
+
+pub fn measure_bitmap_text(text: str, scale: i32) -> (i32, i32) {
+    let s = std.num.max<i32>(scale, 1)
+    let chars: i32 = 0
+    for _c: u32 in text.chars() {
+        chars = chars + 1
+    }
+    if chars == 0 {
+        return (0, 7 * s)
+    }
+    ((chars * 6 - 1) * s, 7 * s)
+}
+
+/// Draw crisp 5x7 bitmap text onto an RGBA8 `image.Image` with optional horizontal clipping (`max_x`).
+pub fn draw_bitmap_text(
+    mut img: image.Image,
+    x0: i32,
+    y0: i32,
+    text: str,
+    scale: i32,
+    max_x: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let s = std.num.max<i32>(scale, 1)
+    let cursor_x = x0
+    for ch: u32 in text.chars() {
+        if max_x > 0 && cursor_x + 5 * s > max_x {
+            break
+        }
+        let rows = bitmap_glyph_5x7(ch)
+        let ry: i32 = 0
+        while ry < 7 {
+            let bits = rows[ry.to_u64()]
+            let rx: i32 = 0
+            while rx < 5 {
+                let shift = (4 - rx).to_u32()
+                if ((bits.to_u32() >> shift) & 1u32) != 0u32 {
+                    let gx = cursor_x + rx * s
+                    let gy = y0 + ry * s
+                    fill_rect(mut img, gx, gy, gx + s - 1, gy + s - 1, r, g, b, a)
+                }
+                rx = rx + 1
+            }
+            ry = ry + 1
+        }
+        cursor_x = cursor_x + 6 * s
+    }
+}
+
+/// Overlay a translucent pixel coordinate grid (`step` px spacing) onto an `image.Image`.
+pub fn draw_coordinate_grid(img: image.Image, step: u32) -> image.Image fails { VisionError } {
+    if step == 0u32 || step > 2_147_483_647u32 {
+        fail VisionError.InvalidParams {
+            message: "grid_step must be in 1..=2147483647, got $step",
+        }
+    }
+    let canvas = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    let w = canvas.w.to_i32()
+    let h = canvas.h.to_i32()
+    let step_i = step.to_i32()
+    let scale_i = std.num.max<i32>(1, std.f64.round(std.num.max<i32>(w, h).to_f64() / 700.0).to_i32())
+
+    let last_x_right: i32 = 0
+    let x = step_i
+    while x < w {
+        if x + 1 < w {
+            fill_rect(mut canvas, x + 1, 0, x + 1, h - 1, 0u8, 0u8, 0u8, 70u8)
+        }
+        fill_rect(mut canvas, x, 0, x, h - 1, 0u8, 195u8, 255u8, 115u8)
+        let lbl = "$x"
+        let (tw, th) = measure_bitmap_text(lbl, scale_i)
+        if x + 2 > last_x_right + 4 && x + tw + 8 < w {
+            fill_rect(mut canvas, x + 2, 2, std.num.min<i32>(x + tw + 8, w - 1), std.num.min<i32>(th + 6, h - 1), 0u8, 0u8, 0u8, 185u8)
+            draw_bitmap_text(mut canvas, x + 5, 4, lbl, scale_i, w - 1, 255u8, 255u8, 255u8, 245u8)
+            last_x_right = x + tw + 8
+        }
+        if x > w - step_i { break }
+        x = x + step_i
+    }
+
+    let last_y_bot: i32 = (7 * scale_i) + 14
+    let y = step_i
+    while y < h {
+        if y + 1 < h {
+            fill_rect(mut canvas, 0, y + 1, w - 1, y + 1, 0u8, 0u8, 0u8, 70u8)
+        }
+        fill_rect(mut canvas, 0, y, w - 1, y, 0u8, 195u8, 255u8, 115u8)
+        let lbl = "$y"
+        let (tw, th) = measure_bitmap_text(lbl, scale_i)
+        if y + 2 > last_y_bot + 4 && y + th + 6 < h {
+            fill_rect(mut canvas, 2, y + 2, std.num.min<i32>(tw + 8, w - 1), std.num.min<i32>(y + th + 6, h - 1), 0u8, 0u8, 0u8, 185u8)
+            draw_bitmap_text(mut canvas, 5, y + 4, lbl, scale_i, w - 1, 255u8, 255u8, 255u8, 245u8)
+            last_y_bot = y + th + 6
+        }
+        if y > h - step_i { break }
+        y = y + step_i
+    }
+
+    canvas
+}
+
+priv fn is_switch_like_el(el: UiElement, width: i32, scale_f: f64) -> bool {
+    let role_lc = ascii_lower(el.role.trim())
+    if role_lc.contains("switch") || role_lc.contains("toggle") || el.role.contains("토글") {
+        return true
+    }
+    let b = el.bounds
+    let lbl = el.label.trim()
+    let unlabeled = lbl.is_empty() || eq_ignore_ascii_case(lbl, "ICON")
+    unlabeled
+        && b.x >= width / 2
+        && b.height > 12
+        && b.width * 10 >= b.height * 13
+        && b.width * 10 <= b.height * 28
+        && b.height <= std.f64.round(110.0 * scale_f).to_i32()
+}
+
+priv fn switch_state_opt(el: UiElement, is_sw: bool) -> Option<bool> {
+    if !is_sw { return Option<bool>.None }
+    let v = ascii_lower(el.value.trim())
+    if v == "on" || v == "1" || v == "true" { return Option<bool>.Some(true) }
+    if v == "off" || v == "0" || v == "false" { return Option<bool>.Some(false) }
+    Option<bool>.None
+}
+
+@derive(Copy)
+priv struct SomBox {
+    el_idx: u64
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+}
+
+priv struct BadgeCand {
+    text: str
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    check_box: bool
+}
+
+priv fn overlaps_placed(cx0: i32, cy0: i32, cx1: i32, cy1: i32, placed: [(i32, i32, i32, i32)]) -> bool {
+    for p in placed {
+        if !(cx1 + 2 < p.0 || cx0 - 2 > p.2 || cy1 + 1 < p.1 || cy0 - 1 > p.3) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn covers_other(cx0: i32, cy0: i32, cx1: i32, cy1: i32, own_idx: u64, boxes: [SomBox]) -> bool {
+    let c_area = std.num.max<i64>(1, (cx1 - cx0).to_i64() * (cy1 - cy0).to_i64()).to_f64()
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if i != own_idx {
+            let ix0 = std.num.max<i32>(cx0, boxes[i].x0)
+            let iy0 = std.num.max<i32>(cy0, boxes[i].y0)
+            let ix1 = std.num.min<i32>(cx1, boxes[i].x1)
+            let iy1 = std.num.min<i32>(cy1, boxes[i].y1)
+            if ix1 > ix0 && iy1 > iy0 {
+                let inter = ((ix1 - ix0).to_i64() * (iy1 - iy0).to_i64()).to_f64()
+                if (inter / c_area) >= 0.20 {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn format_som_tag(ref_id: str, fallback_idx: u64) -> str {
+    let trimmed = ref_id.trim()
+    if trimmed.is_empty() {
+        return "@e${fallback_idx + 1u64}"
+    }
+    if trimmed.starts_with("@") {
+        trimmed.clone()
+    } else {
+        "@$trimmed"
+    }
+}
+
+/// Draw Electric Cobalt `#3A5CFF` Set-of-Mark bounding boxes and `@eN` badge pills onto a cloned `image.Image`.
+pub fn draw_som_markup(img: image.Image, elements: [UiElement]) -> image.Image {
+    let canvas = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    let width = canvas.w.to_i32()
+    let height = canvas.h.to_i32()
+    if width <= 0 || height <= 0 {
+        return canvas
+    }
+
+    let scale_f = std.f64.clamp(std.num.max<i32>(width, height).to_f64() / 1360.0, 0.75, 2.5)
+    let font_scale = std.num.max<i32>(1, std.f64.round(1.5 * scale_f).to_i32())
+    let line_w = std.num.max<i32>(1, std.f64.round(1.35 * scale_f).to_i32())
+    let pad_box = std.num.max<i32>(2, std.f64.round(3.0 * scale_f).to_i32())
+    let pad_x = std.num.max<i32>(4, std.f64.round(5.0 * scale_f).to_i32())
+    let pad_y = std.num.max<i32>(2, std.f64.round(3.0 * scale_f).to_i32())
+
+    let boxes: Vec<SomBox> = []
+    let ei: u64 = 0u64
+    while ei < elements.len() {
+        let el = elements[ei]
+        let b = el.bounds
+        let extra = if is_switch_like_el(el, width, scale_f) {
+            std.f64.round(2.0 * scale_f).to_i32()
+        } else {
+            0
+        }
+        let x0 = std.num.max<i32>(1, b.x - pad_box - extra)
+        let y0 = std.num.max<i32>(1, b.y - pad_box - extra)
+        let x1 = std.num.min<i32>(width - 2, b.x + b.width + pad_box + extra)
+        let y1 = std.num.min<i32>(height - 2, b.y + b.height + pad_box + extra)
+        if x1 > x0 + 4 && y1 > y0 + 4 {
+            draw_rect_outline(mut canvas, x0, y0, x1, y1, line_w, SOM_COBALT.0, SOM_COBALT.1, SOM_COBALT.2, 238u8)
+            boxes.push(SomBox { el_idx: ei, x0: x0, y0: y0, x1: x1, y1: y1 })
+        }
+        ei = ei + 1u64
+    }
+
+    let placed_tabs: Vec<(i32, i32, i32, i32)> = []
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let bx = boxes[bi]
+        let el = elements[bx.el_idx]
+        let is_sw = is_switch_like_el(el, width, scale_f)
+        let sw_state = switch_state_opt(el, is_sw)
+        let tag = format_som_tag(el.ref_id, bx.el_idx)
+
+        let badge_text = match sw_state {
+            .Some(true) => "$tag ON"
+            .Some(false) => "$tag OFF"
+            .None => tag.clone()
+        }
+        let bg = match sw_state {
+            .Some(true) => SOM_SWITCH_ON
+            .Some(false) => SOM_SWITCH_OFF
+            .None => SOM_COBALT
+        }
+
+        let (tw, th) = measure_bitmap_text(badge_text, font_scale)
+        let bw = tw + pad_x * 2
+        let bh = th + pad_y * 2
+
+        let tx = std.num.min<i32>(bx.x0, std.num.max<i32>(1, width - bw - 1))
+        let ty_top = if bx.y0 - bh >= 1 { bx.y0 - bh } else { bx.y0 }
+        let ty_bot = std.num.clamp<i32>(bx.y1, 1, std.num.max<i32>(1, height - bh - 1))
+        let ty_mid = std.num.clamp<i32>((bx.y0 + bx.y1 - bh) / 2, 1, std.num.max<i32>(1, height - bh - 1))
+
+        let cands: Vec<BadgeCand> = []
+        if is_sw {
+            if bx.x0 >= bw + 5 {
+                cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x0 - bw - 3, y0: ty_mid, x1: bx.x0 - 3, y1: ty_mid + bh, check_box: true })
+            }
+            if bx.x1 + bw + 5 < width {
+                cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x1 + 3, y0: ty_mid, x1: bx.x1 + 3 + bw, y1: ty_mid + bh, check_box: true })
+            }
+        }
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_top, x1: tx + bw, y1: ty_top + bh, check_box: true })
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_bot, x1: tx + bw, y1: ty_bot + bh, check_box: true })
+        if !is_sw && bx.x0 >= bw + 3 {
+            cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x0 - bw, y0: bx.y0, x1: bx.x0, y1: bx.y0 + bh, check_box: true })
+        }
+        if !is_sw && bx.x1 + bw + 3 < width {
+            cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x1 + 2, y0: bx.y0, x1: bx.x1 + 2 + bw, y1: bx.y0 + bh, check_box: true })
+        }
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_top, x1: tx + bw, y1: ty_top + bh, check_box: false })
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_bot, x1: tx + bw, y1: ty_bot + bh, check_box: false })
+
+        let chosen_idx: i64 = -1
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            let c = cands[ci]
+            let hit_placed = overlaps_placed(c.x0, c.y0, c.x1, c.y1, placed_tabs.view_of())
+            if !hit_placed {
+                let hit_other = if c.check_box { covers_other(c.x0, c.y0, c.x1, c.y1, bi, boxes.view_of()) } else { false }
+                if !hit_other {
+                    chosen_idx = ci.to_i64()
+                    break
+                }
+            }
+            ci = ci + 1u64
+        }
+
+        if chosen_idx < 0 {
+            let best_ov: i64 = 9_223_372_036_854_775_807
+            ci = 0u64
+            while ci < cands.len() {
+                let c = cands[ci]
+                let ov: i64 = 0
+                for p in placed_tabs {
+                    let ix = std.num.max<i32>(0, std.num.min<i32>(c.x1, p.2) - std.num.max<i32>(c.x0, p.0))
+                    let iy = std.num.max<i32>(0, std.num.min<i32>(c.y1, p.3) - std.num.max<i32>(c.y0, p.1))
+                    ov = ov + ix.to_i64() * iy.to_i64()
+                }
+                if ov < best_ov {
+                    best_ov = ov
+                    chosen_idx = ci.to_i64()
+                }
+                ci = ci + 1u64
+            }
+        }
+
+        let pick = cands[chosen_idx.to_u64()]
+        placed_tabs.push((pick.x0, pick.y0, pick.x1, pick.y1))
+        fill_rect(mut canvas, pick.x0, pick.y0, pick.x1, pick.y1, bg.0, bg.1, bg.2, 255u8)
+        draw_bitmap_text(mut canvas, pick.x0 + pad_x, pick.y0 + pad_y, pick.text, font_scale, pick.x1 + 1, SOM_WHITE.0, SOM_WHITE.1, SOM_WHITE.2, 255u8)
+
+        bi = bi + 1u64
+    }
+
+    canvas
+}
+
+/// Encode an `image.Image` into a compact `InlineImageBlock` using `pkg/image` + `std.enc.base64_str`.
+pub fn encode_inline_image(
+    img: image.Image,
+    format: ScreenshotFormat,
+    max_dim: u32,
+    quality: u8,
+) -> InlineImageBlock fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid image dimensions: ${img.w}x${img.h}",
+        }
+    }
+    let eff_q = if quality == 0u8 { DEFAULT_INLINE_IMAGE_QUALITY } else { std.num.clamp<u8>(quality, 1u8, 100u8) }
+    let clamped_dim = clamp_mcp_inline_max_dim(max_dim)
+    let cfg = ScreenshotBudgetConfig {
+        max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+        max_dim: clamped_dim,
+        preferred_format: format,
+        initial_jpeg_quality: eff_q,
+    }
+    let encoded = enforce_image_budget(img, cfg)?
+    let b64 = std.enc.base64_str(encoded.bytes.view_of(), std.enc.Base64.Standard)
+    InlineImageBlock {
+        mime_type: encoded.mime_type,
+        data_base64: move b64,
+        width: encoded.width,
+        height: encoded.height,
+        byte_len: encoded.raw_bytes_len,
+    }
+}
+
+/// Build a clean synthetic iPhone UI screenshot (default 390x844) for mock mode & visual testing.
+pub fn make_mock_screen_image(width: u32, height: u32) -> image.Image {
+    let w = if width == 0u32 { 390u32 } else { width }
+    let h = if height == 0u32 { 844u32 } else { height }
+    let img = rgba_image_new(w, h, 242u8, 242u8, 247u8, 255u8)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+
+    // Status bar & Dynamic Island pill
+    let status_h = std.num.max<i32>(24, (hi * 6) / 100)
+    fill_rect(mut img, 0, 0, wi - 1, status_h, 255u8, 255u8, 255u8, 255u8)
+    let island_w = std.num.max<i32>(40, (wi * 28) / 100)
+    let island_h = std.num.max<i32>(12, status_h / 2)
+    let island_x0 = (wi - island_w) / 2
+    let island_y0 = std.num.max<i32>(4, (status_h - island_h) / 2)
+    fill_rect(mut img, island_x0, island_y0, island_x0 + island_w, island_y0 + island_h, 18u8, 18u8, 22u8, 255u8)
+    draw_bitmap_text(mut img, 14, island_y0 + 2, "9:41", 1, island_x0 - 4, 28u8, 28u8, 30u8, 255u8)
+
+    // Navigation header bar
+    let nav_y0 = status_h + 1
+    let nav_y1 = std.num.min<i32>(hi - 1, nav_y0 + std.num.max<i32>(36, (hi * 6) / 100))
+    fill_rect(mut img, 0, nav_y0, wi - 1, nav_y1, 255u8, 255u8, 255u8, 255u8)
+    draw_bitmap_text(mut img, 16, nav_y0 + 12, "SETTINGS", 2, wi - 16, 20u8, 20u8, 24u8, 255u8)
+
+    // Grouped Settings card with 3 rows + ON toggle
+    let card_x0 = std.num.max<i32>(8, wi / 24)
+    let card_x1 = wi - card_x0
+    let row_h = std.num.max<i32>(36, (hi * 7) / 100)
+    let card_y0 = nav_y1 + 18
+    let card_y1 = std.num.min<i32>(hi - 80, card_y0 + row_h * 3)
+    if card_y1 > card_y0 + 20 {
+        fill_rect(mut img, card_x0, card_y0, card_x1, card_y1, 255u8, 255u8, 255u8, 255u8)
+        draw_rect_outline(mut img, card_x0, card_y0, card_x1, card_y1, 1, 220u8, 220u8, 226u8, 255u8)
+        // Row dividers
+        fill_rect(mut img, card_x0 + 14, card_y0 + row_h, card_x1, card_y0 + row_h, 229u8, 229u8, 234u8, 255u8)
+        fill_rect(mut img, card_x0 + 14, card_y0 + row_h * 2, card_x1, card_y0 + row_h * 2, 229u8, 229u8, 234u8, 255u8)
+        draw_bitmap_text(mut img, card_x0 + 16, card_y0 + (row_h / 2) - 4, "WI-FI", 1, card_x1 - 70, 28u8, 28u8, 30u8, 255u8)
+        draw_bitmap_text(mut img, card_x0 + 16, card_y0 + row_h + (row_h / 2) - 4, "BLUETOOTH", 1, card_x1 - 70, 28u8, 28u8, 30u8, 255u8)
+        draw_bitmap_text(mut img, card_x0 + 16, card_y0 + row_h * 2 + (row_h / 2) - 4, "GENERAL", 1, card_x1 - 70, 28u8, 28u8, 30u8, 255u8)
+
+        // Green ON toggle pill on row 1
+        let sw_w = std.num.min<i32>(48, (card_x1 - card_x0) / 5)
+        let sw_h = std.num.min<i32>(26, row_h - 10)
+        let sw_x0 = card_x1 - sw_w - 14
+        let sw_y0 = card_y0 + (row_h - sw_h) / 2
+        if sw_w >= 16 && sw_h >= 12 {
+            fill_rect(mut img, sw_x0, sw_y0, sw_x0 + sw_w, sw_y0 + sw_h, 52u8, 199u8, 89u8, 255u8)
+            fill_rect(mut img, sw_x0 + sw_w - sw_h + 2, sw_y0 + 2, sw_x0 + sw_w - 2, sw_y0 + sw_h - 2, 255u8, 255u8, 255u8, 255u8)
+        }
+    }
+
+    // Cobalt primary CTA button
+    let btn_y0 = std.num.min<i32>(hi - 110, card_y1 + 28)
+    let btn_y1 = std.num.min<i32>(hi - 64, btn_y0 + 44)
+    if btn_y1 > btn_y0 + 16 {
+        fill_rect(mut img, card_x0, btn_y0, card_x1, btn_y1, SOM_COBALT.0, SOM_COBALT.1, SOM_COBALT.2, 255u8)
+        let (ctw, cth) = measure_bitmap_text("CONTINUE", 2)
+        let ctx = card_x0 + ((card_x1 - card_x0 - ctw) / 2)
+        let cty = btn_y0 + ((btn_y1 - btn_y0 - cth) / 2)
+        draw_bitmap_text(mut img, ctx, cty, "CONTINUE", 2, card_x1 - 8, 255u8, 255u8, 255u8, 255u8)
+    }
+
+    // Bottom tab bar + Home Indicator
+    let tab_y0 = std.num.max<i32>(0, hi - std.num.max<i32>(44, (hi * 8) / 100))
+    fill_rect(mut img, 0, tab_y0, wi - 1, hi - 1, 249u8, 249u8, 251u8, 255u8)
+    fill_rect(mut img, 0, tab_y0, wi - 1, tab_y0, 210u8, 210u8, 216u8, 255u8)
+    let home_w = std.num.max<i32>(60, (wi * 34) / 100)
+    let home_x0 = (wi - home_w) / 2
+    fill_rect(mut img, home_x0, hi - 9, home_x0 + home_w, hi - 5, 28u8, 28u8, 30u8, 255u8)
+
+    img
+}
+
+priv fn region_mean_luma(img: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) -> f64 {
+    if img.w == 0u32 || img.h == 0u32 { return 128.0 }
+    let min_x = std.num.max<i32>(x0, 0)
+    let min_y = std.num.max<i32>(y0, 0)
+    let max_x = std.num.min<i32>(x1, img.w.to_i32() - 1)
+    let max_y = std.num.min<i32>(y1, img.h.to_i32() - 1)
+    if min_x > max_x || min_y > max_y { return 128.0 }
+    let sum = 0.0
+    let cnt: u64 = 0u64
+    let step_x = std.num.max<i32>(1, (max_x - min_x) / 6)
+    let step_y = std.num.max<i32>(1, (max_y - min_y) / 4)
+    let y = min_y
+    while y <= max_y {
+        let x = min_x
+        while x <= max_x {
+            let idx = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+            if idx + 2u64 < img.pixels.len() {
+                let r = img.pixels[idx].to_f64()
+                let g = img.pixels[idx + 1u64].to_f64()
+                let b = img.pixels[idx + 2u64].to_f64()
+                sum = sum + (0.299 * r + 0.587 * g + 0.114 * b)
+                cnt = cnt + 1u64
+            }
+            x = x + step_x
+        }
+        y = y + step_y
+    }
+    if cnt > 0u64 { sum / cnt.to_f64() } else { 128.0 }
+}
+
+priv fn format_som_tag_v2(el: UiElement, display_num: u64, style: SomIndexStyle) -> str {
+    match style {
+        .Numeric => "$display_num"
+        .RefId => format_som_tag(el.ref_id, display_num - 1u64)
+    }
+}
+
+/// Adaptive Set-of-Mark v2 renderer over an RGBA8 `image.Image`.
+///
+/// Supports interactive-only filtering, compact numeric or `@eN` tags, local-luminance contrast
+/// halos around badge pills, and returns a structured `SomRenderReport` with badge placements.
+pub fn draw_som_markup_v2_rgba(
+    img: image.Image,
+    elements: [UiElement],
+    opts: SomRenderOptions,
+) -> (image.Image, SomRenderReport) {
+    let canvas = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    let width = canvas.w.to_i32()
+    let height = canvas.h.to_i32()
+    if width <= 0 || height <= 0 {
+        return (
+            move canvas,
+            SomRenderReport {
+                total_elements: elements.len(),
+                rendered_count: 0u64,
+                skipped_non_interactive: 0u64,
+                skipped_tiny: 0u64,
+                placements: [],
+            },
+        )
+    }
+
+    let scale_f = std.f64.clamp(std.num.max<i32>(width, height).to_f64() / 1360.0, 0.75, 2.5)
+    let font_scale = std.num.max<i32>(1, std.f64.round(1.5 * scale_f).to_i32())
+    let line_w = std.num.max<i32>(1, std.f64.round(1.35 * scale_f).to_i32())
+    let pad_box = std.num.max<i32>(2, std.f64.round(3.0 * scale_f).to_i32())
+    let pad_x = std.num.max<i32>(4, std.f64.round(5.0 * scale_f).to_i32())
+    let pad_y = std.num.max<i32>(2, std.f64.round(3.0 * scale_f).to_i32())
+    let max_badges = if opts.max_badges == 0u64 { 120u64 } else { opts.max_badges }
+
+    let boxes: Vec<SomBox> = []
+    let skipped_non_interactive: u64 = 0u64
+    let skipped_tiny: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < elements.len() {
+        if boxes.len() >= max_badges {
+            break
+        }
+        let el = elements[ei]
+        let interactive = is_ui_element_interactive(el)
+        if opts.filter_mode == .InteractiveOnly && !interactive {
+            skipped_non_interactive = skipped_non_interactive + 1u64
+            ei = ei + 1u64
+            continue
+        }
+        let b = el.bounds
+        let extra = if is_switch_like_el(el, width, scale_f) {
+            std.f64.round(2.0 * scale_f).to_i32()
+        } else {
+            0
+        }
+        let x0 = std.num.max<i32>(1, b.x - pad_box - extra)
+        let y0 = std.num.max<i32>(1, b.y - pad_box - extra)
+        let x1 = std.num.min<i32>(width - 2, b.x + b.width + pad_box + extra)
+        let y1 = std.num.min<i32>(height - 2, b.y + b.height + pad_box + extra)
+        if x1 > x0 + 4 && y1 > y0 + 4 {
+            if opts.show_bounding_boxes {
+                if opts.draw_contrast_halo {
+                    let luma = region_mean_luma(img, x0, y0, x1, y1)
+                    let halo = if luma >= 128.0 { SOM_HALO_DARK } else { SOM_HALO_LIGHT }
+                    draw_rect_outline(
+                        mut canvas,
+                        std.num.max<i32>(0, x0 - 1),
+                        std.num.max<i32>(0, y0 - 1),
+                        std.num.min<i32>(width - 1, x1 + 1),
+                        std.num.min<i32>(height - 1, y1 + 1),
+                        1,
+                        halo.0,
+                        halo.1,
+                        halo.2,
+                        180u8,
+                    )
+                }
+                draw_rect_outline(mut canvas, x0, y0, x1, y1, line_w, SOM_COBALT.0, SOM_COBALT.1, SOM_COBALT.2, 238u8)
+            }
+            boxes.push(SomBox { el_idx: ei, x0: x0, y0: y0, x1: x1, y1: y1 })
+        } else {
+            skipped_tiny = skipped_tiny + 1u64
+        }
+        ei = ei + 1u64
+    }
+
+    let placed_tabs: Vec<(i32, i32, i32, i32)> = []
+    let placements: Vec<SomBadgePlacement> = []
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let bx = boxes[bi]
+        let el = elements[bx.el_idx]
+        let interactive = is_ui_element_interactive(el)
+        let is_sw = is_switch_like_el(el, width, scale_f)
+        let sw_state: Option<bool> = if opts.show_switch_state {
+            switch_state_opt(el, is_sw)
+        } else {
+            Option<bool>.None
+        }
+        let tag = format_som_tag_v2(el, bi + 1u64, opts.index_style)
+
+        let badge_text = match sw_state {
+            .Some(true) => "$tag ON"
+            .Some(false) => "$tag OFF"
+            .None => tag.clone()
+        }
+        let bg = match sw_state {
+            .Some(true) => SOM_SWITCH_ON
+            .Some(false) => SOM_SWITCH_OFF
+            .None => SOM_COBALT
+        }
+
+        let (tw, th) = measure_bitmap_text(badge_text, font_scale)
+        let bw = tw + pad_x * 2
+        let bh = th + pad_y * 2
+
+        let tx = std.num.min<i32>(bx.x0, std.num.max<i32>(1, width - bw - 1))
+        let ty_top = if bx.y0 - bh >= 1 { bx.y0 - bh } else { bx.y0 }
+        let ty_bot = std.num.clamp<i32>(bx.y1, 1, std.num.max<i32>(1, height - bh - 1))
+        let ty_mid = std.num.clamp<i32>((bx.y0 + bx.y1 - bh) / 2, 1, std.num.max<i32>(1, height - bh - 1))
+
+        let cands: Vec<BadgeCand> = []
+        if is_sw {
+            if bx.x0 >= bw + 5 {
+                cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x0 - bw - 3, y0: ty_mid, x1: bx.x0 - 3, y1: ty_mid + bh, check_box: true })
+            }
+            if bx.x1 + bw + 5 < width {
+                cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x1 + 3, y0: ty_mid, x1: bx.x1 + 3 + bw, y1: ty_mid + bh, check_box: true })
+            }
+        }
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_top, x1: tx + bw, y1: ty_top + bh, check_box: true })
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_bot, x1: tx + bw, y1: ty_bot + bh, check_box: true })
+        if !is_sw && bx.x0 >= bw + 3 {
+            cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x0 - bw, y0: bx.y0, x1: bx.x0, y1: bx.y0 + bh, check_box: true })
+        }
+        if !is_sw && bx.x1 + bw + 3 < width {
+            cands.push(BadgeCand { text: badge_text.clone(), x0: bx.x1 + 2, y0: bx.y0, x1: bx.x1 + 2 + bw, y1: bx.y0 + bh, check_box: true })
+        }
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_top, x1: tx + bw, y1: ty_top + bh, check_box: false })
+        cands.push(BadgeCand { text: badge_text.clone(), x0: tx, y0: ty_bot, x1: tx + bw, y1: ty_bot + bh, check_box: false })
+
+        let chosen_idx: i64 = -1
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            let c = cands[ci]
+            let hit_placed = overlaps_placed(c.x0, c.y0, c.x1, c.y1, placed_tabs.view_of())
+            if !hit_placed {
+                let hit_other = if c.check_box { covers_other(c.x0, c.y0, c.x1, c.y1, bi, boxes.view_of()) } else { false }
+                if !hit_other {
+                    chosen_idx = ci.to_i64()
+                    break
+                }
+            }
+            ci = ci + 1u64
+        }
+
+        if chosen_idx < 0 {
+            let best_ov: i64 = 9_223_372_036_854_775_807
+            ci = 0u64
+            while ci < cands.len() {
+                let c = cands[ci]
+                let ov: i64 = 0
+                for p in placed_tabs {
+                    let ix = std.num.max<i32>(0, std.num.min<i32>(c.x1, p.2) - std.num.max<i32>(c.x0, p.0))
+                    let iy = std.num.max<i32>(0, std.num.min<i32>(c.y1, p.3) - std.num.max<i32>(c.y0, p.1))
+                    ov = ov + ix.to_i64() * iy.to_i64()
+                }
+                if ov < best_ov {
+                    best_ov = ov
+                    chosen_idx = ci.to_i64()
+                }
+                ci = ci + 1u64
+            }
+        }
+
+        let pick = cands[chosen_idx.to_u64()]
+        placed_tabs.push((pick.x0, pick.y0, pick.x1, pick.y1))
+        if opts.draw_contrast_halo {
+            let luma = region_mean_luma(img, pick.x0, pick.y0, pick.x1, pick.y1)
+            let halo = if luma >= 128.0 { SOM_HALO_DARK } else { SOM_HALO_LIGHT }
+            draw_rect_outline(
+                mut canvas,
+                std.num.max<i32>(0, pick.x0 - 1),
+                std.num.max<i32>(0, pick.y0 - 1),
+                std.num.min<i32>(width - 1, pick.x1 + 1),
+                std.num.min<i32>(height - 1, pick.y1 + 1),
+                1,
+                halo.0,
+                halo.1,
+                halo.2,
+                215u8,
+            )
+        }
+        fill_rect(mut canvas, pick.x0, pick.y0, pick.x1, pick.y1, bg.0, bg.1, bg.2, 255u8)
+        draw_bitmap_text(mut canvas, pick.x0 + pad_x, pick.y0 + pad_y, pick.text, font_scale, pick.x1 + 1, SOM_WHITE.0, SOM_WHITE.1, SOM_WHITE.2, 255u8)
+
+        placements.push(SomBadgePlacement {
+            ref_id: el.ref_id.clone(),
+            badge_text: pick.text.clone(),
+            element_bounds: el.bounds,
+            badge_bounds: Bounds {
+                x: pick.x0,
+                y: pick.y0,
+                width: std.num.max<i32>(0, pick.x1 - pick.x0),
+                height: std.num.max<i32>(0, pick.y1 - pick.y0),
+            },
+            interactive: interactive,
+        })
+
+        bi = bi + 1u64
+    }
+
+    let rendered = placements.len()
+    (
+        move canvas,
+        SomRenderReport {
+            total_elements: elements.len(),
+            rendered_count: rendered,
+            skipped_non_interactive: skipped_non_interactive,
+            skipped_tiny: skipped_tiny,
+            placements: move placements,
+        },
+    )
+}
+
+/// Adaptive Set-of-Mark v2 renderer over encoded PNG/JPEG image bytes, returning PNG bytes + report.
+pub fn draw_som_markup_v2(
+    image_bytes: [u8],
+    elements: [UiElement],
+    opts: SomRenderOptions,
+) -> (Vec<u8>, SomRenderReport) fails { VisionError } {
+    let decoded = try { image.decode(image_bytes, image.Caps.default())? } catch {
+        e => fail image_err(e)
+    }
+    let (marked, report) = draw_som_markup_v2_rgba(decoded, elements, opts)
+    let encoded = try { image.png_encode(marked)? } catch {
+        e => fail image_err(e)
+    }
+    (move encoded, move report)
+}
+
+test "vision_som_v2_adaptive_interactive_and_dim_clamp" {
+    assert clamp_mcp_inline_max_dim(0u32) == MAX_MCP_INLINE_IMAGE_DIM
+    assert clamp_mcp_inline_max_dim(4096u32) == MAX_MCP_INLINE_IMAGE_DIM
+    assert clamp_mcp_inline_max_dim(1024u32) == 1024u32
+
+    let screen = make_mock_screen_image(390u32, 844u32)
+    let els: Vec<UiElement> = [
+        UiElement.new("@e1", "Settings Header", Bounds { x: 20, y: 80, width: 180, height: 32 }, "static_text", 1.0, "ax"),
+        UiElement.new("@e2", "Continue", Bounds { x: 20, y: 400, width: 200, height: 44 }, "button", 1.0, "ax"),
+        UiElement {
+            ref_id: "@e3",
+            text: "Wi-Fi",
+            label: "Wi-Fi",
+            role: "switch",
+            bounds: Bounds { x: 310, y: 200, width: 52, height: 30 },
+            confidence: 1.0,
+            source: "ax",
+            enabled: true,
+            identifier: "wifi.sw",
+            value: "on",
+        },
+    ]
+
+    let (_img_v2, rep) = draw_som_markup_v2_rgba(screen, els.view_of(), SomRenderOptions.adaptive_v2_interactive())
+    assert rep.total_elements == 3u64
+    assert rep.rendered_count == 2u64
+    assert rep.skipped_non_interactive == 1u64
+    assert rep.placements[0u64].badge_text == "1"
+    assert rep.placements[1u64].badge_text == "2 ON"
+
+    let png_in = try { image.png_encode(screen)? } catch { e => fail image_err(e) }
+    let (png_out, rep_png) = draw_som_markup_v2(png_in.view_of(), els.view_of(), SomRenderOptions.default())?
+    assert rep_png.rendered_count == 3u64
+    assert png_out.len() > 64u64
+    assert png_out[0u64] == 0x89u8 && png_out[1u64] == 0x50u8
+}

@@ -1,0 +1,802 @@
+/// Accessibility selector parser & spatial matcher for `agent_iphone_core`.
+///
+/// Supports both text syntax (`label="Wi-Fi" role=button`, `label~="Sett"`,
+/// `label/^\d+$/`, `within="role=cell" index=0`, `enabled=true`) and JSON object syntax,
+/// Hangul NFD->NFC syllable composition + whitespace normalization, and spatial predicates
+/// (`within`, `below`, `above`, `left_of`, `right_of`) bounded by `MAX_SELECTOR_DEPTH = 16`.
+namespace agent_iphone_core
+
+pub const MAX_SELECTOR_DEPTH: u64 = 16
+
+/// Compose Korean Hangul NFD Jamo sequences (L 0x1100..0x1112, V 0x1161..0x1175,
+/// optional T 0x11A8..0x11C2) into NFC Hangul Syllables (U+AC00..U+D7A3) and trim whitespace.
+pub fn normalize_hangul_nfc(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let scalars = Vec.new<u32>()
+    for c: u32 in trimmed.chars() {
+        scalars.push(c)
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < scalars.len() {
+        let ch = scalars[i]
+        // Hangul Leading Jamo L (U+1100..=U+1112) followed by Vowel V (U+1161..=U+1175)
+        if ch >= 0x1100u32 && ch <= 0x1112u32 && i + 1 < scalars.len() {
+            let v = scalars[i + 1]
+            if v >= 0x1161u32 && v <= 0x1175u32 {
+                let l_idx = ch - 0x1100u32
+                let v_idx = v - 0x1161u32
+                let t_idx: u32 = 0u32
+                let advance: u64 = 2u64
+                if i + 2 < scalars.len() {
+                    let t = scalars[i + 2]
+                    if t >= 0x11A8u32 && t <= 0x11C2u32 {
+                        t_idx = (t - 0x11A7u32)
+                        advance = 3u64
+                    }
+                }
+                let syllable = 0xAC00u32 + (l_idx * 21u32 + v_idx) * 28u32 + t_idx
+                std.text.push_scalar(mut out, syllable)
+                i = i + advance
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, ch)
+        i = i + 1
+    }
+    out.trim()
+}
+
+priv fn normalize_role(role: str) -> str {
+    let lower = ascii_lower(role.trim())
+    lower.replace("_", "")
+}
+
+/// How a single text attribute is matched: exact, case-insensitive substring, or regex (`pkg/regex`).
+@derive(Eq, Show)
+pub enum TextMatch {
+    Exact { text: str }
+    Contains { text: str }
+    Regex { pattern: str }
+}
+
+pub fn TextMatch.exact(text: str) -> TextMatch {
+    .Exact { text: normalize_hangul_nfc(text) }
+}
+
+pub fn TextMatch.contains(text: str) -> TextMatch {
+    .Contains { text: normalize_hangul_nfc(text) }
+}
+
+pub fn TextMatch.regex(pattern: str) -> TextMatch fails { CoreError } {
+    // Validate regex eagerly so invalid patterns fail fast at parse time.
+    let _ = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        regex.Refused { .. } => fail CoreError.coded("INVALID_ARGUMENT", "bad regex /${pattern}/"),
+    }
+    .Regex { pattern: pattern.clone() }
+}
+
+pub fn TextMatch.matches(tm: TextMatch, raw: str, first_segment_counts: bool) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let norm = normalize_hangul_nfc(raw)
+    match tm {
+        .Exact { text } => {
+            if norm == text {
+                return true
+            }
+            if first_segment_counts {
+                let parts = norm.split(", ")
+                if !parts.is_empty() && parts[0] == text {
+                    return true
+                }
+            }
+            false
+        }
+        .Contains { text } => ascii_lower(norm).contains(ascii_lower(text)),
+        .Regex { pattern } => {
+            let m = try {
+                regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+            } catch {
+                regex.Refused { .. } => return false,
+            }
+            regex.is_match(m, norm)
+        }
+    }
+}
+
+/// Parsed accessibility selector supporting text/JSON queries and recursive spatial predicates.
+@derive(Eq, Show)
+pub struct Selector {
+    pub label: Option<TextMatch> = .None
+    pub value: Option<TextMatch> = .None
+    pub role: Option<str> = .None
+    pub id: Option<TextMatch> = .None
+    pub hint: Option<TextMatch> = .None
+    pub enabled: Option<bool> = .None
+    pub focused: Option<bool> = .None
+    pub selected: Option<bool> = .None
+    pub index: Option<u64> = .None
+    pub within_expr: Option<str> = .None
+    pub below_expr: Option<str> = .None
+    pub above_expr: Option<str> = .None
+    pub left_of_expr: Option<str> = .None
+    pub right_of_expr: Option<str> = .None
+}
+
+pub fn Selector.is_empty(sel: Selector) -> bool {
+    sel.label.is_none()
+        && sel.value.is_none()
+        && sel.role.is_none()
+        && sel.id.is_none()
+        && sel.hint.is_none()
+        && sel.enabled.is_none()
+        && sel.focused.is_none()
+        && sel.selected.is_none()
+        && sel.index.is_none()
+        && sel.within_expr.is_none()
+        && sel.below_expr.is_none()
+        && sel.above_expr.is_none()
+        && sel.left_of_expr.is_none()
+        && sel.right_of_expr.is_none()
+}
+
+priv struct RawTerm {
+    key: str
+    op: u8
+    val: str
+}
+
+priv fn is_valid_selector_key(k: str) -> bool {
+    match k {
+        "label" | "value" | "role" | "id" | "hint" | "within" | "below" | "above"
+        | "leftOf" | "left_of" | "rightOf" | "right_of" | "index" | "enabled"
+        | "focused" | "selected" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn tokenize_selector_terms(source: str) -> Option<Vec<RawTerm>> {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let i: u64 = 0
+    let out = Vec.new<RawTerm>()
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && is_key_byte(bytes[i]) {
+            i = i + 1
+        }
+        if i == start || i >= n {
+            return .None
+        }
+        let key_view: view str = source[start..i]
+        let key = key_view.to_owned()
+        if !is_valid_selector_key(key) {
+            return .None
+        }
+        let op: u8 = if bytes[i] == 61u8 {
+            // '='
+            i = i + 1
+            61u8
+        } else if bytes[i] == 126u8 && i + 1 < n && bytes[i + 1] == 61u8 {
+            // '~='
+            i = i + 2
+            126u8
+        } else if bytes[i] == 47u8 {
+            // '/'
+            47u8
+        } else {
+            return .None
+        }
+
+        let val_buf = std.bytes.Bytes.new()
+        if op == 47u8 {
+            // Regex literal /.../
+            i = i + 1
+            let closed = false
+            while i < n {
+                if bytes[i] == 92u8 && i + 1 < n && bytes[i + 1] == 47u8 {
+                    val_buf.push_byte(47u8)
+                    i = i + 2
+                    continue
+                }
+                if bytes[i] == 47u8 {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                val_buf.push_byte(bytes[i])
+                i = i + 1
+            }
+            if !closed {
+                return .None
+            }
+        } else if i < n && (bytes[i] == 34u8 || bytes[i] == 39u8) {
+            let quote = bytes[i]
+            i = i + 1
+            let closed = false
+            while i < n {
+                if bytes[i] == 92u8 && i + 1 < n {
+                    val_buf.push_byte(bytes[i + 1])
+                    i = i + 2
+                    continue
+                }
+                if bytes[i] == quote {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                val_buf.push_byte(bytes[i])
+                i = i + 1
+            }
+            if !closed {
+                return .None
+            }
+        } else {
+            while i < n && !is_ascii_ws(bytes[i]) {
+                val_buf.push_byte(bytes[i])
+                i = i + 1
+            }
+        }
+        let val = val_buf.to_str() ?? ""
+        out.push(RawTerm { key, op, val })
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+priv fn make_text_match(op: u8, val: str) -> TextMatch fails { CoreError } {
+    if op == 61u8 {
+        TextMatch.exact(val)
+    } else if op == 126u8 {
+        TextMatch.contains(val)
+    } else if op == 47u8 {
+        TextMatch.regex(val)?
+    } else {
+        fail CoreError.coded("INVALID_ARGUMENT", "invalid text match operator")
+    }
+}
+
+priv fn parse_bool_arg(key: str, raw: str) -> bool fails { CoreError } {
+    let low = ascii_lower(raw.trim())
+    if low == "true" {
+        true
+    } else if low == "false" {
+        false
+    } else {
+        fail CoreError.coded("INVALID_ARGUMENT", "${key} must be true or false")
+    }
+}
+
+priv fn parse_selector_text_depth(source: str, depth: u64) -> Selector fails { CoreError } {
+    if depth > MAX_SELECTOR_DEPTH {
+        fail CoreError.coded(
+            "INVALID_ARGUMENT",
+            "selector nesting exceeds maximum depth (${MAX_SELECTOR_DEPTH})",
+        )
+    }
+    let trimmed = source.trim()
+    if trimmed.is_empty() {
+        fail CoreError.coded("INVALID_ARGUMENT", "empty selector")
+    }
+    let .Some(terms) = tokenize_selector_terms(trimmed) else {
+        return Selector { label: .Some(TextMatch.exact(trimmed)) }
+    }
+    let sel = Selector {}
+    for i in 0..terms.len() {
+        let term = terms[i]
+        match term.key {
+            "label" => sel.label = .Some(make_text_match(term.op, term.val)?),
+            "value" => sel.value = .Some(make_text_match(term.op, term.val)?),
+            "id" => sel.id = .Some(make_text_match(term.op, term.val)?),
+            "hint" => sel.hint = .Some(make_text_match(term.op, term.val)?),
+            "role" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`role` only supports `=`")
+                }
+                sel.role = .Some(ascii_lower(term.val))
+            }
+            "enabled" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`enabled` only supports `=`")
+                }
+                sel.enabled = .Some(parse_bool_arg("enabled", term.val)?)
+            }
+            "focused" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`focused` only supports `=`")
+                }
+                sel.focused = .Some(parse_bool_arg("focused", term.val)?)
+            }
+            "selected" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`selected` only supports `=`")
+                }
+                sel.selected = .Some(parse_bool_arg("selected", term.val)?)
+            }
+            "within" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`within` only supports `=`")
+                }
+                let _ = parse_selector_text_depth(term.val, depth + 1)?
+                sel.within_expr = .Some(term.val.clone())
+            }
+            "below" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`below` only supports `=`")
+                }
+                let _ = parse_selector_text_depth(term.val, depth + 1)?
+                sel.below_expr = .Some(term.val.clone())
+            }
+            "above" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`above` only supports `=`")
+                }
+                let _ = parse_selector_text_depth(term.val, depth + 1)?
+                sel.above_expr = .Some(term.val.clone())
+            }
+            "leftOf" | "left_of" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`leftOf` only supports `=`")
+                }
+                let _ = parse_selector_text_depth(term.val, depth + 1)?
+                sel.left_of_expr = .Some(term.val.clone())
+            }
+            "rightOf" | "right_of" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`rightOf` only supports `=`")
+                }
+                let _ = parse_selector_text_depth(term.val, depth + 1)?
+                sel.right_of_expr = .Some(term.val.clone())
+            }
+            "index" => {
+                if term.op != 61u8 {
+                    fail CoreError.coded("INVALID_ARGUMENT", "`index` only supports `=`")
+                }
+                let idx = try {
+                    std.num.parse_u64(term.val.trim())?
+                } catch {
+                    std.Malformed { .. } => fail CoreError.coded("INVALID_ARGUMENT", "index must be a non-negative integer"),
+                    std.Overflow { .. } => fail CoreError.coded("INVALID_ARGUMENT", "index overflow"),
+                }
+                sel.index = .Some(idx)
+            }
+            _ => fail CoreError.coded("INVALID_ARGUMENT", "unknown selector key `${term.key}`"),
+        }
+    }
+    sel
+}
+
+/// Parse CLI/text selector syntax (`label="Wi-Fi" role=button`, `label~="Sett"`, `label/^\d+$/`,
+/// `within="role=cell" index=0`, `enabled=true`), falling back to exact label match.
+pub fn parse_selector_text(source: str) -> Selector fails { CoreError } {
+    parse_selector_text_depth(source, 0u64)?
+}
+
+priv fn json_val_to_str(key: str, v: std.json.Value) -> str fails { CoreError } {
+    match v {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        _ => fail CoreError.coded("INVALID_ARGUMENT", "selector field `${key}` must be text"),
+    }
+}
+
+priv fn parse_selector_value_depth(v: std.json.Value, depth: u64) -> Selector fails { CoreError } {
+    if depth > MAX_SELECTOR_DEPTH {
+        fail CoreError.coded(
+            "INVALID_ARGUMENT",
+            "selector nesting exceeds maximum depth (${MAX_SELECTOR_DEPTH})",
+        )
+    }
+    match v {
+        .Str { value } => parse_selector_text_depth(value, depth)?,
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let sel = Selector {}
+            for i in 0..n {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if val.is_null() {
+                    continue
+                }
+                match k {
+                    "label" => sel.label = .Some(TextMatch.exact(json_val_to_str(k, val)?)),
+                    "label_contains" => sel.label = .Some(TextMatch.contains(json_val_to_str(k, val)?)),
+                    "label_regex" => sel.label = .Some(TextMatch.regex(json_val_to_str(k, val)?)?),
+                    "value" => sel.value = .Some(TextMatch.exact(json_val_to_str(k, val)?)),
+                    "value_contains" => sel.value = .Some(TextMatch.contains(json_val_to_str(k, val)?)),
+                    "value_regex" => sel.value = .Some(TextMatch.regex(json_val_to_str(k, val)?)?),
+                    "role" => sel.role = .Some(ascii_lower(json_val_to_str(k, val)?.trim())),
+                    "id" | "identifier" => sel.id = .Some(TextMatch.exact(json_val_to_str(k, val)?)),
+                    "id_contains" => sel.id = .Some(TextMatch.contains(json_val_to_str(k, val)?)),
+                    "id_regex" => sel.id = .Some(TextMatch.regex(json_val_to_str(k, val)?)?),
+                    "hint" => sel.hint = .Some(TextMatch.exact(json_val_to_str(k, val)?)),
+                    "hint_contains" => sel.hint = .Some(TextMatch.contains(json_val_to_str(k, val)?)),
+                    "hint_regex" => sel.hint = .Some(TextMatch.regex(json_val_to_str(k, val)?)?),
+                    "enabled" => {
+                        let .Some(b) = val.as_bool() else {
+                            fail CoreError.coded("INVALID_ARGUMENT", "selector field `enabled` must be bool")
+                        }
+                        sel.enabled = .Some(b)
+                    }
+                    "focused" => {
+                        let .Some(b) = val.as_bool() else {
+                            fail CoreError.coded("INVALID_ARGUMENT", "selector field `focused` must be bool")
+                        }
+                        sel.focused = .Some(b)
+                    }
+                    "selected" => {
+                        let .Some(b) = val.as_bool() else {
+                            fail CoreError.coded("INVALID_ARGUMENT", "selector field `selected` must be bool")
+                        }
+                        sel.selected = .Some(b)
+                    }
+                    "index" => {
+                        let idx: u64 = match val.as_u64() {
+                            .Some(num) => num,
+                            .None => {
+                                let .Some(s) = val.as_str() else {
+                                    fail CoreError.coded("INVALID_ARGUMENT", "selector field `index` must be a number")
+                                }
+                                try {
+                                    std.num.parse_u64(s.trim())?
+                                } catch {
+                                    std.Malformed { .. } => fail CoreError.coded("INVALID_ARGUMENT", "selector field `index` must be a number"),
+                                    std.Overflow { .. } => fail CoreError.coded("INVALID_ARGUMENT", "selector field `index` overflow"),
+                                }
+                            }
+                        }
+                        sel.index = .Some(idx)
+                    }
+                    "within" => {
+                        let _ = parse_selector_value_depth(val.clone(), depth + 1)?
+                        sel.within_expr = .Some(val.encode())
+                    }
+                    "below" => {
+                        let _ = parse_selector_value_depth(val.clone(), depth + 1)?
+                        sel.below_expr = .Some(val.encode())
+                    }
+                    "above" => {
+                        let _ = parse_selector_value_depth(val.clone(), depth + 1)?
+                        sel.above_expr = .Some(val.encode())
+                    }
+                    "leftOf" | "left_of" => {
+                        let _ = parse_selector_value_depth(val.clone(), depth + 1)?
+                        sel.left_of_expr = .Some(val.encode())
+                    }
+                    "rightOf" | "right_of" => {
+                        let _ = parse_selector_value_depth(val.clone(), depth + 1)?
+                        sel.right_of_expr = .Some(val.encode())
+                    }
+                    _ => fail CoreError.coded("INVALID_ARGUMENT", "unknown selector field `${k}`"),
+                }
+            }
+            if sel.is_empty() {
+                fail CoreError.coded("INVALID_ARGUMENT", "empty selector")
+            }
+            sel
+        }
+        _ => fail CoreError.coded("INVALID_ARGUMENT", "a selector must be a string or JSON object"),
+    }
+}
+
+/// Parse a JSON string or JSON selector object into a `Selector`.
+pub fn parse_selector_json(json_str: str) -> Selector fails { CoreError } {
+    let parsed = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_ARGUMENT", "invalid JSON selector"),
+    }
+    parse_selector_value_depth(parsed, 0u64)?
+}
+
+priv fn parse_nested_expr(expr: str, depth: u64) -> Selector fails { CoreError } {
+    let trimmed = expr.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("\"") {
+        let parsed = try {
+            std.json.Value.parse(trimmed)?
+        } catch {
+            std.json.Bad { .. } => return parse_selector_text_depth(trimmed, depth)?,
+        }
+        parse_selector_value_depth(parsed, depth)?
+    } else {
+        parse_selector_text_depth(trimmed, depth)?
+    }
+}
+
+priv fn matches_own_fields(sel: Selector, el: agent_iphone_protocol.AxElement) -> bool {
+    let el_role_norm = normalize_role(el.role)
+    if el_role_norm == "application" {
+        let wants_app = match sel.role {
+            .Some(r) => normalize_role(r) == "application",
+            .None => false,
+        }
+        if !wants_app {
+            return false
+        }
+    }
+    if sel.label is .Some(m) {
+        if !m.matches(el.label, true) {
+            return false
+        }
+    }
+    if sel.value is .Some(m) {
+        if !m.matches(el.value, false) {
+            return false
+        }
+    }
+    if sel.role is .Some(r) {
+        if el_role_norm != normalize_role(r) {
+            return false
+        }
+    }
+    if sel.id is .Some(m) {
+        if !m.matches(el.id, false) && !m.matches(el.identifier, false) {
+            return false
+        }
+    }
+    if sel.hint is .Some(m) {
+        if !m.matches(el.hint, false) {
+            return false
+        }
+    }
+    if sel.enabled is .Some(expected) {
+        if el.enabled != expected {
+            return false
+        }
+    }
+    if sel.focused is .Some(expected) {
+        if el.focused != expected {
+            return false
+        }
+    }
+    if sel.selected is .Some(expected) {
+        if el.selected != expected {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_inside_container(
+    el_idx: u64,
+    container_idx: u64,
+    elements: Vec<agent_iphone_protocol.AxElement>,
+) -> bool {
+    if el_idx == container_idx {
+        return false
+    }
+    let el = elements[el_idx]
+    let container = elements[container_idx]
+    // 1. Check parent_index chain ancestry (up to 64 hops to guard against cycles).
+    let cur = el.parent_index
+    let hops: u64 = 0
+    while cur >= 0i64 && hops < 64u64 {
+        let uidx = cur.to_u64()
+        if uidx == container_idx {
+            return true
+        }
+        if uidx >= elements.len() {
+            break
+        }
+        cur = elements[uidx].parent_index
+        hops = hops + 1
+    }
+    // 2. Fallback to frame bounding-box containment.
+    let a = el.frame
+    let b = container.frame
+    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
+        return false
+    }
+    a.x >= b.x - 0.5
+        && a.y >= b.y - 0.5
+        && a.x + a.width <= b.x + b.width + 0.5
+        && a.y + a.height <= b.y + b.height + 0.5
+}
+
+priv fn is_below_anchor(el: agent_iphone_protocol.AxElement, anchor: agent_iphone_protocol.AxElement) -> bool {
+    if el.id == anchor.id {
+        return false
+    }
+    let a = el.frame
+    let b = anchor.frame
+    let ay = a.center_y()
+    let by = b.center_y()
+    ay > by && a.y + 1.0 >= b.y + b.height * 0.5
+}
+
+priv fn is_above_anchor(el: agent_iphone_protocol.AxElement, anchor: agent_iphone_protocol.AxElement) -> bool {
+    if el.id == anchor.id {
+        return false
+    }
+    let a = el.frame
+    let b = anchor.frame
+    let ay = a.center_y()
+    let by = b.center_y()
+    ay < by && a.y + a.height <= b.y + b.height * 0.5 + 1.0
+}
+
+priv fn is_left_of_anchor(el: agent_iphone_protocol.AxElement, anchor: agent_iphone_protocol.AxElement) -> bool {
+    if el.id == anchor.id {
+        return false
+    }
+    let a = el.frame
+    let b = anchor.frame
+    let ax = a.center_x()
+    let bx = b.center_x()
+    ax < bx && a.x + a.width <= b.x + b.width * 0.5 + 1.0
+}
+
+priv fn is_right_of_anchor(el: agent_iphone_protocol.AxElement, anchor: agent_iphone_protocol.AxElement) -> bool {
+    if el.id == anchor.id {
+        return false
+    }
+    let a = el.frame
+    let b = anchor.frame
+    let ax = a.center_x()
+    let bx = b.center_x()
+    ax > bx && a.x + 1.0 >= b.x + b.width * 0.5
+}
+
+priv fn match_selector_indices(
+    screen: agent_iphone_protocol.AxScreen,
+    sel: Selector,
+    depth: u64,
+) -> Vec<u64> fails { CoreError } {
+    if depth > MAX_SELECTOR_DEPTH {
+        fail CoreError.coded(
+            "INVALID_ARGUMENT",
+            "selector nesting exceeds maximum depth (${MAX_SELECTOR_DEPTH})",
+        )
+    }
+    let within_ids: Option<Vec<u64>> = match sel.within_expr {
+        .Some(expr) => {
+            let sub = parse_nested_expr(expr, depth + 1)?
+            .Some(match_selector_indices(screen, sub, depth + 1)?)
+        }
+        .None => .None,
+    }
+    let below_ids: Option<Vec<u64>> = match sel.below_expr {
+        .Some(expr) => {
+            let sub = parse_nested_expr(expr, depth + 1)?
+            .Some(match_selector_indices(screen, sub, depth + 1)?)
+        }
+        .None => .None,
+    }
+    let above_ids: Option<Vec<u64>> = match sel.above_expr {
+        .Some(expr) => {
+            let sub = parse_nested_expr(expr, depth + 1)?
+            .Some(match_selector_indices(screen, sub, depth + 1)?)
+        }
+        .None => .None,
+    }
+    let left_ids: Option<Vec<u64>> = match sel.left_of_expr {
+        .Some(expr) => {
+            let sub = parse_nested_expr(expr, depth + 1)?
+            .Some(match_selector_indices(screen, sub, depth + 1)?)
+        }
+        .None => .None,
+    }
+    let right_ids: Option<Vec<u64>> = match sel.right_of_expr {
+        .Some(expr) => {
+            let sub = parse_nested_expr(expr, depth + 1)?
+            .Some(match_selector_indices(screen, sub, depth + 1)?)
+        }
+        .None => .None,
+    }
+
+    let matched = Vec.new<u64>()
+    for idx in 0..screen.elements.len() {
+        let el = screen.elements[idx]
+        if !matches_own_fields(sel, el) {
+            continue
+        }
+        if within_ids is .Some(cs) {
+            let ok = false
+            for j in 0..cs.len() {
+                if is_inside_container(idx, cs[j], screen.elements) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                continue
+            }
+        }
+        if below_ids is .Some(anchors) {
+            let ok = false
+            for j in 0..anchors.len() {
+                if is_below_anchor(el, screen.elements[anchors[j]]) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                continue
+            }
+        }
+        if above_ids is .Some(anchors) {
+            let ok = false
+            for j in 0..anchors.len() {
+                if is_above_anchor(el, screen.elements[anchors[j]]) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                continue
+            }
+        }
+        if left_ids is .Some(anchors) {
+            let ok = false
+            for j in 0..anchors.len() {
+                if is_left_of_anchor(el, screen.elements[anchors[j]]) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                continue
+            }
+        }
+        if right_ids is .Some(anchors) {
+            let ok = false
+            for j in 0..anchors.len() {
+                if is_right_of_anchor(el, screen.elements[anchors[j]]) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                continue
+            }
+        }
+        matched.push(idx)
+    }
+
+    if sel.index is .Some(target_idx) {
+        let single = Vec.new<u64>()
+        if target_idx < matched.len() {
+            single.push(matched[target_idx])
+        }
+        return single
+    }
+    matched
+}
+
+/// Match `sel` against `screen`, returning matching `AxElement` entries in tree order.
+pub fn match_selector(
+    screen: agent_iphone_protocol.AxScreen,
+    sel: Selector,
+) -> Vec<agent_iphone_protocol.AxElement> fails { CoreError } {
+    let idxs = match_selector_indices(screen, sel, 0u64)?
+    let out = Vec.with_capacity<agent_iphone_protocol.AxElement>(idxs.len())
+    for i in 0..idxs.len() {
+        out.push(screen.elements[idxs[i]].clone())
+    }
+    out
+}

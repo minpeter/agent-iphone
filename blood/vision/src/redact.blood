@@ -1,0 +1,343 @@
+/// Pure-Blood screenshot pixel redaction (solid opaque fill & separable box blur with
+/// alpha preservation) plus privacy-curtain placeholder PNG generation.
+///
+/// Pure-Blood port of `crates/agent-iphone-vision/src/redact.rs`.
+namespace agent_iphone_vision
+
+/// Default solid redaction mask color (deep charcoal `#121418`).
+pub const DEFAULT_REDACTION_RGB: (u8, u8, u8) = (18u8, 20u8, 24u8)
+
+/// Default pixel expansion padding around each redacted bounding box.
+pub const DEFAULT_REDACTION_PADDING_PX: i32 = 4
+
+/// Default box-blur kernel radius when using `RedactionMaskStyle.Blur`.
+pub const DEFAULT_REDACTION_BLUR_RADIUS: u32 = 8u32
+
+/// Maximum permitted blur radius to keep CPU time bounded.
+pub const MAX_REDACTION_BLUR_RADIUS: u32 = 32u32
+
+/// Pixel masking style for redacted bounding boxes.
+@derive(Copy, Eq, Show)
+pub enum RedactionMaskStyle {
+    Solid
+    Blur { radius: u32 }
+}
+
+/// One bounding region to redact from a screenshot.
+@derive(Eq, Show, std.Json)
+pub struct RedactionRegion {
+    pub bounds: Bounds
+    pub category: str = "pii"
+    pub label: str = ""
+}
+
+/// Configuration for screenshot pixel redaction.
+@derive(Copy, Eq, Show)
+pub struct ScreenshotRedactionConfig {
+    pub style: RedactionMaskStyle = .Solid
+    pub padding_px: i32 = DEFAULT_REDACTION_PADDING_PX
+    pub fill_r: u8 = 18u8
+    pub fill_g: u8 = 20u8
+    pub fill_b: u8 = 24u8
+    pub preserve_alpha: bool = true
+}
+
+pub fn ScreenshotRedactionConfig.default() -> ScreenshotRedactionConfig {
+    ScreenshotRedactionConfig {}
+}
+
+/// Clamped pixel rectangle actually redacted in the output image.
+@derive(Eq, Show, std.Json)
+pub struct RedactedRegionSummary {
+    pub category: str
+    pub bounds: Bounds
+    pub pixels_modified: u64
+}
+
+/// Report returned by `redact_rgba_regions` / `redact_png_regions`.
+@derive(Eq, Show, std.Json)
+pub struct ScreenshotRedactionReport {
+    pub redacted_count: u64
+    pub total_pixels_modified: u64
+    pub regions: Vec<RedactedRegionSummary>
+}
+
+priv fn blur_region_box_rgba(
+    mut img: image.Image,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    preserve_alpha: bool,
+) {
+    let rad = std.num.clamp<u32>(radius, 1u32, MAX_REDACTION_BLUR_RADIUS).to_i32()
+    let rw = (x1 - x0 + 1).to_u64()
+    let rh = (y1 - y0 + 1).to_u64()
+    if rw == 0u64 || rh == 0u64 { return }
+    let w_u64 = img.w.to_u64()
+
+    // Two-pass separable box blur (horizontal -> temp, vertical -> img) over `[x0..=x1] x [y0..=y1]`.
+    let tmp = Vec.with_capacity<u8>(rw * rh * 4u64)
+    let init_i: u64 = 0u64
+    while init_i < rw * rh * 4u64 {
+        tmp.push(0u8)
+        init_i = init_i + 1u64
+    }
+
+    // Pass 1: Horizontal average.
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let kx0 = std.num.max<i32>(x0, x - rad)
+            let kx1 = std.num.min<i32>(x1, x + rad)
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let cnt: u64 = 0u64
+            let kx = kx0
+            while kx <= kx1 {
+                let sidx = (y.to_u64() * w_u64 + kx.to_u64()) * 4u64
+                sr = sr + img.pixels[sidx].to_u64()
+                sg = sg + img.pixels[sidx + 1u64].to_u64()
+                sb = sb + img.pixels[sidx + 2u64].to_u64()
+                cnt = cnt + 1u64
+                kx = kx + 1
+            }
+            let tidx = ((y - y0).to_u64() * rw + (x - x0).to_u64()) * 4u64
+            let orig_a = img.pixels[(y.to_u64() * w_u64 + x.to_u64()) * 4u64 + 3u64]
+            tmp[tidx] = (sr / cnt).to_u8()
+            tmp[tidx + 1u64] = (sg / cnt).to_u8()
+            tmp[tidx + 2u64] = (sb / cnt).to_u8()
+            tmp[tidx + 3u64] = if preserve_alpha { orig_a } else { 255u8 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    // Pass 2: Vertical average back into `img.pixels`.
+    y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let ky0 = std.num.max<i32>(y0, y - rad)
+            let ky1 = std.num.min<i32>(y1, y + rad)
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let cnt: u64 = 0u64
+            let ky = ky0
+            while ky <= ky1 {
+                let tidx = ((ky - y0).to_u64() * rw + (x - x0).to_u64()) * 4u64
+                sr = sr + tmp[tidx].to_u64()
+                sg = sg + tmp[tidx + 1u64].to_u64()
+                sb = sb + tmp[tidx + 2u64].to_u64()
+                cnt = cnt + 1u64
+                ky = ky + 1
+            }
+            let didx = (y.to_u64() * w_u64 + x.to_u64()) * 4u64
+            img.pixels[didx] = (sr / cnt).to_u8()
+            img.pixels[didx + 1u64] = (sg / cnt).to_u8()
+            img.pixels[didx + 2u64] = (sb / cnt).to_u8()
+            if !preserve_alpha {
+                img.pixels[didx + 3u64] = 255u8
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+/// Redact `regions` in-place on an RGBA8 `image.Image` using either opaque fill or box blur,
+/// preserving per-pixel alpha when `cfg.preserve_alpha` is `true`.
+pub fn redact_rgba_regions(
+    mut img: image.Image,
+    regions: [RedactionRegion],
+    cfg: ScreenshotRedactionConfig,
+) -> ScreenshotRedactionReport {
+    let w = img.w.to_i32()
+    let h = img.h.to_i32()
+    let summaries: Vec<RedactedRegionSummary> = []
+    let total_px: u64 = 0u64
+    if w <= 0 || h <= 0 {
+        return ScreenshotRedactionReport {
+            redacted_count: 0u64,
+            total_pixels_modified: 0u64,
+            regions: move summaries,
+        }
+    }
+
+    let pad = std.num.max<i32>(0, cfg.padding_px)
+    let w_u64 = img.w.to_u64()
+    let ri: u64 = 0u64
+    while ri < regions.len() {
+        let reg = regions[ri]
+        let b = reg.bounds
+        if b.width > 0 && b.height > 0 {
+            let x0 = std.num.clamp<i32>(b.x - pad, 0, w - 1)
+            let y0 = std.num.clamp<i32>(b.y - pad, 0, h - 1)
+            let x1 = std.num.clamp<i32>(b.x + b.width - 1 + pad, 0, w - 1)
+            let y1 = std.num.clamp<i32>(b.y + b.height - 1 + pad, 0, h - 1)
+            if x1 >= x0 && y1 >= y0 {
+                match cfg.style {
+                    .Solid => {
+                        let y = y0
+                        while y <= y1 {
+                            let x = x0
+                            while x <= x1 {
+                                let idx = (y.to_u64() * w_u64 + x.to_u64()) * 4u64
+                                img.pixels[idx] = cfg.fill_r
+                                img.pixels[idx + 1u64] = cfg.fill_g
+                                img.pixels[idx + 2u64] = cfg.fill_b
+                                if !cfg.preserve_alpha {
+                                    img.pixels[idx + 3u64] = 255u8
+                                }
+                                x = x + 1
+                            }
+                            y = y + 1
+                        }
+                    }
+                    .Blur { radius } => {
+                        blur_region_box_rgba(mut img, x0, y0, x1, y1, radius, cfg.preserve_alpha)
+                    }
+                }
+                let rw = (x1 - x0 + 1).to_u64()
+                let rh = (y1 - y0 + 1).to_u64()
+                let px = rw * rh
+                total_px = total_px + px
+                summaries.push(RedactedRegionSummary {
+                    category: reg.category.clone(),
+                    bounds: Bounds { x: x0, y: y0, width: rw.to_i32(), height: rh.to_i32() },
+                    pixels_modified: px,
+                })
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    let count = summaries.len()
+    ScreenshotRedactionReport {
+        redacted_count: count,
+        total_pixels_modified: total_px,
+        regions: move summaries,
+    }
+}
+
+/// Redact `regions` from encoded PNG/JPEG bytes and return `(redacted_png_bytes, report)`.
+pub fn redact_png_regions(
+    image_bytes: [u8],
+    regions: [RedactionRegion],
+    cfg: ScreenshotRedactionConfig,
+) -> (Vec<u8>, ScreenshotRedactionReport) fails { VisionError } {
+    let img = try { image.decode(image_bytes, image.Caps.default())? } catch {
+        e => fail image_err(e)
+    }
+    let report = redact_rgba_regions(mut img, regions, cfg)
+    let encoded = try { image.png_encode(img)? } catch {
+        e => fail image_err(e)
+    }
+    (move encoded, move report)
+}
+
+/// Convenience helper: redact plain `Bounds` boxes from encoded PNG bytes with default solid style.
+pub fn redact_png_bounds(
+    image_bytes: [u8],
+    boxes: [Bounds],
+    padding_px: i32,
+) -> (Vec<u8>, ScreenshotRedactionReport) fails { VisionError } {
+    let regions: Vec<RedactionRegion> = []
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        regions.push(RedactionRegion { bounds: boxes[i], category: "redacted", label: "" })
+        i = i + 1u64
+    }
+    let cfg = ScreenshotRedactionConfig {
+        style: .Solid,
+        padding_px: padding_px,
+        fill_r: DEFAULT_REDACTION_RGB.0,
+        fill_g: DEFAULT_REDACTION_RGB.1,
+        fill_b: DEFAULT_REDACTION_RGB.2,
+        preserve_alpha: true,
+    }
+    redact_png_regions(image_bytes, regions.view_of(), cfg)?
+}
+
+/// Alias mirroring `crates/agent-iphone-vision/src/redact.rs::mask_png_regions`.
+pub fn mask_png_regions(
+    image_bytes: [u8],
+    regions: [RedactionRegion],
+    cfg: ScreenshotRedactionConfig,
+) -> (Vec<u8>, ScreenshotRedactionReport) fails { VisionError } {
+    redact_png_regions(image_bytes, regions, cfg)?
+}
+
+/// Render a clean dark privacy curtain placeholder PNG of size `width x height` with a centered
+/// notice banner (used when a user explicitly enables screen-curtain redaction).
+pub fn render_privacy_curtain_png(
+    width: u32,
+    height: u32,
+    notice_text: str,
+) -> Vec<u8> fails { VisionError } {
+    let w = if width == 0u32 { 390u32 } else { width }
+    let h = if height == 0u32 { 844u32 } else { height }
+    let img = rgba_image_new(w, h, 18u8, 20u8, 26u8, 255u8)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let label = if notice_text.trim().is_empty() { "CONTENT REDACTED" } else { notice_text.trim() }
+    let scale = std.num.clamp<i32>(wi / 200, 1, 3)
+    let (tw, th) = measure_bitmap_text(label, scale)
+    let box_w = std.num.min<i32>(wi - 24, tw + 28)
+    let box_h = th + 20
+    let bx0 = std.num.max<i32>(8, (wi - box_w) / 2)
+    let by0 = std.num.max<i32>(8, (hi - box_h) / 2)
+    fill_rect(mut img, bx0, by0, bx0 + box_w, by0 + box_h, 30u8, 34u8, 44u8, 255u8)
+    draw_rect_outline(mut img, bx0, by0, bx0 + box_w, by0 + box_h, 1, 90u8, 102u8, 128u8, 255u8)
+    let tx = bx0 + std.num.max<i32>(8, (box_w - tw) / 2)
+    let ty = by0 + std.num.max<i32>(6, (box_h - th) / 2)
+    draw_bitmap_text(mut img, tx, ty, label, scale, bx0 + box_w - 6, 235u8, 240u8, 248u8, 255u8)
+    try { image.png_encode(img)? } catch {
+        e => fail image_err(e)
+    }
+}
+
+test "vision_redact_solid_blur_alpha_and_privacy_curtain" {
+    // 1. Solid redaction preserves alpha channel on semi-transparent pixels.
+    let img = rgba_image_new(100u32, 100u32, 220u8, 40u8, 40u8, 128u8)
+    let regs: Vec<RedactionRegion> = [
+        RedactionRegion { bounds: Bounds { x: 20, y: 20, width: 30, height: 20 }, category: "card", label: "PAN" },
+    ]
+    let rep = redact_rgba_regions(mut img, regs.view_of(), ScreenshotRedactionConfig.default())
+    assert rep.redacted_count == 1u64
+    assert rep.total_pixels_modified > 600u64
+    let center = (30u64 * 100u64 + 35u64) * 4u64
+    assert img.pixels[center] == 18u8 && img.pixels[center + 1u64] == 20u8 && img.pixels[center + 2u64] == 24u8
+    assert img.pixels[center + 3u64] == 128u8
+
+    // 2. Blur redaction smears high-contrast stripes inside the region while leaving outside intact.
+    let striped = rgba_image_new(80u32, 80u32, 250u8, 250u8, 250u8, 255u8)
+    fill_rect(mut striped, 20, 20, 40, 60, 10u8, 10u8, 10u8, 255u8)
+    let blur_cfg = ScreenshotRedactionConfig {
+        style: .Blur { radius: 6u32 },
+        padding_px: 0,
+        fill_r: 0u8,
+        fill_g: 0u8,
+        fill_b: 0u8,
+        preserve_alpha: true,
+    }
+    let blur_regs: Vec<RedactionRegion> = [
+        RedactionRegion { bounds: Bounds { x: 15, y: 15, width: 40, height: 40 }, category: "text", label: "" },
+    ]
+    let brep = redact_rgba_regions(mut striped, blur_regs.view_of(), blur_cfg)
+    assert brep.redacted_count == 1u64
+    // Boundary pixel at (20, 30) should now be a blurred mid-tone rather than crisp 10 or 250.
+    let edge_px = striped.pixels[(30u64 * 80u64 + 20u64) * 4u64]
+    assert edge_px > 20u8 && edge_px < 240u8
+    // Outside pixel (5, 5) remains untouched white.
+    assert striped.pixels[(5u64 * 80u64 + 5u64) * 4u64] == 250u8
+
+    // 3. Privacy curtain PNG roundtrip.
+    let curtain = render_privacy_curtain_png(200u32, 300u32, "REDACTED")?
+    assert curtain.len() > 64u64
+    assert curtain[0u64] == 0x89u8 && curtain[1u64] == 0x50u8
+}

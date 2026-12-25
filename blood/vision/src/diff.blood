@@ -1,0 +1,340 @@
+/// Visual screen-change & blank/black frame detectors (`wait_stable` and `wait_auth`)
+/// operating over `pkg/image` RGBA8 `image.Image` buffers.
+namespace agent_iphone_vision
+
+pub const DEFAULT_WAIT_AUTH_THRESHOLD: f64 = 0.12
+pub const DEFAULT_WAIT_AUTH_SETTLE: f64 = 1.2
+pub const DEFAULT_WAIT_AUTH_IGNORE_TOP_RATIO: f64 = 0.25
+
+pub const DEFAULT_WAIT_STABLE_TIMEOUT: f64 = 4.0
+pub const DEFAULT_WAIT_STABLE_SETTLE: f64 = 0.6
+pub const DEFAULT_WAIT_STABLE_POLL_INTERVAL: f64 = 0.25
+pub const DEFAULT_WAIT_STABLE_THRESHOLD: f64 = 0.015
+/// Covers the 59pt Dynamic Island / status-bar safe area (`6.92%` of 852pt) cleanly.
+pub const DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO: f64 = 0.075
+
+pub const BLACK_FRAME_MEAN_LUMA_THRESHOLD: f64 = 6.0
+pub const BLACK_FRAME_STD_LUMA_THRESHOLD: f64 = 4.0
+pub const BLANK_FRAME_STD_THRESHOLD: f64 = 4.0
+
+/// Return an aspect-aware status-bar ignore ratio (`0.075` for tall Dynamic Island phones,
+/// `0.04` for iPads and landscape views).
+pub fn recommended_ignore_top_ratio(w: u32, h: u32) -> f64 {
+    if w > 0u32 && h > 0u32 && (h.to_f64() / w.to_f64()) > 1.8 {
+        DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO
+    } else {
+        0.04
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VisualDiff {
+    pub changed_pixel_ratio: f64
+    pub mean_abs_diff: f64
+    pub pixel_delta_threshold: u8
+    pub ignored_top_ratio: f64
+    pub ignored_top_px: u32
+    pub compared_width: u32
+    pub compared_height: u32
+    pub dimensions_changed: bool
+}
+
+@derive(Copy)
+priv struct RoiStats {
+    mean_luma: f64
+    std_luma: f64
+    max_ch_std: f64
+    max_span: u8
+    outliers: u64
+}
+
+priv fn validate_roi(img: image.Image, ignore_top_ratio: f64) -> (u64, u32, u32, u32) fails { VisionError } {
+    if !std.f64.is_finite(ignore_top_ratio) || ignore_top_ratio < 0.0 || ignore_top_ratio >= 1.0 {
+        fail VisionError.InvalidParams {
+            message: "ignore_top_ratio must be in [0.0, 1.0), got $ignore_top_ratio",
+        }
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid image dimensions: ${img.w}x${img.h}",
+        }
+    }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() < expected {
+        fail VisionError.Image {
+            message: "RGBA buffer shorter than ${img.w}x${img.h}x4",
+        }
+    }
+    let max_crop = if img.h > 0u32 { img.h - 1u32 } else { 0u32 }
+    let crop_top = std.num.min<u32>(std.f64.round(img.h.to_f64() * ignore_top_ratio).to_u32(), max_crop)
+    let byte_offset = crop_top.to_u64() * img.w.to_u64() * 4u64
+    (byte_offset, img.w, img.h - crop_top, crop_top)
+}
+
+/// Crop the top status-bar band off an RGBA8 image.
+pub fn crop_below_status_bar(img: image.Image, ignore_top_ratio: f64) -> (image.Image, u32) fails { VisionError } {
+    let (byte_offset, w, roi_h, crop_top) = validate_roi(img, ignore_top_ratio)?
+    let total = w.to_u64() * roi_h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    out.push_bytes(img.pixels.view_of()[byte_offset..byte_offset + total])
+    (image.Image { w: w, h: roi_h, pixels: move out }, crop_top)
+}
+
+/// Single-pass RGBA pixel analyzer over `pixels[start..end]`:
+/// computes `(mean_luma, std_luma, max_channel_std, max_channel_span, outlier_pixel_count)`.
+priv fn analyze_roi_rgba(pixels: [u8], start: u64, end: u64) -> RoiStats {
+    if end <= start || (end - start) < 4u64 {
+        return RoiStats { mean_luma: 0.0, std_luma: 0.0, max_ch_std: 0.0, max_span: 0u8, outliers: 0u64 }
+    }
+    let count = (end - start) / 4u64
+    let l_sum = 0.0
+    let l_sq = 0.0
+    let s0 = 0.0
+    let s1 = 0.0
+    let s2 = 0.0
+    let sq0 = 0.0
+    let sq1 = 0.0
+    let sq2 = 0.0
+    let min0: u8 = 255u8
+    let min1: u8 = 255u8
+    let min2: u8 = 255u8
+    let max0: u8 = 0u8
+    let max1: u8 = 0u8
+    let max2: u8 = 0u8
+
+    let i = start
+    while i + 4u64 <= end {
+        let r = pixels[i]
+        let g = pixels[i + 1u64]
+        let b = pixels[i + 2u64]
+        let rf = r.to_f64()
+        let gf = g.to_f64()
+        let bf = b.to_f64()
+        let l = 0.299 * rf + 0.587 * gf + 0.114 * bf
+        l_sum = l_sum + l
+        l_sq = l_sq + l * l
+        s0 = s0 + rf
+        s1 = s1 + gf
+        s2 = s2 + bf
+        sq0 = sq0 + rf * rf
+        sq1 = sq1 + gf * gf
+        sq2 = sq2 + bf * bf
+        if r < min0 { min0 = r }
+        if g < min1 { min1 = g }
+        if b < min2 { min2 = b }
+        if r > max0 { max0 = r }
+        if g > max1 { max1 = g }
+        if b > max2 { max2 = b }
+        i = i + 4u64
+    }
+
+    let n = count.to_f64()
+    let mean_luma = l_sum / n
+    let var_luma = std.f64.max(0.0, (l_sq / n) - (mean_luma * mean_luma))
+    let std_luma = std.f64.sqrt(var_luma)
+
+    let m0 = s0 / n
+    let m1 = s1 / n
+    let m2 = s2 / n
+    let std0 = std.f64.sqrt(std.f64.max(0.0, (sq0 / n) - (m0 * m0)))
+    let std1 = std.f64.sqrt(std.f64.max(0.0, (sq1 / n) - (m1 * m1)))
+    let std2 = std.f64.sqrt(std.f64.max(0.0, (sq2 / n) - (m2 * m2)))
+    let max_ch_std = std.f64.max(std0, std.f64.max(std1, std2))
+
+    let sp0 = if max0 >= min0 { max0 - min0 } else { 0u8 }
+    let sp1 = if max1 >= min1 { max1 - min1 } else { 0u8 }
+    let sp2 = if max2 >= min2 { max2 - min2 } else { 0u8 }
+    let max_span = std.num.max<u8>(sp0, std.num.max<u8>(sp1, sp2))
+
+    let outliers: u64 = 0u64
+    if max_span >= 48u8 {
+        let rm0 = std.f64.round(m0).to_i32()
+        let rm1 = std.f64.round(m1).to_i32()
+        let rm2 = std.f64.round(m2).to_i32()
+        let j = start
+        while j + 4u64 <= end {
+            let dr = abs_i32(pixels[j].to_i32() - rm0)
+            let dg = abs_i32(pixels[j + 1u64].to_i32() - rm1)
+            let db = abs_i32(pixels[j + 2u64].to_i32() - rm2)
+            let d = std.num.max<i32>(dr, std.num.max<i32>(dg, db))
+            if d >= 32 {
+                outliers = outliers + 1u64
+                if outliers >= 32u64 {
+                    break
+                }
+            }
+            j = j + 4u64
+        }
+    }
+
+    RoiStats {
+        mean_luma: mean_luma,
+        std_luma: std_luma,
+        max_ch_std: max_ch_std,
+        max_span: max_span,
+        outliers: outliers,
+    }
+}
+
+pub fn is_black_frame(img: image.Image, ignore_top_ratio: f64) -> bool fails { VisionError } {
+    let (byte_offset, w, roi_h, _) = validate_roi(img, ignore_top_ratio)?
+    let end = byte_offset + w.to_u64() * roi_h.to_u64() * 4u64
+    let stats = analyze_roi_rgba(img.pixels.view_of(), byte_offset, end)
+    if stats.max_span >= 48u8 && stats.outliers >= 32u64 {
+        return false
+    }
+    stats.mean_luma < BLACK_FRAME_MEAN_LUMA_THRESHOLD && stats.std_luma < BLACK_FRAME_STD_LUMA_THRESHOLD
+}
+
+pub fn is_blank_frame(img: image.Image, ignore_top_ratio: f64) -> bool fails { VisionError } {
+    let (byte_offset, w, roi_h, _) = validate_roi(img, ignore_top_ratio)?
+    let end = byte_offset + w.to_u64() * roi_h.to_u64() * 4u64
+    if end <= byte_offset {
+        return true
+    }
+    let stats = analyze_roi_rgba(img.pixels.view_of(), byte_offset, end)
+    if stats.max_span >= 48u8 && stats.outliers >= 32u64 {
+        return false
+    }
+    stats.max_ch_std < BLANK_FRAME_STD_THRESHOLD
+}
+
+priv fn u8_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Compute visual change metrics between two RGBA8 frames, ignoring the top status bar.
+/// A pixel counts as changed when `max(|dR|, |dG|, |dB|) >= pixel_delta`.
+/// If dimensions differ, resizes the current ROI to match the baseline ROI via `image.resize`.
+pub fn compute_visual_diff(
+    baseline: image.Image,
+    current: image.Image,
+    ignore_top_ratio: f64,
+    pixel_delta: u8,
+) -> VisualDiff fails { VisionError } {
+    if pixel_delta == 0u8 {
+        fail VisionError.InvalidParams {
+            message: "pixel_delta must be in [1, 255], got 0",
+        }
+    }
+    let dimensions_changed = baseline.w != current.w || baseline.h != current.h
+    let (off_a, cmp_w, cmp_h, ignored_top_px) = validate_roi(baseline, ignore_top_ratio)?
+    let (off_b, bw, bh, _) = validate_roi(current, ignore_top_ratio)?
+
+    let total_pixels = cmp_w.to_u64() * cmp_h.to_u64()
+    if total_pixels == 0u64 {
+        return VisualDiff {
+            changed_pixel_ratio: 0.0,
+            mean_abs_diff: 0.0,
+            pixel_delta_threshold: pixel_delta,
+            ignored_top_ratio: ignore_top_ratio,
+            ignored_top_px: ignored_top_px,
+            compared_width: cmp_w,
+            compared_height: cmp_h,
+            dimensions_changed: dimensions_changed,
+        }
+    }
+
+    let len_a = total_pixels * 4u64
+    let changed: u64 = 0u64
+    let sum_max_diff: u64 = 0u64
+
+    if cmp_w == bw && cmp_h == bh {
+        let pa = baseline.pixels.view_of()
+        let pb = current.pixels.view_of()
+        let i: u64 = 0u64
+        while i < len_a {
+            let dr = u8_abs_diff(pa[off_a + i], pb[off_b + i])
+            let dg = u8_abs_diff(pa[off_a + i + 1u64], pb[off_b + i + 1u64])
+            let db = u8_abs_diff(pa[off_a + i + 2u64], pb[off_b + i + 2u64])
+            let m = std.num.max<u8>(dr, std.num.max<u8>(dg, db))
+            if m >= pixel_delta {
+                changed = changed + 1u64
+            }
+            sum_max_diff = sum_max_diff + m.to_u64()
+            i = i + 4u64
+        }
+    } else {
+        let len_b = bw.to_u64() * bh.to_u64() * 4u64
+        let roi_b_px = Vec.with_capacity<u8>(len_b)
+        roi_b_px.push_bytes(current.pixels.view_of()[off_b..off_b + len_b])
+        let roi_b = image.Image { w: bw, h: bh, pixels: move roi_b_px }
+        let resized = try { image.resize(roi_b, cmp_w, cmp_h)? } catch {
+            e => fail image_err(e)
+        }
+        let pa = baseline.pixels.view_of()
+        let pb = resized.pixels.view_of()
+        let i: u64 = 0u64
+        while i < len_a {
+            let dr = u8_abs_diff(pa[off_a + i], pb[i])
+            let dg = u8_abs_diff(pa[off_a + i + 1u64], pb[i + 1u64])
+            let db = u8_abs_diff(pa[off_a + i + 2u64], pb[i + 2u64])
+            let m = std.num.max<u8>(dr, std.num.max<u8>(dg, db))
+            if m >= pixel_delta {
+                changed = changed + 1u64
+            }
+            sum_max_diff = sum_max_diff + m.to_u64()
+            i = i + 4u64
+        }
+    }
+
+    let changed_pixel_ratio = changed.to_f64() / total_pixels.to_f64()
+    let mean_abs_diff = sum_max_diff.to_f64() / (255.0 * total_pixels.to_f64())
+
+    VisualDiff {
+        changed_pixel_ratio: changed_pixel_ratio,
+        mean_abs_diff: mean_abs_diff,
+        pixel_delta_threshold: pixel_delta,
+        ignored_top_ratio: ignore_top_ratio,
+        ignored_top_px: ignored_top_px,
+        compared_width: cmp_w,
+        compared_height: cmp_h,
+        dimensions_changed: dimensions_changed,
+    }
+}
+
+/// Crop a rectangular pixel region from an RGBA8 image, clamping safely to bounds.
+pub fn crop_region(
+    img: image.Image,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> (image.Image, [u32; 4]) fails { VisionError } {
+    if width == 0u32 || height == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "region width and height must be > 0",
+        }
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "Invalid image dimensions: ${img.w}x${img.h}",
+        }
+    }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() < expected {
+        fail VisionError.Image {
+            message: "RGBA buffer shorter than ${img.w}x${img.h}x4",
+        }
+    }
+    let x1 = std.num.min<u32>(x, img.w - 1u32)
+    let y1 = std.num.min<u32>(y, img.h - 1u32)
+    let x2_raw = std.num.min<u64>(x1.to_u64() + width.to_u64(), img.w.to_u64())
+    let y2_raw = std.num.min<u64>(y1.to_u64() + height.to_u64(), img.h.to_u64())
+    let x2 = std.num.max<u32>(x2_raw.to_u32(), x1 + 1u32)
+    let y2 = std.num.max<u32>(y2_raw.to_u32(), y1 + 1u32)
+    let cw = x2 - x1
+    let ch = y2 - y1
+
+    let out = Vec.with_capacity<u8>(cw.to_u64() * ch.to_u64() * 4u64)
+    let src = img.pixels.view_of()
+    let src_stride = img.w.to_u64() * 4u64
+    let row_bytes = cw.to_u64() * 4u64
+    let r: u32 = 0u32
+    while r < ch {
+        let row_start = (y1 + r).to_u64() * src_stride + x1.to_u64() * 4u64
+        out.push_bytes(src[row_start..row_start + row_bytes])
+        r = r + 1u32
+    }
+    (image.Image { w: cw, h: ch, pixels: move out }, [x1, y1, cw, ch])
+}

@@ -1,0 +1,668 @@
+/// CJK + English OTP / verification-code bounding-box screenshot redaction using `pkg/regex`.
+///
+/// Security invariant: raw OTP digits are NEVER logged or stored in the returned `OtpRedactionReport`.
+namespace agent_iphone_vision
+
+/// Default outward padding (in pixels) added around each redacted OTP bounding box.
+pub const DEFAULT_OTP_REDACT_PADDING_PX: i32 = 6
+
+/// Default maximum Euclidean edge-to-edge distance (in pixels) between an OTP
+/// context label (e.g. `"인증번호"`) and a standalone 4–8 digit numeric element.
+pub const DEFAULT_OTP_CONTEXT_RADIUS_PX: i32 = 220
+
+/// Replacement token used when scrubbing OTP digits from reported text.
+pub const OTP_REDACTED_PLACEHOLDER: str = "[OTP_REDACTED]"
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OtpRedactionConfig {
+    pub padding_px: i32 = DEFAULT_OTP_REDACT_PADDING_PX
+    pub context_radius_px: i32 = DEFAULT_OTP_CONTEXT_RADIUS_PX
+    pub redact_context_element: bool = false
+}
+
+pub fn OtpRedactionConfig.default() -> OtpRedactionConfig {
+    OtpRedactionConfig {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum OtpMatchReason {
+    InlineKeywordAndCode
+    NearKeywordContext
+    SecureOtpField
+}
+
+@derive(Eq, Show)
+pub struct RedactedBox {
+    pub ref_id: str
+    pub original_bounds: Bounds
+    pub bounds: Bounds
+    pub reason: OtpMatchReason
+    pub scrubbed_text: str
+}
+
+@derive(Eq, Show)
+pub struct OtpRedactionReport {
+    pub redacted_count: u64 = 0u64
+    pub redacted_boxes: Vec<RedactedBox> = []
+    pub scrubbed_texts: Vec<str> = []
+}
+
+pub fn OtpRedactionReport.has_redactions(r: OtpRedactionReport) -> bool {
+    r.redacted_count > 0u64
+}
+
+@derive(Eq, Show)
+pub struct OtpDetection {
+    pub element_index: u64
+    pub ref_id: str
+    pub bounds: Bounds
+    pub reason: OtpMatchReason
+    pub scrubbed_text: str
+}
+
+priv const OTP_KEYWORD_PATTERN: str = "(?i)(?:인증\\s*번호|보안\\s*코드|확인\\s*코드|인증\\s*코드|일회용\\s*비밀번호|일회용\\s*번호|승인\\s*번호|본인\\s*확인\\s*코드|본인\\s*인증|문자\\s*인증|pin\\s*번호|2단계\\s*인증|認証コード|認証番号|確認コード|確認番号|ワンタイムパスワード|ワンタイムコード|セキュリティコード|パスコード|二段階認証|2段階認証|验证码|驗證碼|安全码|安全碼|动态密码|動態密碼|verification\\s+code|verify\\s+code|security\\s+code|confirmation\\s+code|auth(?:entication)?\\s+code|login\\s+code|sign[\\s-]?in\\s+code|pin\\s+code|sms\\s+code|access\\s+code|recovery\\s+code|authenticator|one[\\s-]?time\\s+(?:code|password|passcode)|two[\\s-]?factor|passcode|\\b(?:otp|2fa|mfa|totp)\\b)"
+
+priv const OTP_IDENTIFIER_PATTERN: str = "(?i)(?:one[_-]?time[_-]?code|otp|passcode|verification[_-]?code|security[_-]?code|2fa|mfa)"
+
+priv const ALNUM_2FA_PATTERN: str = "\\b(?:[A-Z0-9]{4}-[A-Z0-9]{4}|[A-Z0-9]{5,8})\\b"
+
+/// Returns `true` if `text` contains any CJK or English OTP/verification keyword.
+pub fn contains_otp_keyword(text: str) -> bool {
+    if text.is_empty() { return false }
+    try {
+        let m = regex.Matcher.compile(OTP_KEYWORD_PATTERN, regex.CompileOptions { budget: .Runtime })?
+        regex.is_match(m, text)
+    } catch {
+        regex.Refused { .. } => false
+    }
+}
+
+priv fn matches_otp_identifier(id: str) -> bool {
+    if id.is_empty() { return false }
+    try {
+        let m = regex.Matcher.compile(OTP_IDENTIFIER_PATTERN, regex.CompileOptions { budget: .Runtime })?
+        regex.is_match(m, id)
+    } catch {
+        regex.Refused { .. } => false
+    }
+}
+
+priv fn to_ascii_digit(ch: u32) -> Option<u8> {
+    if ch >= 48u32 && ch <= 57u32 {
+        Option<u8>.Some(ch.to_u8())
+    } else if ch >= 0xFF10u32 && ch <= 0xFF19u32 {
+        Option<u8>.Some(((ch - 0xFF10u32) + 48u32).to_u8())
+    } else {
+        Option<u8>.None
+    }
+}
+
+priv fn is_ascii_alpha(ch: u32) -> bool {
+    (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32)
+}
+
+priv fn is_otp_group_sep(ch: u32) -> bool {
+    ch == 45u32       // '-'
+        || ch == 32u32 // ' '
+        || ch == 0x2013u32 // en-dash
+        || ch == 0x2014u32 // em-dash
+        || ch == 0x00B7u32 // middle dot
+        || ch == 0x3000u32 // ideographic space
+}
+
+@derive(Copy)
+priv struct CharPos {
+    offset: u64
+    ch: u32
+}
+
+priv fn collect_char_positions(text: str) -> Vec<CharPos> {
+    let out: Vec<CharPos> = []
+    let at: u64 = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char_bounded(text, at, text.len())
+        if d.len == 0u64 { break }
+        let ch_val: u32 = d.c
+        out.push(CharPos { offset: at, ch: ch_val })
+        at = at + d.len
+    }
+    out
+}
+
+priv fn is_left_blocked_at(chars: [CharPos], start_idx: u64) -> bool {
+    if start_idx == 0u64 { return false }
+    let prev = chars[start_idx - 1u64].ch
+    if to_ascii_digit(prev) is .Some(_)
+        || is_ascii_alpha(prev)
+        || prev == 58u32    // ':'
+        || prev == 95u32    // '_'
+        || prev == 36u32    // '$'
+        || prev == 0x20ACu32 // '€'
+        || prev == 0x00A3u32 // '£'
+        || prev == 0x00A5u32 // '¥'
+        || prev == 0x20A9u32 // '₩'
+        || prev == 0xFFE6u32 // '￦'
+    {
+        return true
+    }
+    if (prev == 46u32 || prev == 47u32) && start_idx >= 2u64 {
+        if to_ascii_digit(chars[start_idx - 2u64].ch) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_right_blocked_at(chars: [CharPos], end_idx: u64) -> bool {
+    if end_idx >= chars.len() { return false }
+    let next = chars[end_idx].ch
+    if to_ascii_digit(next) is .Some(_)
+        || is_ascii_alpha(next)
+        || next == 58u32    // ':'
+        || next == 95u32    // '_'
+        || next == 37u32    // '%'
+        || next == 0xC6D0u32 // '원'
+        || next == 0x5186u32 // '円'
+        || next == 0x00A5u32 // '¥'
+        || next == 0x20A9u32 // '₩'
+    {
+        return true
+    }
+    if (next == 46u32 || next == 47u32) && end_idx + 1u64 < chars.len() {
+        if to_ascii_digit(chars[end_idx + 1u64].ch) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn char_end_offset(chars: [CharPos], idx: u64, text_len: u64) -> u64 {
+    if idx + 1u64 < chars.len() { chars[idx + 1u64].offset } else { text_len }
+}
+
+/// Find UTF-8 byte ranges `(start, end)` of candidate 4–8 digit numeric OTP codes in `text`.
+/// Supports contiguous 4–8 digit runs (ASCII/fullwidth), grouped 3+3 / 4+4 (`123-456`, `1234 5678`),
+/// and wide-spaced single digits (`4 8 2 9 1 3`), excluding times, phone numbers, prices, dates, and IPs.
+pub fn find_otp_code_spans(text: str) -> Vec<(u64, u64)> {
+    let chars = collect_char_positions(text)
+    let len = chars.len()
+    let spans: Vec<(u64, u64)> = []
+    let i: u64 = 0u64
+
+    while i < len {
+        if to_ascii_digit(chars[i].ch) is .None {
+            i = i + 1u64
+            continue
+        }
+        let left_blocked = is_left_blocked_at(chars.view_of(), i)
+        let start_idx = i
+        while i < len && to_ascii_digit(chars[i].ch) is .Some(_) {
+            i = i + 1u64
+        }
+        let first_end_idx = i
+        let first_len = first_end_idx - start_idx
+
+        // 1. Wide-spaced single-digit OTP sequence: e.g. "4 8 2 9 1 3" or "4-8-2-9-1-3".
+        if !left_blocked
+            && first_len == 1u64
+            && first_end_idx + 1u64 < len
+            && is_otp_group_sep(chars[first_end_idx].ch)
+            && to_ascii_digit(chars[first_end_idx + 1u64].ch) is .Some(_)
+        {
+            let sep = chars[first_end_idx].ch
+            let j = first_end_idx
+            let digit_count: u64 = 1u64
+            let valid_chain = true
+            while j + 1u64 < len && chars[j].ch == sep && to_ascii_digit(chars[j + 1u64].ch) is .Some(_) {
+                if j + 2u64 < len && to_ascii_digit(chars[j + 2u64].ch) is .Some(_) {
+                    valid_chain = false
+                    break
+                }
+                digit_count = digit_count + 1u64
+                j = j + 2u64
+            }
+            let right_blocked = is_right_blocked_at(chars.view_of(), j)
+            if valid_chain && !right_blocked && digit_count >= 4u64 && digit_count <= 8u64 {
+                spans.push((chars[start_idx].offset, char_end_offset(chars.view_of(), j - 1u64, text.len())))
+                i = j
+                continue
+            }
+        }
+
+        // 2. Two-group 3+3 or 4+4 OTP code: e.g. 123-456, 1234 5678.
+        if !left_blocked
+            && (first_len == 3u64 || first_len == 4u64)
+            && first_end_idx + 1u64 < len
+            && is_otp_group_sep(chars[first_end_idx].ch)
+            && to_ascii_digit(chars[first_end_idx + 1u64].ch) is .Some(_)
+        {
+            let sep = chars[first_end_idx].ch
+            let second_start_idx = first_end_idx + 1u64
+            let j = second_start_idx
+            while j < len && to_ascii_digit(chars[j].ch) is .Some(_) {
+                j = j + 1u64
+            }
+            let second_len = j - second_start_idx
+
+            // Skip 3+ group chains (phone numbers 010-1234-5678, dates 2026-04-12).
+            if j + 1u64 < len && chars[j].ch == sep && to_ascii_digit(chars[j + 1u64].ch) is .Some(_) {
+                let k = j
+                while k + 1u64 < len && chars[k].ch == sep && to_ascii_digit(chars[k + 1u64].ch) is .Some(_) {
+                    k = k + 1u64
+                    while k < len && to_ascii_digit(chars[k].ch) is .Some(_) {
+                        k = k + 1u64
+                    }
+                }
+                i = k
+                continue
+            }
+
+            let right_blocked = is_right_blocked_at(chars.view_of(), j)
+            let combined = first_len + second_len
+            if !right_blocked && second_len == first_len && combined >= 6u64 && combined <= 8u64 {
+                spans.push((chars[start_idx].offset, char_end_offset(chars.view_of(), j - 1u64, text.len())))
+                i = j
+                continue
+            }
+        }
+
+        // 3. Contiguous 4–8 digit run.
+        let right_blocked = is_right_blocked_at(chars.view_of(), first_end_idx)
+        if !left_blocked && !right_blocked && first_len >= 4u64 && first_len <= 8u64 {
+            spans.push((chars[start_idx].offset, char_end_offset(chars.view_of(), first_end_idx - 1u64, text.len())))
+        }
+    }
+
+    spans
+}
+
+priv fn find_alphanumeric_2fa_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let maybe_m = try {
+        Option<regex.Matcher>.Some(regex.Matcher.compile(ALNUM_2FA_PATTERN, regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        regex.Refused { .. } => Option<regex.Matcher>.None
+    }
+    let .Some(m) = maybe_m else { return out }
+    let matches = regex.find_all(m, text)
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        let sp = matches.get(mi)
+        if sp.lo < sp.hi && sp.hi <= text.len() {
+            let sub = text[sp.lo..sp.hi].clone()
+            let has_upper = false
+            let has_digit = false
+            let bi: u64 = 0u64
+            while bi < sub.len() {
+                let b = sub.byte(bi)
+                if b >= 65u8 && b <= 90u8 { has_upper = true }
+                if b >= 48u8 && b <= 57u8 { has_digit = true }
+                bi = bi + 1u64
+            }
+            if has_upper && has_digit && !eq_ignore_ascii_case(sub, "SHA256") {
+                out.push((sp.lo, sp.hi))
+            }
+        }
+        mi = mi + 1u64
+    }
+    out
+}
+
+priv fn scrub_spans(text: str, mut spans: Vec<(u64, u64)>) -> str {
+    if spans.len() == 0u64 {
+        return text.clone()
+    }
+    spans.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let merged: Vec<(u64, u64)> = []
+    for sp in spans {
+        if merged.len() > 0u64 {
+            let last_idx = merged.len() - 1u64
+            if sp.0 <= merged[last_idx].1 {
+                if sp.1 > merged[last_idx].1 {
+                    merged[last_idx] = (merged[last_idx].0, sp.1)
+                }
+                continue
+            }
+        }
+        merged.push(sp)
+    }
+    let out = ""
+    let cursor: u64 = 0u64
+    for sp in merged {
+        if sp.0 >= cursor && sp.1 <= text.len() {
+            out.push(text[cursor..sp.0].clone())
+            out.push(OTP_REDACTED_PLACEHOLDER)
+            cursor = sp.1
+        }
+    }
+    if cursor < text.len() {
+        out.push(text[cursor..text.len()].clone())
+    }
+    out
+}
+
+/// Scrub all candidate 4–8 digit OTP spans (and keyword-gated alphanumeric 2FA codes) in `text`,
+/// replacing them with `OTP_REDACTED_PLACEHOLDER` (`"[OTP_REDACTED]"`).
+pub fn scrub_otp_text(text: str) -> str {
+    let spans = find_otp_code_spans(text)
+    if contains_otp_keyword(text) {
+        let extra = find_alphanumeric_2fa_spans(text)
+        for sp in extra {
+            spans.push(sp)
+        }
+    }
+    scrub_spans(text, mut spans)
+}
+
+priv fn element_combined_text(el: UiElement) -> str {
+    let lbl = el.label.trim()
+    let val = el.value.trim()
+    let txt = el.text.trim()
+    let base = if !lbl.is_empty() { lbl } else { txt }
+    if val.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() {
+        return val.clone()
+    }
+    if val == base {
+        return base.clone()
+    }
+    "$base $val"
+}
+
+priv fn is_secure_otp_field(el: UiElement) -> bool {
+    let role_lower = ascii_lower(el.role)
+    if matches_otp_identifier(el.identifier) {
+        return true
+    }
+    role_lower.contains("securetextfield")
+        && (contains_otp_keyword(el.label) || contains_otp_keyword(el.identifier))
+}
+
+priv fn bounds_distance(a: Bounds, b: Bounds) -> f64 {
+    let ax1 = a.x.to_i64()
+    let ay1 = a.y.to_i64()
+    let ax2 = ax1 + (if a.width > 0 { a.width.to_i64() } else { 0 })
+    let ay2 = ay1 + (if a.height > 0 { a.height.to_i64() } else { 0 })
+    let bx1 = b.x.to_i64()
+    let by1 = b.y.to_i64()
+    let bx2 = bx1 + (if b.width > 0 { b.width.to_i64() } else { 0 })
+    let by2 = by1 + (if b.height > 0 { b.height.to_i64() } else { 0 })
+
+    let dx: i64 = if ax2 < bx1 { bx1 - ax2 } else if bx2 < ax1 { ax1 - bx2 } else { 0 }
+    let dy: i64 = if ay2 < by1 { by1 - ay2 } else if by2 < ay1 { ay1 - by2 } else { 0 }
+    let dxf = dx.to_f64()
+    let dyf = dy.to_f64()
+    std.f64.sqrt(dxf * dxf + dyf * dyf)
+}
+
+priv fn is_single_digit_text(text: str) -> bool {
+    let trimmed = text.trim()
+    let chars = collect_char_positions(trimmed)
+    chars.len() == 1u64 && to_ascii_digit(chars[0u64].ch) is .Some(_)
+}
+
+priv fn has_masked_or_code_value(el: UiElement, combined: str) -> bool {
+    if find_otp_code_spans(combined).len() > 0u64 || find_alphanumeric_2fa_spans(combined).len() > 0u64 {
+        return true
+    }
+    let v = el.value.trim()
+    if v.is_empty() { return false }
+    for ch: u32 in v.chars() {
+        if ch == 0x2022u32 || ch == 0x25CFu32 || ch == 42u32 || ch == 0x25E6u32 || to_ascii_digit(ch) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect UI elements whose bounding boxes contain sensitive OTP / verification codes.
+pub fn detect_otp_elements(
+    elements: [UiElement],
+    config: OtpRedactionConfig,
+) -> Vec<OtpDetection> {
+    detect_otp_elements_with_height(elements, config, 0u32)
+}
+
+pub fn detect_otp_elements_with_height(
+    elements: [UiElement],
+    config: OtpRedactionConfig,
+    img_height: u32,
+) -> Vec<OtpDetection> {
+    let base_radius = std.num.max<i32>(0, config.context_radius_px).to_f64()
+    let radius = if img_height > 0u32 && config.context_radius_px == DEFAULT_OTP_CONTEXT_RADIUS_PX {
+        std.f64.max(img_height.to_f64() * 0.15, 120.0)
+    } else {
+        base_radius
+    }
+
+    let n = elements.len()
+    let texts: Vec<str> = []
+    let has_keyword: Vec<bool> = []
+    let has_num: Vec<bool> = []
+    let has_alnum: Vec<bool> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let t = element_combined_text(elements[i])
+        let kw = contains_otp_keyword(t) || matches_otp_identifier(elements[i].identifier)
+        let nm = find_otp_code_spans(t).len() > 0u64
+        let an = find_alphanumeric_2fa_spans(t).len() > 0u64
+        texts.push(move t)
+        has_keyword.push(kw)
+        has_num.push(nm)
+        has_alnum.push(an)
+        i = i + 1u64
+    }
+
+    // 0 = none, 1 = InlineKeywordAndCode, 2 = NearKeywordContext, 3 = SecureOtpField
+    let matched: Vec<u8> = Vec.filled(n, 0u8)
+
+    i = 0u64
+    while i < n {
+        let el = elements[i]
+        if el.bounds.width > 0 && el.bounds.height > 0 {
+            if is_secure_otp_field(el) && has_masked_or_code_value(el, texts[i]) {
+                matched[i] = 3u8
+            } else if has_keyword[i] && (has_num[i] || has_alnum[i]) {
+                matched[i] = 1u8
+            } else if has_num[i] || has_alnum[i] {
+                let near_ctx = false
+                let j: u64 = 0u64
+                while j < n {
+                    if j != i && has_keyword[j] && elements[j].bounds.width > 0 && elements[j].bounds.height > 0 {
+                        if bounds_distance(el.bounds, elements[j].bounds) <= radius {
+                            near_ctx = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if near_ctx {
+                    matched[i] = 2u8
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Group 4–8 horizontally aligned split single-digit OTP boxes near an OTP keyword.
+    let single_digits: Vec<u64> = []
+    i = 0u64
+    while i < n {
+        if matched[i] == 0u8 && elements[i].bounds.width > 0 && elements[i].bounds.height > 0 && is_single_digit_text(texts[i]) {
+            single_digits.push(i)
+        }
+        i = i + 1u64
+    }
+    single_digits.sort_by { a, b =>
+        let ba = elements[a].bounds
+        let bb = elements[b].bounds
+        if ba.y != bb.y { ba.y.cmp(bb.y) } else { ba.x.cmp(bb.x) }
+    }
+    let used: Vec<bool> = Vec.filled(single_digits.len(), false)
+    let si: u64 = 0u64
+    while si < single_digits.len() {
+        if !used[si] {
+            let cluster: Vec<u64> = [single_digits[si]]
+            used[si] = true
+            let first_b = elements[single_digits[si]].bounds
+            let row_cy = first_b.y.to_f64() + first_b.height.to_f64() * 0.5
+            let last_b = first_b
+            let sj = si + 1u64
+            while sj < single_digits.len() {
+                if !used[sj] {
+                    let cand_b = elements[single_digits[sj]].bounds
+                    let cand_cy = cand_b.y.to_f64() + cand_b.height.to_f64() * 0.5
+                    let max_h = std.num.max<i32>(last_b.height, cand_b.height).to_f64()
+                    let max_w = std.num.max<i32>(last_b.width, cand_b.width).to_f64()
+                    let h_gap = (cand_b.x - (last_b.x + last_b.width)).to_f64()
+                    if std.f64.abs(cand_cy - row_cy) <= max_h * 0.8 && h_gap >= -max_w * 0.5 && h_gap <= max_w * 3.0 {
+                        cluster.push(single_digits[sj])
+                        used[sj] = true
+                        last_b = cand_b
+                    }
+                }
+                sj = sj + 1u64
+            }
+            if cluster.len() >= 4u64 && cluster.len() <= 8u64 {
+                let near_kw = false
+                for ci in cluster {
+                    let j: u64 = 0u64
+                    while j < n {
+                        if has_keyword[j] && elements[j].bounds.width > 0 && elements[j].bounds.height > 0 {
+                            if bounds_distance(elements[ci].bounds, elements[j].bounds) <= radius {
+                                near_kw = true
+                                break
+                            }
+                        }
+                        j = j + 1u64
+                    }
+                    if near_kw { break }
+                }
+                if near_kw {
+                    for ci in cluster {
+                        matched[ci] = 2u8
+                    }
+                }
+            }
+        }
+        si = si + 1u64
+    }
+
+    if config.redact_context_element {
+        let code_indices: Vec<u64> = []
+        i = 0u64
+        while i < n {
+            if matched[i] == 2u8 { code_indices.push(i) }
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < n {
+            if matched[i] == 0u8 && has_keyword[i] && elements[i].bounds.width > 0 && elements[i].bounds.height > 0 {
+                for ci in code_indices {
+                    if bounds_distance(elements[i].bounds, elements[ci].bounds) <= radius {
+                        matched[i] = 2u8
+                        break
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let out: Vec<OtpDetection> = []
+    i = 0u64
+    while i < n {
+        if matched[i] != 0u8 {
+            let reason: OtpMatchReason = match matched[i] {
+                1u8 => .InlineKeywordAndCode
+                3u8 => .SecureOtpField
+                _ => .NearKeywordContext
+            }
+            let spans = find_otp_code_spans(texts[i])
+            let extra = find_alphanumeric_2fa_spans(texts[i])
+            for sp in extra { spans.push(sp) }
+            let scrubbed = if spans.len() == 0u64 && (is_single_digit_text(texts[i]) || reason == .SecureOtpField) {
+                OTP_REDACTED_PLACEHOLDER
+            } else {
+                scrub_spans(texts[i], mut spans)
+            }
+            out.push(OtpDetection {
+                element_index: i,
+                ref_id: elements[i].ref_id.clone(),
+                bounds: elements[i].bounds,
+                reason: reason,
+                scrubbed_text: move scrubbed,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn padded_clamped_bounds(b: Bounds, padding_px: i32, img_w: u32, img_h: u32) -> Option<Bounds> {
+    if img_w == 0u32 || img_h == 0u32 || b.width <= 0 || b.height <= 0 {
+        return Option<Bounds>.None
+    }
+    let pad = std.num.max<i32>(0, padding_px).to_i64()
+    let max_x = img_w.to_i64()
+    let max_y = img_h.to_i64()
+
+    let x0 = std.num.clamp<i64>(b.x.to_i64() - pad, 0, max_x)
+    let y0 = std.num.clamp<i64>(b.y.to_i64() - pad, 0, max_y)
+    let x1 = std.num.clamp<i64>(b.x.to_i64() + b.width.to_i64() + pad, 0, max_x)
+    let y1 = std.num.clamp<i64>(b.y.to_i64() + b.height.to_i64() + pad, 0, max_y)
+    if x1 <= x0 || y1 <= y0 {
+        return Option<Bounds>.None
+    }
+    Option<Bounds>.Some(Bounds {
+        x: x0.to_i32(),
+        y: y0.to_i32(),
+        width: (x1 - x0).to_i32(),
+        height: (y1 - y0).to_i32(),
+    })
+}
+
+/// Paint solid black redaction rectangles over detected OTP elements directly onto an RGBA8 `image.Image`.
+pub fn redact_otp_boxes_in_image(
+    mut img: image.Image,
+    elements: [UiElement],
+    config: OtpRedactionConfig,
+) -> OtpRedactionReport {
+    let detections = detect_otp_elements_with_height(elements, config, img.h)
+    let boxes: Vec<RedactedBox> = []
+    let texts: Vec<str> = []
+    for det in move detections {
+        if padded_clamped_bounds(det.bounds, config.padding_px, img.w, img.h) is .Some(clamped) {
+            fill_rect(
+                mut img,
+                clamped.x,
+                clamped.y,
+                clamped.x + clamped.width - 1,
+                clamped.y + clamped.height - 1,
+                0u8,
+                0u8,
+                0u8,
+                255u8,
+            )
+            texts.push(det.scrubbed_text.clone())
+            boxes.push(RedactedBox {
+                ref_id: det.ref_id,
+                original_bounds: det.bounds,
+                bounds: clamped,
+                reason: det.reason,
+                scrubbed_text: det.scrubbed_text,
+            })
+        }
+    }
+    let count = boxes.len()
+    OtpRedactionReport {
+        redacted_count: count,
+        redacted_boxes: move boxes,
+        scrubbed_texts: move texts,
+    }
+}

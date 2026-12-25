@@ -1,0 +1,256 @@
+/// Dynamic MCP workflow loading (`phone_manage_workflows`), `notifications/tools/list_changed`
+/// helper, and MCP App / Darwin push resource URIs.
+namespace agent_iphone_mcp
+
+pub const LIVE_MIRROR_RESOURCE_URI: str = "ui://agent-iphone/live-mirror"
+pub const DARWIN_EVENTS_RESOURCE_URI: str = "iphone://events/darwin"
+pub const DEFAULT_FRAME_LEASE_SECS: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum WorkflowGroup {
+    Core,
+    Input,
+    Vision,
+    Safety,
+    Diagnostics,
+    Audio,
+}
+
+pub fn all_workflow_groups() -> [WorkflowGroup; 6] {
+    [
+        .Core,
+        .Input,
+        .Vision,
+        .Safety,
+        .Diagnostics,
+        .Audio,
+    ]
+}
+
+pub fn WorkflowGroup.as_str(g: WorkflowGroup) -> str {
+    match g {
+        .Core => "core",
+        .Input => "input",
+        .Vision => "vision",
+        .Safety => "safety",
+        .Diagnostics => "diagnostics",
+        .Audio => "audio",
+    }
+}
+
+pub fn WorkflowGroup.index(g: WorkflowGroup) -> u64 {
+    match g {
+        .Core => 0u64,
+        .Input => 1u64,
+        .Vision => 2u64,
+        .Safety => 3u64,
+        .Diagnostics => 4u64,
+        .Audio => 5u64,
+    }
+}
+
+pub fn WorkflowGroup.description(g: WorkflowGroup) -> str {
+    match g {
+        .Core => "Device discovery, status, capabilities, installed apps, icons, connect, canvas, and workflow manager",
+        .Input => "HID actions, app/URL/location/appearance controls, batches, flows, scripts, file push/pull, and DND",
+        .Vision => "Screen observation, OCR/SoM, accessibility tree read/find/ax, wait, and recording",
+        .Safety => "Control lock coordination, human pause, Face ID/PIN auth wait, ready wait, and secret injection",
+        .Diagnostics => "Workstation/device doctor, redacted diagnose reports, syslog streaming, and crash reports",
+        .Audio => "System audio perception with -50 dB RMS silence gate and local transcription",
+    }
+}
+
+priv fn wf_ascii_lower(s: str) -> str {
+    agent_iphone_core.ascii_lower(s)
+}
+
+pub fn WorkflowGroup.parse(raw: str) -> Option<WorkflowGroup> {
+    match wf_ascii_lower(raw.trim()) {
+        "core" => .Some(.Core),
+        "input" => .Some(.Input),
+        "vision" => .Some(.Vision),
+        "safety" => .Some(.Safety),
+        "diagnostics" | "diag" => .Some(.Diagnostics),
+        "audio" => .Some(.Audio),
+        _ => .None,
+    }
+}
+
+/// Map an MCP tool name to its owning `WorkflowGroup` (1:1 parity with Rust `agent-iphone-mcp`).
+pub fn tool_workflow_group(tool_name: str) -> WorkflowGroup {
+    match tool_name {
+        "phone_devices"
+        | "phone_capabilities"
+        | "phone_status"
+        | "phone_apps"
+        | "phone_icons"
+        | "phone_connect"
+        | "phone_manage_workflows"
+        | "phone_canvas"
+        | "phone_describe"
+        | "phone_help" => .Core,
+
+        "phone_act"
+        | "phone_batch"
+        | "phone_script"
+        | "phone_repl"
+        | "phone_eval"
+        | "phone_push"
+        | "phone_pull"
+        | "phone_dnd" => .Input,
+
+        "phone_observe"
+        | "phone_glimpse"
+        | "phone_ax"
+        | "phone_read"
+        | "phone_find"
+        | "phone_wait"
+        | "phone_record" => .Vision,
+
+        "phone_control_lock"
+        | "phone_pause"
+        | "phone_wait_auth"
+        | "phone_wait_ready"
+        | "phone_fill_secret"
+        | "phone_control" => .Safety,
+
+        "phone_doctor"
+        | "phone_diagnose"
+        | "phone_syslog"
+        | "phone_crashes" => .Diagnostics,
+
+        "phone_audio" => .Audio,
+
+        _ => .Core,
+    }
+}
+
+/// Registry tracking which `WorkflowGroup` sets are active.
+/// All 6 groups are enabled by default; `phone_manage_workflows` always remains callable.
+@derive(Copy, Eq, Show)
+pub struct WorkflowRegistry {
+    priv mask: u8 = 0b0011_1111u8
+}
+
+pub fn WorkflowRegistry.all_enabled() -> WorkflowRegistry {
+    WorkflowRegistry { mask: 0b0011_1111u8 }
+}
+
+pub fn WorkflowRegistry.none_enabled() -> WorkflowRegistry {
+    WorkflowRegistry { mask: 0u8 }
+}
+
+pub fn WorkflowRegistry.is_group_enabled(reg: WorkflowRegistry, g: WorkflowGroup) -> bool {
+    let bit: u8 = (1u8 << g.index().to_u8())
+    (reg.mask & bit) != 0u8
+}
+
+pub fn WorkflowRegistry.enable(mut reg: WorkflowRegistry, groups: [WorkflowGroup]) -> bool {
+    let before = reg.mask
+    for i in 0..groups.len() {
+        let bit: u8 = (1u8 << groups[i].index().to_u8())
+        reg.mask = reg.mask | bit
+    }
+    reg.mask != before
+}
+
+pub fn WorkflowRegistry.disable(mut reg: WorkflowRegistry, groups: [WorkflowGroup]) -> bool {
+    let before = reg.mask
+    for i in 0..groups.len() {
+        let bit: u8 = (1u8 << groups[i].index().to_u8())
+        reg.mask = reg.mask & (~bit)
+    }
+    reg.mask != before
+}
+
+pub fn WorkflowRegistry.set_enabled(mut reg: WorkflowRegistry, groups: [WorkflowGroup]) -> bool {
+    let next: u8 = 0u8
+    for i in 0..groups.len() {
+        let bit: u8 = (1u8 << groups[i].index().to_u8())
+        next = next | bit
+    }
+    if reg.mask == next {
+        return false
+    }
+    reg.mask = next
+    true
+}
+
+pub fn WorkflowRegistry.is_tool_enabled(reg: WorkflowRegistry, tool_name: str) -> bool {
+    if tool_name == "phone_manage_workflows" {
+        return true
+    }
+    reg.is_group_enabled(tool_workflow_group(tool_name))
+}
+
+pub fn WorkflowRegistry.filter_definitions(
+    reg: WorkflowRegistry,
+    all_tools: [McpToolDef],
+) -> Vec<McpToolDef> {
+    let out = Vec.with_capacity<McpToolDef>(all_tools.len())
+    for i in 0..all_tools.len() {
+        if reg.is_tool_enabled(all_tools[i].name) {
+            out.push(all_tools[i].clone())
+        }
+    }
+    out
+}
+
+pub fn WorkflowRegistry.summary_json(reg: WorkflowRegistry, all_tools: [McpToolDef]) -> str {
+    let groups = all_workflow_groups()
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", true)
+
+    w.key("enabled_workflows")
+    w.begin_array()
+    for i in 0..groups.len() {
+        if reg.is_group_enabled(groups[i]) {
+            w.str(groups[i].as_str())
+        }
+    }
+    w.end_array()
+
+    let active_count: u64 = 0u64
+    w.key("active_tools")
+    w.begin_array()
+    for i in 0..all_tools.len() {
+        if reg.is_tool_enabled(all_tools[i].name) {
+            w.str(all_tools[i].name)
+            active_count = active_count + 1u64
+        }
+    }
+    w.end_array()
+    w.field_u64("active_tool_count", active_count)
+
+    w.key("workflows")
+    w.begin_array()
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        w.begin_object()
+        w.field_str("name", g.as_str())
+        w.field_bool("enabled", reg.is_group_enabled(g))
+        w.field_str("description", g.description())
+        let tc: u64 = 0u64
+        w.key("tools")
+        w.begin_array()
+        for ti in 0..all_tools.len() {
+            if tool_workflow_group(all_tools[ti].name) == g {
+                w.str(all_tools[ti].name)
+                tc = tc + 1u64
+            }
+        }
+        w.end_array()
+        w.field_u64("tool_count", tc)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Compact single-line MCP `notifications/tools/list_changed` notification payload.
+pub fn tools_list_changed_notification() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
+}

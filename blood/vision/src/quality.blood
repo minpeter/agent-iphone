@@ -1,0 +1,379 @@
+/// Accessibility tree coverage & quality diagnostics (`Rich` / `Partial` / `Unusable`)
+/// using an exact vertical sweep-line union area over non-container UI elements.
+///
+/// Pure-Blood port of `crates/agent-iphone-vision/src/quality.rs`.
+namespace agent_iphone_vision
+
+/// Fraction of screen area uncovered by non-container AX elements above which a tree is `Partial`.
+pub const BLIND_AREA_PARTIAL_RATIO: f64 = 0.55
+
+/// Fraction of screen area uncovered by non-container AX elements above which a tree is `Unusable`.
+pub const BLIND_AREA_UNUSABLE_RATIO: f64 = 0.85
+
+/// Threshold ratio (`>= 90%` of total screen area) for excluding full-screen container wrappers.
+pub const FULLSCREEN_CONTAINER_AREA_RATIO: f64 = 0.90
+
+priv fn strip_xcui_role_prefix(role: str) -> str {
+    let r = ascii_lower(role.trim()).replace("-", "_")
+    if r.starts_with("xcuielementtype") {
+        r[15u64..r.len()].clone()
+    } else {
+        r
+    }
+}
+
+/// True when `role` represents an interactive UI control (button, switch, text field, link,
+/// tab, slider/adjustable, keyboard key, icon button, cell/row, etc.).
+pub fn is_interactive_ui_role(role: str) -> bool {
+    let s = strip_xcui_role_prefix(role)
+    s == "button"
+        || s == "icon_button"
+        || s == "nav_back_close"
+        || s == "back_button"
+        || s == "link"
+        || s == "switch"
+        || s == "toggle"
+        || s == "checkbox"
+        || s == "radio_button"
+        || s == "radiobutton"
+        || s == "text_field"
+        || s == "textfield"
+        || s == "secure_text_field"
+        || s == "securetextfield"
+        || s == "search_field"
+        || s == "searchfield"
+        || s == "text_view"
+        || s == "textview"
+        || s == "slider"
+        || s == "adjustable"
+        || s == "stepper"
+        || s == "segmented_control"
+        || s == "segmentedcontrol"
+        || s == "tab"
+        || s == "tab_button"
+        || s == "key"
+        || s == "keyboard_key"
+        || s == "picker"
+        || s == "picker_wheel"
+        || s == "pickerwheel"
+        || s == "cell"
+        || s == "list_row"
+        || s == "menu_item"
+        || s == "menuitem"
+        || s == "chip_or_link"
+        || s == "media_map_control"
+        || s == "web_control"
+}
+
+/// True when a `UiElement` should be considered interactive for Adaptive SoM v2 & AX quality.
+pub fn is_ui_element_interactive(el: UiElement) -> bool {
+    if is_interactive_ui_role(el.role) {
+        return true
+    }
+    // Unlabeled right-aligned switch pill heuristic when role is generic.
+    let s = strip_xcui_role_prefix(el.role)
+    if (s == "other" || s == "element" || s.is_empty()) && !el.value.trim().is_empty() {
+        let v = ascii_lower(el.value.trim())
+        if v == "on" || v == "off" || v == "1" || v == "0" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_quality_container_role(role: str) -> bool {
+    let s = strip_xcui_role_prefix(role)
+    s == "application"
+        || s == "window"
+        || s == "group"
+        || s == "scrollview"
+        || s == "scroll_view"
+        || s == "scrollarea"
+        || s == "scroll_area"
+        || s == "webarea"
+        || s == "web_area"
+        || s == "webview"
+        || s == "collectionview"
+        || s == "table"
+        || s == "layoutarea"
+        || s == "splitgroup"
+}
+
+/// Overall classification of an accessibility tree's visual & interactive coverage.
+@derive(Copy, Eq, Show)
+pub enum AxQuality {
+    Rich
+    Partial
+    Unusable
+}
+
+pub fn AxQuality.as_str(q: AxQuality) -> str {
+    match q {
+        .Rich => "rich"
+        .Partial => "partial"
+        .Unusable => "unusable"
+    }
+}
+
+/// Quantitative accessibility tree coverage & blind-area assessment.
+@derive(Eq, Show, std.Json)
+pub struct AxTreeQuality {
+    pub quality: str
+    pub total_elements: u64
+    pub interactive_elements: u64
+    pub labeled_elements: u64
+    pub covered_elements: u64
+    pub skipped_containers: u64
+    pub screen_area_px: u64
+    pub covered_area_px: u64
+    pub coverage_ratio: f64
+    pub blind_area_ratio: f64
+    pub needs_vision_fallback: bool
+}
+
+@derive(Copy)
+priv struct ClippedRect {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+}
+
+priv fn sort_i32_asc(mut vals: Vec<i32>) {
+    let i: u64 = 1u64
+    while i < vals.len() {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j = j - 1u64
+        }
+        vals[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn sort_y_intervals(mut ivs: Vec<(i32, i32)>) {
+    let i: u64 = 1u64
+    while i < ivs.len() {
+        let key = ivs[i]
+        let j = i
+        while j > 0u64 && (ivs[j - 1u64].0 > key.0 || (ivs[j - 1u64].0 == key.0 && ivs[j - 1u64].1 > key.1)) {
+            ivs[j] = ivs[j - 1u64]
+            j = j - 1u64
+        }
+        ivs[j] = key
+        i = i + 1u64
+    }
+}
+
+/// Exact union area (in square pixels) of a set of axis-aligned clipped rectangles using
+/// coordinate-compressed X sweep-line with merged Y intervals.
+priv fn exact_union_area_px(rects: [ClippedRect]) -> u64 {
+    if rects.len() == 0u64 {
+        return 0u64
+    }
+    let xs: Vec<i32> = []
+    let ri: u64 = 0u64
+    while ri < rects.len() {
+        xs.push(rects[ri].x0)
+        xs.push(rects[ri].x1)
+        ri = ri + 1u64
+    }
+    sort_i32_asc(mut xs)
+
+    // Deduplicate sorted X coordinates.
+    let uniq_x: Vec<i32> = []
+    let xi: u64 = 0u64
+    while xi < xs.len() {
+        if uniq_x.is_empty() || uniq_x[uniq_x.len() - 1u64] != xs[xi] {
+            uniq_x.push(xs[xi])
+        }
+        xi = xi + 1u64
+    }
+    if uniq_x.len() < 2u64 {
+        return 0u64
+    }
+
+    let total_area: u64 = 0u64
+    let si: u64 = 0u64
+    while si + 1u64 < uniq_x.len() {
+        let sx0 = uniq_x[si]
+        let sx1 = uniq_x[si + 1u64]
+        let dx = (sx1 - sx0).to_i64()
+        if dx > 0 {
+            let y_ivs: Vec<(i32, i32)> = []
+            let k: u64 = 0u64
+            while k < rects.len() {
+                let r = rects[k]
+                if r.x0 <= sx0 && r.x1 >= sx1 {
+                    y_ivs.push((r.y0, r.y1))
+                }
+                k = k + 1u64
+            }
+            if !y_ivs.is_empty() {
+                sort_y_intervals(mut y_ivs)
+                let cur_start = y_ivs[0u64].0
+                let cur_end = y_ivs[0u64].1
+                let y_len: i64 = 0
+                let yi: u64 = 1u64
+                while yi < y_ivs.len() {
+                    let ny0 = y_ivs[yi].0
+                    let ny1 = y_ivs[yi].1
+                    if ny0 <= cur_end {
+                        if ny1 > cur_end {
+                            cur_end = ny1
+                        }
+                    } else {
+                        y_len = y_len + (cur_end - cur_start).to_i64()
+                        cur_start = ny0
+                        cur_end = ny1
+                    }
+                    yi = yi + 1u64
+                }
+                y_len = y_len + (cur_end - cur_start).to_i64()
+                if y_len > 0 {
+                    total_area = total_area + (dx * y_len).to_u64()
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    total_area
+}
+
+/// Assess the visual coverage and interactive richness of an AX element list against a
+/// `screen_w x screen_h` viewport, computing exact non-overlapping union coverage and blind ratio.
+pub fn assess_ax_tree_quality(
+    elements: [UiElement],
+    screen_w: u32,
+    screen_h: u32,
+) -> (AxQuality, AxTreeQuality) {
+    let sw = screen_w.to_i32()
+    let sh = screen_h.to_i32()
+    let screen_area = screen_w.to_u64() * screen_h.to_u64()
+    if sw <= 0 || sh <= 0 || screen_area == 0u64 {
+        return (
+            .Unusable,
+            AxTreeQuality {
+                quality: AxQuality.Unusable.as_str(),
+                total_elements: elements.len(),
+                interactive_elements: 0u64,
+                labeled_elements: 0u64,
+                covered_elements: 0u64,
+                skipped_containers: 0u64,
+                screen_area_px: 0u64,
+                covered_area_px: 0u64,
+                coverage_ratio: 0.0,
+                blind_area_ratio: 1.0,
+                needs_vision_fallback: true,
+            },
+        )
+    }
+
+    let rects: Vec<ClippedRect> = []
+    let interactive_count: u64 = 0u64
+    let labeled_count: u64 = 0u64
+    let skipped_containers: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let b = el.bounds
+        let cx0 = std.num.clamp<i32>(b.x, 0, sw)
+        let cy0 = std.num.clamp<i32>(b.y, 0, sh)
+        let cx1 = std.num.clamp<i32>(b.x + b.width, 0, sw)
+        let cy1 = std.num.clamp<i32>(b.y + b.height, 0, sh)
+        if cx1 <= cx0 || cy1 <= cy0 {
+            i = i + 1u64
+            continue
+        }
+        let area_ratio = ((cx1 - cx0).to_i64() * (cy1 - cy0).to_i64()).to_f64() / screen_area.to_f64()
+        if is_quality_container_role(el.role) || area_ratio >= FULLSCREEN_CONTAINER_AREA_RATIO {
+            skipped_containers = skipped_containers + 1u64
+            i = i + 1u64
+            continue
+        }
+
+        if is_ui_element_interactive(el) {
+            interactive_count = interactive_count + 1u64
+        }
+        if !el.label.trim().is_empty() || !el.text.trim().is_empty() || !el.identifier.trim().is_empty() {
+            labeled_count = labeled_count + 1u64
+        }
+        rects.push(ClippedRect { x0: cx0, y0: cy0, x1: cx1, y1: cy1 })
+        i = i + 1u64
+    }
+
+    let covered_area = exact_union_area_px(rects.view_of())
+    let coverage = std.f64.clamp(covered_area.to_f64() / screen_area.to_f64(), 0.0, 1.0)
+    let blind = std.f64.clamp(1.0 - coverage, 0.0, 1.0)
+
+    let tier: AxQuality = if rects.is_empty()
+        || (interactive_count == 0u64 && labeled_count < 2u64)
+        || (blind >= BLIND_AREA_UNUSABLE_RATIO && interactive_count < 3u64)
+    {
+        .Unusable
+    } else if blind >= BLIND_AREA_PARTIAL_RATIO || interactive_count < 2u64 {
+        .Partial
+    } else {
+        .Rich
+    }
+
+    let needs_fallback = tier != .Rich
+    let report = AxTreeQuality {
+        quality: tier.as_str(),
+        total_elements: elements.len(),
+        interactive_elements: interactive_count,
+        labeled_elements: labeled_count,
+        covered_elements: rects.len(),
+        skipped_containers: skipped_containers,
+        screen_area_px: screen_area,
+        covered_area_px: covered_area,
+        coverage_ratio: coverage,
+        blind_area_ratio: blind,
+        needs_vision_fallback: needs_fallback,
+    }
+    (tier, move report)
+}
+
+test "vision_quality_sweep_line_and_tiers" {
+    assert is_interactive_ui_role("button")
+    assert is_interactive_ui_role("XCUIElementTypeSwitch")
+    assert !is_interactive_ui_role("static_text")
+
+    // 1. Empty / container-only tree (e.g. Metal/Unity canvas) -> Unusable.
+    let canvas_only: Vec<UiElement> = [
+        UiElement.new("@e1", "Game", Bounds { x: 0, y: 0, width: 400, height: 800 }, "application", 1.0, "ax"),
+        UiElement.new("@e2", "", Bounds { x: 0, y: 0, width: 400, height: 800 }, "group", 1.0, "ax"),
+    ]
+    let (q1, r1) = assess_ax_tree_quality(canvas_only.view_of(), 400u32, 800u32)
+    assert q1 == .Unusable
+    assert r1.skipped_containers == 2u64
+    assert r1.covered_area_px == 0u64
+    assert r1.blind_area_ratio == 1.0
+    assert r1.needs_vision_fallback
+
+    // 2. Overlapping elements do not double-count union area.
+    let rich_els: Vec<UiElement> = [
+        UiElement.new("@e1", "Header", Bounds { x: 0, y: 0, width: 400, height: 200 }, "button", 1.0, "ax"),
+        UiElement.new("@e2", "Overlap", Bounds { x: 0, y: 100, width: 400, height: 300 }, "button", 1.0, "ax"),
+        UiElement.new("@e3", "Footer", Bounds { x: 0, y: 400, width: 400, height: 200 }, "switch", 1.0, "ax"),
+    ]
+    let (q2, r2) = assess_ax_tree_quality(rich_els.view_of(), 400u32, 800u32)
+    // Exact union is 400 * 600 = 240_000 out of 320_000 (0.75 coverage, 0.25 blind).
+    assert r2.covered_area_px == 240_000u64
+    assert std.f64.abs(r2.coverage_ratio - 0.75) < 0.0001
+    assert std.f64.abs(r2.blind_area_ratio - 0.25) < 0.0001
+    assert q2 == .Rich
+    assert !r2.needs_vision_fallback
+
+    // 3. Partial coverage (one interactive button covering ~20% of screen).
+    let partial_els: Vec<UiElement> = [
+        UiElement.new("@e1", "Play", Bounds { x: 0, y: 0, width: 400, height: 160 }, "button", 1.0, "ax"),
+        UiElement.new("@e2", "Help", Bounds { x: 0, y: 160, width: 200, height: 80 }, "button", 1.0, "ax"),
+    ]
+    let (q3, r3) = assess_ax_tree_quality(partial_els.view_of(), 400u32, 800u32)
+    assert q3 == .Partial
+    assert r3.needs_vision_fallback
+}

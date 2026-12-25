@@ -1,0 +1,615 @@
+/// `add-mcp` & `setup` configuration generators for v0.5.0 6-client MCP registration:
+/// Claude Code, Claude Desktop, Cursor, Windsurf, Codex, and OpenCode
+/// (plus Antigravity and OpenClaw aliases), with JSON merge and comment-preserving Codex TOML upsert.
+///
+/// Mirrors `crates/agent-iphone-cli/src/add_mcp.rs`.
+namespace agent_iphone_cli
+
+@derive(Copy, Eq, Show)
+pub enum McpClientTarget {
+    ClaudeCode,
+    ClaudeDesktop,
+    Cursor,
+    Windsurf,
+    Codex,
+    OpenCode,
+    Antigravity,
+    OpenClaw,
+}
+
+pub fn McpClientTarget.as_str(t: McpClientTarget) -> str {
+    match t {
+        .ClaudeCode => "claude-code",
+        .ClaudeDesktop => "claude-desktop",
+        .Cursor => "cursor",
+        .Windsurf => "windsurf",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Antigravity => "antigravity",
+        .OpenClaw => "openclaw",
+    }
+}
+
+pub fn McpClientTarget.format_kind(t: McpClientTarget) -> str {
+    match t {
+        .Codex => "toml",
+        _ => "json",
+    }
+}
+
+/// Parse a comma-separated `--client` list (or `"all"` for all 6 canonical clients).
+pub fn McpClientTarget.parse_list(raw: str) -> Result<Vec<McpClientTarget>, agent_iphone_core.CoreError> {
+    let norm = cli_ascii_lower(raw.trim()).replace("_", "-")
+    if norm.is_empty() {
+        let one = Vec.new<McpClientTarget>()
+        one.push(.ClaudeCode)
+        return .Ok(one)
+    }
+    if norm == "all" {
+        let all = Vec.new<McpClientTarget>()
+        all.push(.ClaudeCode)
+        all.push(.ClaudeDesktop)
+        all.push(.Cursor)
+        all.push(.Windsurf)
+        all.push(.Codex)
+        all.push(.OpenCode)
+        return .Ok(all)
+    }
+    let out = Vec.new<McpClientTarget>()
+    let bytes: [u8] = norm
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] != 44u8 {
+            i = i + 1u64
+        }
+        let seg = (std.text.from_utf8_slice(bytes[start..i]) ?? "").trim()
+        if !seg.is_empty() {
+            let target_opt: Option<McpClientTarget> = match seg {
+                "claude" | "claude-code" => .Some(.ClaudeCode),
+                "claude-desktop" => .Some(.ClaudeDesktop),
+                "cursor" => .Some(.Cursor),
+                "windsurf" => .Some(.Windsurf),
+                "codex" => .Some(.Codex),
+                "opencode" | "open-code" => .Some(.OpenCode),
+                "antigravity" | "agy" => .Some(.Antigravity),
+                "openclaw" => .Some(.OpenClaw),
+                _ => .None,
+            }
+            let .Some(target) = target_opt else {
+                return .Err(agent_iphone_core.CoreError.coded(
+                    "INVALID_PARAMS",
+                    "Unsupported --client '${seg}'; expected claude-code, claude-desktop, cursor, windsurf, codex, opencode, or all",
+                ))
+            }
+            let seen = false
+            for k in 0..out.len() {
+                if out[k] == target {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                out.push(target)
+            }
+        }
+        if i >= bytes.len() {
+            break
+        }
+        i = i + 1u64
+    }
+    if out.is_empty() {
+        return .Err(agent_iphone_core.CoreError.coded("INVALID_PARAMS", "--client must specify at least one client target"))
+    }
+    .Ok(out)
+}
+
+pub struct AddMcpOptions {
+    pub client_kind: str = "claude-code"
+    pub binary_path: str = "agent-iphone-mcp"
+    pub allow_control: bool = false
+    pub lock_policy: str = "strict"
+    pub profile: str = "full"
+    pub schema_profile: str = "gemini"
+    pub write_file: bool = false
+    pub target_path: str = ""
+    pub http_url: str = ""
+    pub bearer_token: str = ""
+    pub project_dir: str = ""
+    pub dry_run: bool = false
+}
+
+priv fn validate_add_mcp_http_url(raw: str) -> Result<str, agent_iphone_core.CoreError> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return .Err(agent_iphone_core.CoreError.coded(
+            "INVALID_PARAMS",
+            "Invalid --http URL '${trimmed}': must start with http:// or https://",
+        ))
+    }
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len() {
+        if bytes[i] <= 32u8 || bytes[i] == 127u8 {
+            return .Err(agent_iphone_core.CoreError.coded(
+                "INVALID_PARAMS",
+                "Invalid --http URL: must not contain whitespace or control characters",
+            ))
+        }
+    }
+    if trimmed.ends_with("/mcp") {
+        return .Ok(trimmed.clone())
+    }
+    let clean = if trimmed.ends_with("/") && bytes.len() > 0u64 {
+        std.text.from_utf8_slice(bytes[0u64..(bytes.len() - 1u64)]) ?? trimmed.clone()
+    } else {
+        trimmed.clone()
+    }
+    .Ok("${clean}/mcp")
+}
+
+priv fn build_mcp_args_list(opts: AddMcpOptions) -> Vec<str> {
+    let args = Vec.new<str>()
+    if opts.allow_control {
+        args.push("--allow-control")
+    }
+    if !opts.lock_policy.trim().is_empty() && opts.lock_policy != "strict" {
+        args.push("--lock-policy")
+        args.push(opts.lock_policy.clone())
+    }
+    if !opts.profile.trim().is_empty() && opts.profile != "full" {
+        args.push("--profile")
+        args.push(opts.profile.clone())
+    }
+    if !opts.schema_profile.trim().is_empty() && opts.schema_profile != "gemini" {
+        args.push("--schema-profile")
+        args.push(opts.schema_profile.clone())
+    }
+    args
+}
+
+/// Build the single server entry JSON object for `mcpServers["agent-iphone"]` (stdio or HTTP).
+priv fn build_standard_server_entry_json(opts: AddMcpOptions) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if !opts.http_url.trim().is_empty() {
+        let url = match validate_add_mcp_http_url(opts.http_url) {
+            .Ok(u) => u,
+            .Err(_) => opts.http_url.trim(),
+        }
+        w.field_str("type", "http")
+        w.field_str("url", url)
+        let tok = opts.bearer_token.trim()
+        if !tok.is_empty() {
+            w.key("headers")
+            w.begin_object()
+            w.field_str("Authorization", "Bearer ${tok}")
+            w.end_object()
+        }
+    } else {
+        let args = build_mcp_args_list(opts)
+        w.field_str("command", opts.binary_path)
+        w.key("args")
+        w.begin_array()
+        for i in 0..args.len() {
+            w.str(args[i])
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Build the OpenCode `mcp["agent-iphone"]` JSON entry (`type: "local"` command array or `"remote"`).
+priv fn build_opencode_server_entry_json(opts: AddMcpOptions) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if !opts.http_url.trim().is_empty() {
+        let url = match validate_add_mcp_http_url(opts.http_url) {
+            .Ok(u) => u,
+            .Err(_) => opts.http_url.trim(),
+        }
+        w.field_str("type", "remote")
+        w.field_str("url", url)
+        w.field_bool("enabled", true)
+        let tok = opts.bearer_token.trim()
+        if !tok.is_empty() {
+            w.key("headers")
+            w.begin_object()
+            w.field_str("Authorization", "Bearer ${tok}")
+            w.end_object()
+        }
+    } else {
+        let args = build_mcp_args_list(opts)
+        w.field_str("type", "local")
+        w.key("command")
+        w.begin_array()
+        w.str(opts.binary_path)
+        for i in 0..args.len() {
+            w.str(args[i])
+        }
+        w.end_array()
+        w.field_bool("enabled", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Generate a standard JSON `mcpServers` snippet (Claude Code, Claude Desktop, Cursor, Windsurf, Antigravity, OpenClaw).
+pub fn generate_mcp_json_snippet(opts: AddMcpOptions) -> str {
+    let entry = build_standard_server_entry_json(opts)
+    let w = std.json.Writer.with_capacity(entry.len() + 64u64)
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("agent-iphone")
+    let _ = try { w.raw(entry)? } catch { std.json.Bad { .. } => w.str(entry) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Generate an OpenCode `opencode.json` snippet (`{"mcp":{"agent-iphone":{...}}}`).
+pub fn generate_opencode_json_snippet(opts: AddMcpOptions) -> str {
+    let entry = build_opencode_server_entry_json(opts)
+    let w = std.json.Writer.with_capacity(entry.len() + 64u64)
+    w.begin_object()
+    w.key("mcp")
+    w.begin_object()
+    w.key("agent-iphone")
+    let _ = try { w.raw(entry)? } catch { std.json.Bad { .. } => w.str(entry) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Generate a TOML `[mcp_servers.agent-iphone]` snippet (Codex CLI).
+pub fn generate_codex_toml_snippet(opts: AddMcpOptions) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("[mcp_servers.agent-iphone]\n")
+    if !opts.http_url.trim().is_empty() {
+        let url = match validate_add_mcp_http_url(opts.http_url) {
+            .Ok(u) => u,
+            .Err(_) => opts.http_url.trim(),
+        }
+        buf.push_str("url = ")
+        buf.push_str(toml.format_toml_string(url))
+        buf.push_str("\n")
+        let tok = opts.bearer_token.trim()
+        if !tok.is_empty() {
+            buf.push_str("http_headers = { Authorization = ")
+            buf.push_str(toml.format_toml_string("Bearer ${tok}"))
+            buf.push_str(" }\n")
+        }
+    } else {
+        let args = build_mcp_args_list(opts)
+        buf.push_str("command = ")
+        buf.push_str(toml.format_toml_string(opts.binary_path))
+        buf.push_str("\nargs = [")
+        for i in 0..args.len() {
+            if i > 0u64 {
+                buf.push_str(", ")
+            }
+            buf.push_str(toml.format_toml_string(args[i]))
+        }
+        buf.push_str("]\n")
+    }
+    buf.to_str() ?? ""
+}
+
+/// Comment-preserving upsert of `[mcp_servers.agent-iphone]` inside Codex `config.toml`.
+pub fn upsert_codex_toml_str(existing: str, section: str) -> str {
+    let sec_trim = section.trim()
+    if existing.trim().is_empty() {
+        return "${sec_trim}\n"
+    }
+    let bytes: [u8] = existing
+    let lines = Vec.new<str>()
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] != 10u8 {
+            i = i + 1u64
+        }
+        let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+        lines.push(std.text.from_utf8_slice(bytes[start..end]) ?? "")
+        if i >= bytes.len() {
+            break
+        }
+        i = i + 1u64
+    }
+
+    let out = Vec.new<str>()
+    let idx: u64 = 0u64
+    let replaced = false
+    while idx < lines.len() {
+        let ln = lines[idx]
+        let t = ln.trim()
+        if t.starts_with("[mcp_servers.agent-iphone]") || t.starts_with("[mcp_servers.\"agent-iphone\"]") {
+            if !replaced {
+                out.push(sec_trim.clone())
+                replaced = true
+            }
+            idx = idx + 1u64
+            while idx < lines.len() {
+                let nt = lines[idx].trim()
+                if nt.starts_with("[") && !nt.starts_with("[mcp_servers.agent-iphone.") {
+                    break
+                }
+                idx = idx + 1u64
+            }
+            if idx < lines.len() && !out.is_empty() && !out[out.len() - 1u64].is_empty() {
+                out.push("")
+            }
+            continue
+        }
+        out.push(ln.clone())
+        idx = idx + 1u64
+    }
+    if !replaced {
+        while !out.is_empty() && out[out.len() - 1u64].trim().is_empty() {
+            let _ = try out.pop()
+        }
+        if !out.is_empty() {
+            out.push("")
+        }
+        out.push(sec_trim.clone())
+    }
+    let buf = std.bytes.Bytes.with_capacity(existing.len() + sec_trim.len() + 16u64)
+    for k in 0..out.len() {
+        if k > 0u64 {
+            buf.push_byte(10u8)
+        }
+        buf.push_str(out[k])
+    }
+    buf.push_byte(10u8)
+    buf.to_str() ?? "${sec_trim}\n"
+}
+
+/// Merge `"agent-iphone"` into `root_key` (`"mcpServers"` or `"mcp"`) of an existing JSON file,
+/// preserving all other keys and existing servers.
+pub fn merge_mcp_json_str(existing: str, root_key: str, entry_json: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = if existing.trim().is_empty() {
+        .Ok(std.json.object().finish())
+    } else {
+        try std.json.Value.parse(existing)
+    }
+    let .Ok(root_val) = parsed else {
+        let w = std.json.Writer.with_capacity(entry_json.len() + 64u64)
+        w.begin_object()
+        w.key(root_key)
+        w.begin_object()
+        w.key("agent-iphone")
+        let _ = try { w.raw(entry_json)? } catch { std.json.Bad { .. } => w.str(entry_json) }
+        w.end_object()
+        w.end_object()
+        return w.finish()
+    }
+    let w = std.json.Writer.with_capacity(existing.len() + entry_json.len() + 128u64)
+    w.begin_object()
+    let wrote_root_key = false
+    if root_val is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == root_key {
+                wrote_root_key = true
+                w.key(root_key)
+                w.begin_object()
+                let sv = values.get(i)
+                if sv is .Object { keys: skeys, values: svals } {
+                    for si in 0..skeys.len() {
+                        let sk = skeys.get(si)
+                        if sk == "agent-iphone" {
+                            continue
+                        }
+                        w.key(sk)
+                        let enc = svals.get(si).encode()
+                        let _ = try { w.raw(enc)? } catch { std.json.Bad { .. } => w.str(enc) }
+                    }
+                }
+                w.key("agent-iphone")
+                let _ = try { w.raw(entry_json)? } catch { std.json.Bad { .. } => w.str(entry_json) }
+                w.end_object()
+            } else {
+                w.key(k)
+                let enc = values.get(i).encode()
+                let _ = try { w.raw(enc)? } catch { std.json.Bad { .. } => w.str(enc) }
+            }
+        }
+    }
+    if !wrote_root_key {
+        w.key(root_key)
+        w.begin_object()
+        w.key("agent-iphone")
+        let _ = try { w.raw(entry_json)? } catch { std.json.Bad { .. } => w.str(entry_json) }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Resolve the default config path for a supported MCP host client.
+pub fn resolve_mcp_client_config_path_with_project(client_kind: str, project_dir: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let norm = cli_ascii_lower(client_kind.trim()).replace("_", "-")
+    match norm {
+        "claude" | "claude-code" => if !project_dir.trim().is_empty() {
+            std.path.join(project_dir.trim(), ".mcp.json")
+        } else {
+            std.path.join(home, ".claude.json")
+        },
+        "claude-desktop" => std.path.join(std.path.join(std.path.join(home, ".config"), "Claude"), "claude_desktop_config.json"),
+        "cursor" => std.path.join(std.path.join(home, ".cursor"), "mcp.json"),
+        "windsurf" => std.path.join(std.path.join(std.path.join(home, ".codeium"), "windsurf"), "mcp_config.json"),
+        "codex" => std.path.join(std.path.join(home, ".codex"), "config.toml"),
+        "opencode" | "open-code" => std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "opencode.json"),
+        "antigravity" | "agy" => std.path.join(std.path.join(std.path.join(home, ".gemini"), "antigravity"), "mcp_config.json"),
+        "openclaw" => std.path.join(std.path.join(home, ".openclaw"), "openclaw.json"),
+        _ => std.path.join(home, ".claude.json"),
+    }
+}
+
+/// Resolve the default config path for a supported MCP host client.
+pub fn resolve_mcp_client_config_path(client_kind: str) -> str needs { std.sys.Env } {
+    resolve_mcp_client_config_path_with_project(client_kind, "")
+}
+
+priv fn write_merged_client_file(
+    target_path: str,
+    client: McpClientTarget,
+    opts: AddMcpOptions,
+) -> (bool, str) needs { std.sys.Fs } {
+    let snippet = match client {
+        .Codex => generate_codex_toml_snippet(opts),
+        .OpenCode => generate_opencode_json_snippet(opts),
+        _ => generate_mcp_json_snippet(opts),
+    }
+    if !opts.write_file || opts.dry_run {
+        return (false, snippet)
+    }
+    let existing = if (try { std.sys.Fs.exists(target_path)? } catch { std.sys.IoError { .. } => false }) {
+        try { std.sys.Fs.read_text(target_path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    let final_content = match client {
+        .Codex => upsert_codex_toml_str(existing, snippet),
+        .OpenCode => "${merge_mcp_json_str(existing, "mcp", build_opencode_server_entry_json(opts))}\n",
+        _ => "${merge_mcp_json_str(existing, "mcpServers", build_standard_server_entry_json(opts))}\n",
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(target_path)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    if parent_opt is .Some(p) {
+        if !p.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    let w_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(target_path, std.bytes.of_str(final_content))?
+    }
+    (w_res is .Ok(_), snippet)
+}
+
+/// Execute `agent-iphone add-mcp` across one or more clients (`all` = all 6 clients),
+/// returning a single-line JSON summary.
+pub fn run_add_mcp_json(opts: AddMcpOptions) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !opts.http_url.trim().is_empty() {
+        if validate_add_mcp_http_url(opts.http_url) is .Err(err) {
+            return err.to_json_envelope()
+        }
+    }
+    let targets = match McpClientTarget.parse_list(opts.client_kind) {
+        .Ok(ts) => ts,
+        .Err(err) => return err.to_json_envelope(),
+    }
+    let transport = if !opts.http_url.trim().is_empty() { "http" } else { "stdio" }
+
+    // Single-target compatibility fields + multi-target `registered` array
+    if targets.len() == 1u64 {
+        let client = targets[0]
+        let target_path = if !opts.target_path.trim().is_empty() {
+            opts.target_path.trim()
+        } else {
+            resolve_mcp_client_config_path_with_project(client.as_str(), opts.project_dir)
+        }
+        let (wrote, snippet) = write_merged_client_file(target_path, client, opts)
+        let w = std.json.Writer.with_capacity(snippet.len() + 384u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("client", client.as_str())
+        w.field_str("format", client.format_kind())
+        w.field_str("transport", transport)
+        w.field_bool("dry_run", opts.dry_run)
+        w.field_str("config_path", target_path)
+        w.field_bool("written", wrote)
+        w.field_str("snippet", snippet)
+        w.key("registered")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("client", client.as_str())
+        w.field_str("format", client.format_kind())
+        w.field_str("config_path", target_path)
+        w.field_bool("written", wrote)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("transport", transport)
+    w.field_bool("dry_run", opts.dry_run)
+    w.field_u64("client_count", targets.len())
+    w.key("registered")
+    w.begin_array()
+    for i in 0..targets.len() {
+        let client = targets[i]
+        let target_path = resolve_mcp_client_config_path_with_project(client.as_str(), opts.project_dir)
+        let (wrote, snippet) = write_merged_client_file(target_path, client, opts)
+        w.begin_object()
+        w.field_str("client", client.as_str())
+        w.field_str("format", client.format_kind())
+        w.field_str("config_path", target_path)
+        w.field_bool("written", wrote)
+        w.field_str("snippet", snippet)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+test "cli_add_mcp_6_clients_merge_and_codex_toml_generation" {
+    let all_res = McpClientTarget.parse_list("all")
+    assert all_res is .Ok(all) && all.len() == 6u64
+    let sub_res = McpClientTarget.parse_list("claude-code,claude-desktop,cursor,windsurf,codex,opencode")
+    assert sub_res is .Ok(sub) && sub.len() == 6u64
+
+    let opts = AddMcpOptions {
+        client_kind: "claude-code",
+        binary_path: "/usr/local/bin/agent-iphone-mcp",
+        allow_control: true,
+        lock_policy: "strict",
+        profile: "compact",
+        schema_profile: "gemini",
+        write_file: false,
+        target_path: "",
+    }
+    let j = generate_mcp_json_snippet(opts)
+    assert j.contains("\"agent-iphone\"")
+    assert j.contains("\"--allow-control\"")
+    assert j.contains("\"--profile\",\"compact\"")
+    assert !j.contains("\n")
+
+    let oc = generate_opencode_json_snippet(opts)
+    assert oc.contains("\"mcp\"")
+    assert oc.contains("\"type\":\"local\"")
+    assert oc.contains("\"/usr/local/bin/agent-iphone-mcp\"")
+    assert !oc.contains("\n")
+
+    let t = generate_codex_toml_snippet(opts)
+    assert t.contains("[mcp_servers.agent-iphone]")
+    assert t.contains("command = \"/usr/local/bin/agent-iphone-mcp\"")
+    assert t.contains("\"--allow-control\"")
+
+    // Comment-preserving Codex TOML upsert
+    let existing_toml = "# User Codex config\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\n\n[mcp_servers.agent-iphone]\ncommand = \"old-bin\"\n"
+    let merged_toml = upsert_codex_toml_str(existing_toml, t)
+    assert merged_toml.contains("# User Codex config")
+    assert merged_toml.contains("[mcp_servers.other]")
+    assert merged_toml.contains("/usr/local/bin/agent-iphone-mcp")
+    assert !merged_toml.contains("old-bin")
+
+    // JSON merge preserving existing servers
+    let merged_json = merge_mcp_json_str(
+        "{\"mcpServers\":{\"existing\":{\"command\":\"foo\"}}}",
+        "mcpServers",
+        build_standard_server_entry_json(opts),
+    )
+    assert merged_json.contains("\"existing\"")
+    assert merged_json.contains("\"agent-iphone\"")
+}

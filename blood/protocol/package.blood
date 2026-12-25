@@ -1,0 +1,68 @@
+/// Layer 1: CoreDevice, RemotePairing (SRP-6a + PairVerify + CDTunnel), RemoteXPC (HTTP/2),
+/// DTX, UniversalHID/IndigoHID, bplist00/NSKeyedArchiver, RemoteAX, MP4, SVG path, lockstate,
+/// motion meter, and verified OpenSSL 3.x C-FFI (`libssl`/`libcrypto`).
+///
+/// Security invariant: Never use unaudited Blood `std.crypto` or `pkg/tls` for iOS
+/// RemotePairing, XPC TLS, or authentication. All cryptographic primitives route through
+/// verified OpenSSL via `c/ossl_bridge.c`.
+Package {
+    name: "agent_iphone_protocol"
+    caps: [.Fs, .Net, .Clock, .Env]
+    test_caps: [.Fs, .Net, .Clock, .Env, .Scheduler]
+    deps: [
+        Dep { name: "agent_iphone_mux", allow_ffi: true, caps: [.Fs, .Net, .Clock] }
+        Dep { name: "xml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "aiph_ossl_version_num",
+            "aiph_ossl_rand_bytes",
+            "aiph_ossl_sha256",
+            "aiph_ossl_sha512",
+            "aiph_ossl_sha1",
+            "aiph_ossl_md5",
+            "aiph_ossl_hmac_sha256",
+            "aiph_ossl_hkdf_sha256",
+            "aiph_ossl_hkdf_sha512",
+            "aiph_ossl_chacha20_poly1305_seal",
+            "aiph_ossl_chacha20_poly1305_open",
+            "aiph_ossl_x25519_keygen",
+            "aiph_ossl_x25519_derive",
+            "aiph_ossl_ed25519_keygen",
+            "aiph_ossl_ed25519_sign",
+            "aiph_ossl_ed25519_verify",
+            "aiph_ossl_p256_verify_raw",
+            "aiph_ossl_srp3072_client_public",
+            "aiph_ossl_srp3072_client_process",
+            "aiph_ossl_srp3072_server_public",
+            "aiph_ossl_srp3072_server_verify",
+            "aiph_ossl_ct_eq",
+            "aiph_ossl_tls13_ctx_new_client",
+            "aiph_ossl_tls13_bio_new_client",
+            "aiph_ossl_tls_psk_ctx_new_client",
+            "aiph_ossl_tls_psk_ctx_new_server",
+            "aiph_ossl_tls_ctx_free",
+            "aiph_ossl_tls_bio_new",
+            "aiph_ossl_tls_bio_new_server",
+            "aiph_ossl_tls_bio_free",
+            "aiph_ossl_tls_bio_is_ready",
+            "aiph_ossl_tls_bio_verify_peer_ok",
+            "aiph_ossl_tls_bio_do_handshake",
+            "aiph_ossl_tls_bio_feed_net",
+            "aiph_ossl_tls_bio_drain_net",
+            "aiph_ossl_tls_bio_write_app",
+            "aiph_ossl_tls_bio_read_app",
+        ]
+        linux: Link {
+            c_sources: ["c/ossl_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+        macos: Link {
+            c_sources: ["c/ossl_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

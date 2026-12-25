@@ -1,0 +1,397 @@
+/// USB HID keyboard usage codes, modifier combos, ASCII mapping,
+/// hardware buttons, and IndigoHID non-intrusive keep-awake constants.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/hid_keys.rs`.
+namespace agent_iphone_protocol
+
+/// IndigoHID keep-awake consumer usage (`page=0x0C, code=0x00`).
+pub const INDIGO_KEEP_AWAKE_USAGE_PAGE: u64 = 0x0Cu64
+pub const INDIGO_KEEP_AWAKE_USAGE_CODE: u64 = 0x00u64
+
+/// USB HID Telephony Device usage page (`0x0B`).
+pub const TELEPHONY_USAGE_PAGE: u16 = 0x0Bu16
+/// Apple Vendor-Defined HID usage page (`0xFF00`, iPhone 16+ Camera Control).
+pub const APPLE_VENDOR_USAGE_PAGE: u16 = 0xFF00u16
+/// Apple Vendor-Defined Keyboard HID usage page (`0xFF01`).
+pub const APPLE_VENDOR_KEYBOARD_PAGE: u16 = 0xFF01u16
+/// Apple Vendor-Defined Top Case HID usage page (`0x00FF`).
+pub const APPLE_VENDOR_TOP_CASE_PAGE: u16 = 0x00FFu16
+
+/// Modifier HID usage codes (USB HID Keyboard/Keypad Page `0x07`).
+pub const MOD_LEFT_CTRL: u16 = 0xE0u16
+pub const MOD_LEFT_SHIFT: u16 = 0xE1u16
+pub const MOD_LEFT_ALT: u16 = 0xE2u16
+pub const MOD_LEFT_GUI: u16 = 0xE3u16
+
+/// Hardware button `(usage_page, usage_code)` pairs for IndigoHID `send_button`.
+@derive(Copy, Eq, Show)
+pub enum HardwareButton {
+    Home
+    Lock
+    VolumeUp
+    VolumeDown
+    Mute
+    Siri
+    Action
+    CameraControl
+    Custom { usage_page: u16, usage: u16 }
+}
+
+priv fn hid_arg_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "invalid_argument", message: msg.clone() }
+}
+
+priv fn parse_u16_hex_or_dec(raw: str) -> Option<u16> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = s
+    if s.starts_with("0x") || s.starts_with("0X") {
+        if bytes.len <= 2u64 {
+            return .None
+        }
+        let at: u64 = 2u64
+        let parsed: Option<u64> = try std.bytes.parse_u64(bytes, 16u8, mut at)
+        let .Some(v) = parsed else { return .None }
+        if at != bytes.len || v > 65535u64 {
+            return .None
+        }
+        return .Some(v.to_u16())
+    }
+    let at: u64 = 0u64
+    let parsed: Option<u64> = try std.bytes.parse_u64(bytes, 10u8, mut at)
+    let .Some(v) = parsed else { return .None }
+    if at != bytes.len || v > 65535u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+pub fn HardwareButton.parse(raw: str) -> HardwareButton fails { ProtocolError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "home" || lower == "menu" {
+        return .Home
+    }
+    if lower == "lock" || lower == "power" || lower == "sleep" {
+        return .Lock
+    }
+    if lower == "volume_up" || lower == "volumeup" || lower == "vol_up" {
+        return .VolumeUp
+    }
+    if lower == "volume_down" || lower == "volumedown" || lower == "vol_down" {
+        return .VolumeDown
+    }
+    if lower == "mute" || lower == "ringer" {
+        return .Mute
+    }
+    if lower == "siri" || lower == "voice" {
+        return .Siri
+    }
+    if lower == "action" || lower == "action_button" || lower == "ring_silent_action" {
+        return .Action
+    }
+    if lower == "camera" || lower == "camera_control" || lower == "shutter" {
+        return .CameraControl
+    }
+    let spec = if lower.starts_with("raw:") {
+        lower[4..lower.len()].clone()
+    } else {
+        lower.clone()
+    }
+    let parts = spec.split(":")
+    if parts.len() == 2u64 {
+        if parse_u16_hex_or_dec(parts[0]) is .Some(usage_page) {
+            if parse_u16_hex_or_dec(parts[1]) is .Some(usage) {
+                return .Custom { usage_page, usage }
+            }
+        }
+    }
+    fail hid_arg_err("unsupported hardware button")
+}
+
+pub fn HardwareButton.default_press_ms(btn: HardwareButton) -> u64 {
+    match btn {
+        .Lock => 400u64,
+        .Home => 150u64,
+        .Action => 120u64,
+        .CameraControl => 100u64,
+        _ => 60u64,
+    }
+}
+
+pub fn HardwareButton.usage_page_and_code(btn: HardwareButton) -> (u64, u64) {
+    match btn {
+        .Home => (0x0Cu64, 0x40u64),
+        .Lock => (0x0Cu64, 0x30u64),
+        .VolumeUp => (0x0Cu64, 0xE9u64),
+        .VolumeDown => (0x0Cu64, 0xEAu64),
+        .Mute => (0x0Bu64, 0x2Eu64),
+        .Siri => (0x0Cu64, 0xCFu64),
+        .Action => (0x0Bu64, 0x2Du64),
+        .CameraControl => (0xFF00u64, 0x66u64),
+        .Custom { usage_page, usage } => (usage_page.to_u64(), usage.to_u64()),
+    }
+}
+
+pub fn HardwareButton.hid_usage_sequence(btn: HardwareButton) -> Vec<(u16, u16)> {
+    match btn {
+        .Home => [(0x0Cu16, 0x0040u16)],
+        .Lock => [(0x0Cu16, 0x0030u16)],
+        .VolumeUp => [(0x0Cu16, 0x00E9u16)],
+        .VolumeDown => [(0x0Cu16, 0x00EAu16)],
+        .Mute => [(TELEPHONY_USAGE_PAGE, 0x002Eu16)],
+        .Siri => [(0x0Cu16, 0x00CFu16)],
+        .Action => [(TELEPHONY_USAGE_PAGE, 0x002Du16)],
+        .CameraControl => [(APPLE_VENDOR_USAGE_PAGE, 0x0066u16)],
+        .Custom { usage_page, usage } => [(usage_page, usage)],
+    }
+}
+
+/// Parsed keyboard chord: zero or more modifier usages + primary key usage.
+@derive(Eq, Show)
+pub struct KeyChord {
+    pub modifiers: Vec<u16>
+    pub usage: u16
+}
+
+/// Resolve a named key or single ASCII letter/digit to a USB HID usage code.
+pub fn named_key_usage(key: str) -> Option<u16> {
+    let lower = std.text.ascii_lower_str(key.trim())
+    if lower == "enter" || lower == "return" { return .Some(0x28u16) }
+    if lower == "esc" || lower == "escape" { return .Some(0x29u16) }
+    if lower == "backspace" || lower == "delete" || lower == "del" { return .Some(0x2Au16) }
+    if lower == "tab" { return .Some(0x2Bu16) }
+    if lower == "space" { return .Some(0x2Cu16) }
+    if lower == "minus" || lower == "-" { return .Some(0x2Du16) }
+    if lower == "equal" || lower == "equals" || lower == "=" || lower == "plus" || lower == "+" { return .Some(0x2Eu16) }
+    if lower == "leftbracket" || lower == "[" { return .Some(0x2Fu16) }
+    if lower == "rightbracket" || lower == "]" { return .Some(0x30u16) }
+    if lower == "backslash" || lower == "\\" { return .Some(0x31u16) }
+    if lower == "semicolon" || lower == ";" { return .Some(0x33u16) }
+    if lower == "quote" || lower == "'" { return .Some(0x34u16) }
+    if lower == "grave" || lower == "`" { return .Some(0x35u16) }
+    if lower == "comma" || lower == "," { return .Some(0x36u16) }
+    if lower == "period" || lower == "dot" || lower == "." { return .Some(0x37u16) }
+    if lower == "slash" || lower == "/" { return .Some(0x38u16) }
+    if lower == "capslock" { return .Some(0x39u16) }
+    if lower == "f1" { return .Some(0x3Au16) }
+    if lower == "f2" { return .Some(0x3Bu16) }
+    if lower == "f3" { return .Some(0x3Cu16) }
+    if lower == "f4" { return .Some(0x3Du16) }
+    if lower == "f5" { return .Some(0x3Eu16) }
+    if lower == "f6" { return .Some(0x3Fu16) }
+    if lower == "f7" { return .Some(0x40u16) }
+    if lower == "f8" { return .Some(0x41u16) }
+    if lower == "f9" { return .Some(0x42u16) }
+    if lower == "f10" { return .Some(0x43u16) }
+    if lower == "f11" { return .Some(0x44u16) }
+    if lower == "f12" { return .Some(0x45u16) }
+    if lower == "home" { return .Some(0x4Au16) }
+    if lower == "pageup" { return .Some(0x4Bu16) }
+    if lower == "forwarddelete" { return .Some(0x4Cu16) }
+    if lower == "end" { return .Some(0x4Du16) }
+    if lower == "pagedown" { return .Some(0x4Eu16) }
+    if lower == "right" || lower == "arrow_right" { return .Some(0x4Fu16) }
+    if lower == "left" || lower == "arrow_left" { return .Some(0x50u16) }
+    if lower == "down" || lower == "arrow_down" { return .Some(0x51u16) }
+    if lower == "up" || lower == "arrow_up" { return .Some(0x52u16) }
+
+    let bytes: [u8] = lower
+    if bytes.len != 1u64 {
+        return .None
+    }
+    let b = bytes[0]
+    if b >= 97u8 && b <= 122u8 {
+        return .Some(0x04u16 + (b - 97u8).to_u16())
+    }
+    if b >= 49u8 && b <= 57u8 {
+        return .Some(0x1Eu16 + (b - 49u8).to_u16())
+    }
+    if b == 48u8 {
+        return .Some(0x27u16)
+    }
+    .None
+}
+
+/// Map a Unicode scalar (ASCII code point) to `(needs_shift, usage_code)` for direct HID typing.
+pub fn ascii_char_to_hid(ch: u32) -> Option<(bool, u16)> {
+    if ch >= 97u32 && ch <= 122u32 {
+        return .Some((false, 0x04u16 + (ch - 97u32).to_u16()))
+    }
+    if ch >= 65u32 && ch <= 90u32 {
+        return .Some((true, 0x04u16 + (ch - 65u32).to_u16()))
+    }
+    if ch >= 49u32 && ch <= 57u32 {
+        return .Some((false, 0x1Eu16 + (ch - 49u32).to_u16()))
+    }
+    if ch == 48u32 { return .Some((false, 0x27u16)) }
+    if ch == 10u32 || ch == 13u32 { return .Some((false, 0x28u16)) }
+    if ch == 9u32 { return .Some((false, 0x2Bu16)) }
+    if ch == 32u32 { return .Some((false, 0x2Cu16)) }
+    if ch == 45u32 { return .Some((false, 0x2Du16)) } // '-'
+    if ch == 95u32 { return .Some((true, 0x2Du16)) }  // '_'
+    if ch == 61u32 { return .Some((false, 0x2Eu16)) } // '='
+    if ch == 43u32 { return .Some((true, 0x2Eu16)) }  // '+'
+    if ch == 91u32 { return .Some((false, 0x2Fu16)) } // '['
+    if ch == 123u32 { return .Some((true, 0x2Fu16)) } // '{'
+    if ch == 93u32 { return .Some((false, 0x30u16)) } // ']'
+    if ch == 125u32 { return .Some((true, 0x30u16)) } // '}'
+    if ch == 92u32 { return .Some((false, 0x31u16)) } // '\\'
+    if ch == 124u32 { return .Some((true, 0x31u16)) } // '|'
+    if ch == 59u32 { return .Some((false, 0x33u16)) } // ';'
+    if ch == 58u32 { return .Some((true, 0x33u16)) }  // ':'
+    if ch == 39u32 { return .Some((false, 0x34u16)) } // '\''
+    if ch == 34u32 { return .Some((true, 0x34u16)) }  // '"'
+    if ch == 96u32 { return .Some((false, 0x35u16)) } // '`'
+    if ch == 126u32 { return .Some((true, 0x35u16)) } // '~'
+    if ch == 44u32 { return .Some((false, 0x36u16)) } // ','
+    if ch == 60u32 { return .Some((true, 0x36u16)) }  // '<'
+    if ch == 46u32 { return .Some((false, 0x37u16)) } // '.'
+    if ch == 62u32 { return .Some((true, 0x37u16)) }  // '>'
+    if ch == 47u32 { return .Some((false, 0x38u16)) } // '/'
+    if ch == 63u32 { return .Some((true, 0x38u16)) }  // '?'
+    if ch == 33u32 { return .Some((true, 0x1Eu16)) }  // '!'
+    if ch == 64u32 { return .Some((true, 0x1Fu16)) }  // '@'
+    if ch == 35u32 { return .Some((true, 0x20u16)) }  // '#'
+    if ch == 36u32 { return .Some((true, 0x21u16)) }  // '$'
+    if ch == 37u32 { return .Some((true, 0x22u16)) }  // '%'
+    if ch == 94u32 { return .Some((true, 0x23u16)) }  // '^'
+    if ch == 38u32 { return .Some((true, 0x24u16)) }  // '&'
+    if ch == 42u32 { return .Some((true, 0x25u16)) }  // '*'
+    if ch == 40u32 { return .Some((true, 0x26u16)) }  // '('
+    if ch == 41u32 { return .Some((true, 0x27u16)) }  // ')'
+    .None
+}
+
+/// True when `text` contains non-ASCII or unmapped characters (e.g. Hangul or emoji)
+/// requiring Pasteboard + `Cmd+V` instead of raw US-ASCII HID keycodes.
+pub fn requires_pasteboard_typing(text: str) -> bool {
+    for ch in text.chars() {
+        if ascii_char_to_hid(ch).is_none() {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a named key or modifier combo (e.g. `"enter"`, `"cmd+v"`, `"cmd++"`, `"ctrl+space"`).
+pub fn parse_key_combo(spec: str) -> KeyChord fails { ProtocolError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail hid_arg_err("key specification must not be empty")
+    }
+
+    let mod_parts: Vec<str> = []
+    let key_part = ""
+
+    if trimmed == "+" {
+        key_part = "+"
+    } else if trimmed.ends_with("+") {
+        let prefix = trimmed[0..trimmed.len() - 1].trim()
+        if !prefix.ends_with("+") {
+            fail hid_arg_err("invalid trailing '+' in key specification")
+        }
+        let mods_raw = prefix[0..prefix.len() - 1].trim()
+        if mods_raw.is_empty() {
+            fail hid_arg_err("invalid key specification")
+        }
+        let split = mods_raw.split("+")
+        let i: u64 = 0
+        while i < split.len() {
+            let p = split[i].trim()
+            if p.is_empty() {
+                fail hid_arg_err("empty token in key specification")
+            }
+            mod_parts.push(p)
+            i = i + 1
+        }
+        key_part = "+"
+    } else {
+        let split = trimmed.split("+")
+        if split.is_empty() {
+            fail hid_arg_err("invalid key specification")
+        }
+        let i: u64 = 0
+        while i < split.len() {
+            let p = split[i].trim()
+            if p.is_empty() {
+                fail hid_arg_err("empty token in key specification")
+            }
+            if i + 1u64 == split.len() {
+                key_part = p
+            } else {
+                mod_parts.push(p)
+            }
+            i = i + 1
+        }
+    }
+
+    let modifiers: Vec<u16> = []
+    let mi: u64 = 0
+    while mi < mod_parts.len() {
+        let part_lc = std.text.ascii_lower_str(mod_parts[mi])
+        let code: u16 = if part_lc == "cmd" || part_lc == "command" || part_lc == "meta" || part_lc == "gui" || part_lc == "super" {
+            MOD_LEFT_GUI
+        } else if part_lc == "ctrl" || part_lc == "control" {
+            MOD_LEFT_CTRL
+        } else if part_lc == "shift" {
+            MOD_LEFT_SHIFT
+        } else if part_lc == "alt" || part_lc == "opt" || part_lc == "option" {
+            MOD_LEFT_ALT
+        } else {
+            fail hid_arg_err("unknown key modifier")
+        }
+        if !modifiers.contains(code) {
+            modifiers.push(code)
+        }
+        mi = mi + 1
+    }
+
+    let key_lower = std.text.ascii_lower_str(key_part)
+    let usage: u16 = if key_lower == "plus" || key_lower == "+" {
+        if !modifiers.contains(MOD_LEFT_SHIFT) {
+            modifiers.push(MOD_LEFT_SHIFT)
+        }
+        0x2Eu16
+    } else {
+        let .Some(u) = named_key_usage(key_part) else {
+            fail hid_arg_err("unsupported key in combo")
+        }
+        u
+    }
+
+    KeyChord { modifiers: move modifiers, usage }
+}
+
+test "proto_hid_keys_buttons_and_combos" {
+    assert HardwareButton.Lock.default_press_ms() == 400u64
+    assert HardwareButton.Home.default_press_ms() == 150u64
+    assert HardwareButton.VolumeUp.default_press_ms() == 60u64
+    assert HardwareButton.parse("home")?.usage_page_and_code() == (0x0Cu64, 0x40u64)
+    assert HardwareButton.parse("action_button")?.usage_page_and_code() == (0x0Bu64, 0x2Du64)
+    assert HardwareButton.parse("camera_control")?.usage_page_and_code() == (0xFF00u64, 0x66u64)
+    assert HardwareButton.parse("raw:0x0C:0x40")? == HardwareButton.Custom { usage_page: 0x0Cu16, usage: 0x40u16 }
+    assert HardwareButton.parse("255:3")? == HardwareButton.Custom { usage_page: 0x00FFu16, usage: 3u16 }
+
+    let bad_btn: Result<HardwareButton, ProtocolError> = try HardwareButton.parse("invalid")
+    assert bad_btn.is_err()
+
+    let cmd_v = parse_key_combo("cmd+v")?
+    assert cmd_v.modifiers == [MOD_LEFT_GUI]
+    assert cmd_v.usage == 0x19u16
+
+    let cmd_plus = parse_key_combo("cmd++")?
+    assert cmd_plus.modifiers == [MOD_LEFT_GUI, MOD_LEFT_SHIFT]
+    assert cmd_plus.usage == 0x2Eu16
+    assert parse_key_combo("cmd+plus")? == cmd_plus
+    assert parse_key_combo("cmd+shift++")? == cmd_plus
+
+    let bad_combo: Result<KeyChord, ProtocolError> = try parse_key_combo("cmd++v")
+    assert bad_combo.is_err()
+
+    assert ascii_char_to_hid(65u32) == .Some((true, 0x04u16))
+    assert ascii_char_to_hid(33u32) == .Some((true, 0x1Eu16))
+    assert requires_pasteboard_typing("안녕하세요")
+    assert !requires_pasteboard_typing("hello-world_123!")
+}

@@ -1,0 +1,1434 @@
+/// Loopback Streamable-HTTP MCP server (`POST /mcp`, `GET /mcp`, `DELETE /mcp`,
+/// `GET /healthz`, OAuth 2.1 PKCE + RFC 8414/9728/7591 endpoints) over `std.sys.Net` TCP.
+///
+/// Mirrors `crates/agent-iphone-mcp/src/http_server.rs`.
+namespace agent_iphone_mcp
+
+pub const HTTP_MAX_HEADER_BYTES: u64 = 32_768u64
+pub const HTTP_MAX_BODY_BYTES: u64 = 4_194_304u64
+
+@derive(Eq, Show)
+pub struct HttpServerError {
+    pub code: str
+    pub message: str
+}
+
+priv fn http_err(code: str, msg: str) -> HttpServerError {
+    HttpServerError { code: code.clone(), message: msg.clone() }
+}
+
+@derive(Eq, Show)
+pub struct HttpMcpConfig {
+    pub bind_host: str = "127.0.0.1"
+    pub port: u16 = 0u16
+    pub require_auth: bool = false
+    pub bearer_token: str = ""
+    pub oauth_enabled: bool = false
+    pub cors_origin: str = ""
+}
+
+pub fn HttpMcpConfig.loopback(port: u16) -> HttpMcpConfig {
+    HttpMcpConfig {
+        bind_host: "127.0.0.1",
+        port,
+    }
+}
+
+/// Safety check ensuring HTTP bind host is strictly loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+pub fn is_loopback_bind(host: str) -> bool {
+    let low = agent_iphone_core.ascii_lower(host.trim())
+    low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "[::1]"
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+}
+
+/// Case-insensitive HTTP header lookup.
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let want = agent_iphone_core.ascii_lower(name.trim())
+    for i in 0..req.headers.len() {
+        if agent_iphone_core.ascii_lower(req.headers[i].name) == want {
+            return .Some(req.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Percent-decode an `application/x-www-form-urlencoded` or query-string component.
+priv fn http_percent_decode(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 43u8 {
+            out.push_byte(32u8) // '+' -> ' '
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < bytes.len() {
+            let h1 = http_hex_val(bytes[i + 1u64])
+            let h2 = http_hex_val(bytes[i + 2u64])
+            if h1 is .Some(a) && h2 is .Some(c) {
+                out.push_byte((a << 4u8) | c)
+                i = i + 3u64
+            } else {
+                out.push_byte(b)
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn http_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+/// Look up a single key from a `k1=v1&k2=v2` query or form-urlencoded string.
+priv fn http_form_param(encoded: str, key: str) -> Option<str> {
+    let bytes: [u8] = encoded
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] != 38u8 {
+            i = i + 1u64
+        }
+        let seg = std.text.from_utf8_slice(bytes[start..i]) ?? ""
+        if !seg.is_empty() {
+            let sb: [u8] = seg
+            let eq_pos = sb.len()
+            for j in 0..sb.len() {
+                if sb[j] == 61u8 {
+                    eq_pos = j
+                    break
+                }
+            }
+            let k_raw = std.text.from_utf8_slice(sb[0..eq_pos]) ?? ""
+            if http_percent_decode(k_raw) == key {
+                let v_raw = if eq_pos + 1u64 < sb.len() {
+                    std.text.from_utf8_slice(sb[eq_pos + 1u64..sb.len()]) ?? ""
+                } else {
+                    ""
+                }
+                return .Some(http_percent_decode(v_raw))
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Look up a decoded query parameter from `req.query`.
+pub fn HttpRequest.query_param(req: HttpRequest, key: str) -> Option<str> {
+    http_form_param(req.query, key)
+}
+
+/// Locate the end of the HTTP header block (`\r\n\r\n` or `\n\n`).
+/// Returns `.Some((head_end, body_start))`.
+priv fn http_find_header_split(raw: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if i + 3u64 < raw.len()
+            && raw[i] == 13u8
+            && raw[i + 1u64] == 10u8
+            && raw[i + 2u64] == 13u8
+            && raw[i + 3u64] == 10u8
+        {
+            return .Some((i, i + 4u64))
+        }
+        if i + 1u64 < raw.len() && raw[i] == 10u8 && raw[i + 1u64] == 10u8 {
+            return .Some((i, i + 2u64))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parse an HTTP/1.1 request message into an `HttpRequest`.
+pub fn parse_http_request(raw: str) -> HttpRequest fails { HttpServerError } {
+    let bytes: [u8] = raw
+    if bytes.len() == 0u64 {
+        fail http_err("empty_request", "Empty HTTP request")
+    }
+    let (head_end, body_start) = match http_find_header_split(bytes) {
+        .Some(pair) => pair,
+        .None => (bytes.len(), bytes.len()),
+    }
+    if head_end > HTTP_MAX_HEADER_BYTES {
+        fail http_err("headers_too_large", "HTTP headers exceed 32 KiB limit")
+    }
+
+    let head_str = std.text.from_utf8_slice(bytes[0..head_end]) ?? ""
+    let hb: [u8] = head_str
+    let lines = Vec.new<str>()
+    let li: u64 = 0u64
+    while li <= hb.len() {
+        let start = li
+        while li < hb.len() && hb[li] != 10u8 {
+            li = li + 1u64
+        }
+        let end = if li > start && hb[li - 1u64] == 13u8 { li - 1u64 } else { li }
+        let line = std.text.from_utf8_slice(hb[start..end]) ?? ""
+        lines.push(line)
+        if li >= hb.len() {
+            break
+        }
+        li = li + 1u64
+    }
+
+    if lines.is_empty() || lines[0].trim().is_empty() {
+        fail http_err("malformed_request_line", "Missing HTTP request line")
+    }
+
+    // Parse request line: METHOD TARGET VERSION
+    let rl_bytes: [u8] = lines[0].trim()
+    let parts = Vec.new<str>()
+    let pi: u64 = 0u64
+    while pi < rl_bytes.len() {
+        while pi < rl_bytes.len() && (rl_bytes[pi] == 32u8 || rl_bytes[pi] == 9u8) {
+            pi = pi + 1u64
+        }
+        let st = pi
+        while pi < rl_bytes.len() && rl_bytes[pi] != 32u8 && rl_bytes[pi] != 9u8 {
+            pi = pi + 1u64
+        }
+        if pi > st {
+            parts.push(std.text.from_utf8_slice(rl_bytes[st..pi]) ?? "")
+        }
+    }
+    if parts.len() < 2u64 {
+        fail http_err("malformed_request_line", "HTTP request line must contain method and target")
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = if parts.len() >= 3u64 { parts[2].clone() } else { "HTTP/1.1" }
+
+    // Split target into path and query
+    let tb: [u8] = target
+    let q_pos = tb.len()
+    for i in 0..tb.len() {
+        if tb[i] == 63u8 {
+            q_pos = i
+            break
+        }
+    }
+    let path = std.text.from_utf8_slice(tb[0..q_pos]) ?? target.clone()
+    let query = if q_pos + 1u64 < tb.len() {
+        std.text.from_utf8_slice(tb[q_pos + 1u64..tb.len()]) ?? ""
+    } else {
+        ""
+    }
+
+    // Parse headers
+    let headers = Vec.new<HttpHeader>()
+    let content_length: Option<u64> = .None
+    for idx in 1..lines.len() {
+        let ln = lines[idx]
+        if ln.trim().is_empty() {
+            continue
+        }
+        let lnb: [u8] = ln
+        let colon = lnb.len()
+        for ci in 0..lnb.len() {
+            if lnb[ci] == 58u8 {
+                colon = ci
+                break
+            }
+        }
+        if colon < lnb.len() {
+            let hname = (std.text.from_utf8_slice(lnb[0..colon]) ?? "").trim()
+            let hval = (std.text.from_utf8_slice(lnb[colon + 1u64..lnb.len()]) ?? "").trim()
+            if !hname.is_empty() {
+                if agent_iphone_core.ascii_lower(hname) == "content-length" {
+                    let parsed_cl: Option<u64> = try {
+                        .Some(std.num.parse_u64(hval)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    let .Some(cl_val) = parsed_cl else {
+                        fail http_err("malformed_content_length", "Invalid Content-Length header")
+                    }
+                    content_length = .Some(cl_val)
+                }
+                headers.push(HttpHeader { name: hname, value: hval })
+            }
+        }
+    }
+
+    let body = if body_start < bytes.len() {
+        let avail = bytes.len() - body_start
+        let take = match content_length {
+            .Some(cl) => if cl < avail { cl } else { avail },
+            .None => avail,
+        }
+        std.text.from_utf8_slice(bytes[body_start..body_start + take]) ?? ""
+    } else {
+        ""
+    }
+
+    HttpRequest {
+        method,
+        target,
+        path,
+        query,
+        version,
+        headers: move headers,
+        body,
+    }
+}
+
+pub fn http_status_reason(status_code: u16) -> str {
+    match status_code {
+        200u16 => "OK",
+        201u16 => "Created",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        302u16 => "Found",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        413u16 => "Payload Too Large",
+        429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+/// Format a single Server-Sent Event frame (`event: <name>\ndata: <payload>\n\n`).
+pub fn format_sse_frame(event_name: str, data: str) -> str {
+    let clean_data = enforce_single_line_json(data)
+    "event: ${event_name}\ndata: ${clean_data}\n\n"
+}
+
+/// Format a resumable Server-Sent Event frame with optional `id:` line for Streamable HTTP.
+pub fn format_sse_event(event_id: str, event_name: str, data: str) -> str {
+    let clean_data = enforce_single_line_json(data)
+    let id_trim = event_id.trim()
+    if id_trim.is_empty() {
+        return "event: ${event_name}\ndata: ${clean_data}\n\n"
+    }
+    "id: ${id_trim}\nevent: ${event_name}\ndata: ${clean_data}\n\n"
+}
+
+// ============================================================================
+// MCP 2025-11-25 Elicitation Helpers (`elicitation/create` form + url modes)
+// ============================================================================
+
+/// Client-declared MCP elicitation support (`initialize.params.capabilities.elicitation`).
+@derive(Copy, Eq, Show)
+pub struct ElicitationCaps {
+    pub form: bool = false
+    pub url: bool = false
+}
+
+pub fn ElicitationCaps.from_capabilities(caps: std.json.Value) -> ElicitationCaps {
+    match caps.get_view("elicitation") {
+        .Some(.Object { keys, .. }) => {
+            if keys.len() == 0u64 {
+                return ElicitationCaps { form: true, url: false }
+            }
+            let has_form = false
+            let has_url = false
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "form" { has_form = true }
+                if k == "url" { has_url = true }
+            }
+            ElicitationCaps { form: has_form, url: has_url }
+        }
+        _ => ElicitationCaps { form: false, url: false },
+    }
+}
+
+pub fn ElicitationCaps.any(c: ElicitationCaps) -> bool {
+    c.form || c.url
+}
+
+/// Fail-closed check blocking credential/PIN/OTP/secret fields in MCP form elicitation.
+pub fn is_sensitive_elicitation_field(name: str) -> bool {
+    let low = agent_iphone_core.ascii_lower(name.trim())
+    let compact = low.replace("_", "").replace("-", "")
+    if low == "pin" || low == "otp" || low == "cvv" || low == "cvc" || low == "ssn" || low == "2fa" || low == "mfa" || low == "totp" {
+        return true
+    }
+    if compact.contains("password")
+        || compact.contains("passwd")
+        || compact.contains("passcode")
+        || compact.contains("secret")
+        || compact.contains("token")
+        || compact.contains("credential")
+        || compact.contains("apikey")
+        || compact.contains("seed")
+        || compact.contains("mnemonic")
+        || compact.contains("privatekey")
+    {
+        return true
+    }
+    false
+}
+
+/// Validate a URL-mode elicitation target: only `https://` or loopback `http://`, no `@` or control chars.
+pub fn validate_elicitation_url(url: str) -> Result<str, HttpServerError> {
+    let trimmed = url.trim()
+    let raw_bytes: [u8] = trimmed
+    for i in 0..raw_bytes.len() {
+        if raw_bytes[i] < 32u8 || raw_bytes[i] == 127u8 {
+            return .Err(http_err("invalid_elicitation_url", "Elicitation URL contains control characters"))
+        }
+    }
+    let is_https = trimmed.starts_with("https://")
+    let is_http = trimmed.starts_with("http://")
+    if !is_https && !is_http {
+        return .Err(http_err("invalid_elicitation_url", "Elicitation URL scheme must be https or loopback http"))
+    }
+    let prefix_len = if is_https { 8u64 } else { 7u64 }
+    let rest = std.text.from_utf8_slice(raw_bytes[prefix_len..raw_bytes.len()]) ?? ""
+    let rb: [u8] = rest
+    let auth_end = rb.len()
+    for i in 0..rb.len() {
+        if rb[i] == 47u8 || rb[i] == 63u8 || rb[i] == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = std.text.from_utf8_slice(rb[0..auth_end]) ?? ""
+    if authority.is_empty() || authority.contains("@") {
+        return .Err(http_err("invalid_elicitation_url", "Elicitation URL missing host or contains userinfo"))
+    }
+    let host = if authority.starts_with("[") {
+        let ab: [u8] = authority
+        let close_pos = ab.len()
+        for i in 0..ab.len() {
+            if ab[i] == 93u8 {
+                close_pos = i
+                break
+            }
+        }
+        std.text.from_utf8_slice(ab[1..close_pos]) ?? ""
+    } else {
+        let ab: [u8] = authority
+        let colon_pos = ab.len()
+        for i in 0..ab.len() {
+            if ab[i] == 58u8 {
+                colon_pos = i
+                break
+            }
+        }
+        std.text.from_utf8_slice(ab[0..colon_pos]) ?? authority.clone()
+    }
+    if !is_https && !is_loopback_bind(host) {
+        return .Err(http_err("invalid_elicitation_url", "Plain http elicitation URL is only allowed for loopback hosts"))
+    }
+    .Ok(trimmed.clone())
+}
+
+/// Build a compact single-line JSON-RPC `elicitation/create` form-mode request.
+/// Rejects schemas containing sensitive credential/PIN/OTP fields fail-closed.
+pub fn build_elicitation_form_request(
+    req_id: u64,
+    message: str,
+    requested_schema_json: str,
+    caps: ElicitationCaps,
+) -> Result<str, HttpServerError> {
+    if !caps.form {
+        return .Err(http_err("elicitation_unsupported", "Client does not support form elicitation"))
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(requested_schema_json)
+    let .Ok(schema_val) = parsed else {
+        return .Err(http_err("invalid_elicitation_schema", "requestedSchema must be valid JSON"))
+    }
+    if schema_val.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if is_sensitive_elicitation_field(k) {
+                return .Err(http_err(
+                    "sensitive_elicitation_field",
+                    "Refusing to request sensitive field '${k}' via form elicitation; use phone_wait_auth or URL mode",
+                ))
+            }
+        }
+    }
+    let compact_schema = enforce_single_line_json(requested_schema_json)
+    let w = std.json.Writer.with_capacity(compact_schema.len() + message.len() + 160u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", req_id)
+    w.field_str("method", "elicitation/create")
+    w.key("params")
+    w.begin_object()
+    w.field_str("mode", "form")
+    w.field_str("message", message)
+    w.key("requestedSchema")
+    let _ = try { w.raw(compact_schema)? } catch { std.json.Bad { .. } => w.str("{}") }
+    w.end_object()
+    w.end_object()
+    .Ok(enforce_single_line_json(w.finish()))
+}
+
+/// Build a compact single-line JSON-RPC `elicitation/create` URL-mode request.
+pub fn build_elicitation_url_request(
+    req_id: u64,
+    message: str,
+    url: str,
+    elicitation_id: str,
+    caps: ElicitationCaps,
+) -> Result<str, HttpServerError> {
+    if !caps.url {
+        return .Err(http_err("elicitation_unsupported", "Client does not support URL elicitation"))
+    }
+    if elicitation_id.trim().is_empty() {
+        return .Err(http_err("invalid_elicitation_id", "elicitationId must not be empty"))
+    }
+    let clean_url = match validate_elicitation_url(url) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    let w = std.json.Writer.with_capacity(clean_url.len() + message.len() + 192u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", req_id)
+    w.field_str("method", "elicitation/create")
+    w.key("params")
+    w.begin_object()
+    w.field_str("mode", "url")
+    w.field_str("message", message)
+    w.field_str("url", clean_url)
+    w.field_str("elicitationId", elicitation_id)
+    w.end_object()
+    w.end_object()
+    .Ok(enforce_single_line_json(w.finish()))
+}
+
+/// Build a compact single-line `notifications/elicitation/complete` notification.
+pub fn build_elicitation_complete_notification(elicitation_id: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "notifications/elicitation/complete")
+    w.key("params")
+    w.begin_object()
+    w.field_str("elicitationId", elicitation_id)
+    w.end_object()
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Build fallback guidance JSON when a client does not advertise MCP elicitation capabilities.
+pub fn build_elicitation_fallback_guidance(mode: str, message: str, action_hint: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("elicitation_supported", false)
+    w.field_str("requested_mode", mode)
+    w.field_str("fallback_tool", action_hint)
+    w.field_str("message", message)
+    w.field_str("approval_flow", "approval_card_or_wait_auth")
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Build a complete HTTP/1.1 response message.
+pub fn build_http_response(
+    status_code: u16,
+    content_type: str,
+    body: str,
+    cors_origin: str,
+) -> str {
+    let reason = http_status_reason(status_code)
+    let eff_body = if status_code == 204u16 { "" } else { body.clone() }
+    let body_bytes: [u8] = eff_body
+    let out = std.bytes.Bytes.with_capacity(body_bytes.len() + 256u64)
+    out.push_str("HTTP/1.1 ${status_code} ${reason}\r\n")
+    if !content_type.is_empty() && status_code != 204u16 {
+        out.push_str("Content-Type: ${content_type}\r\n")
+    }
+    out.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    if content_type.starts_with("text/event-stream") {
+        out.push_str("Cache-Control: no-cache\r\n")
+    } else {
+        out.push_str("Cache-Control: no-store\r\n")
+    }
+    let cors = cors_origin.trim()
+    if !cors.is_empty() {
+        out.push_str("Access-Control-Allow-Origin: ${cors}\r\n")
+        out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id\r\n")
+        out.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if body_bytes.len() > 0u64 {
+        out.push_bytes(body_bytes)
+    }
+    out.to_str() ?? ""
+}
+
+/// Build a complete HTTP/1.1 `text/event-stream` SSE response for a single event payload.
+pub fn build_sse_response(event_name: str, data_json: str, cors_origin: str) -> str {
+    let sse_body = format_sse_frame(event_name, data_json)
+    build_http_response(200u16, "text/event-stream", sse_body, cors_origin)
+}
+
+// ============================================================================
+// Route Dispatcher & Auth Guard
+// ============================================================================
+
+priv fn http_check_mcp_auth(
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+    req: HttpRequest,
+) -> bool needs { std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let static_tok = cfg.bearer_token.trim()
+    let auth_hdr = req.header("authorization")
+
+    if !static_tok.is_empty() {
+        let .Some(hdr) = auth_hdr else { return false }
+        let .Some(presented) = extract_bearer_token(hdr) else { return false }
+        return ct_str_eq(presented, static_tok)
+    }
+
+    if auth_hdr is .Some(hdr) {
+        if cfg.oauth_enabled {
+            return oauth.validate_bearer_header(hdr).is_some()
+        }
+        return false
+    }
+
+    if cfg.require_auth || cfg.oauth_enabled {
+        return false
+    }
+    true
+}
+
+priv fn http_json_field_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Dispatch one parsed HTTP request for the Streamable-HTTP MCP + OAuth 2.1 server.
+/// Returns `(status_code, content_type, body)`.
+pub fn handle_http_mcp_request(
+    mut server: McpServer,
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+    req: HttpRequest,
+) -> (u16, str, str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} {
+    if req.method == "OPTIONS" {
+        return (204u16, "text/plain", "")
+    }
+
+    // 1. Health check (`GET /healthz` and `/health`)
+    if req.method == "GET" && (req.path == "/healthz" || req.path == "/health") {
+        let body = "{\"ok\":true,\"server\":\"${MCP_SERVER_NAME}\",\"version\":\"${MCP_SERVER_VERSION}\",\"studio_uri\":\"${STUDIO_RESOURCE_URI}\"}"
+        return (200u16, "application/json", body)
+    }
+
+    // 1b. SEP-1865 Studio MCP App HTML & Resource Descriptor (`GET /studio`, `GET /ui/studio`, `GET /api/studio/resources`)
+    if req.method == "GET" && (req.path == "/studio" || req.path == "/ui/studio") {
+        let mode_label = if server.config.mock { "mock" } else { "live" }
+        return (200u16, "text/html; charset=utf-8", render_studio_mcp_app_html(mode_label))
+    }
+    if req.method == "GET" && (req.path == "/api/studio/resources" || req.path == "/.well-known/mcp-apps") {
+        let res_list = handle_resources_list()
+        return (200u16, "application/json", res_list)
+    }
+
+    // 2. OAuth 2.1 Discovery Metadata (RFC 8414 & RFC 9728)
+    if req.method == "GET" && req.path == "/.well-known/oauth-authorization-server" {
+        if !cfg.oauth_enabled {
+            return (
+                403u16,
+                "application/json",
+                "{\"error\":\"oauth_disabled\",\"error_description\":\"OAuth endpoints are disabled on this server\"}",
+            )
+        }
+        return (200u16, "application/json", oauth.metadata_json())
+    }
+    if req.method == "GET" && req.path == "/.well-known/oauth-protected-resource" {
+        if !cfg.oauth_enabled {
+            return (
+                403u16,
+                "application/json",
+                "{\"error\":\"oauth_disabled\",\"error_description\":\"OAuth endpoints are disabled on this server\"}",
+            )
+        }
+        return (200u16, "application/json", oauth.protected_resource_metadata_json())
+    }
+
+    // 3. OAuth 2.1 Dynamic Client Registration (`POST /oauth/register` or `/register`)
+    if req.method == "POST" && (req.path == "/oauth/register" || req.path == "/register") {
+        if !cfg.oauth_enabled {
+            return (
+                403u16,
+                "application/json",
+                "{\"error\":\"oauth_disabled\",\"error_description\":\"OAuth endpoints are disabled on this server\"}",
+            )
+        }
+        let res: Result<str, OAuthError> = try oauth.register_client(req.body)
+        return match res {
+            .Ok(body) => (201u16, "application/json", body),
+            .Err(err) => (err.http_status, "application/json", err.to_json()),
+        }
+    }
+
+    // 4. OAuth 2.1 PKCE Authorization (`GET /oauth/authorize` or `POST /oauth/authorize`)
+    if (req.method == "GET" || req.method == "POST") && req.path == "/oauth/authorize" {
+        if !cfg.oauth_enabled {
+            return (
+                403u16,
+                "application/json",
+                "{\"error\":\"oauth_disabled\",\"error_description\":\"OAuth endpoints are disabled on this server\"}",
+            )
+        }
+        let client_id = ""
+        let redirect_uri = ""
+        let code_challenge = ""
+        let challenge_method = "S256"
+        let state = ""
+
+        if req.method == "GET" {
+            client_id = req.query_param("client_id") ?? ""
+            redirect_uri = req.query_param("redirect_uri") ?? ""
+            code_challenge = req.query_param("code_challenge") ?? ""
+            challenge_method = req.query_param("code_challenge_method") ?? "S256"
+            state = req.query_param("state") ?? ""
+        } else {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(req.body)
+            match parsed {
+                .Ok(v) => {
+                    client_id = http_json_field_str(v, "client_id")
+                    redirect_uri = http_json_field_str(v, "redirect_uri")
+                    code_challenge = http_json_field_str(v, "code_challenge")
+                    let cm = http_json_field_str(v, "code_challenge_method")
+                    challenge_method = if cm.is_empty() { "S256" } else { cm }
+                    state = http_json_field_str(v, "state")
+                }
+                .Err(_) => {
+                    client_id = http_form_param(req.body, "client_id") ?? ""
+                    redirect_uri = http_form_param(req.body, "redirect_uri") ?? ""
+                    code_challenge = http_form_param(req.body, "code_challenge") ?? ""
+                    challenge_method = http_form_param(req.body, "code_challenge_method") ?? "S256"
+                    state = http_form_param(req.body, "state") ?? ""
+                }
+            }
+        }
+
+        let code_res: Result<str, OAuthError> = try oauth.issue_auth_code(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            challenge_method,
+        )
+        return match code_res {
+            .Ok(code) => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_str("code", code)
+                w.field_str("redirect_uri", redirect_uri)
+                if !state.is_empty() {
+                    w.field_str("state", state)
+                }
+                w.end_object()
+                (200u16, "application/json", enforce_single_line_json(w.finish()))
+            }
+            .Err(err) => (err.http_status, "application/json", err.to_json()),
+        }
+    }
+
+    // 5. OAuth 2.1 PKCE Token Exchange (`POST /oauth/token`)
+    if req.method == "POST" && req.path == "/oauth/token" {
+        if !cfg.oauth_enabled {
+            return (
+                403u16,
+                "application/json",
+                "{\"error\":\"oauth_disabled\",\"error_description\":\"OAuth endpoints are disabled on this server\"}",
+            )
+        }
+        let ct = agent_iphone_core.ascii_lower(req.header("content-type") ?? "")
+        let grant_type = "authorization_code"
+        let code = ""
+        let client_id = ""
+        let redirect_uri = ""
+        let code_verifier = ""
+
+        if ct.starts_with("application/x-www-form-urlencoded") {
+            grant_type = http_form_param(req.body, "grant_type") ?? "authorization_code"
+            code = http_form_param(req.body, "code") ?? ""
+            client_id = http_form_param(req.body, "client_id") ?? ""
+            redirect_uri = http_form_param(req.body, "redirect_uri") ?? ""
+            code_verifier = http_form_param(req.body, "code_verifier") ?? ""
+        } else {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(req.body)
+            let .Ok(v) = parsed else {
+                let err = OAuthError.bad_request("invalid_request", "Invalid JSON token request body")
+                return (400u16, "application/json", err.to_json())
+            }
+            let gt = http_json_field_str(v, "grant_type")
+            grant_type = if gt.is_empty() { "authorization_code" } else { gt }
+            code = http_json_field_str(v, "code")
+            client_id = http_json_field_str(v, "client_id")
+            redirect_uri = http_json_field_str(v, "redirect_uri")
+            code_verifier = http_json_field_str(v, "code_verifier")
+        }
+
+        if grant_type != "authorization_code" {
+            let err = OAuthError.bad_request(
+                "unsupported_grant_type",
+                "Only grant_type='authorization_code' is supported",
+            )
+            return (400u16, "application/json", err.to_json())
+        }
+
+        let tok_res: Result<OAuthTokenResponse, OAuthError> = try oauth.exchange_code_for_token(
+            code,
+            client_id,
+            redirect_uri,
+            code_verifier,
+        )
+        return match tok_res {
+            .Ok(tok) => (200u16, "application/json", tok.to_json()),
+            .Err(err) => (err.http_status, "application/json", err.to_json()),
+        }
+    }
+
+    // 6. Streamable-HTTP MCP Endpoint (`POST /mcp`, `GET /mcp`, `DELETE /mcp`)
+    if req.path == "/mcp" {
+        if !http_check_mcp_auth(mut oauth, cfg, req) {
+            return (
+                401u16,
+                "application/json",
+                "{\"ok\":false,\"error\":\"unauthorized\",\"message\":\"Valid Bearer token required\"}",
+            )
+        }
+
+        if req.method == "POST" {
+            let accept = agent_iphone_core.ascii_lower(req.header("accept") ?? "")
+            let wants_sse = accept.contains("text/event-stream")
+            let sess_id = req.header("mcp-session-id") ?? ""
+            match server.handle_json_line(req.body) {
+                .Some(resp_json) => {
+                    if wants_sse {
+                        return (200u16, "text/event-stream", format_sse_event(sess_id, "message", resp_json))
+                    }
+                    return (200u16, "application/json", resp_json)
+                }
+                .None => {
+                    return (202u16, "application/json", "")
+                }
+            }
+        }
+
+        if req.method == "GET" {
+            let body = "event: endpoint\ndata: /mcp\n\nevent: studio\ndata: {\"uri\":\"${STUDIO_RESOURCE_URI}\",\"protocol\":\"${SEP_1865_UI_PROTOCOL_VERSION}\"}\n\n: keepalive\n\n"
+            return (200u16, "text/event-stream", body)
+        }
+
+        if req.method == "DELETE" {
+            return (204u16, "text/plain", "")
+        }
+
+        return (405u16, "application/json", "{\"ok\":false,\"error\":\"method_not_allowed\"}")
+    }
+
+    (404u16, "application/json", "{\"ok\":false,\"error\":\"not_found\"}")
+}
+
+// ============================================================================
+// Live TCP HTTP/1.1 Server Loop over `std.sys.Net`
+// ============================================================================
+
+priv fn http_extract_content_length_from_head(head_bytes: [u8]) -> u64 {
+    let head_str = std.text.from_utf8_slice(head_bytes) ?? ""
+    let hb: [u8] = head_str
+    let i: u64 = 0u64
+    while i < hb.len() {
+        let start = i
+        while i < hb.len() && hb[i] != 10u8 {
+            i = i + 1u64
+        }
+        let end = if i > start && hb[i - 1u64] == 13u8 { i - 1u64 } else { i }
+        let line = std.text.from_utf8_slice(hb[start..end]) ?? ""
+        let lnb: [u8] = line
+        let colon = lnb.len()
+        for ci in 0..lnb.len() {
+            if lnb[ci] == 58u8 {
+                colon = ci
+                break
+            }
+        }
+        if colon < lnb.len() {
+            let hname = agent_iphone_core.ascii_lower(
+                (std.text.from_utf8_slice(lnb[0..colon]) ?? "").trim(),
+            )
+            if hname == "content-length" {
+                let hval = (std.text.from_utf8_slice(lnb[colon + 1u64..lnb.len()]) ?? "").trim()
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(hval)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if parsed is .Some(n) {
+                    return n
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn http_read_request_from_fd(
+    fd: std.os.Fd,
+) -> Option<HttpRequest> needs { std.sys.Net } fails { HttpServerError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let split_opt: Option<(u64, u64)> = .None
+
+    // Phase 1: Read until header delimiter `\r\n\r\n` (or `\n\n`)
+    while split_opt.is_none() {
+        if buf.len() > HTTP_MAX_HEADER_BYTES {
+            fail http_err("headers_too_large", "HTTP request headers exceeded 32 KiB")
+        }
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, 4096u64)
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => fail http_err("tcp_recv", "I/O error reading HTTP headers"),
+        }
+        if n == 0u64 {
+            if buf.is_empty() {
+                return .None
+            }
+            break
+        }
+        split_opt = http_find_header_split(buf.view_of())
+    }
+
+    // Phase 2: Read remaining body bytes per Content-Length
+    if split_opt is .Some((head_end, body_start)) {
+        let view = buf.view_of()
+        let content_len = http_extract_content_length_from_head(view[0..head_end])
+        if content_len > HTTP_MAX_BODY_BYTES {
+            fail http_err("body_too_large", "HTTP request body exceeds 4 MiB limit")
+        }
+        let target_total = body_start + content_len
+        while buf.len() < target_total {
+            let rem = target_total - buf.len()
+            let want = if rem > 8192u64 { 8192u64 } else { rem }
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, want)
+            let n = match n_res {
+                .Ok(v) => v,
+                .Err(_) => fail http_err("tcp_recv", "I/O error reading HTTP body"),
+            }
+            if n == 0u64 {
+                break
+            }
+        }
+    }
+
+    let raw_str = buf.to_str() ?? ""
+    .Some(parse_http_request(raw_str)?)
+}
+
+priv fn http_send_all(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let bytes: [u8] = text
+    let _ = try std.sys.Net.send(fd, bytes)
+}
+
+priv fn handle_tcp_http_client(
+    move cfd: std.os.Fd,
+    mut server: McpServer,
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} {
+    defer { let _ = try std.sys.Net.close(move cfd) }
+    let req_res: Result<Option<HttpRequest>, HttpServerError> = try http_read_request_from_fd(cfd)
+    match req_res {
+        .Ok(.Some(req)) => {
+            let (status, ct, body) = handle_http_mcp_request(mut server, mut oauth, cfg, req)
+            let wire = build_http_response(status, ct, body, cfg.cors_origin)
+            http_send_all(cfd, wire)
+            true
+        }
+        .Ok(.None) => false,
+        .Err(err) => {
+            let status: u16 = if err.code == "body_too_large" { 413u16 } else { 400u16 }
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("error", err.code)
+            w.field_str("message", err.message)
+            w.end_object()
+            let wire = build_http_response(status, "application/json", w.finish(), cfg.cors_origin)
+            http_send_all(cfd, wire)
+            true
+        }
+    }
+}
+
+priv fn serve_http_accept_loop(
+    listener: std.os.Fd,
+    mut server: McpServer,
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+    max_requests: u64,
+) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} {
+    let handled: u64 = 0u64
+    while max_requests == 0u64 || handled < max_requests {
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        let cfd = match move acc_res {
+            .Ok(f) => move f,
+            .Err(_) => break,
+        }
+        let did_handle = handle_tcp_http_client(move cfd, mut server, mut oauth, cfg)
+        if did_handle {
+            handled = handled + 1u64
+        }
+    }
+    handled
+}
+
+/// Bind a loopback TCP listener, publish its bound port on `port_ch`, and serve `max_requests`
+/// HTTP MCP requests (`0` = infinite loop). Returns the number of handled requests.
+pub fn serve_http_on_port_channel(
+    mut server: McpServer,
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+    max_requests: u64,
+    port_ch: std.sync.Channel<u16>,
+) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} fails { HttpServerError } {
+    errdefer { let _ = port_ch.try_send(0u16) }
+    if !is_loopback_bind(cfg.bind_host) {
+        fail http_err(
+            "non_loopback_bind",
+            "Refusing to bind Streamable HTTP MCP server to non-loopback host '${cfg.bind_host}'",
+        )
+    }
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port: cfg.port },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail http_err("tcp_listen", "Failed to bind loopback TCP listener"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => fail http_err("tcp_port", "Failed querying local_port on TCP listener"),
+    }
+    let _ = port_ch.try_send(bound_port)
+    serve_http_accept_loop(listener, mut server, mut oauth, cfg, max_requests)
+}
+
+/// Bind a loopback TCP listener and serve HTTP MCP requests (`max_requests == 0` runs forever;
+/// `max_requests > 0` serves N requests cleanly and returns).
+pub fn serve_http_once_or_loop(
+    mut server: McpServer,
+    mut oauth: OAuthStore,
+    cfg: HttpMcpConfig,
+    max_requests: u64,
+) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} fails { HttpServerError } {
+    if !is_loopback_bind(cfg.bind_host) {
+        fail http_err(
+            "non_loopback_bind",
+            "Refusing to bind Streamable HTTP MCP server to non-loopback host '${cfg.bind_host}'",
+        )
+    }
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port: cfg.port },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail http_err("tcp_listen", "Failed to bind loopback TCP listener"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    serve_http_accept_loop(listener, mut server, mut oauth, cfg, max_requests)
+}
+
+// ============================================================================
+// Live TCP Loopback Integration Test
+// ============================================================================
+
+priv fn test_http_server_worker(
+    runtime_dir: str,
+    cfg: HttpMcpConfig,
+    max_requests: u64,
+    port_ch: std.sync.Channel<u16>,
+) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_core.QuickJsService,
+} fails { HttpServerError } {
+    let srv_cfg = McpServerConfig {
+        allow_control: false,
+        mock: true,
+        no_daemon: true,
+        lock_policy: .Advisory,
+        runtime_dir: runtime_dir.clone(),
+        socket_path: "",
+    }
+    let srv = McpServer.new(move srv_cfg)
+    let oauth = OAuthStore.new(OAuthConfig.for_issuer("http://127.0.0.1:8787"))
+    serve_http_on_port_channel(mut srv, mut oauth, cfg, max_requests, port_ch)?
+}
+
+priv fn test_tcp_http_exchange(
+    port: u16,
+    raw_request: str,
+) -> str needs { std.sys.Net } fails { HttpServerError } {
+    let cfd = try {
+        std.sys.Net.connect(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port },
+            .None,
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail http_err("tcp_connect", "Failed connecting to loopback HTTP server"),
+    }
+    defer { let _ = try std.sys.Net.close(move cfd) }
+
+    let req_bytes: [u8] = raw_request
+    try {
+        std.sys.Net.send(cfd, req_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail http_err("tcp_send", "Failed sending HTTP request"),
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut resp_buf, 4096u64)
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => fail http_err("tcp_recv", "Failed reading HTTP response"),
+        }
+    }
+    resp_buf.to_str() ?? ""
+}
+
+priv fn test_http_client_9_requests(
+    port_ch: std.sync.Channel<u16>,
+) needs { std.sys.Net } fails { HttpServerError } {
+    let port = match try port_ch.recv() {
+        .Ok(p) => p,
+        .Err(_) => fail http_err("chan_closed", "Port channel closed"),
+    }
+    if port == 0u16 {
+        fail http_err("bad_port", "Server failed to bind ephemeral port")
+    }
+
+    // 1. GET /healthz
+    let h_resp = test_tcp_http_exchange(
+        port,
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )?
+    if !h_resp.starts_with("HTTP/1.1 200 OK") || !h_resp.contains("\"server\":\"agent-iphone-mcp\"") {
+        fail http_err("assert_healthz", "Unexpected /healthz response")
+    }
+
+    // 2. GET /.well-known/oauth-authorization-server
+    let oa_resp = test_tcp_http_exchange(
+        port,
+        "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )?
+    if !oa_resp.starts_with("HTTP/1.1 200 OK") || !oa_resp.contains("\"code_challenge_methods_supported\":[\"S256\"]") {
+        fail http_err("assert_oauth_meta", "Unexpected OAuth metadata response")
+    }
+
+    // 3. POST /mcp without Bearer token -> 401 Unauthorized
+    let unauth_resp = test_tcp_http_exchange(
+        port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    )?
+    if !unauth_resp.starts_with("HTTP/1.1 401 Unauthorized") {
+        fail http_err("assert_401", "Expected 401 Unauthorized")
+    }
+
+    // 4. POST /oauth/register
+    let dcr_body = "{\"client_name\":\"tcp-test\",\"redirect_uris\":[\"http://127.0.0.1:4321/cb\"]}"
+    let dcr_bytes: [u8] = dcr_body
+    let dcr_resp = test_tcp_http_exchange(
+        port,
+        "POST /oauth/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${dcr_bytes.len()}\r\n\r\n${dcr_body}",
+    )?
+    if !dcr_resp.starts_with("HTTP/1.1 201 Created") {
+        fail http_err("assert_dcr", "Expected 201 Created on DCR")
+    }
+    let dcr_raw: [u8] = dcr_resp
+    let dcr_json_str = match http_find_header_split(dcr_raw) {
+        .Some((_, bs)) => std.text.from_utf8_slice(dcr_raw[bs..dcr_raw.len()]) ?? "",
+        .None => "",
+    }
+    let dcr_val = try { std.json.Value.parse(dcr_json_str)? } catch { std.json.Bad { .. } => fail http_err("parse_dcr", "Invalid DCR JSON") }
+    let cid = http_json_field_str(dcr_val, "client_id")
+    if !cid.starts_with("cid_") {
+        fail http_err("assert_cid", "Unexpected client_id")
+    }
+
+    // 5. GET /oauth/authorize (RFC 7636 S256)
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let auth_resp = test_tcp_http_exchange(
+        port,
+        "GET /oauth/authorize?client_id=${cid}&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb&code_challenge=${challenge}&code_challenge_method=S256 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )?
+    if !auth_resp.starts_with("HTTP/1.1 200 OK") {
+        fail http_err("assert_auth", "Expected 200 OK on authorize")
+    }
+    let auth_raw: [u8] = auth_resp
+    let auth_json_str = match http_find_header_split(auth_raw) {
+        .Some((_, bs)) => std.text.from_utf8_slice(auth_raw[bs..auth_raw.len()]) ?? "",
+        .None => "",
+    }
+    let auth_val = try { std.json.Value.parse(auth_json_str)? } catch { std.json.Bad { .. } => fail http_err("parse_auth", "Invalid auth JSON") }
+    let auth_code = http_json_field_str(auth_val, "code")
+    if !auth_code.starts_with("ac_") {
+        fail http_err("assert_code", "Unexpected auth_code")
+    }
+
+    // 6. POST /oauth/token
+    let tok_body = "{\"grant_type\":\"authorization_code\",\"client_id\":\"${cid}\",\"code\":\"${auth_code}\",\"redirect_uri\":\"http://127.0.0.1:4321/cb\",\"code_verifier\":\"${verifier}\"}"
+    let tok_bytes: [u8] = tok_body
+    let tok_resp = test_tcp_http_exchange(
+        port,
+        "POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${tok_bytes.len()}\r\n\r\n${tok_body}",
+    )?
+    if !tok_resp.starts_with("HTTP/1.1 200 OK") {
+        fail http_err("assert_tok", "Expected 200 OK on token")
+    }
+    let tok_raw: [u8] = tok_resp
+    let tok_json_str = match http_find_header_split(tok_raw) {
+        .Some((_, bs)) => std.text.from_utf8_slice(tok_raw[bs..tok_raw.len()]) ?? "",
+        .None => "",
+    }
+    let tok_val = try { std.json.Value.parse(tok_json_str)? } catch { std.json.Bad { .. } => fail http_err("parse_tok", "Invalid token JSON") }
+    let access_token = http_json_field_str(tok_val, "access_token")
+    if !access_token.starts_with("at_") {
+        fail http_err("assert_at", "Unexpected access_token")
+    }
+
+    // 7. POST /mcp — JSON-RPC initialize (application/json)
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"http-test\",\"version\":\"1.0\"}}}"
+    let init_bytes: [u8] = init_body
+    let init_resp = test_tcp_http_exchange(
+        port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${access_token}\r\nContent-Type: application/json\r\nContent-Length: ${init_bytes.len()}\r\n\r\n${init_body}",
+    )?
+    if !init_resp.starts_with("HTTP/1.1 200 OK") || !init_resp.contains("\"protocolVersion\":\"2024-11-05\"") {
+        fail http_err("assert_init", "Unexpected MCP initialize response")
+    }
+
+    // 8. POST /mcp — JSON-RPC tools/list (Accept: text/event-stream -> SSE framing)
+    let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    let list_bytes: [u8] = list_body
+    let list_resp = test_tcp_http_exchange(
+        port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${access_token}\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${list_bytes.len()}\r\n\r\n${list_body}",
+    )?
+    if !list_resp.starts_with("HTTP/1.1 200 OK") || !list_resp.contains("event: message\ndata: ") || !list_resp.contains("\"phone_observe\"") {
+        fail http_err("assert_sse", "Unexpected SSE tools/list response")
+    }
+
+    // 9. DELETE /mcp — session termination (204 No Content)
+    let del_resp = test_tcp_http_exchange(
+        port,
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${access_token}\r\n\r\n",
+    )?
+    if !del_resp.starts_with("HTTP/1.1 204 No Content") {
+        fail http_err("assert_del", "Expected 204 No Content on DELETE /mcp")
+    }
+}
+
+test "mcp_http_server_live_tcp_healthz_oauth_and_mcp_rpc" {
+    assert is_loopback_bind("127.0.0.1")
+    assert is_loopback_bind("localhost")
+    assert is_loopback_bind("::1")
+    assert !is_loopback_bind("0.0.0.0")
+    assert !is_loopback_bind("192.168.1.10")
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        agent_iphone_core.PureSha256Hasher,
+        agent_iphone_mux.NullUsbDiscovery,
+        agent_iphone_protocol.MockCryptoProbe,
+        agent_iphone_core.NullCoreDeviceTransport,
+        agent_iphone_core.QuickJsFfi,
+    } {
+      provide { agent_iphone_core.LiveQuickJsService } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_http")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rdir = std.r#test.TempDir.path(tmp)
+
+        let cfg = HttpMcpConfig {
+            bind_host: "127.0.0.1",
+            port: 0u16,
+            require_auth: false,
+            bearer_token: "",
+            oauth_enabled: true,
+            cors_origin: "",
+        }
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        // Client runs in `fork` (pure `std.sys.Net`, shareable); server runs on main thread.
+        scope {
+            let cli_task = fork {
+                test_http_client_9_requests(port_ch)?
+            }
+            errdefer std.tasks.Task.cancel(move cli_task)
+
+            let handled = test_http_server_worker(rdir, cfg, 9u64, port_ch)?
+            assert handled == 9u64
+            assert cli_task.join() is .Ok(_)
+        }
+      }
+    }
+}
+
+test "mcp_http_v050_studio_sse_and_elicitation" {
+    // 1. Resumable SSE framing
+    let ev = format_sse_event("ev-42", "message", "{\"ok\":true}\n")
+    assert ev.starts_with("id: ev-42\nevent: message\ndata: {\"ok\":true}\n\n")
+
+    // 2. Elicitation capability parsing & sensitive field fail-closed guard
+    let caps_val = std.json.Value.parse("{\"elicitation\":{}}")?
+    let caps_form = ElicitationCaps.from_capabilities(caps_val)
+    assert caps_form.form
+    assert !caps_form.url
+
+    let caps_both_val = std.json.Value.parse("{\"elicitation\":{\"form\":{},\"url\":{}}}")?
+    let caps_both = ElicitationCaps.from_capabilities(caps_both_val)
+    assert caps_both.form
+    assert caps_both.url
+
+    let ok_form = build_elicitation_form_request(
+        10u64,
+        "Confirm transfer?",
+        "{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}}}",
+        caps_form,
+    )
+    assert ok_form is .Ok(form_json) && form_json.contains("\"method\":\"elicitation/create\"") && !form_json.contains("\n")
+
+    let blocked_pin = build_elicitation_form_request(
+        11u64,
+        "Enter PIN",
+        "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"string\"}}}",
+        caps_form,
+    )
+    assert blocked_pin is .Err(HttpServerError { code: "sensitive_elicitation_field", .. })
+
+    let ok_url = build_elicitation_url_request(
+        12u64,
+        "Approve on local Studio",
+        "http://127.0.0.1:8787/studio",
+        "el-1",
+        caps_both,
+    )
+    assert ok_url is .Ok(url_json) && url_json.contains("\"mode\":\"url\"") && !url_json.contains("\n")
+
+    let bad_url = build_elicitation_url_request(
+        13u64,
+        "Remote plain http blocked",
+        "http://example.com/approve",
+        "el-2",
+        caps_both,
+    )
+    assert bad_url is .Err(HttpServerError { code: "invalid_elicitation_url", .. })
+
+    let done_note = build_elicitation_complete_notification("el-1")
+    assert done_note.contains("\"notifications/elicitation/complete\"") && !done_note.contains("\n")
+
+    let fb = build_elicitation_fallback_guidance("form", "Confirm?", "phone_wait_auth")
+    assert fb.contains("\"elicitation_supported\":false") && !fb.contains("\n")
+}

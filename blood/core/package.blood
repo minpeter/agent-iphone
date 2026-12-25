@@ -1,0 +1,48 @@
+/// Layer 3: Core automation runtime — safety policy, single human halt latch,
+/// cooperative multi-session control lock, AX selector engine (NFC + regex),
+/// UDS JSON-RPC 2.0 daemon IPC (`SO_PEERCRED`), multi-device canvas orchestrator,
+/// flows/macros, TOML user config, and deterministic mock backend.
+Package {
+    name: "agent_iphone_core"
+    caps: [.Fs, .Net, .Process, .Env, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "agent_iphone_mux", allow_ffi: true, caps: [.Fs, .Net, .Clock] }
+        Dep { name: "agent_iphone_protocol", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Env] }
+        Dep { name: "agent_iphone_vision", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Env, .Process] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "aiph_qjs_version",
+            "aiph_qjs_session_open",
+            "aiph_qjs_session_close",
+            "aiph_qjs_session_memory_bytes",
+            "aiph_qjs_session_eval",
+        ]
+        linux: Link {
+            c_sources: [
+                "c/qjs_bridge.c",
+                "c/quickjs/quickjs.c",
+                "c/quickjs/libregexp.c",
+                "c/quickjs/libunicode.c",
+                "c/quickjs/dtoa.c",
+            ]
+            c_flags: ["-std=gnu11", "-O2", "-D_GNU_SOURCE", "-Ic/quickjs", "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-implicit-fallthrough"]
+            libs: ["m", "pthread"]
+        }
+        macos: Link {
+            c_sources: [
+                "c/qjs_bridge.c",
+                "c/quickjs/quickjs.c",
+                "c/quickjs/libregexp.c",
+                "c/quickjs/libunicode.c",
+                "c/quickjs/dtoa.c",
+            ]
+            c_flags: ["-std=gnu11", "-O2", "-Ic/quickjs", "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-implicit-fallthrough"]
+            libs: ["m", "pthread"]
+        }
+    }
+}

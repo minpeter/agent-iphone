@@ -1,0 +1,363 @@
+/// Wire-exact Apple CoreDevice UniversalHID (`com.apple.coredevice.hid.universalhidservice`)
+/// & IndigoHID (`com.apple.coredevice.hid.indigo`) report builders, XPC envelopes, and
+/// `AudioOnly` HID authentication gate (`UIScreen.main.isCaptured == false` invariant).
+///
+/// Mirrors `idevice/src/services/core_device/hid.rs` and `crates/agent-iphone-protocol/src/session.rs`.
+namespace agent_iphone_protocol
+
+pub const DIGITIZER_REPORT_ID: u8 = 0x13u8
+pub const TOUCHSCREEN_REPORT_ID: u8 = 0x09u8
+pub const TOUCHSCREEN_STATE_CONTACT: u8 = 0xC2u8
+pub const TOUCHSCREEN_STATE_RELEASE: u8 = 0x02u8
+pub const TOUCHSCREEN_CONTACT_COUNT_MAX: u8 = 5u8
+pub const TOUCHSCREEN_REPORT_SIZE: u64 = 58u64
+pub const TOUCHSCREEN_CONTACTS_OFFSET: u64 = 3u64
+pub const TOUCHSCREEN_CONTACT_SIZE: u64 = 5u64
+
+pub const MAIN_KEYBOARD_REPORT_ID: u8 = 0x01u8
+pub const MAIN_KEYBOARD_USAGE_BITMAP_BYTES: u64 = 29u64
+pub const MAIN_KEYBOARD_REPORT_SIZE: u64 = 39u64
+pub const MAIN_KEYBOARD_MIN_USAGE: u16 = 0x01u16
+pub const MAIN_KEYBOARD_MAX_USAGE: u16 = 0xE7u16
+pub const MAIN_KEYBOARD_REQUESTED_SERVICE_ID: u64 = 0x100002001u64
+
+pub const FEATURE_UNIVERSAL_HID: str = "com.apple.coredevice.feature.remote.universalhidservice"
+pub const FEATURE_INDIGO_BUTTON: str = "com.apple.coredevice.feature.remote.hid.button"
+pub const FEATURE_INDIGO_KEYBOARD: str = "com.apple.coredevice.feature.remote.hid.keyboard"
+pub const FEATURE_INDIGO_DIGITIZER: str = "com.apple.coredevice.feature.remote.hid.digitizer"
+
+/// Hard invariant: default HID authentication gate uses `AudioOnly`
+/// so `UIScreen.main.isCaptured == false` on iOS.
+@derive(Copy, Eq, Show)
+pub enum HidAuthGateMode {
+    AudioOnly
+    DisplayAndAudio
+    Disabled
+}
+
+pub fn default_hid_auth_gate_mode() -> HidAuthGateMode {
+    .AudioOnly
+}
+
+/// Returns `true` iff `UIScreen.main.isCaptured` stays `false` under `mode`.
+pub fn HidAuthGateMode.preserves_uncaptured_screen(mode: HidAuthGateMode) -> bool {
+    match mode {
+        .AudioOnly => true,
+        .DisplayAndAudio => false,
+        .Disabled => true,
+    }
+}
+
+/// Validates that a CoreDevice HID event may be dispatched given the configured gate mode
+/// and whether an authenticating media stream is active.
+pub fn check_hid_auth_gate(mode: HidAuthGateMode, media_stream_active: bool) fails { ProtocolError } {
+    if mode is .Disabled {
+        return
+    }
+    if !media_stream_active {
+        fail ProtocolError {
+            code: "HID_AUTH_GATE_INACTIVE",
+            message: "CoreDevice dtuhidd drops synthetic HID events without an active authenticating AudioOnly displayservice stream",
+        }
+    }
+}
+
+/// Hardware / keyboard button state for IndigoHID.
+@derive(Copy, Eq, Show)
+pub enum HidButtonState {
+    Down
+    Up
+}
+
+pub fn HidButtonState.raw(s: HidButtonState) -> u64 {
+    match s {
+        .Down => 1u64,
+        .Up => 2u64,
+    }
+}
+
+/// Digitizer event phase for IndigoHID.
+@derive(Copy, Eq, Show)
+pub enum IndigoDigitizerEventType {
+    Start
+    Position
+    End
+}
+
+pub fn IndigoDigitizerEventType.raw(t: IndigoDigitizerEventType) -> u64 {
+    match t {
+        .Start => 0u64,
+        .Position => 1u64,
+        .End => 2u64,
+    }
+}
+
+/// One contact in a 58-byte `mainTouchscreen` HID report (`identity` in `0..5`).
+@derive(Copy, Eq, Show)
+pub struct TouchscreenContact {
+    pub identity: u8
+    pub touching: bool
+    pub x: u16
+    pub y: u16
+}
+
+priv fn hid_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn push_ts48_le(mut out: std.bytes.Bytes, ts: u64) {
+    out.push_byte((ts & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 8) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 40) & 0xFFu64).to_u8())
+}
+
+/// Build a 19-byte UniversalHID digitizer/pointer report (`0x13`).
+/// Layout: `[0x13][x:i32 LE][y:i32 LE][00 00][ts:6 LE][00 00]`.
+pub fn build_digitizer_report(x: i32, y: i32, timestamp_48: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(19u64)
+    out.push_byte(DIGITIZER_REPORT_ID)
+    out.push_u32_le(x.to_u32())
+    out.push_u32_le(y.to_u32())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_ts48_le(mut out, timestamp_48)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn new_touchscreen_buf(contact_count: u8, timestamp_48: u64) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(TOUCHSCREEN_REPORT_SIZE)
+    let i: u64 = 0u64
+    while i < TOUCHSCREEN_REPORT_SIZE {
+        r.push(0u8)
+        i = i + 1u64
+    }
+    r[0] = TOUCHSCREEN_REPORT_ID
+    r[1] = contact_count
+    r[2] = TOUCHSCREEN_CONTACT_COUNT_MAX
+    r[40] = 0x02u8
+    r[44] = (timestamp_48 & 0xFFu64).to_u8()
+    r[45] = ((timestamp_48 >> 8) & 0xFFu64).to_u8()
+    r[46] = ((timestamp_48 >> 16) & 0xFFu64).to_u8()
+    r[47] = ((timestamp_48 >> 24) & 0xFFu64).to_u8()
+    r[48] = ((timestamp_48 >> 32) & 0xFFu64).to_u8()
+    r[49] = ((timestamp_48 >> 40) & 0xFFu64).to_u8()
+    r
+}
+
+priv fn write_contact_slot(mut r: Vec<u8>, slot: u64, state: u8, x: u16, y: u16) {
+    let off = TOUCHSCREEN_CONTACTS_OFFSET + slot * TOUCHSCREEN_CONTACT_SIZE
+    r[off] = state
+    r[off + 1u64] = (x & 0xFFu16).to_u8()
+    r[off + 2u64] = ((x >> 8) & 0xFFu16).to_u8()
+    r[off + 3u64] = (y & 0xFFu16).to_u8()
+    r[off + 4u64] = ((y >> 8) & 0xFFu16).to_u8()
+}
+
+/// Build a 58-byte single-contact `mainTouchscreen` HID report (`0x09`).
+pub fn build_touchscreen_report(state: u8, x: u16, y: u16, timestamp_48: u64) -> Vec<u8> {
+    let r = new_touchscreen_buf(1u8, timestamp_48)
+    write_contact_slot(mut r, 0u64, state, x, y)
+    r
+}
+
+/// Build a 58-byte multi-touch `mainTouchscreen` HID report for up to 5 simultaneous contacts.
+pub fn build_multitouch_report(
+    contacts: [TouchscreenContact],
+    timestamp_48: u64,
+) -> Vec<u8> fails { ProtocolError } {
+    if contacts.len > TOUCHSCREEN_CONTACT_COUNT_MAX.to_u64() {
+        fail hid_err("hid_too_many_contacts", "mainTouchscreen supports at most 5 contacts")
+    }
+    let i: u64 = 0u64
+    while i < contacts.len {
+        if contacts[i].identity >= TOUCHSCREEN_CONTACT_COUNT_MAX {
+            fail hid_err("hid_bad_contact_id", "touchscreen contact identity must be 0..4")
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if contacts[j].identity == contacts[i].identity {
+                fail hid_err("hid_dup_contact_id", "duplicate touchscreen contact identity")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let r = new_touchscreen_buf(contacts.len.to_u8(), timestamp_48)
+    let s: u64 = 0u64
+    while s < contacts.len {
+        let c = contacts[s]
+        let state = (if c.touching { 0xC0u8 } else { 0x00u8 }) | c.identity
+        write_contact_slot(mut r, s, state, c.x, c.y)
+        s = s + 1u64
+    }
+    r
+}
+
+/// Build a 39-byte UniversalHID `mainKeyboard` report (`0x01` + 29-byte 232-bit usage bitmap
+/// + `00` + 6-byte LE timestamp + `00 00`).
+pub fn build_main_keyboard_report(pressed_usages: [u16], timestamp_48: u64) -> Vec<u8> fails { ProtocolError } {
+    let bitmap = Vec.with_capacity<u8>(MAIN_KEYBOARD_USAGE_BITMAP_BYTES)
+    let i: u64 = 0u64
+    while i < MAIN_KEYBOARD_USAGE_BITMAP_BYTES {
+        bitmap.push(0u8)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < pressed_usages.len {
+        let u = pressed_usages[j]
+        if u < MAIN_KEYBOARD_MIN_USAGE || u > MAIN_KEYBOARD_MAX_USAGE {
+            fail hid_err("hid_bad_usage", "keyboard usage outside 0x01..=0xE7")
+        }
+        let byte_idx = (u / 8u16).to_u64()
+        let bit_mask = (1u8 << (u % 8u16).to_u8())
+        bitmap[byte_idx] = bitmap[byte_idx] | bit_mask
+        j = j + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(MAIN_KEYBOARD_REPORT_SIZE)
+    out.push_byte(MAIN_KEYBOARD_REPORT_ID)
+    out.push_bytes(bitmap.view_of())
+    out.push_byte(0u8)
+    push_ts48_le(mut out, timestamp_48)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Wrap a UniversalHID payload dictionary in `{featureIdentifier, messageType:"Request", payload}`.
+pub fn build_universal_hid_send_report_xpc(service_id: u64, report: Vec<u8>) -> XpcValue {
+    let send_args: Vec<(str, XpcValue)> = [
+        ("_0", .Data { bytes: report.clone() }),
+        ("_1", .UInt64 { value: service_id }),
+    ]
+    let payload: Vec<(str, XpcValue)> = [
+        ("send", .Dict { entries: move send_args }),
+    ]
+    .Dict {
+        entries: [
+            ("featureIdentifier", .String { value: FEATURE_UNIVERSAL_HID }),
+            ("messageType", .String { value: "Request" }),
+            ("payload", .Dict { entries: move payload }),
+        ],
+    }
+}
+
+/// Build an `IndigoButtonEvent` XPC envelope (`com.apple.coredevice.hid.indigo`).
+pub fn build_indigo_button_event_xpc(
+    usage_page: u64,
+    usage_code: u64,
+    state: HidButtonState,
+) -> XpcValue {
+    let payload: Vec<(str, XpcValue)> = [
+        ("state", .UInt64 { value: state.raw() }),
+        ("usagePage", .UInt64 { value: usage_page }),
+        ("usageCode", .UInt64 { value: usage_code }),
+    ]
+    .Dict {
+        entries: [
+            ("messageType", .String { value: "IndigoButtonEvent" }),
+            ("payload", .Dict { entries: move payload }),
+            ("featureIdentifier", .String { value: FEATURE_INDIGO_BUTTON }),
+        ],
+    }
+}
+
+/// Build an `IndigoKeyboardButtonEvent` XPC envelope (`com.apple.coredevice.hid.indigo`).
+pub fn build_indigo_keyboard_event_xpc(usage_code: u64, state: HidButtonState) -> XpcValue {
+    let payload: Vec<(str, XpcValue)> = [
+        ("usageCode", .UInt64 { value: usage_code }),
+        ("state", .UInt64 { value: state.raw() }),
+    ]
+    .Dict {
+        entries: [
+            ("messageType", .String { value: "IndigoKeyboardButtonEvent" }),
+            ("payload", .Dict { entries: move payload }),
+            ("featureIdentifier", .String { value: FEATURE_INDIGO_KEYBOARD }),
+        ],
+    }
+}
+
+/// Build an `IndigoDigitizerEvent` XPC envelope with normalized `[0.0..=1.0]` coordinates.
+pub fn build_indigo_digitizer_event_xpc(
+    event_type: IndigoDigitizerEventType,
+    x: f64,
+    y: f64,
+) -> XpcValue {
+    let pt1: Vec<(str, XpcValue)> = [
+        ("x", .Double { value: x }),
+        ("y", .Double { value: y }),
+    ]
+    let payload: Vec<(str, XpcValue)> = [
+        ("eventType", .UInt64 { value: event_type.raw() }),
+        ("pointOne", .Dict { entries: move pt1 }),
+        ("target", .UInt64 { value: 0u64 }),
+        ("edge", .UInt64 { value: 0u64 }),
+    ]
+    .Dict {
+        entries: [
+            ("messageType", .String { value: "IndigoDigitizerEvent" }),
+            ("payload", .Dict { entries: move payload }),
+            ("featureIdentifier", .String { value: FEATURE_INDIGO_DIGITIZER }),
+        ],
+    }
+}
+
+test "proto_coredevice_hid_reports_indigo_xpc_and_audio_only_gate" {
+    // Hard invariant: AudioOnly default keeps UIScreen.main.isCaptured == false.
+    let gate = default_hid_auth_gate_mode()
+    assert gate == .AudioOnly
+    assert gate.preserves_uncaptured_screen()
+    assert !(HidAuthGateMode.DisplayAndAudio).preserves_uncaptured_screen()
+    let blocked: Result<(), ProtocolError> = try check_hid_auth_gate(gate, false)
+    assert blocked is .Err(ProtocolError { code: "HID_AUTH_GATE_INACTIVE", .. })
+    check_hid_auth_gate(gate, true)?
+
+    // 19-byte digitizer report layout
+    let dig = build_digitizer_report(100i32, -200i32, 0x010203040506u64)
+    assert dig.len() == 19u64
+    assert dig[0] == DIGITIZER_REPORT_ID
+    assert dig[11] == 0x06u8 && dig[16] == 0x01u8
+
+    // 58-byte single-touch & 2-finger multitouch reports
+    let touch = build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, 16384u16, 32768u16, 0x112233445566u64)
+    assert touch.len() == 58u64
+    assert touch[0] == TOUCHSCREEN_REPORT_ID
+    assert touch[1] == 1u8
+    assert touch[2] == 5u8
+    assert touch[3] == TOUCHSCREEN_STATE_CONTACT
+    assert touch[40] == 0x02u8
+
+    let mt = build_multitouch_report(
+        [
+            TouchscreenContact { identity: 0u8, touching: true, x: 1000u16, y: 2000u16 },
+            TouchscreenContact { identity: 1u8, touching: false, x: 3000u16, y: 4000u16 },
+        ],
+        999u64,
+    )?
+    assert mt.len() == 58u64
+    assert mt[1] == 2u8
+    assert mt[3] == 0xC0u8
+    assert mt[8] == 0x01u8
+
+    // 39-byte mainKeyboard usage bitmap ('a' = 0x04 -> byte 0 bit 4 = 0x10; Left Shift = 0xE1 -> byte 28 bit 1 = 0x02)
+    let kb = build_main_keyboard_report([0x04u16, 0xE1u16], 12345u64)?
+    assert kb.len() == 39u64
+    assert kb[0] == MAIN_KEYBOARD_REPORT_ID
+    assert kb[1] == 0x10u8
+    assert kb[29] == 0x02u8
+
+    // XPC wire encoding round-trip for UniversalHID and IndigoHID envelopes
+    let send_xpc = build_universal_hid_send_report_xpc(MAIN_KEYBOARD_REQUESTED_SERVICE_ID, kb)
+    let send_wire = encode_xpc_object(send_xpc)?
+    assert decode_xpc_object(send_wire.view_of())? == send_xpc
+
+    let btn_xpc = build_indigo_button_event_xpc(0x0Cu64, 0x40u64, .Down)
+    assert decode_xpc_object(encode_xpc_object(btn_xpc)?.view_of())? == btn_xpc
+
+    let dig_xpc = build_indigo_digitizer_event_xpc(.Start, 0.5, 0.25)
+    assert decode_xpc_object(encode_xpc_object(dig_xpc)?.view_of())? == dig_xpc
+}

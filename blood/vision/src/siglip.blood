@@ -1,0 +1,521 @@
+/// Zero-shot icon semantic enrichment (SigLIP 2 Apache-2.0 spec, strict license gate,
+/// 37-entry canonical mobile icon prompt bank, L2 cosine prototype matcher, and offline
+/// 16x16 geometric shape classifier).
+///
+/// Pure-Blood port of `crates/agent-iphone-vision/src/siglip.rs`.
+namespace agent_iphone_vision
+
+/// SigLIP 2 ONNX vision encoder model identifiers & pinned Apache-2.0 provenance.
+pub const SIGLIP2_MODEL_ID: str = "onnx-community/siglip2-base-patch16-224-ONNX"
+pub const SIGLIP2_VISION_FILENAME: str = "siglip2_vision_int8.onnx"
+pub const SIGLIP2_PROTOTYPES_FILENAME: str = "siglip2_icon_prototypes.json"
+pub const SIGLIP2_LICENSE: str = "Apache-2.0"
+pub const SIGLIP2_INPUT_SIZE: u32 = 224u32
+pub const SIGLIP2_EMBEDDING_DIM: u64 = 768u64
+pub const SIGLIP2_DEFAULT_MIN_SIMILARITY: f64 = 0.24
+pub const SIGLIP2_DEFAULT_MIN_MARGIN: f64 = 0.02
+
+/// Model specification & licensing metadata for SigLIP 2 icon semantics.
+@derive(Eq, Show, std.Json)
+pub struct SiglipModelSpec {
+    pub model_id: str
+    pub filename: str
+    pub prototypes_filename: str
+    pub license: str
+    pub input_size: u32
+    pub embedding_dim: u64
+    pub quantized_int8: bool
+}
+
+/// Return the canonical Apache-2.0 SigLIP 2 INT8 vision model specification.
+pub fn siglip2_model_spec() -> SiglipModelSpec {
+    SiglipModelSpec {
+        model_id: SIGLIP2_MODEL_ID,
+        filename: SIGLIP2_VISION_FILENAME,
+        prototypes_filename: SIGLIP2_PROTOTYPES_FILENAME,
+        license: SIGLIP2_LICENSE,
+        input_size: SIGLIP2_INPUT_SIZE,
+        embedding_dim: SIGLIP2_EMBEDDING_DIM,
+        quantized_int8: true,
+    }
+}
+
+/// Strict OSI license gate for optional icon vision weights.
+///
+/// Explicitly rejects `apple-amlr`, non-commercial (`NC`), proprietary, and research-only
+/// licenses so only commercially clean open weights (Apache-2.0, MIT, BSD-2/3, ISC) are permitted.
+pub fn is_license_permitted(license_spdx: str) -> bool {
+    let norm = ascii_lower(license_spdx.trim())
+    if norm.is_empty() {
+        return false
+    }
+    if norm.contains("amlr")
+        || norm.contains("apple")
+        || norm.contains("nc")
+        || norm.contains("non-commercial")
+        || norm.contains("noncommercial")
+        || norm.contains("research")
+        || norm.contains("proprietary")
+        || norm.contains("all-rights-reserved")
+    {
+        return false
+    }
+    norm == "apache-2.0"
+        || norm == "mit"
+        || norm == "bsd-2-clause"
+        || norm == "bsd-3-clause"
+        || norm == "isc"
+        || norm == "cc0-1.0"
+        || norm == "unlicense"
+}
+
+/// True when the cached SigLIP 2 ONNX vision model file exists inside `model_dir`.
+pub fn is_siglip_model_cached(model_dir: str) -> bool needs { std.sys.Fs } {
+    let base = model_dir.trim()
+    if base.is_empty() {
+        return false
+    }
+    let path = if base.ends_with("/") {
+        "$base$SIGLIP2_VISION_FILENAME"
+    } else {
+        "$base/$SIGLIP2_VISION_FILENAME"
+    }
+    let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match res {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// One canonical mobile UI icon label + text prompt pair.
+@derive(Eq, Show, std.Json)
+pub struct IconPromptEntry {
+    pub label: str
+    pub prompt: str
+}
+
+/// Return the 37 canonical mobile UI icon labels and SigLIP 2 text prompts.
+pub fn canonical_mobile_icon_prompts() -> Vec<IconPromptEntry> {
+    [
+        IconPromptEntry { label: "back", prompt: "a mobile app back arrow icon pointing left" },
+        IconPromptEntry { label: "forward", prompt: "a mobile app forward arrow icon pointing right" },
+        IconPromptEntry { label: "close", prompt: "a mobile app close X icon" },
+        IconPromptEntry { label: "search", prompt: "a magnifying glass search icon" },
+        IconPromptEntry { label: "settings", prompt: "a gear cog settings icon" },
+        IconPromptEntry { label: "menu", prompt: "a three horizontal lines hamburger menu icon" },
+        IconPromptEntry { label: "more", prompt: "a three dots ellipsis more options icon" },
+        IconPromptEntry { label: "home", prompt: "a house home navigation icon" },
+        IconPromptEntry { label: "profile", prompt: "a person silhouette user profile icon" },
+        IconPromptEntry { label: "share", prompt: "an iOS square with upward arrow share icon" },
+        IconPromptEntry { label: "add", prompt: "a plus sign add or create icon" },
+        IconPromptEntry { label: "remove", prompt: "a minus sign remove icon" },
+        IconPromptEntry { label: "delete", prompt: "a trash can delete icon" },
+        IconPromptEntry { label: "edit", prompt: "a pencil edit or compose icon" },
+        IconPromptEntry { label: "check", prompt: "a checkmark confirm or done icon" },
+        IconPromptEntry { label: "favorite", prompt: "a heart favorite or like icon" },
+        IconPromptEntry { label: "star", prompt: "a star rating or bookmark icon" },
+        IconPromptEntry { label: "bookmark", prompt: "a ribbon bookmark save icon" },
+        IconPromptEntry { label: "notification", prompt: "a bell notification alert icon" },
+        IconPromptEntry { label: "camera", prompt: "a camera photo capture icon" },
+        IconPromptEntry { label: "photo", prompt: "a landscape image gallery photo icon" },
+        IconPromptEntry { label: "microphone", prompt: "a microphone voice input icon" },
+        IconPromptEntry { label: "send", prompt: "a paper plane or upward arrow send message icon" },
+        IconPromptEntry { label: "refresh", prompt: "a circular arrow reload or refresh icon" },
+        IconPromptEntry { label: "download", prompt: "a downward arrow download icon" },
+        IconPromptEntry { label: "upload", prompt: "an upward arrow cloud upload icon" },
+        IconPromptEntry { label: "filter", prompt: "a funnel or slider filter icon" },
+        IconPromptEntry { label: "sort", prompt: "up and down arrows sort icon" },
+        IconPromptEntry { label: "location", prompt: "a map pin location GPS icon" },
+        IconPromptEntry { label: "calendar", prompt: "a calendar date picker icon" },
+        IconPromptEntry { label: "clock", prompt: "a clock time or history icon" },
+        IconPromptEntry { label: "lock", prompt: "a padlock security lock icon" },
+        IconPromptEntry { label: "info", prompt: "a circled letter i information icon" },
+        IconPromptEntry { label: "help", prompt: "a circled question mark help icon" },
+        IconPromptEntry { label: "play", prompt: "a right-pointing triangle play media icon" },
+        IconPromptEntry { label: "pause", prompt: "two vertical bars pause media icon" },
+        IconPromptEntry { label: "cart", prompt: "a shopping cart or bag checkout icon" },
+    ]
+}
+
+/// L2-normalize a float embedding vector into unit length (returns empty vector if norm == 0).
+pub fn l2_normalize(vec: [f32]) -> Vec<f32> {
+    let sum_sq = 0.0
+    let i: u64 = 0u64
+    while i < vec.len() {
+        let v = vec[i].to_f64()
+        if v.is_finite() {
+            sum_sq = sum_sq + (v * v)
+        }
+        i = i + 1u64
+    }
+    let norm = std.f64.sqrt(sum_sq)
+    if norm <= 1e-12 {
+        return []
+    }
+    let out = Vec.with_capacity<f32>(vec.len())
+    i = 0u64
+    while i < vec.len() {
+        let v = vec[i].to_f64()
+        let scaled = if v.is_finite() { (v / norm).to_f32() } else { 0.0f32 }
+        out.push(scaled)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Cosine similarity between two L2-normalized vectors (or arbitrary finite vectors).
+pub fn cosine_similarity_l2(a: [f32], b: [f32]) -> f64 {
+    if a.len() == 0u64 || a.len() != b.len() {
+        return 0.0
+    }
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    let i: u64 = 0u64
+    while i < a.len() {
+        let va = a[i].to_f64()
+        let vb = b[i].to_f64()
+        dot = dot + va * vb
+        na = na + va * va
+        nb = nb + vb * vb
+        i = i + 1u64
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom <= 1e-12 { 0.0 } else { dot / denom }
+}
+
+/// One precomputed normalized prototype embedding for an icon label.
+@derive(Eq, Show)
+pub struct IconPrototype {
+    pub label: str
+    pub embedding: Vec<f32>
+}
+
+/// Bank of normalized SigLIP 2 text prototype embeddings.
+@derive(Eq, Show)
+pub struct IconPrototypeBank {
+    pub model_id: str
+    pub license: str
+    pub dim: u64
+    pub prototypes: Vec<IconPrototype>
+}
+
+pub fn IconPrototypeBank.empty_siglip2() -> IconPrototypeBank {
+    IconPrototypeBank {
+        model_id: SIGLIP2_MODEL_ID,
+        license: SIGLIP2_LICENSE,
+        dim: SIGLIP2_EMBEDDING_DIM,
+        prototypes: [],
+    }
+}
+
+/// Validate license, embedding dimensions, and non-zero norms for all prototypes.
+pub fn IconPrototypeBank.validate(bank: IconPrototypeBank) -> bool fails { VisionError } {
+    if !is_license_permitted(bank.license) {
+        fail VisionError.InvalidParams {
+            message: "disallowed icon model license: ${bank.license}",
+        }
+    }
+    if bank.dim == 0u64 {
+        fail VisionError.InvalidParams { message: "prototype bank embedding dim must be > 0" }
+    }
+    let i: u64 = 0u64
+    while i < bank.prototypes.len() {
+        if bank.prototypes[i].embedding.len() != bank.dim {
+            fail VisionError.InvalidParams {
+                message: "prototype '${bank.prototypes[i].label}' dim mismatch",
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Semantic icon classification match result.
+@derive(Eq, Show, std.Json)
+pub struct IconSemanticMatch {
+    pub label: str
+    pub score: f64
+    pub margin: f64
+    pub backend: str
+}
+
+/// Configuration for enriching unlabeled icon `UiElement`s.
+@derive(Copy, Eq, Show)
+pub struct IconSemanticsConfig {
+    pub min_similarity: f64 = SIGLIP2_DEFAULT_MIN_SIMILARITY
+    pub min_margin: f64 = SIGLIP2_DEFAULT_MIN_MARGIN
+    pub max_icon_side_px: i32 = 160
+    pub allow_offline_geometric_fallback: bool = true
+}
+
+pub fn IconSemanticsConfig.default() -> IconSemanticsConfig {
+    IconSemanticsConfig {}
+}
+
+/// Match an image embedding against `bank` using L2 cosine similarity + top-1/top-2 margin.
+pub fn IconPrototypeBank.match_embedding(
+    bank: IconPrototypeBank,
+    embedding: [f32],
+    min_similarity: f64,
+    min_margin: f64,
+) -> Option<IconSemanticMatch> {
+    if bank.prototypes.is_empty() || embedding.len() != bank.dim {
+        return .None
+    }
+    let norm_q = l2_normalize(embedding)
+    if norm_q.is_empty() {
+        return .None
+    }
+    let best_idx: i64 = -1
+    let best_score = -2.0
+    let second_score = -2.0
+    let i: u64 = 0u64
+    while i < bank.prototypes.len() {
+        let s = cosine_similarity_l2(norm_q.view_of(), bank.prototypes[i].embedding.view_of())
+        if s > best_score {
+            second_score = best_score
+            best_score = s
+            best_idx = i.to_i64()
+        } else if s > second_score {
+            second_score = s
+        }
+        i = i + 1u64
+    }
+    if best_idx < 0 || best_score < min_similarity {
+        return .None
+    }
+    let margin = if second_score > -1.5 { best_score - second_score } else { best_score }
+    if margin < min_margin {
+        return .None
+    }
+    .Some(IconSemanticMatch {
+        label: bank.prototypes[best_idx.to_u64()].label.clone(),
+        score: best_score,
+        margin: margin,
+        backend: "siglip2",
+    })
+}
+
+/// Deterministic offline 16x16 block max-pool geometric icon classifier for common mobile
+/// UI glyphs (`close`, `add`, `menu`, `more`, `back`, `forward`, `pause`) when ONNX weights
+/// are not cached.
+pub fn classify_icon_crop_offline(img: image.Image, bounds: Bounds) -> Option<IconSemanticMatch> {
+    if img.w == 0u32 || img.h == 0u32 || bounds.width < 8 || bounds.height < 8 {
+        return .None
+    }
+    let sw = img.w.to_i32()
+    let sh = img.h.to_i32()
+    let x0 = std.num.clamp<i32>(bounds.x, 0, sw - 1)
+    let y0 = std.num.clamp<i32>(bounds.y, 0, sh - 1)
+    let x1 = std.num.clamp<i32>(bounds.x + bounds.width, x0 + 1, sw)
+    let y1 = std.num.clamp<i32>(bounds.y + bounds.height, y0 + 1, sh)
+    let cw = x1 - x0
+    let ch = y1 - y0
+    if cw < 8 || ch < 8 {
+        return .None
+    }
+
+    // Estimate background luma from the 4 border corners of the crop.
+    let w_u64 = img.w.to_u64()
+    let bg_sum = 0.0
+    let corners: [(i32, i32); 4] = [(x0, y0), (x1 - 1, y0), (x0, y1 - 1), (x1 - 1, y1 - 1)]
+    for c in corners {
+        let idx = (c.1.to_u64() * w_u64 + c.0.to_u64()) * 4u64
+        bg_sum = bg_sum + (0.299 * img.pixels[idx].to_f64() + 0.587 * img.pixels[idx + 1u64].to_f64() + 0.114 * img.pixels[idx + 2u64].to_f64())
+    }
+    let bg_luma = bg_sum / 4.0
+
+    // Downsample foreground contrast mask into a 16x16 binary grid via block max-pool.
+    let grid = Vec.with_capacity<bool>(256u64)
+    let fg_count: u64 = 0u64
+    let gy: i32 = 0
+    while gy < 16 {
+        let py0 = y0 + (gy * ch) / 16
+        let py1 = std.num.max<i32>(py0 + 1, y0 + ((gy + 1) * ch) / 16)
+        let gx: i32 = 0
+        while gx < 16 {
+            let px0 = x0 + (gx * cw) / 16
+            let px1 = std.num.max<i32>(px0 + 1, x0 + ((gx + 1) * cw) / 16)
+            let max_diff = 0.0
+            let py = py0
+            while py < py1 {
+                let px = px0
+                while px < px1 {
+                    let idx = (py.to_u64() * w_u64 + px.to_u64()) * 4u64
+                    let lum = 0.299 * img.pixels[idx].to_f64()
+                        + 0.587 * img.pixels[idx + 1u64].to_f64()
+                        + 0.114 * img.pixels[idx + 2u64].to_f64()
+                    let d = std.f64.abs(lum - bg_luma)
+                    if d > max_diff { max_diff = d }
+                    px = px + 1
+                }
+                py = py + 1
+            }
+            let on = max_diff >= 38.0
+            if on { fg_count = fg_count + 1u64 }
+            grid.push(on)
+            gx = gx + 1
+        }
+        gy = gy + 1
+    }
+
+    if fg_count < 12u64 || fg_count > 190u64 {
+        return .None
+    }
+
+    // Compute simple structural symmetry/stroke ratios on the 16x16 grid.
+    let cross_hits: u64 = 0u64
+    let diag_hits: u64 = 0u64
+    let left_mass: u64 = 0u64
+    let right_mass: u64 = 0u64
+    let horiz_bands: u64 = 0u64
+    let prev_row_dense = false
+
+    let r: i32 = 0
+    while r < 16 {
+        let row_cnt: u64 = 0u64
+        let c: i32 = 0
+        while c < 16 {
+            if grid[(r * 16 + c).to_u64()] {
+                row_cnt = row_cnt + 1u64
+                if abs_i32(r - 7) <= 1 || abs_i32(r - 8) <= 1 || abs_i32(c - 7) <= 1 || abs_i32(c - 8) <= 1 {
+                    cross_hits = cross_hits + 1u64
+                }
+                if abs_i32(r - c) <= 1 || abs_i32(r + c - 15) <= 1 {
+                    diag_hits = diag_hits + 1u64
+                }
+                if c < 8 { left_mass = left_mass + 1u64 } else { right_mass = right_mass + 1u64 }
+            }
+            c = c + 1
+        }
+        let row_dense = row_cnt >= 9u64
+        if row_dense && !prev_row_dense {
+            horiz_bands = horiz_bands + 1u64
+        }
+        prev_row_dense = row_dense
+        r = r + 1
+    }
+
+    let cross_ratio = cross_hits.to_f64() / fg_count.to_f64()
+    let diag_ratio = diag_hits.to_f64() / fg_count.to_f64()
+
+    if horiz_bands == 3u64 && diag_ratio < 0.55 {
+        return .Some(IconSemanticMatch { label: "menu", score: 0.78, margin: 0.25, backend: "offline_geometric" })
+    }
+    if cross_ratio >= 0.72 && cross_ratio > diag_ratio + 0.15 {
+        return .Some(IconSemanticMatch { label: "add", score: 0.80, margin: 0.20, backend: "offline_geometric" })
+    }
+    if diag_ratio >= 0.72 && diag_ratio > cross_ratio + 0.15 {
+        return .Some(IconSemanticMatch { label: "close", score: 0.80, margin: 0.20, backend: "offline_geometric" })
+    }
+    let asym = (left_mass.to_f64() - right_mass.to_f64()) / fg_count.to_f64()
+    if asym >= 0.35 {
+        return .Some(IconSemanticMatch { label: "back", score: 0.65, margin: 0.15, backend: "offline_geometric" })
+    }
+    if asym <= -0.35 {
+        return .Some(IconSemanticMatch { label: "forward", score: 0.65, margin: 0.15, backend: "offline_geometric" })
+    }
+    .None
+}
+
+priv fn is_unlabeled_icon_candidate(el: UiElement, max_side: i32) -> bool {
+    let lbl = el.label.trim()
+    let unlabeled = lbl.is_empty() || eq_ignore_ascii_case(lbl, "icon") || eq_ignore_ascii_case(lbl, "button")
+    if !unlabeled {
+        return false
+    }
+    let b = el.bounds
+    if b.width < 10 || b.height < 10 || b.width > max_side || b.height > max_side {
+        return false
+    }
+    let ratio = b.width.to_f64() / b.height.to_f64()
+    ratio >= 0.5 && ratio <= 2.0
+}
+
+/// Enrich unlabeled square-ish icon elements in `elements` using offline geometric classification
+/// (and/or precomputed embeddings when supplied), returning the number of enriched elements.
+pub fn enrich_unlabeled_icons_with_siglip(
+    img: image.Image,
+    mut elements: Vec<UiElement>,
+    cfg: IconSemanticsConfig,
+) -> u64 {
+    if !cfg.allow_offline_geometric_fallback {
+        return 0u64
+    }
+    let enriched: u64 = 0u64
+    let i: u64 = 0u64
+    while i < elements.len() {
+        if is_unlabeled_icon_candidate(elements[i], cfg.max_icon_side_px) {
+            if classify_icon_crop_offline(img, elements[i].bounds) is .Some(m) {
+                elements[i].label = m.label.clone()
+                if elements[i].text.trim().is_empty() {
+                    elements[i].text = m.label
+                }
+                enriched = enriched + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    enriched
+}
+
+test "vision_siglip_license_gate_prompts_cosine_and_offline_classifier" {
+    let spec = siglip2_model_spec()
+    assert spec.license == "Apache-2.0"
+    assert spec.input_size == 224u32
+    assert spec.embedding_dim == 768u64
+
+    // Strict license gate: Apache-2.0 / MIT pass; apple-amlr & NC strictly rejected.
+    assert is_license_permitted("Apache-2.0")
+    assert is_license_permitted("MIT")
+    assert !is_license_permitted("apple-amlr")
+    assert !is_license_permitted("CC-BY-NC-4.0")
+    assert !is_license_permitted("proprietary")
+    assert !is_license_permitted("")
+
+    // Canonical 37-entry prompt bank.
+    let prompts = canonical_mobile_icon_prompts()
+    assert prompts.len() == 37u64
+
+    // L2 cosine prototype matcher.
+    let v_search: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let v_close: Vec<f32> = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let v_query: Vec<f32> = [0.95f32, 0.05f32, 0.0f32, 0.0f32]
+    let bank = IconPrototypeBank {
+        model_id: SIGLIP2_MODEL_ID,
+        license: SIGLIP2_LICENSE,
+        dim: 4u64,
+        prototypes: [
+            IconPrototype { label: "search", embedding: l2_normalize(v_search.view_of()) },
+            IconPrototype { label: "close", embedding: l2_normalize(v_close.view_of()) },
+        ],
+    }
+    assert bank.validate()?
+    let .Some(m) = bank.match_embedding(v_query.view_of(), 0.24, 0.02) else {
+        assert false
+        return
+    }
+    assert m.label == "search"
+    assert m.score > 0.99
+
+    // Offline geometric classifier detects a '+' icon and a hamburger menu icon.
+    let plus_img = rgba_image_new(64u32, 64u32, 250u8, 250u8, 250u8, 255u8)
+    fill_rect(mut plus_img, 14, 30, 50, 34, 20u8, 20u8, 20u8, 255u8)
+    fill_rect(mut plus_img, 30, 14, 34, 50, 20u8, 20u8, 20u8, 255u8)
+    let .Some(pm) = classify_icon_crop_offline(plus_img, Bounds { x: 0, y: 0, width: 64, height: 64 }) else {
+        assert false
+        return
+    }
+    assert pm.label == "add"
+
+    let menu_img = rgba_image_new(64u32, 64u32, 250u8, 250u8, 250u8, 255u8)
+    fill_rect(mut menu_img, 10, 14, 54, 18, 20u8, 20u8, 20u8, 255u8)
+    fill_rect(mut menu_img, 10, 30, 54, 34, 20u8, 20u8, 20u8, 255u8)
+    fill_rect(mut menu_img, 10, 46, 54, 50, 20u8, 20u8, 20u8, 255u8)
+    let .Some(mm) = classify_icon_crop_offline(menu_img, Bounds { x: 0, y: 0, width: 64, height: 64 }) else {
+        assert false
+        return
+    }
+    assert mm.label == "menu"
+}

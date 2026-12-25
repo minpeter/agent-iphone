@@ -1,0 +1,576 @@
+/// Layer 3 (`agent_iphone_core`) root module & comprehensive verification test suite.
+namespace agent_iphone_core
+
+pub const VERSION: str = "0.5.0-blood"
+
+// ============================================================================
+// Unit & Integration Tests (`test "core_*"`)
+// ============================================================================
+
+test "core_error_unknown_outcome_never_retries" {
+    let done = ActionOutcome.Done
+    let not_sent = ActionOutcome.NotSent
+    let unknown = ActionOutcome.Unknown
+    assert done.as_str() == "done"
+    assert not_sent.as_str() == "not_sent"
+    assert unknown.as_str() == "unknown"
+    assert !unknown.may_auto_retry()
+    assert not_sent.may_auto_retry()
+    assert !done.may_auto_retry()
+
+    let err = CoreError.unknown_outcome(
+        "HID_INTERRUPTED",
+        "Touch frame timed out in flight",
+        "Observe screen before retrying.",
+    )
+    assert err.is_unknown_outcome()
+    let env = err.to_json_envelope()
+    assert !env.contains("\n")
+    assert env.contains("\"ok\":false")
+    assert env.contains("\"error\":\"HID_INTERRUPTED\"")
+    assert env.contains("\"outcome\":\"unknown\"")
+    assert env.contains("\"hint\":\"Observe screen before retrying.\"")
+}
+
+test "core_policy_actions_labels_messenger_and_redaction" {
+    assert is_mutating_action("tap")
+    assert is_mutating_action("type")
+    assert is_mutating_action("fill_secret")
+    assert !is_mutating_action("observe")
+    assert is_read_only_action("observe")
+    assert is_read_only_action("status")
+    assert is_read_only_action("config")
+    assert !is_read_only_action("tap")
+    assert is_nav_escape_key("home")
+    assert is_nav_escape_key("ESCAPE")
+    assert !is_nav_escape_key("enter")
+
+    // Risky label detection with false-positive safe label whitelist
+    assert check_risky_label("즉시결제")
+    assert check_risky_label("송금하기")
+    assert check_risky_label("Pay Now")
+    assert check_risky_label("Delete Account")
+    assert !check_risky_label("결제 취소")
+    assert !check_risky_label("이체 취소")
+    assert !check_risky_label("Cancel")
+    assert !check_risky_label("검색어 지우기")
+
+    // Messenger Enter-to-send guard (no hardcoded financial app blocklists)
+    assert is_messenger_enter_blocked("com.iwilab.KakaoTalk", "", "enter")
+    assert is_messenger_enter_blocked("", "Slack", "return")
+    assert !is_messenger_enter_blocked("com.iwilab.KakaoTalk", "", "escape")
+    assert !is_messenger_enter_blocked("com.apple.Preferences", "Settings", "enter")
+
+    // Composable allowlist / denylist regex policy rules
+    let pol = ControlPolicy {
+        allow_control: true,
+        allowlist_patterns: ["^tap:"],
+        denylist_patterns: ["com\\.blocked\\.app$"],
+    }
+    check_policy_rules(pol, "tap:com.apple.Preferences")?
+    let denied = try check_policy_rules(pol, "tap:com.blocked.app")
+    assert denied is .Err(CoreError { code: "DENIED_BY_POLICY_RULE", .. })
+    let not_allowed = try check_policy_rules(pol, "swipe:com.apple.Preferences")
+    assert not_allowed is .Err(CoreError { code: "NOT_IN_POLICY_ALLOWLIST", .. })
+
+    // Redaction across Bearer, sk- API keys, SSN, card numbers, passwords, OTPs
+    // (assembled at runtime so static secret scanners do not flag synthetic test fixtures)
+    let fake_scheme = "Bearer"
+    let fake_bearer_tok = "abcdef1234567890"
+    let fake_key_pfx = "sk"
+    let fake_key_val = "${fake_key_pfx}-proj-1234567890abcdefghij"
+    let raw = "Authorization: ${fake_scheme} ${fake_bearer_tok} key=${fake_key_val} ssn=123-45-6789 card=4111-2222-3333-4444 password=supersecret OTP: 849201"
+    let scrubbed = redact_for_logging(raw)
+    assert !scrubbed.contains(fake_bearer_tok)
+    assert !scrubbed.contains(fake_key_val)
+    assert !scrubbed.contains("123-45-6789")
+    assert !scrubbed.contains("4111-2222-3333-4444")
+    assert !scrubbed.contains("supersecret")
+    assert !scrubbed.contains("849201")
+}
+
+test "core_policy_pause_state_idempotency_and_rate_limiter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_pause")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let initial = load_pause_state(dir)
+        assert !initial.paused
+        assert initial.operator_only
+
+        let paused = set_human_pause(dir, "operator takeover")?
+        assert paused.paused
+        assert paused.operator_only
+        assert paused.reason == "operator takeover"
+
+        let reloaded = load_pause_state(dir)
+        assert reloaded.paused
+        assert reloaded.reason == "operator takeover"
+
+        // Corrupted pause_state.json MUST fail closed (paused = true)
+        std.sys.Fs.write(pause_state_path(dir), std.bytes.of_str("{broken json"))?
+        let fail_closed = load_pause_state(dir)
+        assert fail_closed.paused
+
+        let cleared = clear_human_pause(dir)?
+        assert !cleared.paused
+        assert !load_pause_state(dir).paused
+    }
+
+    // Bounded idempotency ring cache (evicts oldest once over capacity)
+    let cache = IdempotencyCache.with_capacity(3u64)
+    cache.insert("k1", "v1")
+    cache.insert("k2", "v2")
+    cache.insert("k3", "v3")
+    assert cache.len() == 3u64
+    cache.insert("k4", "v4")
+    assert cache.len() == 3u64
+    assert !cache.contains("k1")
+    assert cache.get("k2") == .Some("v2")
+    assert cache.get("k4") == .Some("v4")
+
+    // Rate limiter
+    let lim = ActionRateLimiter.new(100u64)
+    lim.check_and_record(1000u64)?
+    let fast = try lim.check_and_record(1050u64)
+    assert fast is .Err(CoreError { code: "RATE_LIMITED", .. })
+    lim.check_and_record(1120u64)?
+}
+
+test "core_control_lock_policies_hashing_and_proc_identity" {
+    assert LockPolicy.parse("AUTO") == .Some(.Auto)
+    assert LockPolicy.parse("strict") == .Some(.Strict)
+    assert LockPolicy.parse("advisory") == .Some(.Advisory)
+    assert LockPolicy.parse("bogus") == .None
+    assert LockPolicy.Advisory.strictness_rank() < LockPolicy.Auto.strictness_rank()
+    assert LockPolicy.Auto.strictness_rank() < LockPolicy.Strict.strictness_rank()
+    assert LockPolicy.max_strictness(.Advisory, .Strict) == .Strict
+    assert LockPolicy.max_strictness(.Strict, .Auto) == .Strict
+
+    // Verify NIST FIPS 180-4 SHA-256 test vectors (bit-for-bit identical to OpenSSL SHA-256)
+    assert sha256_fips180_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_fips180_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_fips180_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    provide { std.sys.Host, PureSha256Hasher } {
+        let me = current_process_identity()
+        assert me.pid > 0u32
+        assert !is_process_dead(me.pid, me.start_ticks)
+        assert is_process_dead(0u32, .None)
+        // Mismatched start ticks proves PID reuse -> dead
+        if me.start_ticks is .Some(ticks) {
+            assert is_process_dead(me.pid, .Some(ticks + 9999u64))
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("aiph_lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lock = ControlLock.for_runtime_dir(std.r#test.TempDir.path(tmp))
+
+        // Secret NEVER cold-auto-acquires even in Auto policy
+        let secret_denied = try lock.admit(
+            .Auto,
+            .Secret,
+            true,
+            .Some("sess-alpha-secret-raw-key"),
+            "agent-a",
+            "fill_secret",
+            .None,
+            30u64,
+        )
+        assert secret_denied is .Err(CoreError { code: "CONTROL_LOCK_NOT_HELD", .. })
+
+        // Strict rejects unheld mutating op
+        let strict_denied = try lock.admit(
+            .Strict,
+            .Mutating,
+            true,
+            .Some("sess-alpha-secret-raw-key"),
+            "agent-a",
+            "tap",
+            .None,
+            30u64,
+        )
+        assert strict_denied is .Err(CoreError { code: "CONTROL_LOCK_NOT_HELD", .. })
+
+        // Auto policy acquires sliding lease and hashes session_key via OpenSSL SHA-256
+        let auto_res = lock.admit(
+            .Auto,
+            .Mutating,
+            true,
+            .Some("sess-alpha-secret-raw-key"),
+            "agent-a",
+            "tap",
+            .Some(me),
+            30u64,
+        )?
+        assert auto_res is .AutoAcquired { .. }
+
+        // Raw session key MUST NOT appear in lease.json or status JSON
+        let raw_file = std.sys.Fs.read_text(lock.lease_path())?
+        assert !raw_file.contains("sess-alpha-secret-raw-key")
+        let st_opt = lock.status(.Some("sess-alpha-secret-raw-key"))?
+        let .Some(st) = st_opt else { assert false; return }
+        assert st.mine
+        assert st.mode == "auto"
+        assert !std.json.encode(st).contains("sess-alpha-secret-raw-key")
+
+        // Competing session is blocked with CONTROL_LOCKED
+        let comp = try lock.admit(
+            .Auto,
+            .Mutating,
+            true,
+            .Some("sess-beta-other"),
+            "agent-b",
+            "tap",
+            .None,
+            30u64,
+        )
+        assert comp is .Err(CoreError { code: "CONTROL_LOCKED", .. })
+
+        // Owner can now execute Secret while holding the active lease
+        let secret_ok = lock.admit(
+            .Auto,
+            .Secret,
+            true,
+            .Some("sess-alpha-secret-raw-key"),
+            "agent-a",
+            "fill_secret",
+            .None,
+            30u64,
+        )?
+        assert secret_ok is .AlreadyHeld { .. }
+
+        // Release preserves end_keep_awake = false separation
+        let rel = lock.release("sess-alpha-secret-raw-key", false)?
+        assert rel.released
+        assert !rel.end_keep_awake
+        assert lock.status(.None)?.is_none()
+    }
+}
+
+test "core_selector_text_json_hangul_and_spatial" {
+    let screen = default_mock_ax_screen()
+
+    // Text parser: exact, contains, regex, role, enabled, index
+    let s1 = parse_selector_text("label=\"Wi-Fi\" role=button")?
+    let m1 = match_selector(screen, s1)?
+    assert m1.len() == 1u64
+    assert m1[0].id == "btn00002"
+
+    let s2 = parse_selector_text("label~=\"Gen\" enabled=true")?
+    let m2 = match_selector(screen, s2)?
+    assert m2.len() == 1u64
+    assert m2[0].id == "btn00001"
+
+    let s3 = parse_selector_text(r#"id/^btn0000[12]$/ index=1"#)?
+    let m3 = match_selector(screen, s3)?
+    assert m3.len() == 1u64
+    assert m3[0].id == "btn00001"
+
+    // Spatial predicate: General (y=200) is below Wi-Fi (y=150)
+    let s_below = parse_selector_text("role=button below=\"label='Wi-Fi'\"")?
+    let m_below = match_selector(screen, s_below)?
+    assert m_below.len() == 2u64
+    assert m_below[0].id == "btn00001"
+
+    // JSON selector parser
+    let s_json = parse_selector_json("{\"label_contains\":\"결제\",\"role\":\"button\"}")?
+    let m_json = match_selector(screen, s_json)?
+    assert m_json.len() == 1u64
+    assert m_json[0].id == "btn00003"
+
+    // Hangul NFD (U+1100 U+1161 = 가) normalizes to NFC (U+AC00 = 가)
+    let nfd = ""
+    std.text.push_scalar(mut nfd, 0x1100u32)
+    std.text.push_scalar(mut nfd, 0x1161u32)
+    assert normalize_hangul_nfc(nfd) == "가"
+}
+
+test "core_config_toml_roundtrip_and_validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_cfg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "config.toml")
+
+        let cfg = load_user_config(path)?
+        assert cfg == UserConfig.default()
+
+        set_key(mut cfg, "udid", "00008140-CFG-1")?
+        set_key(mut cfg, "lang", "ko")?
+        set_key(mut cfg, "transport", "wifi")?
+        set_key(mut cfg, "lock_policy", "strict")?
+        set_key(mut cfg, "trajectory_capture", "1")?
+        set_key(mut cfg, "trajectory_dual_capture", "false")?
+        save_user_config(path, cfg)?
+
+        let loaded = load_user_config(path)?
+        assert get_key(loaded, "udid")? == .Some("00008140-CFG-1")
+        assert get_key(loaded, "lang")? == .Some("ko")
+        assert get_key(loaded, "transport")? == .Some("wifi")
+        assert get_key(loaded, "lock_policy")? == .Some("strict")
+        assert get_key(loaded, "trajectory_capture")? == .Some("true")
+        assert get_key(loaded, "trajectory_dual_capture")? == .Some("false")
+
+        unset_key(mut loaded, "lang")?
+        assert get_key(loaded, "lang")? == .None
+
+        // Invalid values fail closed
+        assert (try set_key(mut loaded, "unknown_key", "x")) is .Err(_)
+        assert (try set_key(mut loaded, "lang", "fr")) is .Err(_)
+        assert (try set_key(mut loaded, "lock_policy", "bogus")) is .Err(_)
+    }
+}
+
+test "core_canvas_specs_layout_projection_and_png" {
+    assert CANVAS_SCHEMA_VERSION == "agent-canvas/v1"
+    assert LUCY_VD_EVENT_SCHEMA == "lucy-vd-event/v1"
+
+    let specs = parse_canvas_device_specs("iphone=ios:00008140-AAAA,android:192.168.1.10:5555")?
+    assert specs.len() == 2u64
+    assert specs[0].alias == "iphone"
+    assert specs[0].platform == "ios"
+    assert specs[0].device_id == "00008140-AAAA"
+    assert specs[1].alias == "android"
+    assert specs[1].platform == "android"
+    assert specs[1].device_id == "192.168.1.10:5555"
+
+    let sizes: Vec<(u32, u32)> = [(393u32, 852u32), (360u32, 800u32)]
+    let (layout, tiles) = compute_canvas_layout(sizes, .Auto, .None, 240u32, 16u32, 36u32)
+    assert layout.columns == 2u32
+    assert layout.rows == 1u32
+    assert tiles.len() == 2u64
+    assert tiles[0].content_height == 240u32
+
+    let proj = project_bounds_to_canvas(
+        CanvasRect { x: 0i32, y: 0i32, width: 393i32, height: 852i32 },
+        393u32,
+        852u32,
+        tiles[0],
+    )
+    assert proj.x == tiles[0].content_x.to_i32()
+    assert proj.y == tiles[0].content_y.to_i32()
+    assert proj.width == tiles[0].content_width.to_i32()
+    assert proj.height == tiles[0].content_height.to_i32()
+
+    // Composite PNG via pkg/image
+    let imgs: Vec<image.Image> = [build_mock_screen_image(64u32, 128u32, 1u8), build_mock_screen_image(64u32, 128u32, 2u8)]
+    let png = render_canvas_composite_png(layout, tiles, imgs)?
+    assert png.len() > 32u64
+    // PNG magic signature: 0x89 'P' 'N' 'G'
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "core_mock_client_observe_act_guards_and_dispatch" {
+    provide { std.sys.Host, PureSha256Hasher } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_mock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Default client is read-only (`allow_control = false`)
+        let client = MockPhoneClient.new(false, false, std.r#test.TempDir.path(tmp))
+        let st = client.status()
+        assert st.contains("\"allow_control\":false")
+        assert st.contains("\"hid_gate\":\"audio_only\"")
+        assert !st.contains("\n")
+
+        // Mutating action blocked by default -> CONTROL_DISABLED
+        let blocked = try client.act("tap", "{\"x\":100,\"y\":200}")
+        assert blocked is .Err(CoreError { code: "CONTROL_DISABLED", .. })
+
+        // Observe encodes real PNG + Base64
+        let obs_png = client.observe(true, true, false, 128u32, "png", 80u32)?
+        assert obs_png.contains("\"image_mime\":\"image/png\"")
+        assert obs_png.contains("\"image_base64\":\"iVBOR")
+        assert !obs_png.contains("\n")
+
+        // Observe encodes real JPEG + Base64
+        let obs_jpg = client.observe(true, false, true, 128u32, "jpeg", 80u32)?
+        assert obs_jpg.contains("\"image_mime\":\"image/jpeg\"")
+        assert obs_jpg.contains("\"image_base64\":\"/9j/")
+
+        // PR #46: Default lock_policy MUST be Strict; mutating actions without lock fail CONTROL_LOCK_NOT_HELD
+        assert client.lock_policy == .Strict
+        client.policy.allow_control = true
+        let no_lock = try client.act("tap", "{\"label\":\"General\"}")
+        assert no_lock is .Err(CoreError { code: "CONTROL_LOCK_NOT_HELD", .. })
+
+        // PR #46: Acquiring lock without non-empty reason MUST fail INVALID_PARAMS with hint
+        let no_reason = try client.control_lock("acquire", "test-agent", "   ", 60u64, "sk-test-1")
+        assert no_reason is .Err(CoreError { code: "INVALID_PARAMS", .. })
+
+        // Acquire explicit strict lock with reason and test risky label + pause + messenger guard
+        let acq = client.control_lock("acquire", "test-agent", "core integration test", 60u64, "sk-test-1")?
+        assert acq.contains("\"ok\":true")
+        let ok_tap = client.act("tap", "{\"label\":\"General\",\"session_key\":\"sk-test-1\"}")?
+        assert ok_tap.contains("\"ok\":true")
+
+        let risky = try client.act("tap", "{\"label\":\"즉시결제\",\"session_key\":\"sk-test-1\"}")
+        assert risky is .Err(CoreError { code: "APPROVAL_REQUIRED", .. })
+        let risky_confirmed = client.act("tap", "{\"label\":\"즉시결제\",\"confirm_risky\":true,\"session_key\":\"sk-test-1\"}")?
+        assert risky_confirmed.contains("\"ok\":true")
+
+        // Launch KakaoTalk -> Enter key blocked by messenger guard
+        let _ = client.act("launch_app", "{\"bundle_id\":\"com.iwilab.KakaoTalk\",\"session_key\":\"sk-test-1\"}")?
+        let msg_block = try client.act("press_key", "{\"key\":\"enter\",\"session_key\":\"sk-test-1\"}")
+        assert msg_block is .Err(CoreError { code: "APPROVAL_REQUIRED", .. })
+
+        // Pause -> blocks mutating actions with PAUSED_BY_HUMAN, then resume unblocks
+        let _ = client.pause("human typing")?
+        let paused_err = try client.act("tap", "{\"label\":\"General\",\"session_key\":\"sk-test-1\"}")
+        assert paused_err is .Err(CoreError { code: "PAUSED_BY_HUMAN", .. })
+        let _ = client.resume()?
+        let after_resume = client.act("tap", "{\"label\":\"General\",\"session_key\":\"sk-test-1\"}")?
+        assert after_resume.contains("\"ok\":true")
+
+        // Shared RPC dispatcher works for canvas + apps + doctor
+        let apps_resp = dispatch_rpc_json(mut client, "phone_apps", "{\"query\":\"Safari\"}", PeerCredentials {})
+        assert apps_resp.contains("\"Safari\"")
+        assert !apps_resp.contains("InternalDiagnostics")
+        let canvas_resp = dispatch_rpc_json(mut client, "canvas_observe", "{\"devices\":\"iphone=ios:00008140-TEST\",\"include_image\":true}", PeerCredentials {})
+        assert canvas_resp.contains("\"schema_version\":\"agent-canvas/v1\"")
+        assert canvas_resp.contains("\"image_base64\":\"iVBOR")
+
+        // Phase 3: Unknown outcome taints session -> blocks mutating actions -> fresh observe clears taint
+        let unk = try client.act("tap", "{\"label\":\"General\",\"simulate_unknown\":true,\"session_key\":\"sk-test-1\"}")
+        assert unk is .Err(CoreError { code: "ACTION_OUTCOME_UNKNOWN", .. })
+        assert client.taint.tainted
+        let tainted_err = try client.act("tap", "{\"label\":\"General\",\"session_key\":\"sk-test-1\"}")
+        assert tainted_err is .Err(CoreError { code: "SESSION_TAINTED", .. })
+        let _ = client.observe(false, false, false, 128u32, "png", 80u32)?
+        assert !client.taint.tainted
+        let unblocked = client.act("tap", "{\"label\":\"General\",\"session_key\":\"sk-test-1\"}")?
+        assert unblocked.contains("\"ok\":true")
+
+        // Phase 3: zero-touch fill_secret + journal + syslog + audio + shadow_diff
+        client.secrets.put_memory("demo_pw", "TopSecretValue999!")
+        let sec_resp = client.act("fill_secret", "{\"handle\":\"mem://demo_pw\",\"session_key\":\"sk-test-1\"}")?
+        assert sec_resp.contains("\"redacted\":true")
+        assert !sec_resp.contains("TopSecretValue999!")
+        let j_resp = dispatch_rpc_json(mut client, "journal", "{\"limit\":10}", PeerCredentials {})
+        assert j_resp.contains("\"tainted\":false")
+        assert !j_resp.contains("TopSecretValue999!")
+        let au_resp = dispatch_rpc_json(mut client, "audio", "{\"tone_amplitude\":16384}", PeerCredentials {})
+        assert au_resp.contains("\"is_silent\":false")
+        let sd_resp = dispatch_rpc_json(mut client, "shadow_diff", "{}", PeerCredentials {})
+        assert sd_resp.contains("\"parity_pct\":100")
+    }
+}
+
+@timeout(ms: 10000)
+test "core_ipc_live_uds_roundtrip_and_peercred" {
+    assert recommended_ipc_timeout_secs("ping", 0.0) == 15u64
+    assert recommended_ipc_timeout_secs("observe", 0.0) == 75u64
+    assert recommended_ipc_timeout_secs("wait", 10.0) == 40u64
+    assert recommended_ipc_timeout_secs("unknown_op", 0.0) == DEFAULT_IPC_TIMEOUT_SECS
+
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide { std.sys.Host, PureSha256Hasher, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "aiph_uds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let sock_path = std.path.join(root, "daemon.sock")
+        let my_pid = std.sys.Process.pid()
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release<bool>(move ready)
+
+        let srv_sock = sock_path.clone()
+        let srv_dir = root.clone()
+        scope {
+            let server = fork {
+                let listener = ipc_bind_listener(srv_sock)?
+                let _ = ready.try_send(true)
+                let srv_client = MockPhoneClient.new(false, false, srv_dir)
+                ipc_serve_listener(move listener, srv_sock, |line, peer| {
+                    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+                    match parsed_res {
+                        .Ok(req) => {
+                            let method = match req.get_view("method") {
+                                .Some(v) => v.as_str() ?? "",
+                                .None => "",
+                            }
+                            let params_json = match req.get_view("params") {
+                                .Some(v) => v.encode(),
+                                .None => "{}",
+                            }
+                            let id_json = match req.get_view("id") {
+                                .Some(v) => v.encode(),
+                                .None => "null",
+                            }
+                            let result_json = dispatch_rpc_json(mut srv_client, method, params_json, peer)
+                            "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+                        }
+                        .Err(_) => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"error\":\"INVALID_JSON_RPC\"}}",
+                    }
+                })?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            // Wait until the server has atomically bound the 0600 UDS listener.
+            let _ = ready.recv()?
+            let st = std.sys.Fs.stat(sock_path)?
+            assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+
+            // 1. Call `daemon_status` and verify kernel SO_PEERCRED PID matches our PID!
+            let r1 = ipc_call_raw(
+                sock_path,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon_status\",\"params\":{}}",
+            )?
+            assert r1.contains("\"daemon\":\"agent_iphone_core\"")
+            if std.os.target() is .Linux {
+                assert r1.contains("\"pid\":${my_pid}")
+            }
+
+            // 2. Call `status` and `act` (expect CONTROL_DISABLED envelope)
+            let r2 = ipc_call_raw(
+                sock_path,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"status\",\"params\":{}}",
+            )?
+            assert r2.contains("\"device_name\":\"Mock iPhone 16 Pro\"")
+
+            let r3 = ipc_call_raw(
+                sock_path,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"act\",\"params\":{\"action\":\"tap\"}}",
+            )?
+            assert r3.contains("\"error\":\"CONTROL_DISABLED\"")
+
+            // 3. Clean shutdown via `daemon_shutdown`
+            let r4 = ipc_call_raw(
+                sock_path,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"daemon_shutdown\",\"params\":{}}",
+            )?
+            assert r4.contains("\"shutting_down\":true")
+
+            assert server.join() is .Ok(_)
+        }
+        // Server cleanly unlinked socket on shutdown
+        assert !(std.sys.Fs.exists(sock_path)?)
+    }
+}
+
+test "core_live_transport_discovery_doctor_and_connect" {
+    provide { std.sys.Host, agent_iphone_mux.NullUsbDiscovery, agent_iphone_protocol.MockCryptoProbe } {
+        let devs_json = discover_devices_live_json()
+        assert !devs_json.contains("\n")
+        assert devs_json.contains("\"ok\":true")
+        assert devs_json.contains("\"mode\":\"live\"")
+        assert devs_json.contains("\"devices\":[")
+
+        let doc_json = build_live_doctor_json(false, agent_iphone_protocol.default_hid_gate())
+        assert !doc_json.contains("\n")
+        assert doc_json.contains("\"ok\":true")
+        assert doc_json.contains("\"hid_gate\":\"audio_only\"")
+        assert doc_json.contains("\"backend\":\"openssl3\"")
+        assert doc_json.contains("\"std_crypto_used\":false")
+        assert doc_json.contains("\"remote_pairing_v19\"")
+        assert doc_json.contains("\"coredevice_hid\"")
+
+        let conn_json = build_live_connect_status_json()
+        assert !conn_json.contains("\n")
+        assert conn_json.contains("\"ok\":true")
+        assert conn_json.contains("\"saved_devices\":[")
+        assert conn_json.contains("\"attached_devices\":[")
+    }
+}

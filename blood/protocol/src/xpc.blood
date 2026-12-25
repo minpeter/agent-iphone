@@ -1,0 +1,786 @@
+/// Apple RemoteXPC binary object codec (`0x42133742` v5), 24-byte `XPCMessage` wrapper
+/// (`0x29b00b92`), HTTP/2 transport frame codec, and Remote Service Discovery (RSD)
+/// handshake parser (`agent_iphone_protocol`).
+///
+/// Mirrors `idevice/src/xpc/` and `crates/agent-iphone-protocol/src/preflight.rs`.
+namespace agent_iphone_protocol
+
+/// Binary XPC object magic & version.
+pub const XPC_OBJECT_MAGIC: u32 = 0x42133742u32
+pub const XPC_OBJECT_VERSION: u32 = 0x00000005u32
+
+/// 24-byte XPC message wrapper magic.
+pub const XPC_MESSAGE_MAGIC: u32 = 0x29b00b92u32
+pub const XPC_WRAPPER_LEN: u64 = 24u64
+
+/// XPC message flags.
+pub const XPC_FLAG_ALWAYS_SET: u32 = 0x00000001u32
+pub const XPC_FLAG_DATA: u32 = 0x00000100u32
+pub const XPC_FLAG_WANTING_REPLY: u32 = 0x00010000u32
+pub const XPC_FLAG_REPLY: u32 = 0x00020000u32
+pub const XPC_FLAG_FILE_TX_REQ: u32 = 0x00100000u32
+pub const XPC_FLAG_FILE_TX_RESP: u32 = 0x00200000u32
+pub const XPC_FLAG_INIT_HANDSHAKE: u32 = 0x00400000u32
+
+/// Binary XPC type discriminators.
+pub const XPC_TYPE_NULL: u32 = 0x00001000u32
+pub const XPC_TYPE_BOOL: u32 = 0x00002000u32
+pub const XPC_TYPE_INT64: u32 = 0x00003000u32
+pub const XPC_TYPE_UINT64: u32 = 0x00004000u32
+pub const XPC_TYPE_DOUBLE: u32 = 0x00005000u32
+pub const XPC_TYPE_DATE: u32 = 0x00007000u32
+pub const XPC_TYPE_DATA: u32 = 0x00008000u32
+pub const XPC_TYPE_STRING: u32 = 0x00009000u32
+pub const XPC_TYPE_UUID: u32 = 0x0000a000u32
+pub const XPC_TYPE_ARRAY: u32 = 0x0000e000u32
+pub const XPC_TYPE_DICTIONARY: u32 = 0x0000f000u32
+pub const XPC_TYPE_FILE_TRANSFER: u32 = 0x0001a000u32
+
+/// RemoteXPC HTTP/2 stream IDs & connection preface.
+pub const XPC_ROOT_CHANNEL: u32 = 1u32
+pub const XPC_REPLY_CHANNEL: u32 = 3u32
+pub const HTTP2_CLIENT_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const HTTP2_FRAME_HEADER_LEN: u64 = 9u64
+
+/// Canonical CoreDevice / RemoteAX RSD service identifiers.
+pub const RSD_SVC_PASTEBOARD: str = "com.apple.coredevice.pasteboardservice"
+pub const RSD_SVC_UNIVERSAL_HID: str = "com.apple.coredevice.hid.universalhidservice"
+pub const RSD_SVC_INDIGO_HID: str = "com.apple.coredevice.hid.indigo"
+pub const RSD_SVC_DISPLAY: str = "com.apple.coredevice.displayservice"
+pub const RSD_SVC_REMOTE_AX: str = "com.apple.accessibility.axAuditDaemon.remoteAXService"
+pub const RSD_SVC_APP_SERVICE: str = "com.apple.coredevice.appservice"
+
+priv fn xpc_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn pad4_len(n: u64) -> u64 {
+    let rem = n % 4u64
+    if rem == 0u64 { 0u64 } else { 4u64 - rem }
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i = i + 1u64
+    }
+}
+
+priv fn read_u32_le_xpc(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le_xpc(buf: [u8], off: u64) -> u64 {
+    read_u32_le_xpc(buf, off).to_u64() | (read_u32_le_xpc(buf, off + 4).to_u64() << 32)
+}
+
+/// Binary XPC object value.
+@derive(Eq, Show)
+pub enum XpcValue {
+    Null
+    Bool { value: bool }
+    Int64 { value: i64 }
+    UInt64 { value: u64 }
+    Double { value: f64 }
+    Date { unix_nanos: u64 }
+    String { value: str }
+    Data { bytes: Vec<u8> }
+    Uuid { bytes: Vec<u8> }
+    Array { items: Vec<XpcValue> }
+    Dict { entries: Vec<(str, XpcValue)> }
+}
+
+pub fn XpcValue.dict_get(v: XpcValue, key: str) -> Option<XpcValue> {
+    let .Dict(entries) = v else { return .None }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, val) = entries[i]
+        if k == key {
+            return .Some(val.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn XpcValue.as_str(v: XpcValue) -> Option<str> {
+    if v is .String(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn XpcValue.as_bool(v: XpcValue) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn XpcValue.as_u64(v: XpcValue) -> Option<u64> {
+    match v {
+        .UInt64(n) => .Some(n),
+        .Int64(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn XpcValue.as_i64(v: XpcValue) -> Option<i64> {
+    match v {
+        .Int64(n) => .Some(n),
+        .UInt64(n) => .Some(n.to_i64()),
+        _ => .None,
+    }
+}
+
+pub fn XpcValue.as_data(v: XpcValue) -> Option<Vec<u8>> {
+    if v is .Data(b) { .Some(b.clone()) } else { .None }
+}
+
+pub fn XpcValue.as_array(v: XpcValue) -> Option<Vec<XpcValue>> {
+    if v is .Array(items) { .Some(items.clone()) } else { .None }
+}
+
+priv fn encode_xpc_inner(val: XpcValue, mut out: std.bytes.Bytes) fails { ProtocolError } {
+    match val {
+        .Null => {
+            out.push_u32_le(XPC_TYPE_NULL)
+        }
+        .Bool { value } => {
+            out.push_u32_le(XPC_TYPE_BOOL)
+            out.push_byte(if value { 1u8 } else { 0u8 })
+            push_zeros(mut out, 3u64)
+        }
+        .Int64 { value } => {
+            out.push_u32_le(XPC_TYPE_INT64)
+            out.push_u64_le(value.to_u64())
+        }
+        .UInt64 { value } => {
+            out.push_u32_le(XPC_TYPE_UINT64)
+            out.push_u64_le(value)
+        }
+        .Double { value } => {
+            out.push_u32_le(XPC_TYPE_DOUBLE)
+            out.push_u64_le(value.to_bits())
+        }
+        .Date { unix_nanos } => {
+            out.push_u32_le(XPC_TYPE_DATE)
+            out.push_u64_le(unix_nanos)
+        }
+        .String { value } => {
+            let raw: [u8] = value
+            let l = raw.len + 1u64
+            let pad = pad4_len(l)
+            out.push_u32_le(XPC_TYPE_STRING)
+            out.push_u32_le(l.to_u32())
+            out.push_bytes(raw)
+            out.push_byte(0u8)
+            push_zeros(mut out, pad)
+        }
+        .Data { bytes } => {
+            let l = bytes.len()
+            let pad = pad4_len(l)
+            out.push_u32_le(XPC_TYPE_DATA)
+            out.push_u32_le(l.to_u32())
+            out.push_bytes(bytes.view_of())
+            push_zeros(mut out, pad)
+        }
+        .Uuid { bytes } => {
+            if bytes.len() != 16u64 {
+                fail xpc_err("xpc_bad_uuid", "XPC UUID must be 16 bytes")
+            }
+            out.push_u32_le(XPC_TYPE_UUID)
+            out.push_bytes(bytes.view_of())
+        }
+        .Array { items } => {
+            out.push_u32_le(XPC_TYPE_ARRAY)
+            let body = std.bytes.Bytes.new()
+            body.push_u32_le(items.len().to_u32())
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_xpc_inner(items[i], mut body)?
+                i = i + 1u64
+            }
+            out.push_u32_le(body.len().to_u32())
+            out.push_bytes(body.view_of())
+        }
+        .Dict { entries } => {
+            out.push_u32_le(XPC_TYPE_DICTIONARY)
+            let body = std.bytes.Bytes.new()
+            body.push_u32_le(entries.len().to_u32())
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let (k, v) = entries[i]
+                let kbytes: [u8] = k
+                let pad = pad4_len(kbytes.len + 1u64)
+                body.push_bytes(kbytes)
+                body.push_byte(0u8)
+                push_zeros(mut body, pad)
+                encode_xpc_inner(v, mut body)?
+                i = i + 1u64
+            }
+            out.push_u32_le(body.len().to_u32())
+            out.push_bytes(body.view_of())
+        }
+    }
+}
+
+/// Encode an `XpcValue` into Apple Binary XPC format (`0x42133742` + v5 header + body).
+pub fn encode_xpc_object(val: XpcValue) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u32_le(XPC_OBJECT_MAGIC)
+    out.push_u32_le(XPC_OBJECT_VERSION)
+    encode_xpc_inner(val, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_xpc_inner(buf: [u8], mut pos: u64, depth: u64) -> XpcValue fails { ProtocolError } {
+    if depth > 64u64 {
+        fail xpc_err("xpc_depth", "XPC object exceeds maximum depth")
+    }
+    if buf.len - pos < 4u64 {
+        fail xpc_err("xpc_eof", "truncated XPC type tag")
+    }
+    let tag = read_u32_le_xpc(buf, pos)
+    pos = pos + 4u64
+    if tag == XPC_TYPE_NULL {
+        return .Null
+    }
+    if tag == XPC_TYPE_BOOL {
+        if buf.len - pos < 4u64 { fail xpc_err("xpc_eof", "truncated XPC bool") }
+        let b = buf[pos] != 0u8
+        pos = pos + 4u64
+        return .Bool { value: b }
+    }
+    if tag == XPC_TYPE_INT64 {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC int64") }
+        let v = read_u64_le_xpc(buf, pos).to_i64()
+        pos = pos + 8u64
+        return .Int64 { value: v }
+    }
+    if tag == XPC_TYPE_UINT64 {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC uint64") }
+        let v = read_u64_le_xpc(buf, pos)
+        pos = pos + 8u64
+        return .UInt64 { value: v }
+    }
+    if tag == XPC_TYPE_DOUBLE {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC double") }
+        let bits = read_u64_le_xpc(buf, pos)
+        pos = pos + 8u64
+        return .Double { value: f64.from_bits(bits) }
+    }
+    if tag == XPC_TYPE_DATE {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC date") }
+        let v = read_u64_le_xpc(buf, pos)
+        pos = pos + 8u64
+        return .Date { unix_nanos: v }
+    }
+    if tag == XPC_TYPE_UUID {
+        if buf.len - pos < 16u64 { fail xpc_err("xpc_eof", "truncated XPC uuid") }
+        let out = Vec.with_capacity<u8>(16u64)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out.push(buf[pos + i])
+            i = i + 1u64
+        }
+        pos = pos + 16u64
+        return .Uuid { bytes: move out }
+    }
+    if tag == XPC_TYPE_STRING {
+        if buf.len - pos < 4u64 { fail xpc_err("xpc_eof", "truncated XPC string len") }
+        let l = read_u32_le_xpc(buf, pos).to_u64()
+        pos = pos + 4u64
+        let pad = pad4_len(l)
+        if buf.len - pos < l + pad { fail xpc_err("xpc_eof", "truncated XPC string bytes") }
+        let str_len = if l > 0u64 && buf[pos + l - 1u64] == 0u8 { l - 1u64 } else { l }
+        let s = std.text.from_utf8_slice(buf[pos..pos + str_len]) ?? ""
+        pos = pos + l + pad
+        return .String { value: s }
+    }
+    if tag == XPC_TYPE_DATA {
+        if buf.len - pos < 4u64 { fail xpc_err("xpc_eof", "truncated XPC data len") }
+        let l = read_u32_le_xpc(buf, pos).to_u64()
+        pos = pos + 4u64
+        let pad = pad4_len(l)
+        if buf.len - pos < l + pad { fail xpc_err("xpc_eof", "truncated XPC data bytes") }
+        let out = Vec.with_capacity<u8>(l)
+        let i: u64 = 0u64
+        while i < l {
+            out.push(buf[pos + i])
+            i = i + 1u64
+        }
+        pos = pos + l + pad
+        return .Data { bytes: move out }
+    }
+    if tag == XPC_TYPE_ARRAY {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC array header") }
+        let _byte_len = read_u32_le_xpc(buf, pos).to_u64()
+        let count = read_u32_le_xpc(buf, pos + 4u64).to_u64()
+        pos = pos + 8u64
+        let items: Vec<XpcValue> = []
+        let i: u64 = 0u64
+        while i < count {
+            let item = decode_xpc_inner(buf, mut pos, depth + 1u64)?
+            items.push(move item)
+            i = i + 1u64
+        }
+        return .Array { items: move items }
+    }
+    if tag == XPC_TYPE_DICTIONARY {
+        if buf.len - pos < 8u64 { fail xpc_err("xpc_eof", "truncated XPC dict header") }
+        let _byte_len = read_u32_le_xpc(buf, pos).to_u64()
+        let count = read_u32_le_xpc(buf, pos + 4u64).to_u64()
+        pos = pos + 8u64
+        let entries: Vec<(str, XpcValue)> = []
+        let i: u64 = 0u64
+        while i < count {
+            let start = pos
+            while pos < buf.len && buf[pos] != 0u8 {
+                pos = pos + 1u64
+            }
+            if pos >= buf.len {
+                fail xpc_err("xpc_eof", "unterminated XPC dict key")
+            }
+            let key = std.text.from_utf8_slice(buf[start..pos]) ?? ""
+            let klen_with_nul = (pos - start) + 1u64
+            let pad = pad4_len(klen_with_nul)
+            pos = pos + 1u64 + pad
+            if pos > buf.len {
+                fail xpc_err("xpc_eof", "truncated XPC dict key padding")
+            }
+            let val = decode_xpc_inner(buf, mut pos, depth + 1u64)?
+            entries.push((key, move val))
+            i = i + 1u64
+        }
+        return .Dict { entries: move entries }
+    }
+    fail xpc_err("xpc_unknown_type", "unknown XPC object type tag")
+}
+
+/// Decode an Apple Binary XPC object buffer (`0x42133742` + v5 header + body).
+pub fn decode_xpc_object(buf: [u8]) -> XpcValue fails { ProtocolError } {
+    if buf.len < 8u64 {
+        fail xpc_err("xpc_short", "XPC object shorter than 8 bytes")
+    }
+    let magic = read_u32_le_xpc(buf, 0u64)
+    if magic != XPC_OBJECT_MAGIC {
+        fail xpc_err("xpc_magic", "invalid XPC object magic")
+    }
+    let ver = read_u32_le_xpc(buf, 4u64)
+    if ver != XPC_OBJECT_VERSION {
+        fail xpc_err("xpc_version", "unexpected XPC object version")
+    }
+    let pos: u64 = 8u64
+    decode_xpc_inner(buf, mut pos, 0u64)?
+}
+
+// ============================================================================
+// 24-Byte XPC Message Wrapper (`0x29b00b92`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct XpcMessage {
+    pub flags: u32
+    pub message_id: u64
+    pub body: Option<XpcValue>
+}
+
+pub fn encode_xpc_message(msg: XpcMessage) -> Vec<u8> fails { ProtocolError } {
+    let body_bytes: Vec<u8> = match msg.body {
+        .Some(v) => encode_xpc_object(v)?,
+        .None => [],
+    }
+    let out = std.bytes.Bytes.with_capacity(XPC_WRAPPER_LEN + body_bytes.len())
+    out.push_u32_le(XPC_MESSAGE_MAGIC)
+    out.push_u32_le(msg.flags)
+    out.push_u64_le(body_bytes.len())
+    out.push_u64_le(msg.message_id)
+    out.push_bytes(body_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_xpc_message(buf: [u8]) -> (XpcMessage, u64) fails { ProtocolError } {
+    if buf.len < XPC_WRAPPER_LEN {
+        fail xpc_err("xpc_msg_short", "XPC message shorter than 24-byte wrapper")
+    }
+    let magic = read_u32_le_xpc(buf, 0u64)
+    if magic != XPC_MESSAGE_MAGIC {
+        fail xpc_err("xpc_msg_magic", "invalid XPC message wrapper magic")
+    }
+    let flags = read_u32_le_xpc(buf, 4u64)
+    let body_len = read_u64_le_xpc(buf, 8u64)
+    let message_id = read_u64_le_xpc(buf, 16u64)
+    let total = XPC_WRAPPER_LEN + body_len
+    if buf.len < total {
+        fail xpc_err("xpc_msg_truncated", "XPC message body truncated")
+    }
+    let body: Option<XpcValue> = if body_len > 0u64 {
+        .Some(decode_xpc_object(buf[XPC_WRAPPER_LEN..total])?)
+    } else {
+        .None
+    }
+    (XpcMessage { flags, message_id, body }, total)
+}
+
+// ============================================================================
+// HTTP/2 Framing for RemoteXPC
+// ============================================================================
+
+pub const H2_TYPE_DATA: u8 = 0x00u8
+pub const H2_TYPE_HEADERS: u8 = 0x01u8
+pub const H2_TYPE_RST_STREAM: u8 = 0x03u8
+pub const H2_TYPE_SETTINGS: u8 = 0x04u8
+pub const H2_TYPE_PING: u8 = 0x06u8
+pub const H2_TYPE_GOAWAY: u8 = 0x07u8
+pub const H2_TYPE_WINDOW_UPDATE: u8 = 0x08u8
+
+@derive(Eq, Show)
+pub struct Http2Frame {
+    pub frame_type: u8
+    pub flags: u8
+    pub stream_id: u32
+    pub payload: Vec<u8>
+}
+
+pub fn encode_http2_frame(frame: Http2Frame) -> Vec<u8> {
+    let plen = frame.payload.len()
+    let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + plen)
+    out.push_byte(((plen >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((plen >> 8) & 0xFFu64).to_u8())
+    out.push_byte((plen & 0xFFu64).to_u8())
+    out.push_byte(frame.frame_type)
+    out.push_byte(frame.flags)
+    out.push_u32_be(frame.stream_id & 0x7FFFFFFFu32)
+    out.push_bytes(frame.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_http2_frame(buf: [u8]) -> Option<(Http2Frame, u64)> {
+    if buf.len < HTTP2_FRAME_HEADER_LEN {
+        return .None
+    }
+    let plen = (buf[0].to_u64() << 16) | (buf[1].to_u64() << 8) | buf[2].to_u64()
+    let total = HTTP2_FRAME_HEADER_LEN + plen
+    if buf.len < total {
+        return .None
+    }
+    let frame_type = buf[3]
+    let flags = buf[4]
+    let stream_id = (((buf[5].to_u32() & 0x7Fu32) << 24)
+        | (buf[6].to_u32() << 16)
+        | (buf[7].to_u32() << 8)
+        | buf[8].to_u32())
+    let payload = Vec.with_capacity<u8>(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        payload.push(buf[HTTP2_FRAME_HEADER_LEN + i])
+        i = i + 1u64
+    }
+    .Some((Http2Frame { frame_type, flags, stream_id, payload: move payload }, total))
+}
+
+/// Build the initial RemoteXPC HTTP/2 client handshake burst:
+/// preface + SETTINGS(MaxConcurrentStreams=100, InitialWindowSize=1048576) +
+/// WINDOW_UPDATE(983041) + open root/reply streams + empty root dict + InitHandshake.
+pub fn build_remotexpc_handshake_bytes() -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(HTTP2_CLIENT_PREFACE)
+
+    let settings_body = std.bytes.Bytes.with_capacity(12u64)
+    settings_body.push_u16_be(0x0003u16)
+    settings_body.push_u32_be(100u32)
+    settings_body.push_u16_be(0x0004u16)
+    settings_body.push_u32_be(1048576u32)
+    let f_settings = encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_SETTINGS,
+        flags: 0u8,
+        stream_id: 0u32,
+        payload: std.bytes.Bytes.into_vec(move settings_body),
+    })
+    out.push_bytes(f_settings.view_of())
+
+    let wu_body = std.bytes.Bytes.with_capacity(4u64)
+    wu_body.push_u32_be(983041u32)
+    let f_wu = encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_WINDOW_UPDATE,
+        flags: 0u8,
+        stream_id: 0u32,
+        payload: std.bytes.Bytes.into_vec(move wu_body),
+    })
+    out.push_bytes(f_wu.view_of())
+
+    // Open root stream 1 + send empty dictionary with AlwaysSet
+    out.push_bytes(encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_HEADERS,
+        flags: 0x04u8,
+        stream_id: XPC_ROOT_CHANNEL,
+        payload: [],
+    }).view_of())
+    let empty_root = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_ALWAYS_SET,
+        message_id: 1u64,
+        body: .Some(.Dict { entries: [] }),
+    })?
+    out.push_bytes(encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_DATA,
+        flags: 0u8,
+        stream_id: XPC_ROOT_CHANNEL,
+        payload: move empty_root,
+    }).view_of())
+
+    // Open reply stream 3 + InitHandshake
+    out.push_bytes(encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_HEADERS,
+        flags: 0x04u8,
+        stream_id: XPC_REPLY_CHANNEL,
+        payload: [],
+    }).view_of())
+    let init_reply = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_INIT_HANDSHAKE | XPC_FLAG_ALWAYS_SET,
+        message_id: 1u64,
+        body: .None,
+    })?
+    out.push_bytes(encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_DATA,
+        flags: 0u8,
+        stream_id: XPC_REPLY_CHANNEL,
+        payload: move init_reply,
+    }).view_of())
+
+    // Control flags frame (0x201) on root stream 1
+    let ctrl_root = encode_xpc_message(XpcMessage {
+        flags: 0x00000201u32,
+        message_id: 1u64,
+        body: .None,
+    })?
+    out.push_bytes(encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_DATA,
+        flags: 0u8,
+        stream_id: XPC_ROOT_CHANNEL,
+        payload: move ctrl_root,
+    }).view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build the modern `remoted` RSD `Handshake` XPC object (`MessagingProtocolVersion=7`).
+pub fn build_rsd_device_handshake_xpc(uuid_bytes_16: Vec<u8>) -> XpcValue {
+    let props: Vec<(str, XpcValue)> = [
+        ("RemoteXPCVersionFlags", .UInt64 { value: 0x0100000000000006u64 }),
+        ("SensitivePropertiesVisible", .Bool { value: true }),
+    ]
+    let entries: Vec<(str, XpcValue)> = [
+        ("MessageType", .String { value: "Handshake" }),
+        ("MessagingProtocolVersion", .UInt64 { value: 7u64 }),
+        ("UUID", .Uuid { bytes: uuid_bytes_16.clone() }),
+        ("Properties", .Dict { entries: move props }),
+        ("Services", .Dict { entries: [] }),
+    ]
+    .Dict { entries: move entries }
+}
+
+// ============================================================================
+// RSD Handshake Service Descriptor & Capability Derivation
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RsdServiceDescriptor {
+    pub name: str
+    pub entitlement: str
+    pub port: u16
+    pub uses_remote_xpc: bool
+    pub features: Vec<str>
+    pub service_version: i64
+}
+
+@derive(Eq, Show)
+pub struct RsdHandshakeInfo {
+    pub uuid: str
+    pub protocol_version: u64
+    pub services: Vec<RsdServiceDescriptor>
+    pub product_type: str = ""
+    pub os_version: str = ""
+    pub build_version: str = ""
+    pub device_class: str = ""
+    pub hardware_model: str = ""
+    pub product_name: str = ""
+}
+
+pub fn RsdHandshakeInfo.find_service(info: RsdHandshakeInfo, name: str) -> Option<RsdServiceDescriptor> {
+    let i: u64 = 0u64
+    while i < info.services.len() {
+        if info.services[i].name == name {
+            return .Some(info.services[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parse an RSD handshake `XpcValue` dictionary returned by iOS `remoted`.
+pub fn parse_rsd_handshake_xpc(root: XpcValue) -> RsdHandshakeInfo fails { ProtocolError } {
+    let .Some(svcs_val) = root.dict_get("Services") else {
+        fail xpc_err("rsd_missing_services", "RSD handshake missing Services dictionary")
+    }
+    let .Dict(svc_entries) = svcs_val else {
+        fail xpc_err("rsd_bad_services", "RSD handshake Services is not a dictionary")
+    }
+    let services: Vec<RsdServiceDescriptor> = []
+    let i: u64 = 0u64
+    while i < svc_entries.len() {
+        let (name, entry) = svc_entries[i]
+        let entitlement = match entry.dict_get("Entitlement") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let port_str = match entry.dict_get("Port") { .Some(v) => v.as_str() ?? "0", .None => "0" }
+        let port_opt: Option<i64> = try std.num.parse_i64(port_str.trim())
+        let port = match port_opt {
+            .Some(p) => if p >= 0 && p <= 65535 { p.to_u16() } else { 0u16 },
+            .None => 0u16,
+        }
+        let uses_remote_xpc = false
+        let features: Vec<str> = []
+        let service_version: i64 = 0
+        if entry.dict_get("Properties") is .Some(props) {
+            if props.dict_get("UsesRemoteXPC") is .Some(u) {
+                uses_remote_xpc = u.as_bool() ?? false
+            }
+            if props.dict_get("ServiceVersion") is .Some(sv) {
+                service_version = sv.as_i64() ?? 0
+            }
+            if props.dict_get("Features") is .Some(farr) {
+                if farr.as_array() is .Some(fitems) {
+                    let j: u64 = 0u64
+                    while j < fitems.len() {
+                        if fitems[j].as_str() is .Some(fs) {
+                            features.push(fs)
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+        }
+        if port > 0u16 {
+            services.push(RsdServiceDescriptor {
+                name: name.clone(),
+                entitlement,
+                port,
+                uses_remote_xpc,
+                features: move features,
+                service_version,
+            })
+        }
+        i = i + 1u64
+    }
+    let protocol_version = match root.dict_get("MessagingProtocolVersion") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let uuid = match root.dict_get("UUID") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let product_type = ""
+    let os_version = ""
+    let build_version = ""
+    let device_class = ""
+    let hardware_model = ""
+    let product_name = ""
+    if root.dict_get("Properties") is .Some(props) {
+        if props.dict_get("ProductType") is .Some(v) { product_type = v.as_str() ?? "" }
+        if props.dict_get("OSVersion") is .Some(v) { os_version = v.as_str() ?? "" }
+        if props.dict_get("BuildVersion") is .Some(v) { build_version = v.as_str() ?? "" }
+        if props.dict_get("DeviceClass") is .Some(v) { device_class = v.as_str() ?? "" }
+        if props.dict_get("HardwareModel") is .Some(v) { hardware_model = v.as_str() ?? "" }
+        if props.dict_get("ProductName") is .Some(v) { product_name = v.as_str() ?? "" }
+    }
+    RsdHandshakeInfo {
+        uuid,
+        protocol_version,
+        services: move services,
+        product_type,
+        os_version,
+        build_version,
+        device_class,
+        hardware_model,
+        product_name,
+    }
+}
+
+test "proto_xpc_http2_and_rsd_handshake_roundtrip" {
+    let uuid16: Vec<u8> = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x47u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x00u8,
+    ]
+    let hs_xpc = build_rsd_device_handshake_xpc(uuid16)
+    let encoded_obj = encode_xpc_object(hs_xpc)?
+    let decoded_obj = decode_xpc_object(encoded_obj.view_of())?
+    assert decoded_obj == hs_xpc
+
+    // XPCMessage 24-byte wrapper round-trip.
+    let msg = XpcMessage {
+        flags: XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA | XPC_FLAG_WANTING_REPLY,
+        message_id: 7u64,
+        body: .Some(hs_xpc),
+    }
+    let wire = encode_xpc_message(msg)?
+    let (dec_msg, consumed) = decode_xpc_message(wire.view_of())?
+    assert consumed == wire.len()
+    assert dec_msg == msg
+
+    // RemoteXPC HTTP/2 handshake burst starts with HTTP/2 client preface and parses cleanly.
+    let burst = build_remotexpc_handshake_bytes()?
+    let preface_len = HTTP2_CLIENT_PREFACE.len()
+    let got_preface = std.text.from_utf8_slice(burst.view_of()[0..preface_len]) ?? ""
+    assert got_preface == HTTP2_CLIENT_PREFACE
+    let off = preface_len
+    let frame_count: u64 = 0u64
+    while off < burst.len() {
+        let .Some((f, n)) = decode_http2_frame(burst.view_of()[off..burst.len()]) else {
+            assert false
+            return
+        }
+        let _ = f
+        off = off + n
+        frame_count = frame_count + 1u64
+    }
+    assert frame_count == 7u64
+
+    // RSD handshake parser extracts CoreDevice services and capabilities.
+    let hid_props: Vec<(str, XpcValue)> = [
+        ("UsesRemoteXPC", .Bool { value: true }),
+        ("ServiceVersion", .Int64 { value: 2 }),
+        ("Features", .Array { items: [.String { value: "com.apple.coredevice.feature.remote.universalhidservice" }] }),
+    ]
+    let hid_svc: Vec<(str, XpcValue)> = [
+        ("Entitlement", .String { value: "com.apple.coredevice.hid" }),
+        ("Port", .String { value: "51001" }),
+        ("Properties", .Dict { entries: move hid_props }),
+    ]
+    let ax_svc: Vec<(str, XpcValue)> = [
+        ("Entitlement", .String { value: "com.apple.accessibility" }),
+        ("Port", .String { value: "51002" }),
+    ]
+    let rsd_root = XpcValue.Dict {
+        entries: [
+            ("UUID", .String { value: "RSD-UUID-TEST" }),
+            ("MessagingProtocolVersion", .UInt64 { value: 7u64 }),
+            (
+                "Services",
+                .Dict {
+                    entries: [
+                        (RSD_SVC_UNIVERSAL_HID, .Dict { entries: move hid_svc }),
+                        (RSD_SVC_REMOTE_AX, .Dict { entries: move ax_svc }),
+                    ],
+                },
+            ),
+        ],
+    }
+    let rsd = parse_rsd_handshake_xpc(rsd_root)?
+    assert rsd.uuid == "RSD-UUID-TEST"
+    assert rsd.protocol_version == 7u64
+    assert rsd.services.len() == 2u64
+    let .Some(hid) = rsd.find_service(RSD_SVC_UNIVERSAL_HID) else { assert false; return }
+    assert hid.port == 51001u16
+    assert hid.uses_remote_xpc
+    assert hid.features.len() == 1u64
+    let .Some(ax) = rsd.find_service(RSD_SVC_REMOTE_AX) else { assert false; return }
+    assert ax.port == 51002u16
+}

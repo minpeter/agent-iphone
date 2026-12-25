@@ -1,0 +1,1650 @@
+/// Aside-style compact indented Accessibility Tree DSL renderer & distiller (`agent_iphone_core`).
+///
+/// Transforms verbose iOS `agent_iphone_protocol.AxElement` hierarchies into compact indented text
+/// (`[e12] button (disabled) "Submit"`) while preserving structural hierarchy, disabled/selected/
+/// checked/expanded/focused states, semantic sibling rows, duplicate-control `in:"<row>"`
+/// disambiguation, `@eN` ID stability under `query` / `scope` / `interactive_only` / `max_depth`
+/// filters, 80/20 head-tail budget truncation (`max_lines`), and iOS loading/spinner detection.
+namespace agent_iphone_core
+
+/// Default maximum line budget for compact tree output before 80/20 head-tail truncation.
+pub const DEFAULT_AX_DSL_MAX_LINES: i64 = 160i64
+
+/// Output representation format for `read` and `observe`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AxOutputFormat {
+    Json
+    Tree
+    Diff
+}
+
+pub fn AxOutputFormat.default() -> AxOutputFormat {
+    .Json
+}
+
+pub fn AxOutputFormat.parse(raw: str) -> AxOutputFormat fails { CoreError } {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "" | "json" => .Json,
+        "tree" | "dsl" | "compact" => .Tree,
+        "diff" | "auto_diff" | "delta" => .Diff,
+        _ => fail CoreError.coded(
+            "INVALID_PARAMS",
+            "unsupported format '${raw}'; expected 'tree', 'diff', or 'json'",
+        ),
+    }
+}
+
+pub fn AxOutputFormat.as_str(fmt: AxOutputFormat) -> str {
+    match fmt {
+        .Json => "json",
+        .Tree => "tree",
+        .Diff => "diff",
+    }
+}
+
+/// Filtering and rendering options for `render_ax_dsl` (shared across Core, CLI, and MCP).
+@derive(Eq, Show, std.Json)
+pub struct AxDslOptions {
+    pub query: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub interactive_only: bool = false
+    pub max_depth: Option<i64> = .None
+    pub max_lines: i64 = 160i64
+}
+
+/// Construct default `AxDslOptions` (`max_lines = 160`, no filters).
+pub fn default_ax_dsl_options() -> AxDslOptions {
+    AxDslOptions {
+        query: .None,
+        scope: .None,
+        interactive_only: false,
+        max_depth: .None,
+        max_lines: DEFAULT_AX_DSL_MAX_LINES,
+    }
+}
+
+/// Derived interactive & semantic state flags for one `AxElement`.
+@derive(Copy, Eq, Show)
+pub struct AxStateFlags {
+    pub checked: bool
+    pub expanded: bool
+    pub editable: bool
+    pub scrollable: bool
+    pub interactive: bool
+}
+
+/// Arena-indexed distilled semantic tree node used by both `ax_dsl` and `ax_diff`.
+@derive(Eq, Show)
+pub struct AxDslNode {
+    pub ref_id: Option<str> = .None
+    pub ax_id: str = ""
+    pub role: str = "other"
+    pub label: Option<str> = .None
+    pub value: Option<str> = .None
+    pub identifier: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub disambiguator: Option<str> = .None
+    pub enabled: bool = true
+    pub selected: bool = false
+    pub checked: bool = false
+    pub expanded: bool = false
+    pub focused: bool = false
+    pub interactive: bool = false
+    pub scrollable: bool = false
+    pub editable: bool = false
+    pub visible: bool = true
+    pub frame: agent_iphone_protocol.AxRect = agent_iphone_protocol.AxRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub children: Vec<u64> = []
+}
+
+/// Distilled flat-arena AX tree (`nodes` indexed by `u64`, top-level `roots`).
+@derive(Eq, Show)
+pub struct AxDslTree {
+    pub nodes: Vec<AxDslNode> = []
+    pub roots: Vec<u64> = []
+}
+
+/// Normalize verbose iOS/XCUITest role names into compact canonical DSL roles.
+pub fn normalize_dsl_role(raw: str) -> str {
+    let lower = ascii_lower(raw.trim())
+    let stripped = if lower.starts_with("xcuielementtype") && lower.len() > 15u64 {
+        let v: view str = lower[15u64..lower.len()]
+        v.to_owned()
+    } else if lower.starts_with("ax") && lower.len() > 2u64 {
+        let v: view str = lower[2u64..lower.len()]
+        v.to_owned()
+    } else {
+        lower
+    }
+    match stripped {
+        "" | "unknown" | "element" | "any" => "other",
+        "statictext" | "static_text" | "label" => "text",
+        "textfield" | "text_field" | "edittext" | "edit_text" => "input",
+        "securetextfield" | "secure_text_field" => "secure_input",
+        "searchfield" | "search_field" => "search",
+        "textview" | "text_view" => "textarea",
+        "toggle" => "switch",
+        "checkbox" | "check_box" => "checkbox",
+        "radiobutton" | "radio_button" => "radio",
+        "scrollview" | "scroll_view" | "scrollarea" | "scroll_area" => "scroll",
+        "table" | "collectionview" | "collection_view" | "outline" => "list",
+        "cell" | "tablerow" | "table_row" => "row",
+        "navigationbar" | "navigation_bar" => "navbar",
+        "tabbar" | "tab_bar" => "tabbar",
+        "toolbar" => "toolbar",
+        "tabgroup" | "tab_group" => "tabs",
+        "webview" | "webarea" | "web_area" => "webview",
+        "activityindicator" | "activity_indicator" | "busyindicator" | "busy_indicator" => "spinner",
+        "progressindicator" | "progress_indicator" => "progress",
+        "segmentedcontrol" | "segmented_control" => "segmented",
+        "pickerwheel" | "picker_wheel" => "picker",
+        "datepicker" | "date_picker" => "date_picker",
+        "keyboardkey" | "keyboard_key" => "key",
+        "menuitem" | "menu_item" => "menu_item",
+        "dialog" | "sheet" | "alert" => stripped,
+        _ => stripped,
+    }
+}
+
+/// Returns `true` if `role` (raw or normalized) represents an interactive iOS UI control.
+pub fn is_dsl_interactive_role(role: str) -> bool {
+    let norm = normalize_dsl_role(role)
+    match norm {
+        "button" | "link" | "input" | "secure_input" | "search" | "textarea"
+        | "switch" | "checkbox" | "radio" | "slider" | "stepper" | "tab"
+        | "menu_item" | "key" | "picker" | "date_picker" | "segmented"
+        | "disclosure_triangle" | "combobox" | "pop_up_button" => true,
+        _ => false,
+    }
+}
+
+priv fn axdsl_has_trait(traits: Vec<str>, needle: str) -> bool {
+    let want = ascii_lower(needle)
+    for i in 0u64..traits.len() {
+        if ascii_lower(traits[i].trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Derive `checked`, `expanded`, `editable`, `scrollable`, `interactive` flags from an `AxElement`.
+pub fn derive_ax_state_flags(el: agent_iphone_protocol.AxElement) -> AxStateFlags {
+    let role = normalize_dsl_role(el.role)
+    let val_lower = ascii_lower(el.value.trim())
+
+    let is_toggle_role = match role {
+        "switch" | "checkbox" | "radio" => true,
+        _ => false,
+    }
+    let val_is_on = match val_lower {
+        "1" | "on" | "true" | "checked" | "yes" => true,
+        _ => false,
+    }
+    let checked = axdsl_has_trait(el.traits, "checked")
+        || (is_toggle_role && val_is_on)
+        || (is_toggle_role && el.selected)
+
+    let val_is_expanded = val_lower == "expanded" || val_lower == "open"
+    let expandable_role = role == "disclosure_triangle" || role == "button" || role == "row"
+    let expanded = axdsl_has_trait(el.traits, "expanded") || (val_is_expanded && expandable_role)
+
+    let editable = match role {
+        "input" | "secure_input" | "search" | "textarea" => true,
+        _ => axdsl_has_trait(el.traits, "editable") || axdsl_has_trait(el.traits, "text_entry"),
+    }
+
+    let scrollable = match role {
+        "scroll" | "list" | "webview" => true,
+        _ => axdsl_has_trait(el.traits, "scrollable") || axdsl_has_trait(el.traits, "adjustable"),
+    }
+
+    let interactive = is_dsl_interactive_role(el.role)
+        || is_dsl_interactive_role(role)
+        || editable
+        || is_toggle_role
+        || axdsl_has_trait(el.traits, "button")
+        || axdsl_has_trait(el.traits, "link")
+        || axdsl_has_trait(el.traits, "adjustable")
+        || axdsl_has_trait(el.traits, "clickable")
+        || axdsl_has_trait(el.traits, "plays_sound")
+
+    AxStateFlags {
+        checked,
+        expanded,
+        editable,
+        scrollable,
+        interactive,
+    }
+}
+
+priv fn axdsl_is_decorative_wrapper_role(role: str) -> bool {
+    match role {
+        "other" | "group" | "view" | "layout_area" | "layoutarea" | "split_group" | "window" => true,
+        _ => false,
+    }
+}
+
+priv fn axdsl_is_semantic_container_role(role: str) -> bool {
+    match role {
+        "list" | "scroll" | "dialog" | "alert" | "sheet" | "tabbar" | "navbar"
+        | "toolbar" | "webview" | "row" | "heading" | "segmented" | "tabs" | "keyboard" => true,
+        _ => false,
+    }
+}
+
+priv fn axdsl_is_primary_row_control(role: str) -> bool {
+    match role {
+        "switch" | "checkbox" | "radio" | "slider" | "stepper" => true,
+        _ => false,
+    }
+}
+
+priv fn axdsl_clean_opt_str(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.contains("\n") {
+        let parts = trimmed.split("\n")
+        let out = std.bytes.Bytes.with_capacity(trimmed.len() + 8u64)
+        let count: u64 = 0u64
+        for i in 0u64..parts.len() {
+            let line = parts[i].trim()
+            if !line.is_empty() {
+                if count > 0u64 {
+                    out.push_str(" — ")
+                }
+                out.push_str(line)
+                count = count + 1u64
+            }
+        }
+        if count == 0u64 {
+            .None
+        } else {
+            .Some(out.to_str() ?? trimmed)
+        }
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn axdsl_format_ref_tag(ref_id: str) -> str {
+    let stripped = if ref_id.starts_with("@") && ref_id.len() > 1u64 {
+        let v: view str = ref_id[1u64..ref_id.len()]
+        v.to_owned()
+    } else {
+        ref_id.clone()
+    }
+    "[${stripped}]"
+}
+
+priv fn axdsl_escape_quoted(s: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    for ch: u32 in s.chars() {
+        if count >= max_chars {
+            std.text.push_scalar(mut out, 0x2026u32)
+            break
+        }
+        if ch == 34u32 {
+            // '"'
+            out.push("\\\"")
+        } else if ch == 10u32 || ch == 13u32 || ch == 9u32 {
+            out.push(" ")
+        } else if ch < 32u32 || ch == 127u32 {
+            // Drop ASCII control chars
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+        count = count + 1u64
+    }
+    out
+}
+
+priv fn axdsl_parse_explicit_at_ref_num(id: str) -> Option<u64> {
+    let trimmed = id.trim()
+    if trimmed.len() < 3u64 {
+        return .None
+    }
+    if !(trimmed.starts_with("@e") || trimmed.starts_with("@E")) {
+        return .None
+    }
+    let rest_v: view str = trimmed[2u64..trimmed.len()]
+    let rest = rest_v.to_owned()
+    try {
+        .Some(std.num.parse_u64(rest)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn axdsl_opt_str_eq_ci(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => ascii_lower(sa) == ascii_lower(sb),
+        _ => false,
+    }
+}
+
+priv fn axdsl_has_str_ci(list: Vec<str>, needle: str) -> bool {
+    let want = ascii_lower(needle)
+    for i in 0u64..list.len() {
+        if ascii_lower(list[i]) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn axdsl_join_str(items: Vec<str>, sep: str) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn axdsl_distill_list(
+    mut nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    include_offscreen: bool,
+) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ids.len())
+
+    for idx_i in 0u64..ids.len() {
+        let nid = ids[idx_i]
+        let raw_children = nodes[nid].children.clone()
+        let distilled_children = axdsl_distill_list(mut nodes, raw_children, include_offscreen)
+        nodes[nid].children = distilled_children
+
+        let child_count = nodes[nid].children.len()
+        let n_visible = nodes[nid].visible
+        let n_scrollable = nodes[nid].scrollable
+        let n_interactive = nodes[nid].interactive
+        let n_role = nodes[nid].role.clone()
+        let n_label_none = nodes[nid].label.is_none()
+        let n_value_none = nodes[nid].value.is_none()
+        let n_ident_none = nodes[nid].identifier.is_none()
+        let n_frame = nodes[nid].frame
+
+        // Drop offscreen leaf nodes unless explicitly requested or scrollable
+        if !include_offscreen && !n_visible && child_count == 0u64 && !n_scrollable {
+            continue
+        }
+
+        // Drop zero-area non-scrollable leaf nodes that have no label/value/interactivity
+        if child_count == 0u64
+            && !n_scrollable
+            && !n_interactive
+            && n_label_none
+            && n_value_none
+            && (n_frame.width <= 0.0 || n_frame.height <= 0.0)
+        {
+            continue
+        }
+
+        // Drop nameless decorative images
+        if n_role == "image"
+            && !n_interactive
+            && n_label_none
+            && n_value_none
+            && n_ident_none
+            && child_count == 0u64
+        {
+            continue
+        }
+
+        let has_non_default_state = !nodes[nid].enabled
+            || nodes[nid].selected
+            || nodes[nid].checked
+            || nodes[nid].expanded
+            || nodes[nid].focused
+
+        // Drop empty non-interactive generic wrappers with no label/value/state
+        if axdsl_is_decorative_wrapper_role(n_role)
+            && !n_interactive
+            && !n_scrollable
+            && !has_non_default_state
+            && n_label_none
+            && n_value_none
+            && child_count == 0u64
+        {
+            continue
+        }
+
+        // Unwrap single-child generic decorative wrappers (hoisting identifier/label/ref_id/hint)
+        if axdsl_is_decorative_wrapper_role(n_role)
+            && !n_interactive
+            && !n_scrollable
+            && !has_non_default_state
+            && child_count == 1u64
+        {
+            let cid = nodes[nid].children[0u64]
+            if nodes[cid].identifier.is_none() && nodes[nid].identifier.is_some() {
+                nodes[cid].identifier = nodes[nid].identifier.clone()
+            }
+            if nodes[cid].label.is_none() && nodes[nid].label.is_some() {
+                nodes[cid].label = nodes[nid].label.clone()
+            }
+            if nodes[cid].ref_id.is_none() && nodes[nid].ref_id.is_some() {
+                nodes[cid].ref_id = nodes[nid].ref_id.clone()
+            }
+            if nodes[cid].hint.is_none() && nodes[nid].hint.is_some() {
+                nodes[cid].hint = nodes[nid].hint.clone()
+            }
+            out.push(cid)
+            continue
+        }
+
+        // Unwrap multi-child unlabeled decorative wrapper (flatten its children up)
+        if axdsl_is_decorative_wrapper_role(n_role)
+            && !n_interactive
+            && !n_scrollable
+            && !has_non_default_state
+            && n_label_none
+            && n_value_none
+            && child_count > 0u64
+        {
+            let kids = nodes[nid].children.clone()
+            for ki in 0u64..kids.len() {
+                out.push(kids[ki])
+            }
+            continue
+        }
+
+        // Collapse single static-text child repeating parent's label (or filling parent's empty label)
+        if child_count == 1u64 {
+            let cid = nodes[nid].children[0u64]
+            if nodes[cid].role == "text"
+                && nodes[cid].children.is_empty()
+                && !nodes[cid].interactive
+                && (n_interactive || n_role == "heading" || n_role == "row")
+            {
+                let same_label = if nodes[nid].label.is_none() && nodes[cid].label.is_some() {
+                    true
+                } else {
+                    axdsl_opt_str_eq_ci(nodes[nid].label.clone(), nodes[cid].label.clone())
+                }
+                if same_label {
+                    if nodes[nid].label.is_none() {
+                        nodes[nid].label = nodes[cid].label.clone()
+                    }
+                    if nodes[nid].value.is_none() {
+                        nodes[nid].value = nodes[cid].value.clone()
+                    }
+                    nodes[nid].children.clear()
+                }
+            }
+        }
+
+        out.push(nid)
+    }
+
+    // Merge consecutive static-text siblings on the same horizontal band (within 8pt Y)
+    let merged = Vec.with_capacity<u64>(out.len())
+    for i in 0u64..out.len() {
+        let cur_id = out[i]
+        let merged_into_prev = false
+        if !merged.is_empty()
+            && nodes[cur_id].role == "text"
+            && !nodes[cur_id].interactive
+            && nodes[cur_id].children.is_empty()
+            && nodes[cur_id].value.is_none()
+            && !nodes[cur_id].focused
+        {
+            let prev_id = merged[merged.len() - 1u64]
+            if nodes[prev_id].role == "text"
+                && !nodes[prev_id].interactive
+                && nodes[prev_id].children.is_empty()
+                && nodes[prev_id].value.is_none()
+                && !nodes[prev_id].focused
+            {
+                let pf = nodes[prev_id].frame
+                let cf = nodes[cur_id].frame
+                if pf.width > 0.0
+                    && pf.height > 0.0
+                    && cf.width > 0.0
+                    && cf.height > 0.0
+                    && std.f64.abs(pf.y - cf.y) <= 8.0
+                    && std.f64.abs(pf.height - cf.height) <= 10.0
+                    && cf.x >= pf.x + pf.width - 4.0
+                    && cf.x - (pf.x + pf.width) <= 24.0
+                {
+                    let prev_lbl_opt = nodes[prev_id].label.clone()
+                    let cur_lbl_opt = nodes[cur_id].label.clone()
+                    if prev_lbl_opt is .Some(pl) {
+                        if cur_lbl_opt is .Some(cl) {
+                            nodes[prev_id].label = .Some("${pl} ${cl}")
+                            let new_x = std.f64.min(pf.x, cf.x)
+                            let new_y = std.f64.min(pf.y, cf.y)
+                            let new_right = std.f64.max(pf.x + pf.width, cf.x + cf.width)
+                            let new_bottom = std.f64.max(pf.y + pf.height, cf.y + cf.height)
+                            nodes[prev_id].frame = agent_iphone_protocol.AxRect {
+                                x: new_x,
+                                y: new_y,
+                                width: new_right - new_x,
+                                height: new_bottom - new_y,
+                            }
+                            merged_into_prev = true
+                        }
+                    }
+                }
+            }
+        }
+        if !merged_into_prev {
+            merged.push(cur_id)
+        }
+    }
+    merged
+}
+
+/// Fold semantic list/settings rows (`cell`/`row`/group containing 1-3 static text/value nodes
+/// plus 0-1 primary interactive control like `switch`/`checkbox`/`slider`/chevron) into a single row.
+priv fn axdsl_fold_semantic_rows(mut nodes: Vec<AxDslNode>, ids: Vec<u64>) {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let kids = nodes[nid].children.clone()
+        axdsl_fold_semantic_rows(mut nodes, kids)
+
+        let f = nodes[nid].frame
+        let is_row_candidate = nodes[nid].role == "row"
+            || (nodes[nid].role == "group" && f.height > 0.0 && f.height <= 140.0)
+        let klen = nodes[nid].children.len()
+        if !is_row_candidate || klen == 0u64 || klen > 5u64 {
+            continue
+        }
+
+        // Require all children to be leaf nodes for clean single-row folding
+        let all_leaves = true
+        for ki in 0u64..klen {
+            let cid = nodes[nid].children[ki]
+            if !nodes[cid].children.is_empty() {
+                all_leaves = false
+                break
+            }
+        }
+        if !all_leaves {
+            continue
+        }
+
+        let text_parts = Vec.new<str>()
+        let primary_controls = Vec.new<u64>()
+        let other_interactive: u64 = 0u64
+
+        for ki in 0u64..klen {
+            let cid = nodes[nid].children[ki]
+            let crole = nodes[cid].role.clone()
+            if axdsl_is_primary_row_control(crole) {
+                primary_controls.push(cid)
+            } else if crole == "text" && !nodes[cid].interactive {
+                if nodes[cid].label is .Some(l) {
+                    text_parts.push(l.clone())
+                } else if nodes[cid].value is .Some(v) {
+                    text_parts.push(v.clone())
+                }
+            } else if crole == "button" {
+                let is_chevron = match nodes[cid].label {
+                    .None => true,
+                    .Some(l) => {
+                        let low = ascii_lower(l.trim())
+                        low.is_empty()
+                            || low == "chevron"
+                            || low == "disclosure"
+                            || low == "more info"
+                            || low == ">"
+                    }
+                }
+                if !is_chevron {
+                    other_interactive = other_interactive + 1u64
+                }
+            } else if nodes[cid].interactive {
+                other_interactive = other_interactive + 1u64
+            }
+        }
+
+        if other_interactive > 0u64 || primary_controls.len() > 1u64 {
+            continue
+        }
+
+        if primary_controls.len() == 1u64 {
+            let ctrl = nodes[primary_controls[0u64]].clone()
+            let label_parts = Vec.new<str>()
+            let row_lbl_opt = nodes[nid].label.clone()
+            if row_lbl_opt is .Some(rl) {
+                if !axdsl_has_str_ci(text_parts, rl) {
+                    label_parts.push(rl.clone())
+                }
+            }
+            for ti in 0u64..text_parts.len() {
+                if !axdsl_has_str_ci(label_parts, text_parts[ti]) {
+                    label_parts.push(text_parts[ti].clone())
+                }
+            }
+            if ctrl.label is .Some(cl) {
+                if !axdsl_has_str_ci(label_parts, cl) {
+                    label_parts.push(cl.clone())
+                }
+            }
+            let combined_label: Option<str> = if label_parts.is_empty() {
+                .None
+            } else {
+                .Some(axdsl_join_str(label_parts, " — "))
+            }
+            nodes[nid].role = ctrl.role.clone()
+            nodes[nid].label = combined_label
+            if ctrl.value.is_some() {
+                nodes[nid].value = ctrl.value.clone()
+            }
+            if ctrl.ref_id.is_some() {
+                nodes[nid].ref_id = ctrl.ref_id.clone()
+            }
+            if !ctrl.ax_id.is_empty() {
+                nodes[nid].ax_id = ctrl.ax_id.clone()
+            }
+            if ctrl.identifier.is_some() {
+                nodes[nid].identifier = ctrl.identifier.clone()
+            }
+            nodes[nid].enabled = nodes[nid].enabled && ctrl.enabled
+            nodes[nid].selected = ctrl.selected || nodes[nid].selected
+            nodes[nid].checked = ctrl.checked
+            nodes[nid].expanded = ctrl.expanded
+            nodes[nid].focused = ctrl.focused || nodes[nid].focused
+            nodes[nid].interactive = true
+            let cf = ctrl.frame
+            if cf.width > 0.0 || cf.height > 0.0 {
+                nodes[nid].frame = cf
+            }
+            nodes[nid].children.clear()
+        } else if !text_parts.is_empty() && nodes[nid].role == "row" {
+            let primary = text_parts[0u64].clone()
+            nodes[nid].label = .Some(primary)
+            if nodes[nid].value.is_none() && text_parts.len() > 1u64 {
+                let rest = Vec.with_capacity<str>(text_parts.len() - 1u64)
+                for ri in 1u64..text_parts.len() {
+                    rest.push(text_parts[ri].clone())
+                }
+                nodes[nid].value = .Some(axdsl_join_str(rest, " · "))
+            }
+            nodes[nid].interactive = true
+            nodes[nid].children.clear()
+        }
+    }
+}
+
+priv fn axdsl_assign_missing_refs(
+    mut nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    mut next_seq: Vec<u64>,
+    mut claimed: Set<str>,
+) {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let wants_ref = nodes[nid].interactive
+            || nodes[nid].focused
+            || !nodes[nid].enabled
+            || nodes[nid].label.is_some()
+            || nodes[nid].value.is_some()
+        if nodes[nid].ref_id.is_none() && wants_ref && !axdsl_is_semantic_container_role(nodes[nid].role) {
+            loop {
+                let seq = next_seq[0u64]
+                next_seq[0u64] = seq + 1u64
+                let cand = "@e${seq}"
+                if !claimed.contains(cand) {
+                    let _ = claimed.insert(cand.clone())
+                    nodes[nid].ref_id = .Some(cand)
+                    break
+                }
+            }
+        }
+        let kids = nodes[nid].children.clone()
+        axdsl_assign_missing_refs(mut nodes, kids, mut next_seq, mut claimed)
+    }
+}
+
+priv fn axdsl_count_dup_keys(nodes: Vec<AxDslNode>, ids: Vec<u64>, mut counts: Map<str, u64>) {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        if nodes[nid].interactive {
+            if nodes[nid].label is .Some(lbl) {
+                let key = "${nodes[nid].role}|${ascii_lower(lbl.trim())}"
+                let cur: u64 = match counts.get_view(key) {
+                    .Some(c) => c.to_owned(),
+                    .None => 0u64,
+                }
+                counts.insert(key, cur + 1u64)
+            }
+        }
+        axdsl_count_dup_keys(nodes, nodes[nid].children, mut counts)
+    }
+}
+
+priv fn axdsl_apply_disambiguators(
+    mut nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    ancestor_ctx: Option<str>,
+    counts: Map<str, u64>,
+    mut seen_idx: Map<str, u64>,
+) {
+    let sibling_text: Option<str> = .None
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        if nodes[nid].role == "text" {
+            if nodes[nid].label is .Some(sl) {
+                sibling_text = .Some(sl.clone())
+                break
+            }
+        }
+    }
+
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let lbl_opt = nodes[nid].label.clone()
+        if nodes[nid].interactive {
+            if lbl_opt is .Some(lbl) {
+                let key = "${nodes[nid].role}|${ascii_lower(lbl.trim())}"
+                let total: u64 = match counts.get_view(key) {
+                    .Some(c) => c.to_owned(),
+                    .None => 0u64,
+                }
+                if total >= 2u64 {
+                    let prev_occ: u64 = match seen_idx.get_view(key) {
+                        .Some(c) => c.to_owned(),
+                        .None => 0u64,
+                    }
+                    let occ = prev_occ + 1u64
+                    seen_idx.insert(key, occ)
+
+                    let chosen_ctx: Option<str> = match ancestor_ctx {
+                        .Some(ac) => {
+                            if ascii_lower(ac) != ascii_lower(lbl) {
+                                .Some(ac.clone())
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None,
+                    }
+                    let eff_ctx: Option<str> = match chosen_ctx {
+                        .Some(c) => .Some(c),
+                        .None => match sibling_text {
+                            .Some(st) => {
+                                if ascii_lower(st) != ascii_lower(lbl) {
+                                    .Some(st.clone())
+                                } else {
+                                    .None
+                                }
+                            }
+                            .None => .None,
+                        },
+                    }
+                    nodes[nid].disambiguator = match eff_ctx {
+                        .Some(c) => .Some("in:\"${axdsl_escape_quoted(c, 36u64)}\""),
+                        .None => .Some("#${occ}"),
+                    }
+                }
+            }
+        }
+        let child_ctx: Option<str> = match lbl_opt {
+            .Some(l) => {
+                if !l.is_empty() {
+                    .Some(l.clone())
+                } else {
+                    ancestor_ctx.clone()
+                }
+            }
+            .None => ancestor_ctx.clone(),
+        }
+        let kids = nodes[nid].children.clone()
+        axdsl_apply_disambiguators(mut nodes, kids, child_ctx, counts, mut seen_idx)
+    }
+}
+
+/// Build a distilled `AxDslTree` from flat `agent_iphone_protocol.AxElement`s:
+/// parent/depth hierarchy reconstruction -> wrapper collapsing -> semantic row folding ->
+/// monotonic `@eN` ref assignment -> duplicate-control disambiguation.
+pub fn build_distilled_dsl_tree(
+    elements: Vec<agent_iphone_protocol.AxElement>,
+    include_offscreen: bool,
+) -> AxDslTree {
+    let n = elements.len()
+    if n == 0u64 {
+        return AxDslTree {}
+    }
+
+    let nodes = Vec.with_capacity<AxDslNode>(n)
+    let claimed = Set.new<str>()
+    let max_active_num: u64 = 0u64
+
+    for i in 0u64..n {
+        let el = elements[i]
+        let role = normalize_dsl_role(el.role)
+        let label = axdsl_clean_opt_str(el.label)
+        let value = axdsl_clean_opt_str(el.value)
+        let identifier = axdsl_clean_opt_str(el.identifier)
+        let hint = axdsl_clean_opt_str(el.hint)
+        let flags = derive_ax_state_flags(el)
+
+        let matched_ref: Option<str> = .None
+        if axdsl_parse_explicit_at_ref_num(el.id) is .Some(num) {
+            let cand = "@e${num}"
+            if !claimed.contains(cand) {
+                let _ = claimed.insert(cand.clone())
+                matched_ref = .Some(cand)
+                if num > max_active_num {
+                    max_active_num = num
+                }
+            }
+        }
+
+        nodes.push(AxDslNode {
+            ref_id: matched_ref,
+            ax_id: el.id.clone(),
+            role,
+            label,
+            value,
+            identifier,
+            hint,
+            disambiguator: .None,
+            enabled: el.enabled,
+            selected: el.selected,
+            checked: flags.checked,
+            expanded: flags.expanded,
+            focused: el.focused,
+            interactive: flags.interactive,
+            scrollable: flags.scrollable,
+            editable: flags.editable,
+            visible: el.visible,
+            frame: el.frame,
+            children: Vec.new<u64>(),
+        })
+    }
+
+    // Reconstruct parent -> children using `parent_index` first, falling back to `depth` stack.
+    let raw_roots = Vec.new<u64>()
+    let depth_stack_d = Vec.new<u64>()
+    let depth_stack_idx = Vec.new<u64>()
+
+    for idx in 0u64..n {
+        let el = elements[idx]
+        let parent_opt: Option<u64> = if el.parent_index >= 0i64 {
+            let p_u64 = el.parent_index.to_u64()
+            if p_u64 < n && p_u64 != idx {
+                .Some(p_u64)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        if parent_opt.is_none() && el.depth > 0u64 {
+            while !depth_stack_d.is_empty() {
+                let top_i = depth_stack_d.len() - 1u64
+                if depth_stack_d[top_i] >= el.depth {
+                    let _ = try depth_stack_d.pop()
+                    let _ = try depth_stack_idx.pop()
+                } else {
+                    break
+                }
+            }
+            if !depth_stack_idx.is_empty() {
+                parent_opt = .Some(depth_stack_idx[depth_stack_idx.len() - 1u64])
+            }
+        }
+        depth_stack_d.push(el.depth)
+        depth_stack_idx.push(idx)
+
+        match parent_opt {
+            .Some(p) => nodes[p].children.push(idx),
+            .None => raw_roots.push(idx),
+        }
+    }
+
+    // Break any cycle via DFS traversal from roots, unwrapping top-level `application`/`window`.
+    let visited = Vec.filled<bool>(n, false)
+    let roots = Vec.new<u64>()
+    for ri in 0u64..raw_roots.len() {
+        let r = raw_roots[ri]
+        if visited[r] {
+            continue
+        }
+        axdsl_break_cycles(mut nodes, r, mut visited)
+        if nodes[r].role == "application" || nodes[r].role == "window" {
+            let kids = nodes[r].children.clone()
+            for ki in 0u64..kids.len() {
+                roots.push(kids[ki])
+            }
+        } else {
+            roots.push(r)
+        }
+    }
+    for idx in 0u64..n {
+        if !visited[idx] {
+            axdsl_break_cycles(mut nodes, idx, mut visited)
+            roots.push(idx)
+        }
+    }
+
+    // Pass 1: decorative wrapper collapsing & inline static-text merging
+    let distilled_roots = axdsl_distill_list(mut nodes, roots, include_offscreen)
+
+    // Pass 2: semantic row folding (label + value + switch/chevron)
+    axdsl_fold_semantic_rows(mut nodes, distilled_roots)
+
+    // Pass 3: monotonic @eN ref assignment
+    let next_seq: Vec<u64> = [max_active_num + 1u64]
+    axdsl_assign_missing_refs(mut nodes, distilled_roots, mut next_seq, mut claimed)
+
+    // Pass 4: duplicate-control disambiguation
+    let counts = Map.new<str, u64>()
+    axdsl_count_dup_keys(nodes, distilled_roots, mut counts)
+    let seen_idx = Map.new<str, u64>()
+    axdsl_apply_disambiguators(mut nodes, distilled_roots, .None, counts, mut seen_idx)
+
+    AxDslTree {
+        nodes,
+        roots: distilled_roots,
+    }
+}
+
+priv fn axdsl_break_cycles(mut nodes: Vec<AxDslNode>, nid: u64, mut visited: Vec<bool>) {
+    visited[nid] = true
+    let orig = nodes[nid].children.clone()
+    let clean = Vec.with_capacity<u64>(orig.len())
+    for i in 0u64..orig.len() {
+        let cid = orig[i]
+        if !visited[cid] {
+            clean.push(cid)
+            axdsl_break_cycles(mut nodes, cid, mut visited)
+        }
+    }
+    nodes[nid].children = clean
+}
+
+priv fn axdsl_node_matches_scope(node: AxDslNode, scope: str) -> bool {
+    let want = scope.trim()
+    if want.is_empty() {
+        return false
+    }
+    let want_low = ascii_lower(want)
+    let want_bare = if want_low.starts_with("@") && want_low.len() > 1u64 {
+        let v: view str = want_low[1u64..want_low.len()]
+        v.to_owned()
+    } else {
+        want_low.clone()
+    }
+    if node.ref_id is .Some(r) {
+        let r_low = ascii_lower(r)
+        let r_bare = if r_low.starts_with("@") && r_low.len() > 1u64 {
+            let v: view str = r_low[1u64..r_low.len()]
+            v.to_owned()
+        } else {
+            r_low.clone()
+        }
+        if r_low == want_low || r_bare == want_bare {
+            return true
+        }
+    }
+    if !node.ax_id.is_empty() && ascii_lower(node.ax_id) == want_low {
+        return true
+    }
+    if node.identifier is .Some(ident) {
+        if ascii_lower(ident) == want_low {
+            return true
+        }
+    }
+    if node.label is .Some(lbl) {
+        if ascii_lower(lbl).contains(want_low) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn axdsl_find_scope_subtree(nodes: Vec<AxDslNode>, ids: Vec<u64>, scope: str) -> Option<u64> {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        if axdsl_node_matches_scope(nodes[nid], scope) {
+            return .Some(nid)
+        }
+        if axdsl_find_scope_subtree(nodes, nodes[nid].children, scope) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn axdsl_parse_query_terms(query: str) -> Vec<str> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return Vec.new<str>()
+    }
+    let unwrapped = if trimmed.starts_with("/") && trimmed.len() > 1u64 {
+        let last_slash = try {
+            std.text.rfind(trimmed, "/")?
+        } catch {
+            NotFound {} => 0u64,
+        }
+        if last_slash > 0u64 {
+            let v: view str = trimmed[1u64..last_slash]
+            v.to_owned()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    }
+    let parts = unwrapped.split("|")
+    let out = Vec.new<str>()
+    for i in 0u64..parts.len() {
+        let p = ascii_lower(parts[i].trim())
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn axdsl_term_matches_haystack(haystack: str, term: str) -> bool {
+    if haystack.contains(term) {
+        return true
+    }
+    // Multi-word fuzzy AND match when a term contains whitespace (e.g. "wifi on")
+    if term.contains(" ") {
+        let words = term.split(" ")
+        let matched_any = false
+        for i in 0u64..words.len() {
+            let w = words[i].trim()
+            if w.is_empty() {
+                continue
+            }
+            if !haystack.contains(w) {
+                return false
+            }
+            matched_any = true
+        }
+        return matched_any
+    }
+    false
+}
+
+priv fn axdsl_node_matches_query(node: AxDslNode, terms: Vec<str>) -> bool {
+    if terms.is_empty() {
+        return true
+    }
+    let role_l = ascii_lower(node.role)
+    let label_l = match node.label {
+        .Some(s) => ascii_lower(s),
+        .None => "",
+    }
+    let val_l = match node.value {
+        .Some(s) => ascii_lower(s),
+        .None => "",
+    }
+    let id_l = match node.identifier {
+        .Some(s) => ascii_lower(s),
+        .None => "",
+    }
+    let ref_l = match node.ref_id {
+        .Some(s) => ascii_lower(s),
+        .None => "",
+    }
+    let combined = "${role_l} ${label_l} ${val_l} ${id_l} ${ref_l}"
+    for i in 0u64..terms.len() {
+        let t = terms[i]
+        if role_l.contains(t)
+            || label_l.contains(t)
+            || val_l.contains(t)
+            || id_l.contains(t)
+            || ref_l.contains(t)
+            || axdsl_term_matches_haystack(combined, t)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn axdsl_filter_ids(
+    nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    terms: Vec<str>,
+    interactive_only: bool,
+    mut kept_children_map: Vec<Vec<u64>>,
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let kept_kids = axdsl_filter_ids(nodes, nodes[nid].children, terms, interactive_only, mut kept_children_map)
+        let self_q = axdsl_node_matches_query(nodes[nid], terms)
+        let self_int = !interactive_only || nodes[nid].interactive || nodes[nid].focused
+        if (self_q && self_int) || !kept_kids.is_empty() {
+            kept_children_map[nid] = kept_kids
+            out.push(nid)
+        }
+    }
+    out
+}
+
+priv fn axdsl_count_nodes(nodes: Vec<AxDslNode>, ids: Vec<u64>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        total = total + 1u64 + axdsl_count_nodes(nodes, nodes[nid].children)
+    }
+    total
+}
+
+priv fn axdsl_count_filtered(children_map: Vec<Vec<u64>>, ids: Vec<u64>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        total = total + 1u64 + axdsl_count_filtered(children_map, children_map[nid])
+    }
+    total
+}
+
+/// Format a single `AxDslNode` line (without leading indentation).
+pub fn format_dsl_node_line(node: AxDslNode, include_bounds: bool) -> str {
+    let parts = Vec.with_capacity<str>(6u64)
+    if node.ref_id is .Some(r) {
+        parts.push(axdsl_format_ref_tag(r))
+    }
+    parts.push(node.role.clone())
+
+    let flags = Vec.new<str>()
+    if !node.enabled {
+        flags.push("disabled")
+    }
+    if node.focused {
+        flags.push("focused")
+    }
+    if node.checked {
+        flags.push("checked")
+    }
+    if node.selected && !node.checked {
+        flags.push("selected")
+    }
+    if node.expanded {
+        flags.push("expanded")
+    }
+    if node.editable {
+        flags.push("editable")
+    }
+    if node.scrollable {
+        flags.push("scrollable")
+    }
+    if !flags.is_empty() {
+        let joined_flags = axdsl_join_str(flags, ", ")
+        parts.push("(${joined_flags})")
+    }
+
+    if node.label is .Some(lbl) {
+        parts.push("\"${axdsl_escape_quoted(lbl, 96u64)}\"")
+    }
+    if node.value is .Some(val) {
+        let same_as_label = match node.label {
+            .Some(l) => ascii_lower(l) == ascii_lower(val),
+            .None => false,
+        }
+        if !same_as_label {
+            parts.push("val=\"${axdsl_escape_quoted(val, 64u64)}\"")
+        }
+    }
+    if node.disambiguator is .Some(dis) {
+        parts.push(dis.clone())
+    }
+    if include_bounds && (node.frame.width > 0.0 || node.frame.height > 0.0) {
+        let cx = std.f64.round(node.frame.x + node.frame.width * 0.5).to_i64()
+        let cy = std.f64.round(node.frame.y + node.frame.height * 0.5).to_i64()
+        parts.push("@(${cx},${cy})")
+    }
+    axdsl_join_str(parts, " ")
+}
+
+priv fn axdsl_repeat_indent(depth: u64) -> str {
+    if depth == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(depth * 2u64)
+    for _ in 0u64..depth {
+        out.push_str("  ")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn axdsl_render_lines(
+    nodes: Vec<AxDslNode>,
+    children_map: Vec<Vec<u64>>,
+    ids: Vec<u64>,
+    depth: u64,
+    max_depth: Option<i64>,
+    mut lines: Vec<str>,
+    mut focused_ref: Vec<str>,
+) {
+    let indent = axdsl_repeat_indent(depth)
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let node = nodes[nid]
+        if node.focused && focused_ref.is_empty() {
+            if node.ref_id is .Some(r) {
+                focused_ref.push(r.clone())
+            }
+        }
+        let formatted = format_dsl_node_line(node, false)
+        let kids = children_map[nid]
+        let capped = match max_depth {
+            .Some(md) => md >= 0i64 && depth.to_i64() >= md && !kids.is_empty(),
+            .None => false,
+        }
+        if capped {
+            let hidden = axdsl_count_filtered(children_map, kids)
+            lines.push("${indent}${formatted} (+${hidden} children)")
+            continue
+        }
+        lines.push("${indent}${formatted}")
+        if !kids.is_empty() {
+            axdsl_render_lines(nodes, children_map, kids, depth + 1u64, max_depth, mut lines, mut focused_ref)
+        }
+    }
+}
+
+/// Apply 80% head / 20% tail truncation when `body_lines.len() > max_lines` so bottom CTAs,
+/// confirmation buttons, and tab bars survive budget truncation.
+/// `max_lines <= 0` disables truncation.
+pub fn truncate_head_tail(body_lines: Vec<str>, max_lines: i64) -> (Vec<str>, i64) {
+    let total = body_lines.len()
+    if max_lines <= 0i64 || total.to_i64() <= max_lines {
+        return (body_lines.clone(), 0i64)
+    }
+    let max_u = max_lines.to_u64()
+    if max_u <= 3u64 {
+        let omitted = (total - max_u).to_i64()
+        let out = Vec.with_capacity<str>(max_u + 1u64)
+        for i in 0u64..max_u {
+            out.push(body_lines[i].clone())
+        }
+        if omitted > 0i64 && !out.is_empty() {
+            out.push("... (${omitted} lines cut) ...")
+        }
+        return (out, omitted)
+    }
+    let usable = max_u - 1u64
+    let head_raw = std.f64.trunc(usable.to_f64() * 0.80).to_u64()
+    let head_max = if usable > 1u64 { usable - 1u64 } else { 1u64 }
+    let head_count = std.num.min<u64>(std.num.max<u64>(head_raw, 1u64), head_max)
+    let tail_count = usable - head_count
+    let omitted = (total - (head_count + tail_count)).to_i64()
+
+    let out = Vec.with_capacity<str>(max_u)
+    for i in 0u64..head_count {
+        out.push(body_lines[i].clone())
+    }
+    out.push("... (${omitted} lines cut; pass query= or scope= to inspect) ...")
+    let tail_start = total - tail_count
+    for i in tail_start..total {
+        out.push(body_lines[i].clone())
+    }
+    (out, omitted)
+}
+
+/// Render a flat `Vec<agent_iphone_protocol.AxElement>` into compact Aside-style AX-DSL text.
+pub fn render_ax_dsl(elements: Vec<agent_iphone_protocol.AxElement>, opts: AxDslOptions) -> str {
+    let tree = build_distilled_dsl_tree(elements, false)
+    let total_nodes = axdsl_count_nodes(tree.nodes, tree.roots)
+
+    let scoped_roots: Vec<u64> = match opts.scope {
+        .Some(sc) => {
+            if sc.trim().is_empty() {
+                tree.roots.clone()
+            } else {
+                match axdsl_find_scope_subtree(tree.nodes, tree.roots, sc) {
+                    .Some(found) => {
+                        let one = Vec.new<u64>()
+                        one.push(found)
+                        one
+                    }
+                    .None => Vec.new<u64>(),
+                }
+            }
+        }
+        .None => tree.roots.clone(),
+    }
+
+    let terms: Vec<str> = match opts.query {
+        .Some(q) => axdsl_parse_query_terms(q),
+        .None => Vec.new<str>(),
+    }
+    let has_filter = !terms.is_empty() || opts.interactive_only || opts.scope.is_some()
+
+    let children_map = Vec.with_capacity<Vec<u64>>(tree.nodes.len())
+    for i in 0u64..tree.nodes.len() {
+        children_map.push(tree.nodes[i].children.clone())
+    }
+
+    let final_roots = if !terms.is_empty() || opts.interactive_only {
+        let filtered_map = Vec.with_capacity<Vec<u64>>(tree.nodes.len())
+        for _ in 0u64..tree.nodes.len() {
+            filtered_map.push(Vec.new<u64>())
+        }
+        let kept = axdsl_filter_ids(tree.nodes, scoped_roots, terms, opts.interactive_only, mut filtered_map)
+        children_map = move filtered_map
+        kept
+    } else {
+        scoped_roots
+    }
+
+    let emitted_nodes = axdsl_count_filtered(children_map, final_roots)
+
+    let body_lines = Vec.new<str>()
+    let focused_ref = Vec.new<str>()
+    axdsl_render_lines(tree.nodes, children_map, final_roots, 0u64, opts.max_depth, mut body_lines, mut focused_ref)
+
+    let (truncated_body, _) = truncate_head_tail(body_lines, opts.max_lines)
+
+    let all_lines = Vec.with_capacity<str>(truncated_body.len() + 2u64)
+    if has_filter {
+        all_lines.push("# filtered ${emitted_nodes}/${total_nodes} nodes (refs preserved)")
+    }
+    for i in 0u64..truncated_body.len() {
+        all_lines.push(truncated_body[i].clone())
+    }
+    if !focused_ref.is_empty() {
+        all_lines.push("Focused: ${axdsl_format_ref_tag(focused_ref[0u64])}")
+    }
+    axdsl_join_str(all_lines, "\n")
+}
+
+/// Convenience wrapper rendering a full `agent_iphone_protocol.AxScreen` with app/dimensions header.
+pub fn render_ax_dsl_screen(screen: agent_iphone_protocol.AxScreen, opts: AxDslOptions) -> str {
+    let app_str = if !screen.app.bundle_id.trim().is_empty() {
+        screen.app.bundle_id.trim()
+    } else if !screen.app.name.trim().is_empty() {
+        screen.app.name.trim()
+    } else {
+        "unknown"
+    }
+    let w = std.f64.round(screen.screen_width).to_i64()
+    let h = std.f64.round(screen.screen_height).to_i64()
+    let header = "# app=${app_str} (${w}x${h})"
+    let body = render_ax_dsl(screen.elements, opts)
+    if body.is_empty() {
+        header
+    } else {
+        "${header}\n${body}"
+    }
+}
+
+/// Detect active iOS AX loading / busy indicators for zero-overhead auto-settle.
+/// Returns an empty `Vec` on idle screens.
+pub fn detect_loading_indicators(elements: Vec<agent_iphone_protocol.AxElement>) -> Vec<str> {
+    let indicators = Vec.new<str>()
+    let webview_ids = Vec.new<str>()
+    let webview_frames = Vec.new<agent_iphone_protocol.AxRect>()
+
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        if !el.visible {
+            continue
+        }
+        let role = normalize_dsl_role(el.role)
+        let label = el.label.trim()
+        let value = el.value.trim()
+        let ident = el.identifier.trim()
+
+        if role == "spinner" {
+            let val_low = ascii_lower(value)
+            if value != "0" && val_low != "stopped" {
+                let tag = if !label.is_empty() {
+                    label
+                } else if !ident.is_empty() {
+                    ident
+                } else {
+                    el.id.clone()
+                }
+                indicators.push("spinner:${tag}")
+            }
+            continue
+        }
+
+        if role == "progress" {
+            let done = value == "100%" || value == "1" || value == "1.0"
+            if !done {
+                let tag = if !label.is_empty() {
+                    label
+                } else if !value.is_empty() {
+                    value
+                } else {
+                    el.id.clone()
+                }
+                indicators.push("progress:${tag}")
+            }
+            continue
+        }
+
+        if role == "webview" && el.frame.width >= 100.0 && el.frame.height >= 100.0 {
+            webview_ids.push(el.id.clone())
+            webview_frames.push(el.frame)
+        }
+
+        let is_non_button = role != "button" && role != "row" && role != "input" && role != "search"
+        if is_non_button {
+            let lbl_low = ascii_lower(label)
+            let id_low = ascii_lower(ident)
+            let looks_busy = lbl_low == "in progress"
+                || lbl_low == "loading"
+                || lbl_low == "loading..."
+                || lbl_low == "loading…"
+                || label == "로딩 중"
+                || label == "불러오는 중"
+                || id_low.contains("activityindicator")
+                || id_low.contains("loading_spinner")
+            if looks_busy {
+                indicators.push("busy:${label}")
+            }
+        }
+    }
+
+    // Check for empty WKWebView shells (large on-screen webview with 0 overlapping visible text elements)
+    for wi in 0u64..webview_ids.len() {
+        let wv_id = webview_ids[wi]
+        let wf = webview_frames[wi]
+        let has_content = false
+        for ei in 0u64..elements.len() {
+            let other = elements[ei]
+            if other.id == wv_id || !other.visible {
+                continue
+            }
+            let r = normalize_dsl_role(other.role)
+            if r == "application" || r == "window" || r == "webview" || r == "scroll" {
+                continue
+            }
+            if other.label.trim().is_empty() && other.value.trim().is_empty() {
+                continue
+            }
+            let cx = other.frame.x + other.frame.width * 0.5
+            let cy = other.frame.y + other.frame.height * 0.5
+            if cx >= wf.x && cx <= wf.x + wf.width && cy >= wf.y && cy <= wf.y + wf.height {
+                has_content = true
+                break
+            }
+        }
+        if !has_content {
+            indicators.push("empty_webview:${wv_id}")
+        }
+    }
+
+    indicators
+}
+
+// ============================================================================
+// Unit Tests (`test "core_ax_dsl_*"`)
+// ============================================================================
+
+priv fn axdsl_test_el(
+    id: str,
+    role: str,
+    label: str,
+    parent_index: i64,
+    depth: u64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> agent_iphone_protocol.AxElement {
+    agent_iphone_protocol.AxElement {
+        id: id.clone(),
+        role: role.clone(),
+        label: label.clone(),
+        value: "",
+        hint: "",
+        identifier: "",
+        traits: [],
+        frame: agent_iphone_protocol.AxRect { x, y, width: w, height: h },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth,
+        parent_index,
+        sibling_hash: "",
+    }
+}
+
+test "core_ax_dsl_wrapper_collapsing_and_disabled_state" {
+    assert AxOutputFormat.parse("tree")? == .Tree
+    assert AxOutputFormat.parse("diff")? == .Diff
+    assert AxOutputFormat.parse("json")? == .Json
+    assert (try AxOutputFormat.parse("invalid")) is .Err(CoreError { code: "INVALID_PARAMS", .. })
+
+    let app = axdsl_test_el("app", "application", "Demo", -1i64, 0u64, 0.0, 0.0, 393.0, 852.0)
+    let wrapper = axdsl_test_el("w1", "group", "", 0i64, 1u64, 0.0, 100.0, 393.0, 60.0)
+    wrapper.identifier = "submit_wrapper_id"
+    let btn = axdsl_test_el("b1", "button", "Submit", 1i64, 2u64, 16.0, 108.0, 361.0, 44.0)
+    btn.enabled = false
+    let dup_txt = axdsl_test_el("t1", "static_text", "Submit", 2i64, 3u64, 150.0, 120.0, 80.0, 20.0)
+    let deco_img = axdsl_test_el("img1", "image", "", 0i64, 1u64, 0.0, 0.0, 20.0, 20.0)
+
+    let elements: Vec<agent_iphone_protocol.AxElement> = [app, wrapper, btn, dup_txt, deco_img]
+    let dsl = render_ax_dsl(elements, default_ax_dsl_options())
+    assert dsl.contains("[e1] button (disabled) \"Submit\"")
+    assert !dsl.contains("image")
+    assert !dsl.contains("group")
+
+    // Verify identifier was hoisted onto collapsed button node
+    let tree = build_distilled_dsl_tree(elements, false)
+    assert tree.roots.len() == 1u64
+    assert tree.nodes[tree.roots[0u64]].identifier == .Some("submit_wrapper_id")
+}
+
+test "core_ax_dsl_semantic_row_folding_and_duplicate_disambiguation" {
+    let app = axdsl_test_el("app", "application", "Settings", -1i64, 0u64, 0.0, 0.0, 393.0, 852.0)
+    let row1 = axdsl_test_el("row1", "cell", "", 0i64, 1u64, 0.0, 100.0, 393.0, 56.0)
+    let r1_t1 = axdsl_test_el("r1_t1", "static_text", "Wi-Fi", 1i64, 2u64, 16.0, 108.0, 80.0, 20.0)
+    let r1_t2 = axdsl_test_el("r1_t2", "static_text", "Office-5G", 1i64, 2u64, 16.0, 130.0, 100.0, 18.0)
+    let sw = axdsl_test_el("sw1", "switch", "", 1i64, 2u64, 320.0, 110.0, 51.0, 31.0)
+    sw.value = "1"
+
+    let row2 = axdsl_test_el("row2", "row", "Draft A", 0i64, 1u64, 0.0, 200.0, 393.0, 56.0)
+    let d1 = axdsl_test_el("d1", "button", "Delete", 5i64, 2u64, 300.0, 210.0, 70.0, 36.0)
+    let d1b = axdsl_test_el("d1b", "button", "Edit", 5i64, 2u64, 220.0, 210.0, 70.0, 36.0)
+
+    let row3 = axdsl_test_el("row3", "row", "Draft B", 0i64, 1u64, 0.0, 260.0, 393.0, 56.0)
+    let d2 = axdsl_test_el("d2", "button", "Delete", 8i64, 2u64, 300.0, 270.0, 70.0, 36.0)
+    let d2b = axdsl_test_el("d2b", "button", "Edit", 8i64, 2u64, 220.0, 270.0, 70.0, 36.0)
+
+    let elements: Vec<agent_iphone_protocol.AxElement> = [app, row1, r1_t1, r1_t2, sw, row2, d1, d1b, row3, d2, d2b]
+    let dsl = render_ax_dsl(elements, default_ax_dsl_options())
+    assert dsl.contains("switch (checked) \"Wi-Fi — Office-5G\"")
+    assert dsl.contains("in:\"Draft A\"")
+    assert dsl.contains("in:\"Draft B\"")
+}
+
+test "core_ax_dsl_query_scope_interactive_and_max_depth_filters" {
+    let app = axdsl_test_el("app", "application", "Shop", -1i64, 0u64, 0.0, 0.0, 393.0, 852.0)
+    let header = axdsl_test_el("@e10", "static_text", "Header", 0i64, 1u64, 0.0, 0.0, 393.0, 44.0)
+    let list = axdsl_test_el("list1", "table", "Items", 0i64, 1u64, 0.0, 60.0, 393.0, 500.0)
+    let pay = axdsl_test_el("@e42", "button", "Pay Now", 2i64, 2u64, 16.0, 760.0, 361.0, 50.0)
+    pay.focused = true
+
+    let elements: Vec<agent_iphone_protocol.AxElement> = [app, header, list, pay]
+
+    // Query + interactive_only preserves active @e42 ref without renumbering
+    let opts_q = AxDslOptions {
+        query: .Some("Pay"),
+        scope: .None,
+        interactive_only: true,
+        max_depth: .None,
+        max_lines: 160i64,
+    }
+    let filtered = render_ax_dsl(elements, opts_q)
+    assert filtered.contains("[e42] button (focused) \"Pay Now\"")
+    assert filtered.contains("Focused: [e42]")
+    assert !filtered.contains("Header")
+
+    // Scope filter selects only the list subtree
+    let opts_sc = AxDslOptions {
+        query: .None,
+        scope: .Some("Items"),
+        interactive_only: false,
+        max_depth: .None,
+        max_lines: 160i64,
+    }
+    let scoped = render_ax_dsl(elements, opts_sc)
+    assert scoped.contains("list (scrollable) \"Items\"")
+    assert scoped.contains("[e42]")
+    assert !scoped.contains("Header")
+
+    // max_depth = 0 collapses children into (+N children)
+    let opts_md = AxDslOptions {
+        query: .None,
+        scope: .None,
+        interactive_only: false,
+        max_depth: .Some(0i64),
+        max_lines: 160i64,
+    }
+    let shallow = render_ax_dsl(elements, opts_md)
+    assert shallow.contains("(+1 children)")
+    assert !shallow.contains("Pay Now")
+}
+
+test "core_ax_dsl_head_tail_truncation_and_loading_indicators" {
+    let lines = Vec.with_capacity<str>(100u64)
+    for i in 1u64..101u64 {
+        lines.push("[e${i}] button \"Item ${i}\"")
+    }
+    let (truncated, omitted) = truncate_head_tail(lines, 20i64)
+    assert truncated.len() == 20u64
+    assert omitted > 70i64
+    assert truncated[0u64] == "[e1] button \"Item 1\""
+    assert truncated[19u64] == "[e100] button \"Item 100\""
+    let has_cut = false
+    for i in 0u64..truncated.len() {
+        if truncated[i].contains("lines cut") {
+            has_cut = true
+        }
+    }
+    assert has_cut
+
+    // Idle screen -> empty loading indicators
+    let idle: Vec<agent_iphone_protocol.AxElement> = [
+        axdsl_test_el("b1", "button", "Continue", -1i64, 1u64, 16.0, 400.0, 361.0, 44.0),
+    ]
+    assert detect_loading_indicators(idle).is_empty()
+
+    // Active spinner -> detected
+    let spinner = axdsl_test_el("sp1", "XCUIElementTypeActivityIndicator", "In progress", -1i64, 1u64, 180.0, 400.0, 32.0, 32.0)
+    spinner.value = "1"
+    let busy: Vec<agent_iphone_protocol.AxElement> = [spinner]
+    let inds = detect_loading_indicators(busy)
+    assert inds.len() == 1u64
+    assert inds[0u64].starts_with("spinner:")
+}

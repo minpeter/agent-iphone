@@ -1,0 +1,290 @@
+/// Full `usbmuxd` UDS/TCP client (`ListDevices`, `ReadPairRecord`, `Connect`) and
+/// `lockdownd` 4-byte BE length-prefixed XML plist exchange over connected socket.
+namespace agent_iphone_mux
+
+/// Default platform `usbmuxd` Unix domain socket path on Linux/macOS.
+pub const DEFAULT_USBMUXD_SOCKET: str = "/var/run/usbmuxd"
+/// Standard iOS `lockdownd` TCP port (host byte order).
+pub const LOCKDOWND_PORT: u16 = 62078u16
+/// Maximum lockdownd XML plist payload accepted (4 MiB).
+pub const LOCKDOWND_MAX_FRAME_LEN: u64 = 4194304u64
+
+/// Swap a 16-bit TCP port between host byte order and network (big-endian) order,
+/// matching `usbmuxd`'s `PortNumber` integer encoding.
+pub fn port_to_network_order(port: u16) -> u16 {
+    let hi = (port >> 8) & 0x00FFu16
+    let lo = port & 0x00FFu16
+    (lo << 8) | hi
+}
+
+priv fn read_u32_be_mux(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+priv fn recv_exact_mux(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    target_len: u64,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while buf.len() < target_len {
+        let want = target_len - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if n == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn send_usbmuxd_and_recv_plist(
+    fd: std.os.Fd,
+    tag: u32,
+    request_xml: str,
+) -> PlistValue needs { std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let req = encode_usbmuxd_packet(tag, request_xml)
+    std.sys.Net.send(fd, req.view_of())?
+    let hdr_buf = std.bytes.Bytes.with_capacity(USBMUXD_HEADER_LEN)
+    let got_hdr = recv_exact_mux(fd, mut hdr_buf, USBMUXD_HEADER_LEN)?
+    if !got_hdr {
+        fail mux_error("usbmuxd_eof", "EOF reading usbmuxd response header")
+    }
+    let hdr = decode_usbmuxd_header(hdr_buf.view_of())?
+    let body_len = hdr.length.to_u64() - USBMUXD_HEADER_LEN
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    let got_body = recv_exact_mux(fd, mut body_buf, body_len)?
+    if !got_body {
+        fail mux_error("usbmuxd_eof", "EOF reading usbmuxd response body")
+    }
+    parse_xml_plist(body_buf.view_of())?
+}
+
+/// Resolve the effective `usbmuxd` UDS path honoring `AGENT_IPHONE_USBMUXD_SOCKET`
+/// (stripping optional `UNIX:` / `unix:` prefix) and defaulting to `/var/run/usbmuxd`.
+pub fn resolve_usbmuxd_socket_path(env_override: Option<str>) -> str {
+    if env_override is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if trimmed.starts_with("UNIX:") || trimmed.starts_with("unix:") {
+                let bytes: [u8] = trimmed
+                return std.text.from_utf8_slice(bytes[5..bytes.len]) ?? DEFAULT_USBMUXD_SOCKET
+            }
+            return trimmed.clone()
+        }
+    }
+    DEFAULT_USBMUXD_SOCKET
+}
+
+/// Read-only query of `usbmuxd` `ReadPairRecord` for `udid`.
+/// Returns the raw XML/binary `PairRecordData` bytes from `usbmuxd`.
+pub fn usbmuxd_read_pair_record(
+    socket_path: str,
+    udid: str,
+) -> Vec<u8> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let fd = std.sys.Unix.connect(socket_path)?
+    let res: Result<PlistValue, MuxError> = try {
+        .Ok(send_usbmuxd_and_recv_plist(fd, 2u32, build_read_pair_record_xml(udid))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(mux_error("usbmuxd_io", "I/O error during ReadPairRecord")),
+        MuxError { code, message } => .Err(MuxError { code, message }),
+    }
+    let _ = try std.sys.Net.close(move fd)
+    let plist = match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    if plist.dict_get("PairRecordData") is .Some(data_val) {
+        if data_val.as_data() is .Some(bytes) {
+            return bytes
+        }
+    }
+    if plist.dict_get("Number") is .Some(num_val) {
+        let code = num_val.as_int() ?? -1
+        fail mux_error("usbmuxd_pair_record", "usbmuxd ReadPairRecord failed with code ${code}")
+    }
+    fail mux_error("usbmuxd_pair_record", "PairRecordData missing from usbmuxd response")
+}
+
+/// Connect through `usbmuxd` to TCP `port` (host byte order) on `device_id`.
+/// On success, returns the live connected `std.os.Fd` upgraded to the device service stream!
+pub fn usbmuxd_connect_port(
+    socket_path: str,
+    device_id: i64,
+    port_host_order: u16,
+) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let fd = std.sys.Unix.connect(socket_path)?
+    let swapped = port_to_network_order(port_host_order)
+    let resp_res: Result<PlistValue, MuxError> = try {
+        .Ok(send_usbmuxd_and_recv_plist(fd, 3u32, build_connect_xml(device_id, swapped))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(mux_error("usbmuxd_io", "I/O error during usbmuxd Connect")),
+        MuxError { code, message } => .Err(MuxError { code, message }),
+    }
+    let plist = match resp_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move fd)
+            fail e
+        }
+    }
+    let code = match plist.dict_get("Number") {
+        .Some(v) => v.as_int() ?? -1,
+        .None => -1,
+    }
+    if code != 0 {
+        let _ = try std.sys.Net.close(move fd)
+        fail mux_error("usbmuxd_connect_refused", "usbmuxd Connect refused with result code ${code}")
+    }
+    fd
+}
+
+/// Encode a 4-byte big-endian length-prefixed Apple `lockdownd` XML plist frame.
+pub fn encode_lockdownd_frame(plist: PlistValue) -> Vec<u8> {
+    let xml = encode_xml_plist(plist)
+    let raw: [u8] = xml
+    let out = std.bytes.Bytes.with_capacity(4u64 + raw.len)
+    out.push_u32_be(raw.len.to_u32())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Send one `lockdownd` XML plist request over an active socket.
+pub fn lockdownd_send_plist(
+    fd: std.os.Fd,
+    plist: PlistValue,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = encode_lockdownd_frame(plist)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+/// Receive one 4-byte BE length-prefixed `lockdownd` XML plist response from an active socket.
+pub fn lockdownd_recv_plist(
+    fd: std.os.Fd,
+) -> PlistValue needs { std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let len_buf = std.bytes.Bytes.with_capacity(4u64)
+    let got_len = recv_exact_mux(fd, mut len_buf, 4u64)?
+    if !got_len {
+        fail mux_error("lockdownd_eof", "EOF reading lockdownd frame length")
+    }
+    let payload_len = read_u32_be_mux(len_buf.view_of(), 0u64).to_u64()
+    if payload_len == 0u64 || payload_len > LOCKDOWND_MAX_FRAME_LEN {
+        fail mux_error("lockdownd_bad_len", "lockdownd frame length out of bounds")
+    }
+    let body_buf = std.bytes.Bytes.with_capacity(payload_len)
+    let got_body = recv_exact_mux(fd, mut body_buf, payload_len)?
+    if !got_body {
+        fail mux_error("lockdownd_eof", "EOF reading lockdownd frame body")
+    }
+    parse_xml_plist(body_buf.view_of())?
+}
+
+/// Build a `lockdownd` `QueryType` request plist.
+pub fn build_lockdownd_query_type() -> PlistValue {
+    let entries: Vec<(str, PlistValue)> = [
+        ("Label", .Str { value: "agent-iphone-blood" }),
+        ("Request", .Str { value: "QueryType" }),
+    ]
+    .Dict { entries: move entries }
+}
+
+/// Build a `lockdownd` `GetValue` request plist (optional `domain` and `key`).
+pub fn build_lockdownd_get_value(domain: Option<str>, key: Option<str>) -> PlistValue {
+    let entries: Vec<(str, PlistValue)> = [
+        ("Label", .Str { value: "agent-iphone-blood" }),
+        ("Request", .Str { value: "GetValue" }),
+    ]
+    if domain is .Some(d) {
+        if !d.is_empty() {
+            entries.push(("Domain", .Str { value: d.clone() }))
+        }
+    }
+    if key is .Some(k) {
+        if !k.is_empty() {
+            entries.push(("Key", .Str { value: k.clone() }))
+        }
+    }
+    .Dict { entries: move entries }
+}
+
+/// Build a `lockdownd` `StartService` request plist (e.g. `com.apple.internal.devicecompute.CoreDeviceProxy`).
+pub fn build_lockdownd_start_service(service_name: str, escrow_bag: Option<Vec<u8>>) -> PlistValue {
+    let entries: Vec<(str, PlistValue)> = [
+        ("Label", .Str { value: "agent-iphone-blood" }),
+        ("Request", .Str { value: "StartService" }),
+        ("Service", .Str { value: service_name.clone() }),
+    ]
+    if escrow_bag is .Some(bag) {
+        entries.push(("EscrowBag", .Data { bytes: bag.clone() }))
+    }
+    .Dict { entries: move entries }
+}
+
+/// Exchange one `lockdownd` request/response pair over `fd`.
+pub fn lockdownd_exchange(
+    fd: std.os.Fd,
+    request: PlistValue,
+) -> PlistValue needs { std.sys.Net } fails { std.sys.IoError, MuxError } {
+    lockdownd_send_plist(fd, request)?
+    lockdownd_recv_plist(fd)?
+}
+
+/// Read-only `lockdownd` basic device info (`DeviceName`, `ProductType`, `ProductVersion`, `BuildVersion`)
+/// queried over `usbmuxd` port 62078 without starting a session or mutating device state.
+@derive(Eq, Show)
+pub struct LockdownBasicInfo {
+    pub query_type: str
+    pub device_name: str
+    pub product_type: str
+    pub product_version: str
+    pub build_version: str
+}
+
+/// Perform a strictly read-only `lockdownd` `QueryType` + `GetValue` probe on `device_id`.
+pub fn probe_lockdownd_basic_info(
+    socket_path: str,
+    device_id: i64,
+) -> LockdownBasicInfo needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, MuxError } {
+    let fd = usbmuxd_connect_port(socket_path, device_id, LOCKDOWND_PORT)?
+    let qt_res: Result<PlistValue, MuxError> = try {
+        .Ok(lockdownd_exchange(fd, build_lockdownd_query_type())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(mux_error("lockdownd_io", "QueryType I/O error")),
+        MuxError { code, message } => .Err(MuxError { code, message }),
+    }
+    let qt = match qt_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move fd)
+            fail e
+        }
+    }
+    let query_type = match qt.dict_get("Type") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let gv_res: Result<PlistValue, MuxError> = try {
+        .Ok(lockdownd_exchange(fd, build_lockdownd_get_value(.None, .None))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(mux_error("lockdownd_io", "GetValue I/O error")),
+        MuxError { code, message } => .Err(MuxError { code, message }),
+    }
+    let _ = try std.sys.Net.close(move fd)
+    let gv = match gv_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let val = gv.dict_get("Value") ?? gv
+    let device_name = match val.dict_get("DeviceName") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let product_type = match val.dict_get("ProductType") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let product_version = match val.dict_get("ProductVersion") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let build_version = match val.dict_get("BuildVersion") { .Some(x) => x.as_str() ?? "", .None => "" }
+    LockdownBasicInfo {
+        query_type,
+        device_name,
+        product_type,
+        product_version,
+        build_version,
+    }
+}

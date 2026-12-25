@@ -1,0 +1,130 @@
+/// Pure-Blood HEVC Annex-B NAL unit parsing and RTP timestamp utilities.
+///
+/// Direct Blood port of the HEVC Annex-B NAL parser in `crates/agent-iphone-protocol/src/mp4.rs`.
+namespace agent_iphone_protocol
+
+/// HEVC NAL unit type constants (ITU-T H.265 Table 7-1).
+pub const NAL_VPS: u8 = 32
+pub const NAL_SPS: u8 = 33
+pub const NAL_PPS: u8 = 34
+pub const NAL_AUD: u8 = 35
+
+/// Apple CoreDevice `DisplayService` HEVC RTP media clock (24 kHz, NOT 90 kHz).
+pub const DEFAULT_TIMESCALE: u32 = 24000
+
+/// HEVC NAL unit type extracted from the first NAL header byte: `(nal[0] >> 1) & 0x3F`.
+pub fn nal_type(nal: [u8]) -> u8 {
+    if nal.len == 0u64 {
+        return 0u8
+    }
+    (nal[0] >> 1) & 0x3Fu8
+}
+
+/// True for IRAP keyframe pictures (BLA/IDR/CRA, types 16..=23).
+pub fn is_keyframe_nal(kind: u8) -> bool {
+    kind >= 16u8 && kind <= 23u8
+}
+
+/// Split an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
+pub fn split_annex_b_nals(data: [u8]) -> Vec<Vec<u8>> {
+    let starts: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i + 3u64 <= data.len {
+        if data[i] == 0u8 && data[i + 1] == 0u8 {
+            if data[i + 2] == 1u8 {
+                starts.push((i, 3u64))
+                i = i + 3u64
+                continue
+            }
+            if i + 4u64 <= data.len && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+                starts.push((i, 4u64))
+                i = i + 4u64
+                continue
+            }
+        }
+        i = i + 1
+    }
+
+    let nals = Vec.with_capacity<Vec<u8>>(starts.len())
+    let idx: u64 = 0
+    while idx < starts.len() {
+        let (sc_pos, sc_len) = starts[idx]
+        let payload_start = sc_pos + sc_len
+        let payload_end = if idx + 1u64 < starts.len() {
+            let (next_pos, _) = starts[idx + 1u64]
+            next_pos
+        } else {
+            data.len
+        }
+        if payload_end > payload_start {
+            let nal = Vec.with_capacity<u8>(payload_end - payload_start)
+            let j = payload_start
+            while j < payload_end {
+                nal.push(data[j])
+                j = j + 1
+            }
+            nals.push(move nal)
+        }
+        idx = idx + 1
+    }
+    nals
+}
+
+/// Strip HEVC emulation prevention bytes (`00 00 03` -> `00 00`).
+pub fn remove_emulation_prevention(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len)
+    let i: u64 = 0
+    while i < data.len {
+        if i + 2u64 < data.len && data[i] == 0u8 && data[i + 1] == 0u8 && data[i + 2] == 3u8 {
+            out.push(0u8)
+            out.push(0u8)
+            i = i + 3u64
+        } else {
+            out.push(data[i])
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Compute the forward 32-bit RTP timestamp delta between consecutive frames,
+/// guarding against backwards/reordered timestamps (`delta > u32::MAX / 2 => 1`)
+/// and zero deltas (`delta == 0 => 1`) while cleanly handling 32-bit wraparound.
+@overflow(wrap)
+pub fn guarded_rtp_timestamp_delta(prev_ts: u32, cur_ts: u32) -> u32 {
+    let delta = cur_ts - prev_ts
+    if delta == 0u32 || delta > 0x7FFF_FFFFu32 {
+        1u32
+    } else {
+        delta
+    }
+}
+
+test "proto_mp4_hevc_annex_b_and_rtp_delta" {
+    // 4-byte start code + VPS (32 -> byte0 = 64 = 0x40), 3-byte start code + IDR (19 -> byte0 = 38 = 0x26),
+    // 4-byte start code + P-slice (1 -> byte0 = 2 = 0x02).
+    let stream: [u8; 18] = [
+        0u8, 0u8, 0u8, 1u8, 0x40u8, 0x01u8, 0xAAu8,
+        0u8, 0u8, 1u8, 0x26u8, 0x01u8, 0xBBu8,
+        0u8, 0u8, 0u8, 1u8, 0x02u8,
+    ]
+    let nals = split_annex_b_nals(stream)
+    assert nals.len() == 3u64
+    assert nal_type(nals[0].view_of()) == NAL_VPS
+    assert !is_keyframe_nal(nal_type(nals[0].view_of()))
+    assert nal_type(nals[1].view_of()) == 19u8
+    assert is_keyframe_nal(nal_type(nals[1].view_of()))
+    assert nal_type(nals[2].view_of()) == 1u8
+    assert !is_keyframe_nal(nal_type(nals[2].view_of()))
+
+    // Emulation prevention stripping.
+    let epb: [u8; 6] = [0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8, 0x00u8]
+    let stripped = remove_emulation_prevention(epb)
+    assert stripped == [0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+
+    // RTP timestamp delta wraparound & backwards guards.
+    assert guarded_rtp_timestamp_delta(1000u32, 1400u32) == 400u32
+    assert guarded_rtp_timestamp_delta(1000u32, 1000u32) == 1u32
+    assert guarded_rtp_timestamp_delta(1400u32, 1000u32) == 1u32
+    assert guarded_rtp_timestamp_delta(0xFFFF_FFF0u32, 0x0000_0010u32) == 32u32
+}

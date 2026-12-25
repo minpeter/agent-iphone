@@ -1,0 +1,460 @@
+/// Audio perception bridge (`-50 dBFS` RMS silence gate, RIFF/WAVE encoding, local Whisper
+/// CLI integration) and real `DarwinEventBus` backing `iphone://events/darwin` (`agent_iphone_mcp`).
+///
+/// Mirrors `crates/agent-iphone-mcp/src/audio.rs` and Darwin push resource state.
+namespace agent_iphone_mcp
+
+pub const DEFAULT_DARWIN_BUS_CAPACITY: u64 = 128u64
+pub const DEFAULT_WHISPER_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+@derive(Show)
+pub struct AudioTranscriberConfig {
+    pub backend: str = "whisper"
+    pub model: str = "base"
+    pub language: str = "auto"
+    pub silence_gate_dbfs: f64 = -50.0
+    pub sample_rate: u32 = 16000u32
+    pub channels: u16 = 1u16
+    pub whisper_bin: str = ""
+    pub model_path: str = ""
+}
+
+pub fn AudioTranscriberConfig.default() -> AudioTranscriberConfig {
+    AudioTranscriberConfig {}
+}
+
+@derive(Show)
+pub struct AudioCaptureResult {
+    pub ok: bool
+    pub rms_dbfs: f64
+    pub peak_abs: u16
+    pub is_silent: bool
+    pub duration_ms: u64
+    pub wav_bytes: u64
+    pub transcript: str
+    pub backend: str
+}
+
+/// Encode an `AudioCaptureResult` as compact single-line JSON matching the MCP contract.
+pub fn AudioCaptureResult.to_json(r: AudioCaptureResult) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", r.ok)
+    w.field_f64("rms_dbfs", r.rms_dbfs)
+    w.field_u64("peak_abs", r.peak_abs.to_u64())
+    w.field_bool("is_silent", r.is_silent)
+    w.field_u64("duration_ms", r.duration_ms)
+    w.field_u64("wav_bytes", r.wav_bytes)
+    w.field_str("transcript", r.transcript)
+    w.field_str("backend", r.backend)
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+priv fn audio_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn audio_is_ascii_alnum(b: u8) -> bool {
+    audio_is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Validate a `whisper.cpp` `-l` language parameter against `"auto"` or strict ISO-639
+/// (`^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$`).
+pub fn validate_whisper_language(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if agent_iphone_core.ascii_lower(trimmed) == "auto" {
+        return .Some("auto")
+    }
+    let bytes: [u8] = trimmed
+    if bytes[0] == 45u8 {
+        return .None
+    }
+    let dash_pos = bytes.len()
+    let dash_count: u64 = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 45u8 {
+            dash_count = dash_count + 1u64
+            if dash_count == 1u64 {
+                dash_pos = i
+            }
+        }
+    }
+    if dash_count > 1u64 {
+        return .None
+    }
+    if dash_pos < 2u64 || dash_pos > 3u64 {
+        return .None
+    }
+    for i in 0..dash_pos {
+        if !audio_is_ascii_alpha(bytes[i]) {
+            return .None
+        }
+    }
+    if dash_count == 1u64 {
+        let sub_start = dash_pos + 1u64
+        let sub_len = bytes.len() - sub_start
+        if sub_len < 2u64 || sub_len > 4u64 {
+            return .None
+        }
+        for i in sub_start..bytes.len() {
+            if !audio_is_ascii_alnum(bytes[i]) {
+                return .None
+            }
+        }
+    }
+    .Some(trimmed)
+}
+
+/// Validate a silence gate threshold in dBFS (`-120.0..=0.0`, finite).
+pub fn validate_silence_gate_dbfs(db: f64) -> bool {
+    std.f64.is_finite(db) && db >= -120.0 && db <= 0.0
+}
+
+/// Analyze 16-bit PCM samples using `agent_iphone_protocol.analyze_pcm16_level` &
+/// `encode_wav_pcm16`, gating silent buffers below `cfg.silence_gate_dbfs` (`-50 dBFS`)
+/// without invoking transcription.
+pub fn analyze_and_transcribe_pcm16(
+    samples: [i16],
+    cfg: AudioTranscriberConfig,
+) -> AudioCaptureResult {
+    let sr = if cfg.sample_rate == 0u32 { 16000u32 } else { cfg.sample_rate }
+    let ch = if cfg.channels == 0u16 { 1u16 } else { cfg.channels }
+    let gate = if validate_silence_gate_dbfs(cfg.silence_gate_dbfs) {
+        cfg.silence_gate_dbfs
+    } else {
+        agent_iphone_protocol.DEFAULT_SILENCE_GATE_DBFS
+    }
+
+    let analysis = agent_iphone_protocol.analyze_pcm16_level(samples, sr, ch, gate)
+    let wav = agent_iphone_protocol.encode_wav_pcm16(sr, ch, samples)
+
+    // Hard silence gate: skip transcription completely when below threshold (default -50 dBFS).
+    if analysis.is_silent {
+        return AudioCaptureResult {
+            ok: true,
+            rms_dbfs: analysis.rms_dbfs,
+            peak_abs: analysis.peak_abs,
+            is_silent: true,
+            duration_ms: analysis.duration_ms,
+            wav_bytes: wav.len(),
+            transcript: "",
+            backend: "silence_gate",
+        }
+    }
+
+    let eff_backend = if cfg.backend.trim().is_empty() { "whisper" } else { cfg.backend.trim() }
+    AudioCaptureResult {
+        ok: true,
+        rms_dbfs: analysis.rms_dbfs,
+        peak_abs: analysis.peak_abs,
+        is_silent: false,
+        duration_ms: analysis.duration_ms,
+        wav_bytes: wav.len(),
+        transcript: "",
+        backend: eff_backend,
+    }
+}
+
+/// Optional live `whisper.cpp` CLI transcription bridge over a WAV buffer written inside `scratch_dir`.
+/// Returns `.Some(transcript)` on success or `.None` if whisper binary/model is unavailable.
+pub fn transcribe_wav_via_whisper_cli(
+    wav_bytes: [u8],
+    cfg: AudioTranscriberConfig,
+    scratch_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let bin = cfg.whisper_bin.trim()
+    let model_p = cfg.model_path.trim()
+    if bin.is_empty() || model_p.is_empty() {
+        return .None
+    }
+    let lang = validate_whisper_language(cfg.language) ?? "auto"
+    let pid = std.sys.Process.pid()
+    let dir = if scratch_dir.trim().is_empty() { "/tmp/agent-iphone" } else { scratch_dir.trim() }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    let wav_path = std.path.join(dir, "aiph_audio_${pid}.wav")
+    let wav_vec = Vec.with_capacity<u8>(wav_bytes.len())
+    for i in 0..wav_bytes.len() {
+        wav_vec.push(wav_bytes[i])
+    }
+    let wrote = try {
+        std.sys.Fs.write(wav_path, wav_vec)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        return .None
+    }
+
+    let cmd = std.sys.Command {
+        program: bin,
+        args: ["-m", model_p, "-f", wav_path.clone(), "-l", lang, "--no-timestamps"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: DEFAULT_WHISPER_TIMEOUT_NS,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let _ = try { std.sys.Fs.remove(wav_path)? } catch { std.sys.IoError { .. } => () }
+
+    match res {
+        .Ok(out) => {
+            if !out.timed_out && (out.status is .Code { code: 0u8 }) {
+                .Some(out.stdout.trim())
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Analyze PCM16 samples with the `-50 dBFS` silence gate and invoke the local Whisper CLI
+/// when non-silent and configured (`whisper_bin` + `model_path` non-empty).
+pub fn analyze_and_transcribe_pcm16_live(
+    samples: [i16],
+    cfg: AudioTranscriberConfig,
+    scratch_dir: str,
+) -> AudioCaptureResult needs { std.sys.Fs, std.sys.Process } {
+    let base = analyze_and_transcribe_pcm16(samples, cfg.clone())
+    if base.is_silent {
+        return base
+    }
+    let sr = if cfg.sample_rate == 0u32 { 16000u32 } else { cfg.sample_rate }
+    let ch = if cfg.channels == 0u16 { 1u16 } else { cfg.channels }
+    let wav = agent_iphone_protocol.encode_wav_pcm16(sr, ch, samples)
+    match transcribe_wav_via_whisper_cli(wav.view_of(), cfg, scratch_dir) {
+        .Some(text) => AudioCaptureResult {
+            ok: true,
+            rms_dbfs: base.rms_dbfs,
+            peak_abs: base.peak_abs,
+            is_silent: false,
+            duration_ms: base.duration_ms,
+            wav_bytes: base.wav_bytes,
+            transcript: text,
+            backend: "whisper_cli",
+        },
+        .None => base,
+    }
+}
+
+// ============================================================================
+// Real `DarwinEventBus` backing MCP `resources/read` (`iphone://events/darwin`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DarwinEvent {
+    pub seq: u64
+    pub name: str
+    pub timestamp_ms: u64
+    pub payload_json: str
+}
+
+/// Bounded ring-buffer event bus for iOS Darwin notification push events.
+pub struct DarwinEventBus {
+    pub capacity: u64 = DEFAULT_DARWIN_BUS_CAPACITY
+    pub next_seq: u64 = 1u64
+    pub subscribe_count: u64 = 0u64
+    pub events: Vec<DarwinEvent> = []
+}
+
+pub fn DarwinEventBus.new(capacity: u64) -> DarwinEventBus {
+    let cap = if capacity == 0u64 { DEFAULT_DARWIN_BUS_CAPACITY } else { capacity }
+    DarwinEventBus {
+        capacity: cap,
+        next_seq: 1u64,
+        subscribe_count: 0u64,
+        events: Vec.with_capacity<DarwinEvent>(cap),
+    }
+}
+
+pub fn DarwinEventBus.default() -> DarwinEventBus {
+    DarwinEventBus.new(DEFAULT_DARWIN_BUS_CAPACITY)
+}
+
+/// Publish a new Darwin notification event into the bounded ring buffer.
+pub fn DarwinEventBus.publish(
+    mut bus: DarwinEventBus,
+    name: str,
+    payload_json: str,
+) -> DarwinEvent needs { std.sys.Clock } {
+    let seq = bus.next_seq
+    bus.next_seq = bus.next_seq + 1u64
+    let trimmed_payload = payload_json.trim()
+    let norm_payload = if trimmed_payload.is_empty() {
+        "{}"
+    } else {
+        enforce_single_line_json(trimmed_payload)
+    }
+    let ev = DarwinEvent {
+        seq,
+        name: name.clone(),
+        timestamp_ms: agent_iphone_core.wall_epoch_ms(),
+        payload_json: norm_payload,
+    }
+    let cap = if bus.capacity == 0u64 { 1u64 } else { bus.capacity }
+    if bus.events.len() >= cap {
+        let trimmed = Vec.with_capacity<DarwinEvent>(cap)
+        for i in 1..bus.events.len() {
+            trimmed.push(bus.events[i].clone())
+        }
+        bus.events = move trimmed
+    }
+    bus.events.push(ev.clone())
+    ev
+}
+
+/// Return all buffered Darwin events strictly newer than `seq` (`ev.seq > seq`).
+pub fn DarwinEventBus.since(bus: DarwinEventBus, seq: u64) -> Vec<DarwinEvent> {
+    let out = Vec.new<DarwinEvent>()
+    for i in 0..bus.events.len() {
+        if bus.events[i].seq > seq {
+            out.push(bus.events[i].clone())
+        }
+    }
+    out
+}
+
+pub fn DarwinEventBus.subscribe(mut bus: DarwinEventBus) -> u64 {
+    bus.subscribe_count = bus.subscribe_count + 1u64
+    bus.subscribe_count
+}
+
+pub fn DarwinEventBus.unsubscribe(mut bus: DarwinEventBus) -> u64 {
+    if bus.subscribe_count > 0u64 {
+        bus.subscribe_count = bus.subscribe_count - 1u64
+    }
+    bus.subscribe_count
+}
+
+pub fn DarwinEventBus.len(bus: DarwinEventBus) -> u64 {
+    bus.events.len()
+}
+
+pub fn DarwinEventBus.latest_seq(bus: DarwinEventBus) -> u64 {
+    if bus.next_seq > 1u64 { bus.next_seq - 1u64 } else { 0u64 }
+}
+
+priv fn darwin_encode_events_json(
+    events: [DarwinEvent],
+    latest_seq: u64,
+    subscribe_count: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("uri", DARWIN_EVENTS_RESOURCE_URI)
+    w.field_u64("latest_seq", latest_seq)
+    w.field_u64("subscribe_count", subscribe_count)
+    w.field_u64("count", events.len())
+    w.key("events")
+    w.begin_array()
+    for i in 0..events.len() {
+        let ev = events[i]
+        w.begin_object()
+        w.field_u64("seq", ev.seq)
+        w.field_str("name", ev.name)
+        w.field_u64("timestamp_ms", ev.timestamp_ms)
+        w.key("payload")
+        let _ = try {
+            w.raw(ev.payload_json)?
+        } catch {
+            std.json.Bad { .. } => w.str(ev.payload_json),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Serialize all buffered events for MCP `resources/read` (`iphone://events/darwin`).
+pub fn DarwinEventBus.to_resource_json(bus: DarwinEventBus) -> str {
+    darwin_encode_events_json(bus.events.view_of(), bus.latest_seq(), bus.subscribe_count)
+}
+
+/// Serialize events strictly newer than `after_seq` for incremental resource updates.
+pub fn DarwinEventBus.to_resource_json_since(bus: DarwinEventBus, after_seq: u64) -> str {
+    let filtered = bus.since(after_seq)
+    darwin_encode_events_json(filtered.view_of(), bus.latest_seq(), bus.subscribe_count)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "mcp_audio_silence_gate_and_darwin_event_bus" {
+    // 1. Validation helpers
+    assert validate_whisper_language("auto") == .Some("auto")
+    assert validate_whisper_language("en") == .Some("en")
+    assert validate_whisper_language("zh-CN") == .Some("zh-CN")
+    assert validate_whisper_language("-inject").is_none()
+    assert validate_whisper_language("").is_none()
+    assert validate_silence_gate_dbfs(-50.0)
+    assert !validate_silence_gate_dbfs(5.0)
+
+    // 2. Silence gate drops digital silence (< -50 dBFS) without running transcription
+    let cfg = AudioTranscriberConfig.default()
+    let silent_pcm: Vec<i16> = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    let silent_res = analyze_and_transcribe_pcm16(silent_pcm.view_of(), cfg.clone())
+    assert silent_res.ok
+    assert silent_res.is_silent
+    assert silent_res.rms_dbfs <= -50.0
+    assert silent_res.peak_abs == 0u16
+    assert silent_res.backend == "silence_gate"
+    assert silent_res.transcript == ""
+    assert silent_res.wav_bytes == 60u64 // 44-byte RIFF header + 16 PCM bytes
+
+    // 3. Active signal passes silence gate and encodes compact single-line JSON
+    let active_pcm: Vec<i16> = [16384i16, -16384i16, 16384i16, -16384i16, 16384i16, -16384i16, 16384i16, -16384i16]
+    let active_res = analyze_and_transcribe_pcm16(active_pcm.view_of(), cfg)
+    assert active_res.ok
+    assert !active_res.is_silent
+    assert active_res.rms_dbfs > -7.0 && active_res.rms_dbfs < -5.0
+    assert active_res.peak_abs == 16384u16
+    assert active_res.backend == "whisper"
+    assert active_res.wav_bytes == 60u64
+    let active_json = active_res.to_json()
+    assert !active_json.contains("\n")
+    assert active_json.contains("\"is_silent\":false")
+    assert active_json.contains("\"wav_bytes\":60")
+
+    // 4. Real DarwinEventBus ring buffer, subscriptions, since(), and resource JSON
+    provide { std.sys.Host } {
+        let bus = DarwinEventBus.new(3u64)
+        assert bus.len() == 0u64
+        assert bus.latest_seq() == 0u64
+        assert bus.subscribe() == 1u64
+        assert bus.subscribe() == 2u64
+        assert bus.unsubscribe() == 1u64
+        assert bus.subscribe_count == 1u64
+
+        let e1 = bus.publish("com.apple.springboard.lockstate", "{\"locked\":true}")
+        let e2 = bus.publish("com.apple.springboard.lockstate", "{\"locked\":false}")
+        let e3 = bus.publish("com.apple.system.batterylevel", "{\"level\":87}")
+        let e4 = bus.publish("com.apple.springboard.hasBlankedScreen", "{\"blanked\":false}")
+        assert e1.seq == 1u64
+        assert e4.seq == 4u64
+        // Ring capacity = 3 -> seq 1 evicted, seqs 2, 3, 4 retained
+        assert bus.len() == 3u64
+        assert bus.latest_seq() == 4u64
+        assert bus.events[0].seq == 2u64
+
+        let delta = bus.since(2u64)
+        assert delta.len() == 2u64
+        assert delta[0].seq == 3u64
+        assert delta[1].seq == 4u64
+
+        let res_json = bus.to_resource_json()
+        assert !res_json.contains("\n")
+        assert res_json.contains("\"uri\":\"iphone://events/darwin\"")
+        assert res_json.contains("\"latest_seq\":4")
+        assert res_json.contains("\"subscribe_count\":1")
+        assert res_json.contains("\"count\":3")
+        assert res_json.contains("com.apple.system.batterylevel")
+        assert res_json.contains("\"level\":87")
+    }
+}

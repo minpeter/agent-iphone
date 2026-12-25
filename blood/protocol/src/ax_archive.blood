@@ -1,0 +1,603 @@
+/// Minimal, DoS-hardened `NSKeyedArchiver` reader for `remoteAXService`.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/ax_archive.rs`.
+/// Protects against hostile or cyclic archives via `active` cycle-cutting,
+/// `MAX_DEPTH` recursion capping, and `DEFAULT_BUDGET` container expansion budget.
+namespace agent_iphone_protocol
+
+pub const DEFAULT_BUDGET: u64 = 400000
+pub const MAX_DEPTH: u64 = 100
+
+/// Key inside an archived `NSDictionary`.
+@derive(Eq, Show)
+pub enum KaKey {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    UInt { value: u64 }
+    Str { value: str }
+    Data { bytes: Vec<u8> }
+    Other { value: str }
+}
+
+pub fn KaKey.as_str(k: KaKey) -> Option<str> {
+    if k is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn KaKey.as_i64(k: KaKey) -> Option<i64> {
+    match k {
+        .Int(n) => .Some(n),
+        .UInt(u) => if u <= 9223372036854775807u64 { .Some(u.to_i64()) } else { .None },
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+/// An archived instance of an Objective-C class that does not map to a primitive.
+@derive(Eq, Show)
+pub struct KaObject {
+    pub class_name: str
+    pub fields: Vec<(str, KaValue)>
+}
+
+pub fn KaObject.get(o: KaObject, name: str) -> Option<KaValue> {
+    let i: u64 = 0
+    while i < o.fields.len() {
+        let (k, v) = o.fields[i]
+        if k == name {
+            return .Some(v.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn KaObject.contains(o: KaObject, name: str) -> bool {
+    o.get(name).is_some()
+}
+
+/// A decoded value from an `NSKeyedArchiver` binary plist.
+@derive(Eq, Show)
+pub enum KaValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    UInt { value: u64 }
+    Float { value: f64 }
+    Str { value: str }
+    Data { bytes: Vec<u8> }
+    Array { items: Vec<KaValue> }
+    Dict { entries: Vec<(KaKey, KaValue)> }
+    Object { obj: KaObject }
+}
+
+pub fn KaValue.get(v: KaValue, name: str) -> Option<KaValue> {
+    match v {
+        .Object(obj) => obj.get(name),
+        .Dict(entries) => {
+            let i = entries.len()
+            while i > 0 {
+                i = i - 1
+                let (k, val) = entries[i]
+                if k.as_str() == .Some(name.clone()) {
+                    return .Some(val.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn KaValue.has(v: KaValue, name: str) -> bool {
+    v.get(name).is_some()
+}
+
+pub fn KaValue.as_str(v: KaValue) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn KaValue.as_i64(v: KaValue) -> Option<i64> {
+    match v {
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        .Int(n) => .Some(n),
+        .UInt(u) => if u <= 9223372036854775807u64 { .Some(u.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn KaValue.as_u64(v: KaValue) -> Option<u64> {
+    match v {
+        .Bool(b) => .Some(if b { 1u64 } else { 0u64 }),
+        .Int(n) => .Some(n.to_u64()),
+        .UInt(u) => .Some(u),
+        _ => .None,
+    }
+}
+
+pub fn KaValue.as_bool(v: KaValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Int(n) => .Some(n != 0),
+        .UInt(u) => .Some(u != 0u64),
+        _ => .None,
+    }
+}
+
+pub fn KaValue.as_f64(v: KaValue) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .UInt(u) => .Some(u.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn KaValue.as_array(v: KaValue) -> Option<Vec<KaValue>> {
+    if v is .Array(items) { .Some(items.clone()) } else { .None }
+}
+
+pub fn KaValue.as_data(v: KaValue) -> Option<Vec<u8>> {
+    if v is .Data(d) { .Some(d.clone()) } else { .None }
+}
+
+pub fn KaValue.plain_text(v: KaValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Object(obj) => {
+            if obj.class_name.contains("AttributedString") {
+                if obj.get("NSString") is .Some(inner) {
+                    return inner.plain_text()
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// True when `data` begins with the `bplist00` magic header.
+pub fn looks_like_archive(data: [u8]) -> bool {
+    looks_like_bplist(data)
+}
+
+priv fn ka_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "ax_archive", message: msg.clone() }
+}
+
+priv fn is_array_class(cls: str) -> bool {
+    cls == "NSArray"
+        || cls == "NSMutableArray"
+        || cls == "NSSet"
+        || cls == "NSMutableSet"
+        || cls == "NSOrderedSet"
+        || cls == "NSMutableOrderedSet"
+}
+
+priv struct MemoEntry {
+    value: KaValue
+    cost: u64
+}
+
+priv struct Resolver {
+    objects: Vec<BplistValue>
+    left: u64
+    depth: u64
+    active: Vec<bool>
+    memo: Vec<Option<MemoEntry>>
+    saw_cycle: bool
+}
+
+priv fn resolver_spend(mut r: Resolver) fails { ProtocolError } {
+    if r.left == 0u64 {
+        fail ka_err("archive unfolds into too many objects")
+    }
+    r.left = r.left - 1u64
+}
+
+priv fn to_ka_key(value: KaValue) -> KaKey {
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Int(n) => .Int { value: n },
+        .UInt(u) => .UInt { value: u },
+        .Str(s) => .Str { value: s.clone() },
+        .Data(b) => .Data { bytes: b.clone() },
+        .Float(f) => .Other { value: std.text.show<f64>(f) },
+        _ => .Other { value: "<complex>" },
+    }
+}
+
+priv fn resolver_class_name(r: Resolver, entries: [(str, BplistValue)]) -> str {
+    let i: u64 = 0
+    while i < entries.len {
+        let (k, v) = entries[i]
+        if k == "$$class" {
+            if v is .Uid(uid) {
+                if uid < r.objects.len() {
+                    if r.objects[uid].dict_get("$$classname") is .Some(cn) {
+                        return cn.as_str() ?? ""
+                    }
+                }
+            }
+            return ""
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn bp_entries_get(entries: [(str, BplistValue)], key: str) -> Option<BplistValue> {
+    let i: u64 = 0
+    while i < entries.len {
+        let (k, v) = entries[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn bp_entries_has(entries: [(str, BplistValue)], key: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len {
+        let (k, _) = entries[i]
+        if k == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn resolver_items(mut r: Resolver, entries: [(str, BplistValue)], key: str) -> Vec<KaValue> fails { ProtocolError } {
+    let .Some(raw_val) = bp_entries_get(entries, key) else { return [] }
+    let .Some(arr) = raw_val.as_array() else { return [] }
+    let out = Vec.with_capacity<KaValue>(arr.len())
+    let i: u64 = 0
+    while i < arr.len() {
+        out.push(resolver_value(mut r, arr[i])?)
+        i = i + 1
+    }
+    out
+}
+
+priv fn resolver_instance(mut r: Resolver, entries: [(str, BplistValue)]) -> KaValue fails { ProtocolError } {
+    let cls = resolver_class_name(r, entries)
+    if is_array_class(cls) {
+        return .Array { items: resolver_items(mut r, entries, "NS.objects")? }
+    }
+    if cls == "NSDictionary" || cls == "NSMutableDictionary" {
+        let keys = resolver_items(mut r, entries, "NS.keys")?
+        let vals = resolver_items(mut r, entries, "NS.objects")?
+        let n = if keys.len() < vals.len() { keys.len() } else { vals.len() }
+        let out = Vec.with_capacity<(KaKey, KaValue)>(n)
+        let i: u64 = 0
+        while i < n {
+            out.push((to_ka_key(keys[i]), vals[i].clone()))
+            i = i + 1
+        }
+        return .Dict { entries: move out }
+    }
+    if cls == "NSString" || cls == "NSMutableString" {
+        if bp_entries_get(entries, "NS.string") is .Some(sv) {
+            if sv is .Str(s) {
+                return .Str { value: s }
+            }
+        }
+        if bp_entries_get(entries, "NS.bytes") is .Some(bv) {
+            if bv is .Data(raw) {
+                return .Str { value: std.text.from_utf8_slice(raw.view_of()) ?? "" }
+            }
+        }
+        return .Str { value: "" }
+    }
+    if cls == "NSData" || cls == "NSMutableData" {
+        if bp_entries_get(entries, "NS.data") is .Some(dv) {
+            if dv is .Data(raw) {
+                return .Data { bytes: move raw }
+            }
+        }
+        return .Data { bytes: [] }
+    }
+    if cls == "NSNull" {
+        return .Null
+    }
+    if cls == "NSNumber" {
+        let num_keys: [str; 4] = ["NS.number", "NS.intval", "NS.dblval", "NS.boolval"]
+        let ki: u64 = 0
+        while ki < 4u64 {
+            if bp_entries_get(entries, num_keys[ki]) is .Some(v) {
+                match v {
+                    .Bool(_) | .Int(_) | .UInt(_) | .Real(_) => return resolver_value(mut r, v)?,
+                    _ => {}
+                }
+            }
+            ki = ki + 1
+        }
+    }
+
+    let fields = Vec.with_capacity<(str, KaValue)>(entries.len)
+    let i: u64 = 0
+    while i < entries.len {
+        let (k, item) = entries[i]
+        if k != "$$class" {
+            let decoded = resolver_value(mut r, item)?
+            fields.push((k.clone(), move decoded))
+        }
+        i = i + 1
+    }
+    if cls.contains("AttributedString") {
+        let j: u64 = 0
+        while j < fields.len() {
+            let (fk, fv) = fields[j]
+            if fk == "NSString" {
+                if fv is .Str(s) {
+                    return .Str { value: s.clone() }
+                }
+            }
+            j = j + 1
+        }
+    }
+    .Object {
+        obj: KaObject {
+            class_name: cls,
+            fields: move fields,
+        },
+    }
+}
+
+priv fn resolver_object(mut r: Resolver, index: u64) -> KaValue fails { ProtocolError } {
+    if index == 0u64 {
+        return .Null
+    }
+    if index >= r.objects.len() {
+        fail ka_err("archive points at missing object")
+    }
+    let obj_copy = r.objects[index].clone()
+    let is_container = match obj_copy {
+        .Array(_) | .Dict(_) => true,
+        _ => false,
+    }
+    if !is_container {
+        return resolver_value(mut r, obj_copy)?
+    }
+    if r.active[index] || r.depth >= MAX_DEPTH {
+        r.saw_cycle = true
+        return .Null
+    }
+    if r.memo[index] is .Some(cached) {
+        if r.left < cached.cost {
+            fail ka_err("archive unfolds into too many objects")
+        }
+        r.left = r.left - cached.cost
+        return cached.value.clone()
+    }
+
+    let left_before = r.left
+    let prev_saw_cycle = r.saw_cycle
+    r.saw_cycle = false
+    r.active[index] = true
+
+    let res: Result<KaValue, ProtocolError> = try {
+        match obj_copy {
+            .Dict(entries) => {
+                if bp_entries_has(entries.view_of(), "$$class") {
+                    resolver_spend(mut r)?
+                    r.depth = r.depth + 1
+                    let inst_res: Result<KaValue, ProtocolError> = try resolver_instance(mut r, entries.view_of())
+                    r.depth = r.depth - 1
+                    match inst_res {
+                        .Ok(v) => v,
+                        .Err(e) => fail e,
+                    }
+                } else {
+                    resolver_value(mut r, .Dict { entries: move entries })?
+                }
+            }
+            other => resolver_value(mut r, other)?,
+        }
+    }
+
+    r.active[index] = false
+    let subtree_had_cycle = r.saw_cycle
+    r.saw_cycle = prev_saw_cycle || subtree_had_cycle
+
+    match res {
+        .Ok(val) => {
+            if !subtree_had_cycle {
+                let spent = if left_before > r.left { left_before - r.left } else { 0u64 }
+                let cost = if spent > 1u64 { spent } else { 1u64 }
+                r.memo[index] = .Some(MemoEntry { value: val.clone(), cost })
+            }
+            val
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn resolver_value(mut r: Resolver, v: BplistValue) -> KaValue fails { ProtocolError } {
+    match v {
+        .Uid(uid) => resolver_object(mut r, uid)?,
+        .Bool(b) => .Bool { value: b },
+        .Int(n) => .Int { value: n },
+        .UInt(u) => .UInt { value: u },
+        .Real(f) => .Float { value: f },
+        .Str(s) => .Str { value: s.clone() },
+        .Data(b) => .Data { bytes: b.clone() },
+        .Date(secs) => .Str { value: std.text.show<f64>(secs) },
+        .Null => .Null,
+        .Array(arr) => {
+            if r.depth >= MAX_DEPTH {
+                r.saw_cycle = true
+                return .Null
+            }
+            resolver_spend(mut r)?
+            r.depth = r.depth + 1
+            let out = Vec.with_capacity<KaValue>(arr.len())
+            let i: u64 = 0
+            while i < arr.len() {
+                let item_res: Result<KaValue, ProtocolError> = try resolver_value(mut r, arr[i])
+                match item_res {
+                    .Ok(iv) => out.push(move iv),
+                    .Err(e) => {
+                        r.depth = r.depth - 1
+                        fail e
+                    }
+                }
+                i = i + 1
+            }
+            r.depth = r.depth - 1
+            .Array { items: move out }
+        }
+        .Dict(entries) => {
+            if r.depth >= MAX_DEPTH {
+                r.saw_cycle = true
+                return .Null
+            }
+            resolver_spend(mut r)?
+            r.depth = r.depth + 1
+            let out = Vec.with_capacity<(KaKey, KaValue)>(entries.len())
+            let i: u64 = 0
+            while i < entries.len() {
+                let (k, item) = entries[i]
+                let item_res: Result<KaValue, ProtocolError> = try resolver_value(mut r, item)
+                match item_res {
+                    .Ok(iv) => out.push((.Str { value: k.clone() }, move iv)),
+                    .Err(e) => {
+                        r.depth = r.depth - 1
+                        fail e
+                    }
+                }
+                i = i + 1
+            }
+            r.depth = r.depth - 1
+            .Dict { entries: move out }
+        }
+    }
+}
+
+/// Decode an `NSKeyedArchiver` binary plist with an explicit container expansion budget,
+/// returning `(decoded_value, expansions_used)`.
+pub fn decode_archive_with_budget(data: [u8], budget: u64) -> (KaValue, u64) fails { ProtocolError } {
+    let top = parse_bplist(data)?
+    let .Some(objects_val) = top.dict_get("$$objects") else {
+        fail ka_err("archive has no $$objects")
+    }
+    let .Some(objects) = objects_val.as_array() else {
+        fail ka_err("archive $$objects is not an array")
+    }
+    let .Some(roots_val) = top.dict_get("$$top") else {
+        fail ka_err("archive has no $$top root")
+    }
+    let root = match roots_val.dict_get("root") {
+        .Some(rv) => rv,
+        .None => {
+            let .Dict(top_entries) = roots_val else {
+                fail ka_err("archive $$top is not a dictionary")
+            }
+            if top_entries.is_empty() {
+                fail ka_err("archive has no $$top root")
+            }
+            let (_, first_v) = top_entries[0]
+            first_v.clone()
+        }
+    }
+
+    let n = objects.len()
+    let active = Vec.with_capacity<bool>(n)
+    let memo = Vec.with_capacity<Option<MemoEntry>>(n)
+    let i: u64 = 0
+    while i < n {
+        active.push(false)
+        memo.push(.None)
+        i = i + 1
+    }
+    let resolver = Resolver {
+        objects: move objects,
+        left: budget,
+        depth: 0,
+        active: move active,
+        memo: move memo,
+        saw_cycle: false,
+    }
+    let value = resolver_value(mut resolver, root)?
+    let used = budget - resolver.left
+    (move value, used)
+}
+
+/// Decode an `NSKeyedArchiver` binary plist using `DEFAULT_BUDGET`.
+pub fn decode_archive(data: [u8]) -> KaValue fails { ProtocolError } {
+    let (val, _) = decode_archive_with_budget(data, DEFAULT_BUDGET)?
+    val
+}
+
+test "proto_ax_archive_cycle_cutting_and_budget_guard" {
+    // 1. Cycle cutting: root array (UID 1) references itself.
+    let cyclic_archive = BplistValue.Dict {
+        entries: [
+            ("$$version", .Int { value: 100000 }),
+            ("$$archiver", .Str { value: "NSKeyedArchiver" }),
+            ("$$top", .Dict { entries: [("root", .Uid { value: 1u64 })] }),
+            (
+                "$$objects",
+                .Array {
+                    items: [
+                        .Str { value: "$$null" },
+                        .Array { items: [.Str { value: "ok" }, .Uid { value: 1u64 }] },
+                    ],
+                },
+            ),
+        ],
+    }
+    let cyclic_bytes = encode_bplist(cyclic_archive)
+    let decoded = decode_archive(cyclic_bytes.view_of())?
+    assert decoded == KaValue.Array { items: [.Str { value: "ok" }, .Null] }
+
+    // 2. Shared acyclic UID memoization preserves exact values AND enforces budget on DAG bombs.
+    let shared_archive = BplistValue.Dict {
+        entries: [
+            ("$$version", .Int { value: 100000 }),
+            ("$$archiver", .Str { value: "NSKeyedArchiver" }),
+            ("$$top", .Dict { entries: [("root", .Uid { value: 1u64 })] }),
+            (
+                "$$objects",
+                .Array {
+                    items: [
+                        .Str { value: "$$null" },
+                        .Array {
+                            items: [
+                                .Uid { value: 2u64 },
+                                .Uid { value: 2u64 },
+                                .Uid { value: 2u64 },
+                            ],
+                        },
+                        .Dict {
+                            entries: [
+                                ("$$class", .Uid { value: 3u64 }),
+                                ("NS.objects", .Array { items: [.Str { value: "shared" }] }),
+                            ],
+                        },
+                        .Dict {
+                            entries: [("$$classname", .Str { value: "NSArray" })],
+                        },
+                    ],
+                },
+            ),
+        ],
+    }
+    let shared_bytes = encode_bplist(shared_archive)
+    let (val, used) = decode_archive_with_budget(shared_bytes.view_of(), 10u64)?
+    assert used == 4u64
+    assert val == KaValue.Array {
+        items: [
+            .Array { items: [.Str { value: "shared" }] },
+            .Array { items: [.Str { value: "shared" }] },
+            .Array { items: [.Str { value: "shared" }] },
+        ],
+    }
+
+    let tight: Result<(KaValue, u64), ProtocolError> = try decode_archive_with_budget(shared_bytes.view_of(), 3u64)
+    assert tight.is_err()
+}

@@ -1,0 +1,478 @@
+/// Live strictly read-only transport discovery & Phase 2 protocol diagnostics (`agent_iphone_core`).
+///
+/// Aggregates:
+/// - `libusb-1.0` passive Apple USB enumeration (`agent_iphone_mux.UsbDiscoveryService`)
+/// - `usbmuxd` read-only `ListDevices` query (`agent_iphone_mux.probe_usbmuxd_devices`)
+/// - Cached RemotePairing `remote_<UDID>.plist` discovery (`agent_iphone_protocol.discover_cached_remote_pairings`)
+/// - Verified OpenSSL 3.x crypto runtime probe (`agent_iphone_protocol.CryptoProbe`)
+///
+/// Hard invariant: NEVER opens/claims active USB interfaces, NEVER detaches kernel
+/// drivers, NEVER sends mutating USB/HID commands during discovery or diagnostics.
+namespace agent_iphone_core
+
+/// Merged passive discovery record for one iOS device.
+@derive(Eq, Show)
+pub struct LiveDiscoveredDevice {
+    pub udid: str
+    pub product_id: u16
+    pub transport: str
+    pub usb_bus: Option<u8> = .None
+    pub usb_address: Option<u8> = .None
+    pub usbmuxd_device_id: Option<i64> = .None
+    pub connection_type: str = ""
+    pub address: str = ""
+    pub port: u16 = 0u16
+    pub paired: bool = false
+    pub pairing_path: str = ""
+}
+
+/// Saved Wi-Fi CoreDevice endpoint loaded from `~/.config/agent-iphone/{devices.json,endpoints.json}`.
+@derive(Eq, Show)
+pub struct SavedWifiEndpoint {
+    pub udid: str
+    pub ip: str
+    pub port: u16
+}
+
+priv fn parse_saved_wifi_map(obj: std.json.Value, mut out: Vec<SavedWifiEndpoint>) {
+    let .Object { keys, values } = obj else {
+        return
+    }
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let k = keys[i]
+        let v = values.get(i)
+        let ip = match v.get_view("ip") {
+            .Some(iv) => iv.as_str() ?? "",
+            .None => match v.get_view("address") {
+                .Some(av) => av.as_str() ?? "",
+                .None => "",
+            },
+        }
+        let port_u64 = match v.get_view("port") {
+            .Some(pv) => pv.as_u64() ?? 49152u64,
+            .None => 49152u64,
+        }
+        let udid_v = match v.get_view("udid") {
+            .Some(uv) => uv.as_str() ?? k,
+            .None => k.clone(),
+        }
+        let norm_udid = agent_iphone_mux.format_udid(udid_v)
+        let trim_ip = ip.trim()
+        if !norm_udid.is_empty() && !trim_ip.is_empty() {
+            let port: u16 = if port_u64 > 0u64 && port_u64 <= 65535u64 { port_u64.to_u16() } else { 49152u16 }
+            let dup = false
+            let j: u64 = 0u64
+            while j < out.len() {
+                if out[j].udid == norm_udid {
+                    dup = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !dup {
+                out.push(SavedWifiEndpoint { udid: norm_udid, ip: trim_ip, port })
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Load saved Wi-Fi CoreDevice endpoints from `~/.config/agent-iphone/devices.json`
+/// and `~/.config/agent-iphone/endpoints.json` (read-only).
+pub fn discover_saved_wifi_endpoints() -> Vec<SavedWifiEndpoint> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<SavedWifiEndpoint> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.trim().is_empty() {
+        return out
+    }
+    let cfg_dir = "${home.trim()}/.config/agent-iphone"
+
+    let dev_path = "${cfg_dir}/devices.json"
+    if (try std.sys.Fs.read(dev_path)) is .Ok(raw) {
+        let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        if (try std.json.Value.parse(txt)) is .Ok(root) {
+            if root.get_view("devices") is .Some(dmap) {
+                parse_saved_wifi_map(dmap, mut out)
+            }
+        }
+    }
+
+    let ep_path = "${cfg_dir}/endpoints.json"
+    if (try std.sys.Fs.read(ep_path)) is .Ok(raw2) {
+        let txt2 = std.text.from_utf8_slice(raw2.view_of()) ?? ""
+        if (try std.json.Value.parse(txt2)) is .Ok(root2) {
+            parse_saved_wifi_map(root2, mut out)
+        }
+    }
+
+    out
+}
+
+/// Snapshot returned by a strictly passive host scan.
+@derive(Eq, Show)
+pub struct LiveDiscoverySnapshot {
+    pub usbmuxd_socket: str
+    pub usbmuxd_reachable: bool
+    pub usb_count: u64
+    pub usbmuxd_count: u64
+    pub cached_pairing_count: u64
+    pub devices: Vec<LiveDiscoveredDevice>
+}
+
+priv fn transport_hid_gate_str(g: agent_iphone_protocol.HidAuthGate) -> str {
+    match g {
+        .AudioOnly => "audio_only",
+        .VideoCapture => "video_capture",
+    }
+}
+
+priv fn find_device_index_by_udid(devs: [LiveDiscoveredDevice], udid: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < devs.len() {
+        if devs[i].udid == udid {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Run a strictly read-only passive discovery across `libusb-1.0`, `usbmuxd`, and cached
+/// `remote_<UDID>.plist` pairing directories. Never claims USB interfaces or mutates state.
+pub fn discover_live_snapshot() -> LiveDiscoverySnapshot needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    agent_iphone_mux.UsbDiscoveryService,
+} {
+    let usbmuxd_sock = agent_iphone_mux.resolve_usbmuxd_socket_path(
+        std.sys.Env.var("AGENT_IPHONE_USBMUXD_SOCKET"),
+    )
+    let sock_exists = try {
+        std.sys.Fs.exists(usbmuxd_sock)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sock_exists {
+        let xdg_rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+        let user_mux = "${xdg_rt.trim()}/agent-iphone/usbmuxd.sock"
+        let user_mux_exists = try {
+            std.sys.Fs.exists(user_mux)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if user_mux_exists {
+            usbmuxd_sock = user_mux
+            sock_exists = true
+        }
+    }
+
+    let usb_devs = agent_iphone_mux.UsbDiscoveryService.list_usb_devices()
+    let mux_devs = if sock_exists {
+        agent_iphone_mux.probe_usbmuxd_devices(usbmuxd_sock)
+    } else {
+        []
+    }
+    let pairings = agent_iphone_protocol.discover_cached_remote_pairings()
+
+    let merged: Vec<LiveDiscoveredDevice> = []
+
+    // 1. Seed with passive libusb-1.0 Apple USB devices
+    let i: u64 = 0u64
+    while i < usb_devs.len() {
+        let u = usb_devs[i]
+        let norm_udid = agent_iphone_mux.format_udid(u.udid)
+        if find_device_index_by_udid(merged.view_of(), norm_udid) is .None {
+            merged.push(LiveDiscoveredDevice {
+                udid: norm_udid,
+                product_id: u.product_id,
+                transport: "usb",
+                usb_bus: .Some(u.bus),
+                usb_address: .Some(u.address),
+                usbmuxd_device_id: .None,
+                connection_type: "USB",
+                paired: false,
+                pairing_path: "",
+            })
+        }
+        i = i + 1u64
+    }
+
+    // 2. Merge read-only usbmuxd ListDevices entries
+    let j: u64 = 0u64
+    while j < mux_devs.len() {
+        let m = mux_devs[j]
+        let norm_udid = agent_iphone_mux.format_udid(m.udid)
+        let pid_u16: u16 = if m.product_id >= 0 && m.product_id <= 65535 {
+            m.product_id.to_u16()
+        } else {
+            0u16
+        }
+        match find_device_index_by_udid(merged.view_of(), norm_udid) {
+            .Some(idx) => {
+                merged[idx].usbmuxd_device_id = .Some(m.device_id)
+                merged[idx].transport = "usb+usbmuxd"
+                if !m.connection_type.is_empty() {
+                    merged[idx].connection_type = m.connection_type.clone()
+                }
+                if merged[idx].product_id == 0u16 {
+                    merged[idx].product_id = pid_u16
+                }
+            }
+            .None => {
+                merged.push(LiveDiscoveredDevice {
+                    udid: norm_udid,
+                    product_id: pid_u16,
+                    transport: "usbmuxd",
+                    usb_bus: .None,
+                    usb_address: .None,
+                    usbmuxd_device_id: .Some(m.device_id),
+                    connection_type: m.connection_type.clone(),
+                    paired: false,
+                    pairing_path: "",
+                })
+            }
+        }
+        j = j + 1u64
+    }
+
+    // 3. Annotate cached RemotePairing records (`remote_<UDID>.plist`)
+    let k: u64 = 0u64
+    while k < pairings.len() {
+        let p = pairings[k]
+        let norm_udid = agent_iphone_mux.format_udid(p.udid)
+        match find_device_index_by_udid(merged.view_of(), norm_udid) {
+            .Some(idx) => {
+                merged[idx].paired = true
+                merged[idx].pairing_path = p.path.clone()
+            }
+            .None => {
+                merged.push(LiveDiscoveredDevice {
+                    udid: norm_udid,
+                    product_id: 0u16,
+                    transport: "cached_pairing",
+                    usb_bus: .None,
+                    usb_address: .None,
+                    usbmuxd_device_id: .None,
+                    connection_type: "Cached",
+                    paired: true,
+                    pairing_path: p.path.clone(),
+                })
+            }
+        }
+        k = k + 1u64
+    }
+
+    // 4. Merge saved Wi-Fi CoreDevice endpoints (`devices.json` / `endpoints.json`)
+    let saved_wifi = discover_saved_wifi_endpoints()
+    let m: u64 = 0u64
+    while m < saved_wifi.len() {
+        let ep = saved_wifi[m]
+        match find_device_index_by_udid(merged.view_of(), ep.udid) {
+            .Some(idx) => {
+                merged[idx].address = ep.ip.clone()
+                merged[idx].port = ep.port
+                if merged[idx].transport == "cached_pairing" {
+                    merged[idx].transport = "wifi"
+                    merged[idx].connection_type = "Wi-Fi (saved)"
+                }
+            }
+            .None => {
+                merged.push(LiveDiscoveredDevice {
+                    udid: ep.udid.clone(),
+                    product_id: 0u16,
+                    transport: "wifi",
+                    usb_bus: .None,
+                    usb_address: .None,
+                    usbmuxd_device_id: .None,
+                    connection_type: "Wi-Fi (saved)",
+                    address: ep.ip.clone(),
+                    port: ep.port,
+                    paired: false,
+                    pairing_path: "",
+                })
+            }
+        }
+        m = m + 1u64
+    }
+
+    LiveDiscoverySnapshot {
+        usbmuxd_socket: usbmuxd_sock,
+        usbmuxd_reachable: sock_exists || !mux_devs.is_empty(),
+        usb_count: usb_devs.len(),
+        usbmuxd_count: mux_devs.len(),
+        cached_pairing_count: pairings.len(),
+        devices: move merged,
+    }
+}
+
+/// Compact single-line JSON for live `devices` / `phone_devices`.
+pub fn discover_devices_live_json() -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    agent_iphone_mux.UsbDiscoveryService,
+} {
+    let snap = discover_live_snapshot()
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", "live")
+    w.field_str("usbmuxd_socket", snap.usbmuxd_socket)
+    w.field_bool("usbmuxd_reachable", snap.usbmuxd_reachable)
+    w.field_u64("usb_count", snap.usb_count)
+    w.field_u64("usbmuxd_count", snap.usbmuxd_count)
+    w.field_u64("cached_pairing_count", snap.cached_pairing_count)
+    w.key("devices")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < snap.devices.len() {
+        let d = snap.devices[i]
+        w.begin_object()
+        w.field_str("udid", d.udid)
+        w.field_u64("product_id", d.product_id.to_u64())
+        w.field_str("transport", d.transport)
+        w.field_str("connection_type", d.connection_type)
+        if d.usb_bus is .Some(b) {
+            w.field_u64("usb_bus", b.to_u64())
+        }
+        if d.usb_address is .Some(a) {
+            w.field_u64("usb_address", a.to_u64())
+        }
+        if d.usbmuxd_device_id is .Some(did) {
+            w.field_i64("usbmuxd_device_id", did)
+        }
+        if !d.address.is_empty() {
+            w.field_str("address", d.address)
+            w.field_u64("port", d.port.to_u64())
+        }
+        w.field_bool("paired", d.paired)
+        if !d.pairing_path.is_empty() {
+            w.field_str("pairing_path", d.pairing_path)
+        }
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Compact single-line JSON for live `doctor` / `phone_doctor`.
+pub fn build_live_doctor_json(
+    allow_control: bool,
+    hid_gate: agent_iphone_protocol.HidAuthGate,
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+} {
+    let snap = discover_live_snapshot()
+    let ossl_ver = agent_iphone_protocol.CryptoProbe.openssl_version_num()
+    let tls13_ok = agent_iphone_protocol.CryptoProbe.tls13_ready()
+    let w = std.json.Writer.with_capacity(768)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", "live")
+    w.field_str("platform", "ios")
+    w.field_str("version", VERSION)
+    w.field_str("hid_gate", transport_hid_gate_str(hid_gate))
+    w.field_bool("single_human_halt_latch", true)
+    w.field_bool("default_financial_blocklist", false)
+    w.field_bool("allow_control", allow_control)
+    w.key("crypto")
+    w.begin_object()
+    w.field_str("backend", "openssl3")
+    w.field_u64("version_num", ossl_ver)
+    w.field_bool("tls13_ready", tls13_ok)
+    w.field_bool("tls12_psk_ready", true)
+    w.field_bool("srp3072_sha512", true)
+    w.field_bool("ed25519", true)
+    w.field_bool("x25519", true)
+    w.field_bool("chacha20_poly1305", true)
+    w.field_bool("std_crypto_used", false)
+    w.end_object()
+    w.key("transport")
+    w.begin_object()
+    w.field_bool("libusb_ready", true)
+    w.field_bool("read_only_discovery", true)
+    w.field_str("usbmuxd_socket", snap.usbmuxd_socket)
+    w.field_bool("usbmuxd_reachable", snap.usbmuxd_reachable)
+    w.field_u64("usb_device_count", snap.usb_count)
+    w.field_u64("usbmuxd_device_count", snap.usbmuxd_count)
+    w.field_u64("cached_pairing_count", snap.cached_pairing_count)
+    w.key("protocols")
+    w.begin_array()
+    w.str("usb_mux_v2")
+    w.str("usbmuxd")
+    w.str("lockdownd")
+    w.str("remote_pairing_v19")
+    w.str("cdtunnel_tls_psk")
+    w.str("remote_xpc_http2")
+    w.str("dtx_remote_ax")
+    w.str("coredevice_hid")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Compact single-line JSON for live `connect` / `phone_connect` status.
+pub fn build_live_connect_status_json() -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    agent_iphone_mux.UsbDiscoveryService,
+} {
+    let snap = discover_live_snapshot()
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", "live")
+    w.field_str("usbmuxd_socket", snap.usbmuxd_socket)
+    w.field_bool("usbmuxd_reachable", snap.usbmuxd_reachable)
+    w.key("saved_devices")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < snap.devices.len() {
+        let d = snap.devices[i]
+        if d.paired {
+            w.begin_object()
+            w.field_str("udid", d.udid)
+            w.field_str("pairing_path", d.pairing_path)
+            w.field_str("transport", d.transport)
+            if !d.address.is_empty() {
+                w.field_str("address", d.address)
+                w.field_u64("port", d.port.to_u64())
+            }
+            w.end_object()
+        }
+        i = i + 1u64
+    }
+    w.end_array()
+    w.key("attached_devices")
+    w.begin_array()
+    let j: u64 = 0u64
+    while j < snap.devices.len() {
+        let d = snap.devices[j]
+        if d.transport != "cached_pairing" {
+            w.begin_object()
+            w.field_str("udid", d.udid)
+            w.field_u64("product_id", d.product_id.to_u64())
+            w.field_str("transport", d.transport)
+            w.field_bool("paired", d.paired)
+            w.end_object()
+        }
+        j = j + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

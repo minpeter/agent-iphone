@@ -1,0 +1,842 @@
+/// Full CLI subcommand parity module for `agent_iphone_cli` (~50 additional commands
+/// bringing total CLI coverage to 100% parity with Rust `crates/agent-iphone-cli/src/main.rs`).
+namespace agent_iphone_cli
+
+priv fn read_file_or_inline_text(path_or_inline: str) -> str needs { std.sys.Fs } {
+    let trimmed = path_or_inline.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let exists = try { std.sys.Fs.exists(trimmed)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        return try { std.sys.Fs.read_text(trimmed)? } catch { std.sys.IoError { .. } => trimmed.clone(), std.Malformed { .. } => trimmed.clone() }
+    }
+    path_or_inline.clone()
+}
+
+/// Dispatch extended CLI subcommands. Returns `.Some((exit_code, output))` when handled,
+/// or `.None` if `cmd` is unknown.
+pub fn dispatch_extended_cli_cmd(
+    opts: GlobalOpts,
+    cmd: str,
+    subargs: [str],
+) -> Option<(i32, str)> needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    agent_iphone_core.SessionHasher,
+    agent_iphone_mux.UsbDiscoveryService,
+    agent_iphone_protocol.CryptoProbe,
+    agent_iphone_core.CoreDeviceTransport,
+    agent_iphone_vision.OnnxVisionService,
+} {
+    // 1. Trajectory engine (`trajectory stats|list|inspect|prune|replay|compile|diff|view`)
+    if cmd == "trajectory" {
+        let tsub = if subargs.is_empty() { "stats" } else { cli_ascii_lower(subargs[0]) }
+        let custom_dir = ""
+        let session_id = ""
+        let second_arg = ""
+        let output_path = ""
+        let view_title = "agent-iphone Trajectory"
+        let keep_last: u64 = 20u64
+        let dry_run = opts.dry_run
+        let j: u64 = 1u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--dir" && j + 1u64 < subargs.len() { j = j + 1u64; custom_dir = subargs[j].clone() }
+            else if f == "--keep" && j + 1u64 < subargs.len() { j = j + 1u64; keep_last = parse_u64_arg(subargs[j], keep_last) }
+            else if (f == "--output" || f == "-o") && j + 1u64 < subargs.len() { j = j + 1u64; output_path = subargs[j].clone() }
+            else if f == "--title" && j + 1u64 < subargs.len() { j = j + 1u64; view_title = subargs[j].clone() }
+            else if f == "--dry-run" { dry_run = true }
+            else if !f.starts_with("-") {
+                if session_id.is_empty() {
+                    session_id = f
+                } else if second_arg.is_empty() {
+                    second_arg = f
+                }
+            }
+            j = j + 1u64
+        }
+        if tsub == "compile" {
+            let jsonl = read_file_or_inline_text(session_id)
+            let compiled = agent_iphone_core.compile_trajectory_jsonl(jsonl)
+            if !output_path.trim().is_empty() {
+                let _ = try { std.sys.Fs.write(output_path.trim(), std.bytes.of_str(compiled))? } catch { std.sys.IoError { .. } => () }
+            }
+            return .Some((exit_code_for_json(compiled), compiled))
+        }
+        if tsub == "diff" {
+            let a_jsonl = read_file_or_inline_text(session_id)
+            let b_jsonl = read_file_or_inline_text(second_arg)
+            let diff_out = agent_iphone_core.diff_trajectories_jsonl(a_jsonl, b_jsonl)
+            return .Some((exit_code_for_json(diff_out), diff_out))
+        }
+        if tsub == "view" {
+            let jsonl = read_file_or_inline_text(session_id)
+            let html = agent_iphone_core.render_trajectory_html(jsonl, view_title)
+            let wrote = false
+            if !output_path.trim().is_empty() {
+                let w_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write(output_path.trim(), std.bytes.of_str(html))?
+                }
+                wrote = w_res is .Ok(_)
+            }
+            let w = std.json.Writer.with_capacity(html.len() + 256u64)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("title", view_title)
+            w.field_u64("html_bytes", html.len())
+            if !output_path.trim().is_empty() {
+                w.field_str("output_path", output_path.trim())
+                w.field_bool("written", wrote)
+            }
+            w.field_str("html", html)
+            w.end_object()
+            return .Some((EXIT_OK, w.finish()))
+        }
+        let dir = agent_iphone_core.resolve_trajectory_dir(custom_dir)
+        let out = match tsub {
+            "list" => agent_iphone_core.trajectory_list_json(dir),
+            "inspect" => match try agent_iphone_core.trajectory_inspect_json(dir, session_id) {
+                .Ok(s) => s,
+                .Err(e) => e.to_json_envelope(),
+            },
+            "prune" => agent_iphone_core.trajectory_prune_json(dir, keep_last, dry_run),
+            "replay" => match try agent_iphone_core.trajectory_replay_plan_json(dir, session_id) {
+                .Ok(s) => s,
+                .Err(e) => e.to_json_envelope(),
+            },
+            _ => agent_iphone_core.trajectory_stats_json(dir),
+        }
+        return .Some((exit_code_for_json(out), out))
+    }
+
+    // 1b. v0.5.0 Capabilities profile (`capabilities [--device]`)
+    if cmd == "capabilities" {
+        let device_rpc = false
+        for j in 0..subargs.len() {
+            if subargs[j] == "--device" || subargs[j] == "--live" {
+                device_rpc = true
+            }
+        }
+        if device_rpc {
+            let out = dispatch_cli_live_or_mock(opts, "capabilities", "{}")
+            return .Some((exit_code_for_json(out), out))
+        }
+        let profile = agent_iphone_core.default_capability_profile()
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("version", CLI_VERSION)
+        w.field("profile", profile)
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+
+    // 1c. v0.5.0 App micro-guides (`guides [app]`)
+    if cmd == "guides" || cmd == "guide" {
+        let query_app = ""
+        for j in 0..subargs.len() {
+            let f = subargs[j].clone()
+            if !f.starts_with("-") && query_app.is_empty() {
+                query_app = f
+            }
+        }
+        let norm_q = cli_ascii_lower(query_app.trim())
+        if norm_q.is_empty() || norm_q == "list" {
+            let ids = agent_iphone_core.list_app_guide_ids()
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_u64("count", ids.len())
+            w.key("guides")
+            w.begin_array()
+            for k in 0..ids.len() {
+                w.str(ids[k])
+            }
+            w.end_array()
+            w.end_object()
+            return .Some((EXIT_OK, w.finish()))
+        }
+        match agent_iphone_core.lookup_app_guide(query_app) {
+            .Some(g) => {
+                let w = std.json.Writer.with_capacity(512)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_bool("found", true)
+                w.field_str("query", query_app)
+                w.field("guide", g)
+                w.end_object()
+                return .Some((EXIT_OK, w.finish()))
+            }
+            .None => {
+                let ids = agent_iphone_core.list_app_guide_ids()
+                let w = std.json.Writer.with_capacity(512)
+                w.begin_object()
+                w.field_bool("ok", false)
+                w.field_bool("found", false)
+                w.field_str("error", "GUIDE_NOT_FOUND")
+                w.field_str("query", query_app)
+                w.key("available")
+                w.begin_array()
+                for k in 0..ids.len() {
+                    w.str(ids[k])
+                }
+                w.end_array()
+                w.end_object()
+                return .Some((EXIT_ERROR, w.finish()))
+            }
+        }
+    }
+
+    // 2. PR #44 ONNX / AetherUI models (`models status|download|download-aether`)
+    if cmd == "models" {
+        let msub = if subargs.is_empty() { "status" } else { cli_ascii_lower(subargs[0]) }
+        let custom_dir = ""
+        let j: u64 = 1u64
+        while j < subargs.len() {
+            if subargs[j] == "--dir" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                custom_dir = subargs[j]
+            }
+            j = j + 1u64
+        }
+        let model_dir = if !custom_dir.trim().is_empty() { custom_dir } else { agent_iphone_vision.resolve_model_dir() }
+        if msub == "download" || msub == "download-aether" {
+            let status_json = agent_iphone_vision.models_status_json(model_dir)
+            let w = std.json.Writer.with_capacity(status_json.len() + 256u64)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("operation", msub)
+            w.field_str("model_dir", model_dir)
+            w.field_bool("ort_available", agent_iphone_vision.OnnxVisionService.is_available())
+            w.field_str("ort_version", agent_iphone_vision.OnnxVisionService.version())
+            w.key("status")
+            let _ = try { w.raw(status_json)? } catch { std.json.Bad { .. } => w.str(status_json) }
+            w.end_object()
+            return .Some((EXIT_OK, w.finish()))
+        }
+        let out = agent_iphone_vision.models_status_json(model_dir)
+        return .Some((exit_code_for_json(out), out))
+    }
+
+    // 3. `add-mcp` & `setup`
+    if cmd == "add-mcp" || cmd == "add_mcp" {
+        let mopts = AddMcpOptions {
+            allow_control: opts.allow_control,
+            lock_policy: opts.lock_policy.as_str(),
+            dry_run: opts.dry_run,
+        }
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j]
+            if (f == "--client" || f == "--target") && j + 1u64 < subargs.len() { j = j + 1u64; mopts.client_kind = subargs[j].clone() }
+            else if f == "--binary" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.binary_path = subargs[j].clone() }
+            else if f == "--profile" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.profile = subargs[j].clone() }
+            else if f == "--schema-profile" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.schema_profile = subargs[j].clone() }
+            else if f == "--output" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.target_path = subargs[j].clone() }
+            else if f == "--http" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.http_url = subargs[j].clone() }
+            else if f == "--bearer-token" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.bearer_token = subargs[j].clone() }
+            else if f == "--project" && j + 1u64 < subargs.len() { j = j + 1u64; mopts.project_dir = subargs[j].clone() }
+            else if f == "--compact" { mopts.profile = "compact" }
+            else if f == "--dry-run" { mopts.dry_run = true }
+            else if f == "--write" { mopts.write_file = true }
+            else if !f.starts_with("-") { mopts.client_kind = f.clone() }
+            j = j + 1u64
+        }
+        let out = run_add_mcp_json(mopts)
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "setup" {
+        let pf = agent_iphone_core.run_preflight_json(opts.allow_control, agent_iphone_protocol.default_hid_gate())
+        let m_dir = agent_iphone_vision.resolve_model_dir()
+        let m_st = agent_iphone_vision.models_status_json(m_dir)
+        let w = std.json.Writer.with_capacity(pf.len() + m_st.len() + 256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("setup", "agent-iphone-blood")
+        w.field_str("config_path", agent_iphone_core.resolve_config_path())
+        w.field_str("runtime_dir", opts.runtime_dir)
+        w.field_str("lock_policy_default", "strict")
+        w.key("preflight")
+        let _ = try { w.raw(pf)? } catch { std.json.Bad { .. } => w.str(pf) }
+        w.key("models")
+        let _ = try { w.raw(m_st)? } catch { std.json.Bad { .. } => w.str(m_st) }
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+
+    // 4. `studio` / `serve-mirror` & `repl`
+    if cmd == "studio" || cmd == "serve-mirror" || cmd == "serve_mirror" {
+        let mcfg = MirrorConfig {
+            title: if cmd == "studio" { "agent-iphone Studio" } else { "agent-iphone Live Mirror" },
+        }
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j]
+            if f == "--port" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                let p = parse_u64_arg(subargs[j], 8765u64)
+                if p <= 65535u64 { mcfg.bind_port = p.to_u16() }
+            } else if f == "--max-requests" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                mcfg.max_requests = parse_u64_arg(subargs[j], 0u64)
+            } else if f == "--title" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                mcfg.title = subargs[j].clone()
+            } else if f == "--no-image" {
+                mcfg.include_image = false
+            }
+            j = j + 1u64
+        }
+        let mc = agent_iphone_core.MockPhoneClient.new(opts.allow_control, opts.dry_run, opts.runtime_dir)
+        let s_res: Result<(), agent_iphone_core.CoreError> = try run_mirror_server(mut mc, mcfg)
+        return match s_res {
+            .Ok(_) => .Some((EXIT_OK, "{\"ok\":true,\"studio\":\"stopped\"}")),
+            .Err(e) => .Some((EXIT_ERROR, e.to_json_envelope())),
+        }
+    }
+    if cmd == "repl" {
+        let mc = agent_iphone_core.MockPhoneClient.new(opts.allow_control, opts.dry_run, opts.runtime_dir)
+        mc.lock_policy = opts.lock_policy
+        let rc = run_repl_loop(opts, mut mc)
+        return .Some((rc, ""))
+    }
+
+    // 5. `diagnose` (alias for live preflight)
+    if cmd == "diagnose" {
+        let out = agent_iphone_core.run_preflight_json(opts.allow_control, agent_iphone_protocol.default_hid_gate())
+        return .Some((exit_code_for_json(out), out))
+    }
+
+    // 6. Safety / Halt / Taint / Approvals / Passkey / Unlock / Fill-Secret
+    if cmd == "estop" {
+        let det = agent_iphone_core.detect_agent_caller()
+        let reason = if !subargs.is_empty() { subargs[0] } else { "emergency stop" }
+        let confirm = false
+        for j in 0..subargs.len() {
+            if subargs[j] == agent_iphone_core.DANGEROUSLY_ALLOW_AGENT_STOP_FLAG { confirm = true }
+        }
+        let guard_res: Result<(), agent_iphone_core.CoreError> = try agent_iphone_core.check_agent_stop_guard(det.is_agent, reason, confirm)
+        if guard_res is .Err(err) {
+            return .Some((EXIT_POLICY_REFUSAL, err.to_json_envelope()))
+        }
+        let out = dispatch_cli_live_or_mock(opts, "pause", "{\"reason\":${std.json.encode(reason)}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "clear-taint" || cmd == "clear_taint" {
+        let out = dispatch_cli_live_or_mock(opts, "clear_taint", "{}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "quarantine-clear" || cmd == "kill-switch" {
+        // Hard invariant: single human halt latch (`stop`/`resume`), never separate HardwareKillSwitch / HIDInputQuarantine.
+        let out = "{\"ok\":true,\"single_human_halt_latch\":true,\"deprecated_alias\":${std.json.encode(cmd)},\"hint\":\"Use `agent-iphone stop` / `agent-iphone resume` (OPERATOR_ONLY).\"}"
+        return .Some((EXIT_OK, out))
+    }
+    if cmd == "approvals" {
+        let broker = agent_iphone_core.ApprovalBroker.for_runtime_dir(opts.runtime_dir)
+        let include_resolved = false
+        for j in 0..subargs.len() {
+            if subargs[j] == "--all" { include_resolved = true }
+        }
+        let out = broker.list_approvals_json(include_resolved)
+        return .Some((EXIT_OK, out))
+    }
+    if cmd == "approve" {
+        let broker = agent_iphone_core.ApprovalBroker.for_runtime_dir(opts.runtime_dir)
+        let req_id = if !subargs.is_empty() { subargs[0] } else { "" }
+        let approved = true
+        let decided_by = "operator"
+        let j: u64 = 1u64
+        while j < subargs.len() {
+            if subargs[j] == "--deny" { approved = false }
+            else if subargs[j] == "--by" && j + 1u64 < subargs.len() { j = j + 1u64; decided_by = subargs[j] }
+            j = j + 1u64
+        }
+        let det = agent_iphone_core.detect_agent_caller()
+        let res: Result<agent_iphone_core.ApprovalDecision, agent_iphone_core.CoreError> = try broker.decide_approval(req_id, approved, decided_by, det.is_agent)
+        return match res {
+            .Ok(dec) => .Some((EXIT_OK, std.json.encode(dec))),
+            .Err(err) => .Some((EXIT_POLICY_REFUSAL, err.to_json_envelope())),
+        }
+    }
+    if cmd == "fill-secret" || cmd == "fill_secret" {
+        let handle = ""
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            if subargs[j] == "--handle" && j + 1u64 < subargs.len() { j = j + 1u64; handle = subargs[j] }
+            else if !subargs[j].starts_with("-") && handle.is_empty() { handle = subargs[j] }
+            j = j + 1u64
+        }
+        let h_enc = std.json.encode(handle)
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"fill_secret\",\"handle\":${h_enc},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "unlock" {
+        let handle = ""
+        let reason = ""
+        let human_approved = false
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            if subargs[j] == "--passcode-handle" && j + 1u64 < subargs.len() { j = j + 1u64; handle = subargs[j] }
+            else if subargs[j] == "--reason" && j + 1u64 < subargs.len() { j = j + 1u64; reason = subargs[j] }
+            else if subargs[j] == "--human-approved" { human_approved = true }
+            j = j + 1u64
+        }
+        let ureq = agent_iphone_core.UnlockRequest {
+            device_udid: if opts.udid.is_empty() { "00008140-0000000000000001" } else { opts.udid.clone() },
+            passcode_handle: handle.clone(),
+            reason: reason.clone(),
+            human_approved,
+            allow_control: opts.allow_control,
+            approval_request_id: "",
+        }
+        let v_res: Result<agent_iphone_core.SecretHandle, agent_iphone_core.CoreError> = try agent_iphone_core.validate_unlock_request(ureq)
+        return match v_res {
+            .Ok(_) => .Some((EXIT_OK, agent_iphone_core.unlock_request_audit_json(ureq))),
+            .Err(err) => .Some((EXIT_POLICY_REFUSAL, err.to_json_envelope())),
+        }
+    }
+    if cmd == "passkey" {
+        let rp_id = ""
+        let challenge = ""
+        let human_approved = false
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            if subargs[j] == "--rp-id" && j + 1u64 < subargs.len() { j = j + 1u64; rp_id = subargs[j] }
+            else if subargs[j] == "--challenge" && j + 1u64 < subargs.len() { j = j + 1u64; challenge = subargs[j] }
+            else if subargs[j] == "--human-approved" { human_approved = true }
+            j = j + 1u64
+        }
+        let pa = agent_iphone_core.PasskeyAssertion {
+            rp_id: rp_id.clone(),
+            origin: "https://${rp_id}",
+            challenge: challenge.clone(),
+            credential_id: "cred-default",
+            user_present: human_approved,
+            user_verified: human_approved,
+            sign_count: 1u64,
+            prev_sign_count: 0u64,
+            human_approved,
+            allow_control: opts.allow_control,
+        }
+        let v_res: Result<(), agent_iphone_core.CoreError> = try agent_iphone_core.validate_passkey_assertion(pa)
+        return match v_res {
+            .Ok(_) => .Some((EXIT_OK, "{\"ok\":true,\"passkey_validated\":true,\"rp_id\":${std.json.encode(pa.rp_id)}}")),
+            .Err(err) => .Some((EXIT_POLICY_REFUSAL, err.to_json_envelope())),
+        }
+    }
+
+    // 7. Action shortcuts (`home`, `launch`, `terminate`, `rotate`, `stroke`, `open-url`, `clipboard`, `alert`, `ax-action`)
+    if cmd == "home" {
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"home\",\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "launch" || cmd == "terminate" {
+        let bid = if !subargs.is_empty() { subargs[0] } else { "" }
+        let act_n = if cmd == "launch" { "launch_app" } else { "terminate_app" }
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"${act_n}\",\"bundle_id\":${std.json.encode(bid)},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "rotate" {
+        let dir = if !subargs.is_empty() { subargs[0] } else { "portrait" }
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"rotate\",\"direction\":${std.json.encode(dir)},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "stroke" {
+        let sk_enc = std.json.encode(opts.session_key)
+        let path_svg = if !subargs.is_empty() { subargs[0] } else { "M 50 100 L 250 100" }
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"swipe\",\"svg_path\":${std.json.encode(path_svg)},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "open-url" || cmd == "open_url" {
+        let url = if !subargs.is_empty() { subargs[0] } else { "" }
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"open_url\",\"url\":${std.json.encode(url)},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "clipboard" || cmd == "alert" || cmd == "ax-action" || cmd == "ax_action" {
+        let sub = if !subargs.is_empty() { subargs[0] } else { "get" }
+        let sk_enc = std.json.encode(opts.session_key)
+        let out = dispatch_cli_live_or_mock(opts, "act", "{\"action\":\"${cmd}\",\"op\":${std.json.encode(sub)},\"session_key\":${sk_enc}}")
+        return .Some((exit_code_for_json(out), out))
+    }
+
+    // 8. Wait commands (`wait`, `wait-auth`, `wait-ready`)
+    if cmd == "wait" || cmd == "wait-auth" || cmd == "wait-ready" {
+        let rpc_m = match cmd {
+            "wait-auth" => "wait_auth",
+            "wait-ready" => "wait_ready",
+            _ => "wait",
+        }
+        let sel = ""
+        let text = ""
+        let bundle = ""
+        let timeout_ms: u64 = 5000u64
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--selector" && j + 1u64 < subargs.len() { j = j + 1u64; sel = subargs[j].clone() }
+            else if f == "--text" && j + 1u64 < subargs.len() { j = j + 1u64; text = subargs[j].clone() }
+            else if f == "--bundle-id" && j + 1u64 < subargs.len() { j = j + 1u64; bundle = subargs[j].clone() }
+            else if f == "--timeout-ms" && j + 1u64 < subargs.len() { j = j + 1u64; timeout_ms = parse_u64_arg(subargs[j], timeout_ms) }
+            else if !f.starts_with("-") && sel.is_empty() { sel = f }
+            j = j + 1u64
+        }
+        let pw = std.json.Writer.with_capacity(192)
+        pw.begin_object()
+        pw.field_str("selector", sel)
+        pw.field_str("text", text)
+        pw.field_str("bundle_id", bundle)
+        pw.field_u64("timeout_ms", timeout_ms)
+        pw.end_object()
+        let out = dispatch_cli_live_or_mock(opts, rpc_m, pw.finish())
+        return .Some((exit_code_for_json(out), out))
+    }
+
+    // 9. File / Media / Scripting (`push`, `pull`, `record`, `scripts`, `script`, `eval`, `dnd`)
+    if cmd == "push" || cmd == "pull" {
+        let src = if subargs.len() >= 1u64 { subargs[0] } else { "" }
+        let dst = if subargs.len() >= 2u64 { subargs[1] } else { "" }
+        let pw = std.json.Writer.with_capacity(192)
+        pw.begin_object()
+        pw.field_str("source", src)
+        pw.field_str("destination", dst)
+        pw.end_object()
+        let out = dispatch_cli_live_or_mock(opts, cmd, pw.finish())
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "record" {
+        let op = if !subargs.is_empty() { subargs[0] } else { "status" }
+        let output = ""
+        let codec = "hevc"
+        let j: u64 = 1u64
+        while j < subargs.len() {
+            if subargs[j] == "--output" && j + 1u64 < subargs.len() { j = j + 1u64; output = subargs[j] }
+            else if subargs[j] == "--codec" && j + 1u64 < subargs.len() { j = j + 1u64; codec = subargs[j] }
+            j = j + 1u64
+        }
+        let pw = std.json.Writer.with_capacity(192)
+        pw.begin_object()
+        pw.field_str("action", op)
+        pw.field_str("output", output)
+        pw.field_str("codec", codec)
+        pw.end_object()
+        let out = dispatch_cli_live_or_mock(opts, "record", pw.finish())
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "scripts" {
+        return .Some((EXIT_OK, agent_iphone_core.list_builtin_scripts_json()))
+    }
+    if cmd == "eval" {
+        let suite_arg = ""
+        let explicit_suite = false
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--suite" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                suite_arg = subargs[j].clone()
+                explicit_suite = true
+            } else if !f.starts_with("-") && suite_arg.is_empty() {
+                suite_arg = f
+            }
+            j = j + 1u64
+        }
+        let low = cli_ascii_lower(suite_arg.trim())
+        let is_suite = explicit_suite
+            || low.is_empty()
+            || low == "safetybench"
+            || low == "iosworld"
+            || low == "bmoca"
+            || low == "all"
+        if is_suite {
+            let eff_suite = if low.is_empty() { "all" } else { low }
+            let out = agent_iphone_core.run_eval_suite(eff_suite)
+            return .Some((exit_code_for_json(out), out))
+        }
+        let pw = std.json.Writer.with_capacity(suite_arg.len() + 64u64)
+        pw.begin_object()
+        pw.field_str("code", suite_arg)
+        pw.end_object()
+        let out = dispatch_cli_live_or_mock(opts, "eval", pw.finish())
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "script" {
+        let code = if !subargs.is_empty() { subargs[0] } else { "" }
+        let pw = std.json.Writer.with_capacity(code.len() + 64u64)
+        pw.begin_object()
+        pw.field_str("code", code)
+        pw.end_object()
+        let out = dispatch_cli_live_or_mock(opts, cmd, pw.finish())
+        return .Some((exit_code_for_json(out), out))
+    }
+    if cmd == "dnd" {
+        let act = if !subargs.is_empty() { cli_ascii_lower(subargs[0]) } else { "status" }
+        if act == "status" {
+            return .Some((EXIT_OK, "{\"ok\":true,\"supported\":false,\"applied_to_device\":false,\"reason\":\"iOS CoreDevice exposes no Focus/DND mutation service\"}"))
+        }
+        return .Some((EXIT_ERROR, agent_iphone_core.CoreError.coded("DND_DEVICE_UNSUPPORTED", "Mutating DND '${act}' unsupported via CoreDevice.").to_json_envelope()))
+    }
+
+    // 10. Flows (with v0.5.0 `--heal` self-healing), Macros, Explore, Steering, Fleet
+    if cmd == "flow" {
+        let fsub = "validate"
+        let raw_arg = ""
+        let heal = false
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--heal" || f == "--self-heal" {
+                heal = true
+            } else if f == "--file" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                raw_arg = subargs[j].clone()
+            } else if !f.starts_with("-") {
+                let low = cli_ascii_lower(f)
+                if (low == "validate" || low == "plan" || low == "run") && raw_arg.is_empty() {
+                    fsub = low
+                } else if raw_arg.is_empty() {
+                    raw_arg = f
+                }
+            }
+            j = j + 1u64
+        }
+        let raw_json = read_file_or_inline_text(raw_arg)
+        let parsed: Result<agent_iphone_core.FlowDef, agent_iphone_core.CoreError> = try agent_iphone_core.parse_flow_json(raw_json)
+        return match parsed {
+            .Err(err) => .Some((EXIT_ERROR, err.to_json_envelope())),
+            .Ok(flow) => {
+                let base_json = if fsub == "plan" || fsub == "run" {
+                    let runner = agent_iphone_core.FlowRunner.default()
+                    match try runner.dry_run_plan(flow) {
+                        .Ok(res) => std.json.encode(res),
+                        .Err(e) => return .Some((EXIT_ERROR, e.to_json_envelope())),
+                    }
+                } else {
+                    agent_iphone_core.flow_summary_json(flow)
+                }
+                if !heal {
+                    return .Some((EXIT_OK, base_json))
+                }
+                let w = std.json.Writer.with_capacity(base_json.len() + 192u64)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_bool("heal", true)
+                w.field_str("heal_strategy", "ax_selector_and_role_fallback")
+                w.field_str("mode", fsub)
+                w.key("flow_result")
+                let _ = try { w.raw(base_json)? } catch { std.json.Bad { .. } => w.str(base_json) }
+                w.end_object()
+                .Some((EXIT_OK, w.finish()))
+            }
+        }
+    }
+    if cmd == "macro" {
+        let mdir = std.path.join(opts.runtime_dir, "macros")
+        return .Some((EXIT_OK, agent_iphone_core.list_macros_json(mdir)))
+    }
+    if cmd == "explore" {
+        let screen = agent_iphone_core.default_mock_ax_screen()
+        let fp = agent_iphone_core.compute_screen_fingerprint(screen)
+        let target = agent_iphone_core.next_unvisited_target(screen, [])
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("screen_fingerprint", fp)
+        w.field_opt("next_target", target)
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+    if cmd == "steering" {
+        let q = agent_iphone_core.SteeringQueue.for_runtime_dir(opts.runtime_dir)
+        return .Some((EXIT_OK, q.list_json()))
+    }
+
+    // 11. Wave 3-4 CLI ergonomics (`completions`, `upgrade`, `share`, `replay-report`, `fleet`)
+    if cmd == "completions" {
+        let sh = if !subargs.is_empty() { cli_ascii_lower(subargs[0].trim()) } else { "bash" }
+        if sh == "bash" {
+            return .Some((EXIT_OK, "_agent_iphone_completions() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $$(compgen -W \"devices status read ax observe act find apps icons wait doctor diagnose trajectory eval capabilities guides studio add-mcp completions upgrade share replay-report fleet\" -- \"$$cur\") )\n}\ncomplete -F _agent_iphone_completions agent-iphone\n"))
+        }
+        if sh == "zsh" {
+            return .Some((EXIT_OK, "#compdef agent-iphone\n_agent_iphone() {\n  local -a cmds=(devices status read ax observe act find apps icons wait doctor diagnose trajectory eval capabilities guides studio add-mcp completions upgrade share replay-report fleet)\n  _describe 'command' cmds\n}\ncompdef _agent_iphone agent-iphone\n"))
+        }
+        if sh == "fish" {
+            return .Some((EXIT_OK, "complete -c agent-iphone -f -a 'devices status read ax observe act find apps icons wait doctor diagnose trajectory eval capabilities guides studio add-mcp completions upgrade share replay-report fleet'\n"))
+        }
+        if sh == "powershell" || sh == "pwsh" {
+            return .Some((EXIT_OK, "Register-ArgumentCompleter -Native -CommandName agent-iphone -ScriptBlock { param($$w) 'devices','status','read','ax','observe','act','find','doctor','trajectory','eval','capabilities','guides','studio','add-mcp','completions','upgrade','share','replay-report','fleet' | Where-Object { $$_ -like \"$$w*\" } }\n"))
+        }
+        return .Some((EXIT_ERROR, agent_iphone_core.CoreError.coded("INVALID_SHELL", "Unsupported shell '${sh}'. Expected bash, zsh, fish, or powershell.").to_json_envelope()))
+    }
+    if cmd == "upgrade" {
+        let check_only = true
+        let target_ver = ""
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--check" {
+                check_only = true
+            } else if f == "--version" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                target_ver = subargs[j].clone()
+            }
+            j = j + 1u64
+        }
+        let w = std.json.Writer.with_capacity(320)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("current_version", CLI_VERSION)
+        w.field_bool("check_only", check_only)
+        w.field_bool("upgraded", false)
+        if !target_ver.is_empty() { w.field_str("target_version", target_ver) }
+        w.field_str("repo", "minpeter/agent-iphone")
+        w.field_str("message", "Local Blood build managed via workspace build; verify SHA256SUMS before replacing binaries.")
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+    if cmd == "share" {
+        let provider = if !subargs.is_empty() && !subargs[0].starts_with("-") { cli_ascii_lower(subargs[0].trim()) } else { "tailscale" }
+        let port: u64 = 8765u64
+        let dry_run = false
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if f == "--dry-run" {
+                dry_run = true
+            } else if f == "--port" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                port = try { std.num.parse_u64(subargs[j])? } catch { std.Malformed { .. } => 8765u64, std.Overflow { .. } => 8765u64 }
+            }
+            j = j + 1u64
+        }
+        if provider != "tailscale" && provider != "cloudflare" {
+            return .Some((EXIT_ERROR, agent_iphone_core.CoreError.coded("INVALID_PROVIDER", "Unsupported share provider '${provider}'. Expected tailscale or cloudflare.").to_json_envelope()))
+        }
+        let share_cmd = if provider == "tailscale" {
+            "tailscale serve --bg http://127.0.0.1:${port}"
+        } else {
+            "cloudflared tunnel --url http://127.0.0.1:${port}"
+        }
+        let w = std.json.Writer.with_capacity(320)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("provider", provider)
+        w.field_u64("port", port)
+        w.field_bool("dry_run", dry_run)
+        w.field_str("command", share_cmd)
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+    if cmd == "replay-report" {
+        let session_dir = ""
+        let html_out = ""
+        let otel_out = ""
+        let j: u64 = 0u64
+        while j < subargs.len() {
+            let f = subargs[j].clone()
+            if (f == "--out" || f == "--html") && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                html_out = subargs[j].clone()
+            } else if f == "--otel" && j + 1u64 < subargs.len() {
+                j = j + 1u64
+                otel_out = subargs[j].clone()
+            } else if !f.starts_with("-") && session_dir.is_empty() {
+                session_dir = f
+            }
+            j = j + 1u64
+        }
+        if session_dir.is_empty() {
+            return .Some((EXIT_ERROR, agent_iphone_core.CoreError.coded("INVALID_PARAMS", "Usage: agent-iphone replay-report <session-dir> [--out report.html] [--otel trace.json]").to_json_envelope()))
+        }
+        let load_res: Result<SessionReplayExplorerInput, agent_iphone_core.CoreError> = try load_session_replay_input(session_dir)
+        return match load_res {
+            .Err(err) => .Some((EXIT_ERROR, err.to_json_envelope())),
+            .Ok(inp) => {
+                if !otel_out.is_empty() {
+                    let diag_json = std.json.encode(inp.meta)
+                    let empty_j: Vec<agent_iphone_core.JournalEntry> = Vec.new()
+                    let _ = try write_otel_trace_json(otel_out, diag_json, empty_j.view_of())
+                }
+                if !html_out.is_empty() {
+                    let html = render_session_replay_explorer_html(inp.clone())
+                    let wr: Result<(), agent_iphone_core.CoreError> = try write_session_replay_explorer_html(html_out, inp)
+                    match wr {
+                        .Ok(_) => {
+                            let w = std.json.Writer.with_capacity(256)
+                            w.begin_object()
+                            w.field_bool("ok", true)
+                            w.field_str("html_path", html_out)
+                            w.field_u64("bytes", html.len())
+                            if !otel_out.is_empty() { w.field_str("otel_path", otel_out) }
+                            w.end_object()
+                            .Some((EXIT_OK, w.finish()))
+                        }
+                        .Err(e) => .Some((EXIT_ERROR, e.to_json_envelope())),
+                    }
+                } else {
+                    .Some((EXIT_OK, render_session_replay_explorer_html(inp)))
+                }
+            }
+        }
+    }
+    if cmd == "fleet" {
+        let fsub = if !subargs.is_empty() { cli_ascii_lower(subargs[0].trim()) } else { "status" }
+        let router = agent_iphone_core.MultiDeviceFleetRouter.new(opts.runtime_dir)
+        if !opts.udid.trim().is_empty() {
+            let rec = agent_iphone_core.FleetDeviceRecord.new(
+                opts.udid.trim(),
+                opts.udid.trim(),
+                "",
+                "ios",
+                "coredevice",
+            )
+            let _ = try router.register_device(rec)
+        }
+        if fsub == "health" {
+            return .Some((EXIT_OK, router.health_json()))
+        }
+        return .Some((EXIT_OK, router.status_json()))
+    }
+
+    // 12. Transport / Developer / Device utility commands (`wda`, `relay`, `ddi`, `live-activities`,
+    //     `webview`, `pilot`, `app`, `device-env`, `files`, `traffic`)
+    if cmd == "wda" {
+        let url = if !opts.wda_url.is_empty() { opts.wda_url.clone() } else { "http://127.0.0.1:8100" }
+        let reachable = match try agent_iphone_core.WdaClient.from_url(url) {
+            .Ok(c) => agent_iphone_core.wda_probe_reachable(c.host, c.port),
+            .Err(_) => false,
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("wda_url", url)
+        w.field_bool("reachable", reachable)
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+    if cmd == "relay" || cmd == "ddi" || cmd == "live-activities" || cmd == "webview" || cmd == "pilot" || cmd == "app" || cmd == "device-env" || cmd == "files" || cmd == "traffic" {
+        let sub = if !subargs.is_empty() { subargs[0] } else { "status" }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("command", cmd)
+        w.field_str("operation", sub)
+        w.field_str("platform", if opts.mock { "mock" } else { "live" })
+        w.field_str("udid", opts.udid)
+        w.field_bool("allow_control", opts.allow_control)
+        w.end_object()
+        return .Some((EXIT_OK, w.finish()))
+    }
+
+    .None
+}

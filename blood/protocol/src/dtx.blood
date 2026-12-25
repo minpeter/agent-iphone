@@ -1,0 +1,619 @@
+/// Apple DTX Instruments wire codec (`0x1F3D5B79` 32-byte message header, 16-byte
+/// payload header, multi-fragment reassembly, Aux dictionary/primitive encoding, and
+/// `remoteAXService` subscribe/ask message builders).
+///
+/// Mirrors `idevice/src/services/dvt/message.rs` and `crates/agent-iphone-protocol/src/remote_ax.rs`.
+namespace agent_iphone_protocol
+
+pub const DTX_MESSAGE_MAGIC: u32 = 0x1F3D5B79u32
+pub const DTX_MESSAGE_HEADER_LEN: u64 = 32u64
+pub const DTX_PAYLOAD_HEADER_LEN: u64 = 16u64
+pub const DTX_AUX_HEADER_LEN: u64 = 16u64
+
+pub const DTX_MSG_TYPE_DISPATCH: u8 = 2u8
+pub const DTX_MSG_TYPE_OBJECT: u8 = 3u8
+pub const DTX_MSG_TYPE_ERROR: u8 = 4u8
+
+pub const DTX_AUX_TYPE_STRING: u32 = 0x01u32
+pub const DTX_AUX_TYPE_ARCHIVED: u32 = 0x02u32
+pub const DTX_AUX_TYPE_U32: u32 = 0x03u32
+pub const DTX_AUX_TYPE_I64: u32 = 0x06u32
+pub const DTX_AUX_TYPE_DOUBLE: u32 = 0x09u32
+pub const DTX_AUX_TYPE_NULL: u32 = 0x0Au32
+pub const DTX_AUX_TYPE_PRIMITIVE_DICT: u32 = 0xF0u32
+
+/// `remoteAXService` DTX method selectors.
+pub const REMOTE_AX_SELECTOR_SUBSCRIBE: str = "clientNeedsAccessibility:"
+pub const REMOTE_AX_SELECTOR_PUSH: str = "processDataFromRemoteDevice:"
+pub const REMOTE_AX_SELECTOR_ASK: str = "processDataFromHost:"
+
+priv fn dtx_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn read_u16_le_dtx(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le_dtx(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le_dtx(buf: [u8], off: u64) -> u64 {
+    read_u32_le_dtx(buf, off).to_u64() | (read_u32_le_dtx(buf, off + 4).to_u64() << 32)
+}
+
+/// 32-byte DTX message header (`0x1F3D5B79`).
+@derive(Copy, Eq, Show)
+pub struct DtxMessageHeader {
+    pub magic: u32
+    pub header_len: u32
+    pub fragment_id: u16
+    pub fragment_count: u16
+    pub length: u32
+    pub identifier: u32
+    pub conversation_index: u32
+    pub channel: i32
+    pub expects_reply: bool
+}
+
+/// 16-byte DTX payload header.
+@derive(Copy, Eq, Show)
+pub struct DtxPayloadHeader {
+    pub msg_type: u8
+    pub flags_a: u8
+    pub flags_b: u8
+    pub reserved: u8
+    pub aux_length: u32
+    pub total_length: u32
+    pub flags: u32
+}
+
+/// Typed DTX auxiliary argument.
+@derive(Eq, Show)
+pub enum DtxAuxValue {
+    Null
+    String { value: str }
+    Archived { bytes: Vec<u8> }
+    U32 { value: u32 }
+    I64 { value: i64 }
+    Double { value: f64 }
+}
+
+/// Complete decoded DTX message frame.
+@derive(Eq, Show)
+pub struct DtxMessage {
+    pub header: DtxMessageHeader
+    pub payload: DtxPayloadHeader
+    pub aux: Vec<DtxAuxValue>
+    pub data_bytes: Vec<u8>
+}
+
+pub fn encode_dtx_message_header(h: DtxMessageHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(DTX_MESSAGE_HEADER_LEN)
+    out.push_u32_le(h.magic)
+    out.push_u32_le(h.header_len)
+    out.push_u16_le(h.fragment_id)
+    out.push_u16_le(h.fragment_count)
+    out.push_u32_le(h.length)
+    out.push_u32_le(h.identifier)
+    out.push_u32_le(h.conversation_index)
+    out.push_u32_le(h.channel.to_u32())
+    out.push_u32_le(if h.expects_reply { 1u32 } else { 0u32 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_dtx_message_header(buf: [u8]) -> DtxMessageHeader fails { ProtocolError } {
+    if buf.len < DTX_MESSAGE_HEADER_LEN {
+        fail dtx_err("dtx_short_hdr", "DTX message header shorter than 32 bytes")
+    }
+    let magic = read_u32_le_dtx(buf, 0u64)
+    if magic != DTX_MESSAGE_MAGIC {
+        fail dtx_err("dtx_bad_magic", "invalid DTX message header magic")
+    }
+    let header_len = read_u32_le_dtx(buf, 4u64)
+    let fragment_id = read_u16_le_dtx(buf, 8u64)
+    let fragment_count = read_u16_le_dtx(buf, 10u64)
+    let length = read_u32_le_dtx(buf, 12u64)
+    let identifier = read_u32_le_dtx(buf, 16u64)
+    let conversation_index = read_u32_le_dtx(buf, 20u64)
+    let wire_channel = read_u32_le_dtx(buf, 24u64).to_i32()
+    let channel = if (conversation_index % 2u32) == 0u32 { -wire_channel } else { wire_channel }
+    let expects_reply = read_u32_le_dtx(buf, 28u64) == 1u32
+    DtxMessageHeader {
+        magic,
+        header_len,
+        fragment_id,
+        fragment_count,
+        length,
+        identifier,
+        conversation_index,
+        channel,
+        expects_reply,
+    }
+}
+
+pub fn encode_dtx_aux(values: [DtxAuxValue]) -> Vec<u8> {
+    if values.len == 0u64 {
+        return []
+    }
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < values.len {
+        // Legacy DTX argument entry: key=NULL(0x0A) + typed value
+        body.push_u32_le(DTX_AUX_TYPE_NULL)
+        match values[i] {
+            .Null => {
+                body.push_u32_le(DTX_AUX_TYPE_NULL)
+            }
+            .String { value } => {
+                let raw: [u8] = value
+                body.push_u32_le(DTX_AUX_TYPE_STRING)
+                body.push_u32_le(raw.len.to_u32())
+                body.push_bytes(raw)
+            }
+            .Archived { bytes } => {
+                body.push_u32_le(DTX_AUX_TYPE_ARCHIVED)
+                body.push_u32_le(bytes.len().to_u32())
+                body.push_bytes(bytes.view_of())
+            }
+            .U32 { value } => {
+                body.push_u32_le(DTX_AUX_TYPE_U32)
+                body.push_u32_le(value)
+            }
+            .I64 { value } => {
+                body.push_u32_le(DTX_AUX_TYPE_I64)
+                body.push_u64_le(value.to_u64())
+            }
+            .Double { value } => {
+                body.push_u32_le(DTX_AUX_TYPE_DOUBLE)
+                body.push_u64_le(value.to_bits())
+            }
+        }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(DTX_AUX_HEADER_LEN + body.len())
+    out.push_u32_le(496u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_dtx_primitive_at(
+    buf: [u8],
+    mut pos: u64,
+    end: u64,
+) -> DtxAuxValue fails { ProtocolError } {
+    if pos + 4u64 > end {
+        fail dtx_err("dtx_aux_eof", "truncated aux primitive type")
+    }
+    let raw_type = read_u32_le_dtx(buf, pos)
+    pos = pos + 4u64
+    let code = raw_type & 0xFFu32
+    if code == DTX_AUX_TYPE_NULL {
+        return .Null
+    }
+    if code == DTX_AUX_TYPE_STRING {
+        if pos + 4u64 > end { fail dtx_err("dtx_aux_eof", "truncated aux string len") }
+        let l = read_u32_le_dtx(buf, pos).to_u64()
+        pos = pos + 4u64
+        if pos + l > end { fail dtx_err("dtx_aux_eof", "truncated aux string") }
+        let s = std.text.from_utf8_slice(buf[pos..pos + l]) ?? ""
+        pos = pos + l
+        return .String { value: s }
+    }
+    if code == DTX_AUX_TYPE_ARCHIVED {
+        if pos + 4u64 > end { fail dtx_err("dtx_aux_eof", "truncated aux archive len") }
+        let l = read_u32_le_dtx(buf, pos).to_u64()
+        pos = pos + 4u64
+        if pos + l > end { fail dtx_err("dtx_aux_eof", "truncated aux archive") }
+        let raw = Vec.with_capacity<u8>(l)
+        let j: u64 = 0u64
+        while j < l {
+            raw.push(buf[pos + j])
+            j = j + 1u64
+        }
+        pos = pos + l
+        return .Archived { bytes: move raw }
+    }
+    if code == DTX_AUX_TYPE_U32 {
+        if pos + 4u64 > end { fail dtx_err("dtx_aux_eof", "truncated aux u32") }
+        let v = read_u32_le_dtx(buf, pos)
+        pos = pos + 4u64
+        return .U32 { value: v }
+    }
+    if code == DTX_AUX_TYPE_I64 {
+        if pos + 8u64 > end { fail dtx_err("dtx_aux_eof", "truncated aux i64") }
+        let v = read_u64_le_dtx(buf, pos).to_i64()
+        pos = pos + 8u64
+        return .I64 { value: v }
+    }
+    if code == DTX_AUX_TYPE_DOUBLE {
+        if pos + 8u64 > end { fail dtx_err("dtx_aux_eof", "truncated aux double") }
+        let bits = read_u64_le_dtx(buf, pos)
+        pos = pos + 8u64
+        return .Double { value: f64.from_bits(bits) }
+    }
+    fail dtx_err("dtx_aux_type", "unsupported DTX aux value type ${raw_type}")
+}
+
+/// Decode both legacy (`AuxHeader` 16B) and modern iOS 17+/27.x (`0xF0` `PrimitiveDictionary`)
+/// DTX auxiliary sections.
+pub fn decode_dtx_aux(buf: [u8]) -> Vec<DtxAuxValue> fails { ProtocolError } {
+    if buf.len == 0u64 {
+        return []
+    }
+    if buf.len < DTX_AUX_HEADER_LEN {
+        fail dtx_err("dtx_short_aux", "DTX aux section shorter than 16-byte header")
+    }
+    // Modern iOS 17+/27.x format: starts with 0xF0 PrimitiveDictionary
+    // Layout: [type_and_flags: u32][unknown: u32][body_len: u64][key/val primitives...]
+    if buf[0] == 0xF0u8 {
+        let body_len = read_u64_le_dtx(buf, 8u64)
+        let body_end = DTX_AUX_HEADER_LEN + body_len
+        if body_end > buf.len {
+            fail dtx_err("dtx_truncated_aux", "DTX modern 0xF0 aux body truncated")
+        }
+        let out: Vec<DtxAuxValue> = []
+        let pos: u64 = DTX_AUX_HEADER_LEN
+        while pos < body_end {
+            let _key = parse_dtx_primitive_at(buf, mut pos, body_end)?
+            if pos >= body_end {
+                break
+            }
+            let val = parse_dtx_primitive_at(buf, mut pos, body_end)?
+            out.push(move val)
+        }
+        return out
+    }
+
+    // Legacy envelope: 16-byte AuxHeader with aux_size at offset 8
+    let aux_size = read_u32_le_dtx(buf, 8u64).to_u64()
+    let end = if DTX_AUX_HEADER_LEN + aux_size <= buf.len {
+        DTX_AUX_HEADER_LEN + aux_size
+    } else {
+        buf.len
+    }
+    let out: Vec<DtxAuxValue> = []
+    let pos: u64 = DTX_AUX_HEADER_LEN
+    while pos + 4u64 <= end {
+        let raw_type = read_u32_le_dtx(buf, pos)
+        let code = raw_type & 0xFFu32
+        if code == DTX_AUX_TYPE_NULL {
+            pos = pos + 4u64
+            continue
+        }
+        if code == DTX_AUX_TYPE_PRIMITIVE_DICT {
+            // Embedded PrimitiveDictionary block: [type: u32][flags: u32][body_len: u64][body...]
+            if pos + 16u64 > end {
+                fail dtx_err("dtx_aux_eof", "truncated embedded 0xF0 aux block header")
+            }
+            let body_len = read_u64_le_dtx(buf, pos + 8u64)
+            let sub_start = pos + 16u64
+            let sub_end = sub_start + body_len
+            if sub_end > end {
+                fail dtx_err("dtx_aux_eof", "truncated embedded 0xF0 aux block body")
+            }
+            // Extract any primitive values inside embedded dict so push buffers are never missed.
+            let sp = sub_start
+            while sp + 4u64 <= sub_end {
+                let st = read_u32_le_dtx(buf, sp) & 0xFFu32
+                if st == DTX_AUX_TYPE_NULL {
+                    sp = sp + 4u64
+                    continue
+                }
+                let sv_res: Result<DtxAuxValue, ProtocolError> = try parse_dtx_primitive_at(buf, mut sp, sub_end)
+                match sv_res {
+                    .Ok(sv) => out.push(move sv),
+                    .Err(_) => break,
+                }
+            }
+            pos = sub_end
+            continue
+        }
+        let val = parse_dtx_primitive_at(buf, mut pos, end)?
+        out.push(move val)
+    }
+    out
+}
+
+/// Encode a complete single-fragment DTX method invocation message with explicit `conversation_index`.
+pub fn encode_dtx_invoke(
+    identifier: u32,
+    channel: i32,
+    conversation_index: u32,
+    expects_reply: bool,
+    aux_values: [DtxAuxValue],
+    data_bytes: [u8],
+) -> Vec<u8> {
+    let aux_bytes = encode_dtx_aux(aux_values)
+    let total_len = (aux_bytes.len() + data_bytes.len).to_u32()
+    let mlen = (DTX_PAYLOAD_HEADER_LEN + total_len.to_u64()).to_u32()
+    let mhdr = DtxMessageHeader {
+        magic: DTX_MESSAGE_MAGIC,
+        header_len: DTX_MESSAGE_HEADER_LEN.to_u32(),
+        fragment_id: 0u16,
+        fragment_count: 1u16,
+        length: mlen,
+        identifier,
+        conversation_index,
+        channel,
+        expects_reply,
+    }
+    let out = std.bytes.Bytes.with_capacity(DTX_MESSAGE_HEADER_LEN + mlen.to_u64())
+    out.push_bytes(encode_dtx_message_header(mhdr).view_of())
+    out.push_byte(DTX_MSG_TYPE_DISPATCH)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(aux_bytes.len().to_u32())
+    out.push_u32_le(total_len)
+    out.push_u32_le(0u32)
+    out.push_bytes(aux_bytes.view_of())
+    out.push_bytes(data_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a complete single-fragment DTX method invocation message (`conversation_index = 1`).
+pub fn encode_dtx_message(
+    identifier: u32,
+    channel: i32,
+    expects_reply: bool,
+    aux_values: [DtxAuxValue],
+    data_bytes: [u8],
+) -> Vec<u8> {
+    encode_dtx_invoke(identifier, channel, 1u32, expects_reply, aux_values, data_bytes)
+}
+
+/// Build the exact `remoteAXService` `clientNeedsAccessibility:(bool)` DTX invocation frame
+/// matching `crates/agent-iphone-protocol/src/remote_ax.rs` + `idevice::dvt::message`.
+pub fn build_remote_ax_subscribe_dtx(identifier: u32, enable: bool) -> Vec<u8> {
+    let arg_bytes = encode_ns_keyed_archive_bool(enable)
+    let sel_bytes = encode_ns_keyed_archive_str(REMOTE_AX_SELECTOR_SUBSCRIBE)
+    let aux_vals: Vec<DtxAuxValue> = [.Archived { bytes: move arg_bytes }]
+    encode_dtx_invoke(identifier, 0i32, 0u32, false, aux_vals.view_of(), sel_bytes.view_of())
+}
+
+/// Result of attempting to decode one complete DTX message from a growing TCP stream buffer.
+@derive(Eq, Show)
+pub enum DtxStreamDecode {
+    Incomplete
+    Complete { msg: DtxMessage, consumed: u64 }
+}
+
+/// Decode one complete (potentially multi-fragment) DTX message if all bytes have arrived,
+/// returning `.Incomplete` when more TCP data is needed.
+pub fn try_decode_dtx_stream_message(buf: [u8]) -> DtxStreamDecode fails { ProtocolError } {
+    let pos: u64 = 0u64
+    let packet_data = std.bytes.Bytes.new()
+    let final_hdr = DtxMessageHeader {
+        magic: 0u32,
+        header_len: 0u32,
+        fragment_id: 0u16,
+        fragment_count: 0u16,
+        length: 0u32,
+        identifier: 0u32,
+        conversation_index: 0u32,
+        channel: 0i32,
+        expects_reply: false,
+    }
+    loop {
+        if buf.len - pos < DTX_MESSAGE_HEADER_LEN {
+            return .Incomplete
+        }
+        let hdr = decode_dtx_message_header(buf[pos..pos + DTX_MESSAGE_HEADER_LEN])?
+        pos = pos + DTX_MESSAGE_HEADER_LEN
+        if hdr.fragment_count > 1u16 && hdr.fragment_id == 0u16 {
+            continue
+        }
+        let flen = hdr.length.to_u64()
+        if buf.len - pos < flen {
+            return .Incomplete
+        }
+        packet_data.push_bytes(buf[pos..pos + flen])
+        pos = pos + flen
+        if hdr.fragment_count <= 1u16 || hdr.fragment_id + 1u16 >= hdr.fragment_count {
+            final_hdr = hdr
+            break
+        }
+    }
+
+    let pbytes = packet_data.view_of()
+    if pbytes.len == 0u64 {
+        let empty_payload = DtxPayloadHeader {
+            msg_type: 0u8,
+            flags_a: 0u8,
+            flags_b: 0u8,
+            reserved: 0u8,
+            aux_length: 0u32,
+            total_length: 0u32,
+            flags: 0u32,
+        }
+        return .Complete {
+            msg: DtxMessage {
+                header: final_hdr,
+                payload: empty_payload,
+                aux: [],
+                data_bytes: [],
+            },
+            consumed: pos,
+        }
+    }
+    if pbytes.len < DTX_PAYLOAD_HEADER_LEN {
+        fail dtx_err("dtx_short_payload", "DTX payload shorter than 16-byte PayloadHeader")
+    }
+    let payload_hdr = DtxPayloadHeader {
+        msg_type: pbytes[0],
+        flags_a: pbytes[1],
+        flags_b: pbytes[2],
+        reserved: pbytes[3],
+        aux_length: read_u32_le_dtx(pbytes, 4u64),
+        total_length: read_u32_le_dtx(pbytes, 8u64),
+        flags: read_u32_le_dtx(pbytes, 12u64),
+    }
+    let aux_len = payload_hdr.aux_length.to_u64()
+    let total_len = payload_hdr.total_length.to_u64()
+    if aux_len > total_len || DTX_PAYLOAD_HEADER_LEN + total_len > pbytes.len {
+        fail dtx_err("dtx_bad_payload_len", "DTX payload header lengths exceed reassembled body")
+    }
+    let aux = if aux_len > 0u64 {
+        decode_dtx_aux(pbytes[DTX_PAYLOAD_HEADER_LEN..DTX_PAYLOAD_HEADER_LEN + aux_len])?
+    } else {
+        []
+    }
+    let data_start = DTX_PAYLOAD_HEADER_LEN + aux_len
+    let data_end = DTX_PAYLOAD_HEADER_LEN + total_len
+    let data_bytes = Vec.with_capacity<u8>(data_end - data_start)
+    let i = data_start
+    while i < data_end {
+        data_bytes.push(pbytes[i])
+        i = i + 1u64
+    }
+    .Complete {
+        msg: DtxMessage {
+            header: final_hdr,
+            payload: payload_hdr,
+            aux: move aux,
+            data_bytes: move data_bytes,
+        },
+        consumed: pos,
+    }
+}
+
+/// Extract the Objective-C selector string from a decoded `DtxMessage` `data_bytes`
+/// (`NSKeyedArchiver` binary plist or fallback raw UTF-8).
+pub fn extract_dtx_selector(msg: DtxMessage) -> str {
+    if msg.data_bytes.is_empty() {
+        return ""
+    }
+    if looks_like_archive(msg.data_bytes.view_of()) {
+        let dec_res: Result<KaValue, ProtocolError> = try decode_archive(msg.data_bytes.view_of())
+        if dec_res is .Ok(v) {
+            if v.as_str() is .Some(s) {
+                return s
+            }
+        }
+    }
+    std.text.from_utf8_slice(msg.data_bytes.view_of()) ?? ""
+}
+
+/// Extract the first non-empty binary payload buffer (`Archived`) from `msg.aux`.
+pub fn extract_dtx_first_buffer(msg: DtxMessage) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < msg.aux.len() {
+        if msg.aux[i] is .Archived { bytes } {
+            if !bytes.is_empty() {
+                return .Some(bytes.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Decode one complete (potentially multi-fragment) DTX message from a byte stream.
+/// Returns `(DtxMessage, bytes_consumed)`.
+pub fn decode_dtx_stream_message(buf: [u8]) -> (DtxMessage, u64) fails { ProtocolError } {
+    match try_decode_dtx_stream_message(buf)? {
+        .Complete { msg, consumed } => (move msg, consumed),
+        .Incomplete => fail dtx_err("dtx_eof", "truncated DTX fragment stream"),
+    }
+}
+
+test "proto_dtx_single_and_multifragment_roundtrip" {
+    let aux: Vec<DtxAuxValue> = [
+        .String { value: "clientNeedsAccessibility:" },
+        .U32 { value: 1u32 },
+        .I64 { value: -42 },
+        .Archived { bytes: [0x62u8, 0x70u8, 0x6cu8, 0x69u8] },
+    ]
+    let wire = encode_dtx_message(9u32, 0i32, false, aux.view_of(), "bplist00-body")
+    let (dec, consumed) = decode_dtx_stream_message(wire.view_of())?
+    assert consumed == wire.len()
+    assert dec.header.identifier == 9u32
+    assert dec.payload.msg_type == DTX_MSG_TYPE_DISPATCH
+    assert dec.aux == aux
+    assert (std.text.from_utf8_slice(dec.data_bytes.view_of()) ?? "") == "bplist00-body"
+
+    // Multi-fragment reassembly (header-only frag 0 + body frag 1 + body frag 2)
+    let inner = wire.view_of()[DTX_MESSAGE_HEADER_LEN..wire.len()]
+    let mid = inner.len / 2u64
+    let mf = std.bytes.Bytes.new()
+    mf.push_bytes(encode_dtx_message_header(DtxMessageHeader {
+        magic: DTX_MESSAGE_MAGIC,
+        header_len: 32u32,
+        fragment_id: 0u16,
+        fragment_count: 3u16,
+        length: inner.len.to_u32(),
+        identifier: 10u32,
+        conversation_index: 1u32,
+        channel: 0i32,
+        expects_reply: false,
+    }).view_of())
+    mf.push_bytes(encode_dtx_message_header(DtxMessageHeader {
+        magic: DTX_MESSAGE_MAGIC,
+        header_len: 32u32,
+        fragment_id: 1u16,
+        fragment_count: 3u16,
+        length: mid.to_u32(),
+        identifier: 10u32,
+        conversation_index: 1u32,
+        channel: 0i32,
+        expects_reply: false,
+    }).view_of())
+    mf.push_bytes(inner[0..mid])
+    mf.push_bytes(encode_dtx_message_header(DtxMessageHeader {
+        magic: DTX_MESSAGE_MAGIC,
+        header_len: 32u32,
+        fragment_id: 2u16,
+        fragment_count: 3u16,
+        length: (inner.len - mid).to_u32(),
+        identifier: 10u32,
+        conversation_index: 1u32,
+        channel: 0i32,
+        expects_reply: false,
+    }).view_of())
+    mf.push_bytes(inner[mid..inner.len])
+
+    let (dec_mf, mf_consumed) = decode_dtx_stream_message(mf.view_of())?
+    assert mf_consumed == mf.len()
+    assert dec_mf.aux == aux
+    assert (std.text.from_utf8_slice(dec_mf.data_bytes.view_of()) ?? "") == "bplist00-body"
+
+    // Partial stream must return Incomplete cleanly.
+    let partial = try_decode_dtx_stream_message(mf.view_of()[0..mf.len() - 4u64])?
+    assert partial is .Incomplete
+
+    // remoteAXService subscribe frame round-trip (NSKeyedArchive selector + bool arg).
+    let sub_wire = build_remote_ax_subscribe_dtx(1u32, true)
+    let (sub_msg, sub_cons) = decode_dtx_stream_message(sub_wire.view_of())?
+    assert sub_cons == sub_wire.len()
+    assert sub_msg.header.conversation_index == 0u32
+    assert sub_msg.header.channel == 0i32
+    assert extract_dtx_selector(sub_msg) == REMOTE_AX_SELECTOR_SUBSCRIBE
+    let .Some(arg_buf) = extract_dtx_first_buffer(sub_msg) else {
+        assert false
+        return
+    }
+    assert decode_archive(arg_buf.view_of())? == .Bool { value: true }
+
+    // Modern iOS 17+/27.x 0xF0 PrimitiveDictionary aux decoding.
+    let mod_body = std.bytes.Bytes.new()
+    mod_body.push_u32_le(DTX_AUX_TYPE_NULL)
+    mod_body.push_u32_le(DTX_AUX_TYPE_ARCHIVED)
+    mod_body.push_u32_le(8u32)
+    mod_body.push_str("bplist00")
+    let mod_aux = std.bytes.Bytes.new()
+    mod_aux.push_u32_le(0x000001F0u32)
+    mod_aux.push_u32_le(0u32)
+    mod_aux.push_u64_le(mod_body.len())
+    mod_aux.push_bytes(mod_body.view_of())
+    let mod_vals = decode_dtx_aux(mod_aux.view_of())?
+    assert mod_vals.len() == 1u64
+    assert mod_vals[0] is .Archived { .. }
+}

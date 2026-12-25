@@ -1,0 +1,359 @@
+/// Layer 0: Apple USB multiplex framing & usbmuxd plist-over-UDS codec.
+namespace agent_iphone_mux
+
+pub const VERSION: str = "0.5.0-blood"
+
+@derive(Eq, Show)
+pub struct MuxError {
+    pub code: str
+    pub message: str
+}
+
+pub fn mux_error(code: str, message: str) -> MuxError {
+    MuxError { code: code.clone(), message: message.clone() }
+}
+
+test "mux_version_and_setup_wire_layout" {
+    let vp = build_version_packet(host_version_offer())
+    assert vp.len() == 20
+    let (vhdr, hlen) = decode_mux_header(vp.view_of(), .V1)?
+    assert hlen == MUX_HEADER_V1_LEN
+    assert vhdr.protocol == MUX_PROTO_VERSION
+    assert vhdr.length == 20u32
+    let vbody = decode_version_header(vp.view_of()[8..20])?
+    assert vbody.major == 2u32
+    assert vbody.minor == 0u32
+    assert vbody.padding == 0u32
+
+    let sp = build_setup_packet(MUX_MAGIC)
+    assert sp.len() == 17
+    let (shdr, shlen) = decode_mux_header(sp.view_of(), .V2)?
+    assert shlen == MUX_HEADER_V2_LEN
+    assert shdr.protocol == MUX_PROTO_SETUP
+    assert shdr.magic == MUX_MAGIC
+    assert shdr.tx_seq == 0u16
+    assert shdr.rx_seq == 0xffffu16
+    assert sp[16] == 0x07u8
+
+    // Alternate Apple iOS 27 magic (0xfaceface) is also accepted.
+    assert is_accepted_magic(MUX_MAGIC)
+    assert is_accepted_magic(MUX_MAGIC_ALT)
+    assert !is_accepted_magic(0xdeadbeefu32)
+    assert is_known_protocol(MUX_PROTO_TCP)
+    assert !is_known_protocol(99u32)
+}
+
+test "mux_tcp_header_roundtrip" {
+    let hdr = TcpHeader {
+        source_port: 0x1234u16,
+        dest_port: 62078u16,
+        seq: 1000u32,
+        ack: 2000u32,
+        flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+        window: 512u16,
+        checksum: 0u16,
+        urgent: 0u16,
+    }
+    let pkt = build_tcp_packet(hdr, "hello-ios", 7u16, 3u16, MUX_MAGIC_ALT)
+    let (mhdr, mlen) = decode_mux_header(pkt.view_of(), .V2)?
+    assert mhdr.protocol == MUX_PROTO_TCP
+    assert mhdr.magic == MUX_MAGIC_ALT
+    assert mhdr.tx_seq == 7u16
+    assert mhdr.rx_seq == 3u16
+    let (thdr, tlen) = decode_tcp_header(pkt.view_of()[mlen..pkt.len()])?
+    assert tlen == TCP_HEADER_LEN
+    assert thdr == hdr
+    assert thdr.has(TCP_FLAG_SYN)
+    assert thdr.has(TCP_FLAG_ACK)
+    assert !thdr.has(TCP_FLAG_FIN)
+    let body_start = mlen + tlen
+    let body_text = std.text.from_utf8_slice(pkt.view_of()[body_start..pkt.len()])?
+    assert body_text == "hello-ios"
+}
+
+test "mux_stream_framer_resync_and_split_header" {
+    let framer = MuxStreamFramer.new_v2()
+    let tcp = TcpHeader {
+        source_port: 100u16,
+        dest_port: 62078u16,
+        seq: 1u32,
+        ack: 0u32,
+        flags: TCP_FLAG_PSH | TCP_FLAG_ACK,
+        window: 1024u16,
+        checksum: 0u16,
+        urgent: 0u16,
+    }
+    let pkt1 = build_tcp_packet(tcp, "first", 1u16, 0u16, MUX_MAGIC)
+    let pkt2 = build_tcp_packet(tcp, "second", 2u16, 1u16, MUX_MAGIC_ALT)
+
+    // Feed garbage + pkt1 + 6B garbage + first 10 bytes of pkt2 (16B total after pkt1,
+    // triggering corrupt-prefix drop while preserving the split 10-byte V2 header prefix).
+    let chunk1 = std.bytes.Bytes.new()
+    chunk1.push_bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x42u8])
+    chunk1.push_bytes(pkt1.view_of())
+    chunk1.push_bytes([0xffu8, 0xeeu8, 0xddu8, 0xccu8, 0xbbu8, 0xaau8])
+    chunk1.push_bytes(pkt2.view_of()[0..10])
+    framer.push(chunk1.view_of())
+
+    let (got1, skipped1) = framer.drain_resync()
+    assert skipped1 == 2u64
+    assert got1.len() == 1
+    assert got1[0].tx_seq == 1u16
+    // Split 10-byte prefix of pkt2 MUST have been preserved in buffer.
+    assert framer.buffered() == 10u64
+
+    // Feed remaining bytes of pkt2.
+    framer.push(pkt2.view_of()[10..pkt2.len()])
+    let (got2, skipped2) = framer.drain_resync()
+    assert skipped2 == 0u64
+    assert got2.len() == 1
+    assert got2[0].tx_seq == 2u16
+    assert got2[0].magic == MUX_MAGIC_ALT
+    assert framer.buffered() == 0u64
+}
+
+test "mux_xml_plist_roundtrip_and_usbmuxd_packets" {
+    let raw_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0xfeu8, 0xffu8]
+    let arr_items: Vec<PlistValue> = [
+        .Int { value: -42 },
+        .Bool { value: true },
+        .Bool { value: false },
+        .Str { value: "a < b & c > d" },
+        .Data { bytes: move raw_bytes },
+    ]
+    let entries: Vec<(str, PlistValue)> = [
+        ("MessageType", .Str { value: "Result" }),
+        ("Number", .Int { value: 0 }),
+        ("Ratio", .Real { value: 1.5 }),
+        ("Items", .Array { items: move arr_items }),
+    ]
+    let original = PlistValue.Dict { entries: move entries }
+    let encoded = encode_xml_plist(original)
+    let parsed = parse_xml_plist(encoded)?
+    assert parsed == original
+
+    // Verify usbmuxd packet framing & request builders.
+    let list_xml = build_list_devices_xml()
+    let list_pkt = encode_usbmuxd_packet(42u32, list_xml)
+    let hdr = decode_usbmuxd_header(list_pkt.view_of())?
+    assert hdr.length.to_u64() == list_pkt.len()
+    assert hdr.version == USBMUXD_VERSION_PLIST
+    assert hdr.msg_type == USBMUXD_MSG_PLIST
+    assert hdr.tag == 42u32
+    let list_parsed = parse_xml_plist(list_pkt.view_of()[16..list_pkt.len()])?
+    assert list_parsed.dict_get("MessageType") == .Some(.Str { value: "ListDevices" })
+
+    let conn_xml = build_connect_xml(7, 0x7ef2u16)
+    let conn_parsed = parse_xml_plist(conn_xml)?
+    assert conn_parsed.dict_get("DeviceID") == .Some(.Int { value: 7 })
+    assert conn_parsed.dict_get("PortNumber") == .Some(.Int { value: 0x7ef2 })
+
+    let pair_xml = build_read_pair_record_xml("00008140-TEST")
+    let pair_parsed = parse_xml_plist(pair_xml)?
+    assert pair_parsed.dict_get("PairRecordID") == .Some(.Str { value: "00008140-TEST" })
+}
+
+test "mux_probe_usbmuxd_nonfailing_missing_socket" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let devs = probe_usbmuxd_devices("/tmp/nonexistent-agent-iphone-usbmuxd.sock")
+        assert devs.is_empty()
+    }
+}
+
+test "mux_usb_filters_udid_zlp_and_readonly_libusb_enum" {
+    // Protected Apple host/bridge PIDs MUST NEVER be treated as mux-capable iOS devices.
+    assert is_protected_apple_bridge(VID_APPLE, PID_APPLE_T2_COPROCESSOR)
+    assert is_protected_apple_bridge(VID_APPLE, PID_APPLE_SILICON_BRIDGE)
+    assert !is_mux_capable_product(PID_APPLE_T2_COPROCESSOR)
+    assert !is_mux_capable_product(PID_APPLE_SILICON_BRIDGE)
+
+    // Real iPhone/iPad & Apple Silicon restore PIDs are accepted.
+    assert is_mux_capable_product(0x12A8u16)
+    assert is_mux_capable_product(0x12ABu16)
+    assert is_mux_capable_product(0x1901u16)
+    assert !is_mux_capable_product(0x0001u16)
+
+    // 24-char modern Apple UDID hyphenation + bus/addr fallback.
+    assert format_udid("000081400000000000000001") == "00008140-0000000000000001"
+    assert format_udid("00008140-0000000000000001") == "00008140-0000000000000001"
+    assert format_udid_or_fallback("", 3u8, 15u8) == "usb-03-0f"
+
+    // ZLP-avoiding bulk-OUT split: exact wMaxPacketSize multiples split (len-1, 1).
+    assert split_zlp_avoiding_lens(49152u64, 512u64) == (49151u64, 1u64)
+    assert split_zlp_avoiding_lens(512u64, 512u64) == (511u64, 1u64)
+    assert split_zlp_avoiding_lens(513u64, 512u64) == (513u64, 0u64)
+    assert split_zlp_avoiding_lens(0u64, 512u64) == (0u64, 0u64)
+
+    // Port byte-swap for usbmuxd Connect (62078 = 0xF27E -> 0x7EF2 = 32498).
+    assert port_to_network_order(62078u16) == 0x7EF2u16
+    assert port_to_network_order(port_to_network_order(62078u16)) == 62078u16
+
+    // Socket override resolution.
+    assert resolve_usbmuxd_socket_path(.None) == "/var/run/usbmuxd"
+    assert resolve_usbmuxd_socket_path(.Some("UNIX:/tmp/custom.sock")) == "/tmp/custom.sock"
+
+    // CSV descriptor parser filters out protected bridges automatically.
+    let parsed = parse_usb_device_lines(
+        "1,4,05ac,12a8,000081400000000000000001\n1,5,05ac,8600,T2BRIDGE\n1,6,05ac,1905,MACBRIDGE\n",
+    )
+    assert parsed.len() == 1u64
+    assert parsed[0].udid == "00008140-0000000000000001"
+    assert parsed[0].location_id == 0x00010004u32
+
+    // Live strictly read-only libusb-1.0 enumeration must succeed without error.
+    provide { LibUsb } {
+        provide { LibUsbDiscovery } {
+            let _live = UsbDiscoveryService.list_usb_devices()
+        }
+    }
+}
+
+test "mux_usbmuxd_and_lockdownd_loopback_uds_roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "aiph_usbmuxd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = "${std.r#test.TempDir.path(tmp)}/usbmuxd.sock"
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release<bool>(move ready)
+
+        let srv_sock = sock.clone()
+        scope {
+            let server = fork {
+                let listener = std.sys.Unix.listen_with_mode(srv_sock, 16i32, 0o600u32)?
+                let _ = ready.try_send(true)
+                let n: u64 = 0u64
+                while n < 3u64 {
+                    let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+                    let .Ok(cfd) = conn_res else { break }
+
+                    // Read usbmuxd 16-byte header + XML body
+                    let hbuf = std.bytes.Bytes.with_capacity(USBMUXD_HEADER_LEN)
+                    while hbuf.len() < USBMUXD_HEADER_LEN {
+                        let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(
+                            cfd,
+                            mut hbuf,
+                            USBMUXD_HEADER_LEN - hbuf.len(),
+                        )
+                        match r { .Ok(k) => if k == 0u64 { break }, .Err(_) => break }
+                    }
+                    let hdr_r: Result<UsbmuxdHeader, MuxError> = try decode_usbmuxd_header(hbuf.view_of())
+                    let .Ok(hdr) = hdr_r else {
+                        let _ = try std.sys.Net.close(move cfd)
+                        break
+                    }
+                    let blen = hdr.length.to_u64() - USBMUXD_HEADER_LEN
+                    let bbuf = std.bytes.Bytes.with_capacity(blen)
+                    while bbuf.len() < blen {
+                        let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(
+                            cfd,
+                            mut bbuf,
+                            blen - bbuf.len(),
+                        )
+                        match r { .Ok(k) => if k == 0u64 { break }, .Err(_) => break }
+                    }
+                    let req_r: Result<PlistValue, MuxError> = try parse_xml_plist(bbuf.view_of())
+                    let .Ok(req) = req_r else {
+                        let _ = try std.sys.Net.close(move cfd)
+                        break
+                    }
+                    let mtype = match req.dict_get("MessageType") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    if mtype == "ListDevices" {
+                        let props: Vec<(str, PlistValue)> = [
+                            ("SerialNumber", .Str { value: "00008140-LOOPBACK1" }),
+                            ("ProductID", .Int { value: 0x12A8 }),
+                            ("ConnectionType", .Str { value: "USB" }),
+                        ]
+                        let dev: Vec<(str, PlistValue)> = [
+                            ("DeviceID", .Int { value: 42 }),
+                            ("Properties", .Dict { entries: move props }),
+                        ]
+                        let list: Vec<PlistValue> = [.Dict { entries: move dev }]
+                        let resp_entries: Vec<(str, PlistValue)> = [("DeviceList", .Array { items: move list })]
+                        let pkt = encode_usbmuxd_packet(hdr.tag, encode_xml_plist(.Dict { entries: move resp_entries }))
+                        let _ = try std.sys.Net.send(cfd, pkt.view_of())
+                        let _ = try std.sys.Net.close(move cfd)
+                    } else if mtype == "ReadPairRecord" {
+                        let resp_entries: Vec<(str, PlistValue)> = [
+                            ("PairRecordData", .Data { bytes: std.bytes.of_str("MOCK-PAIR-RECORD-XML") }),
+                        ]
+                        let pkt = encode_usbmuxd_packet(hdr.tag, encode_xml_plist(.Dict { entries: move resp_entries }))
+                        let _ = try std.sys.Net.send(cfd, pkt.view_of())
+                        let _ = try std.sys.Net.close(move cfd)
+                    } else if mtype == "Connect" {
+                        let ok_entries: Vec<(str, PlistValue)> = [
+                            ("MessageType", .Str { value: "Result" }),
+                            ("Number", .Int { value: 0 }),
+                        ]
+                        let pkt = encode_usbmuxd_packet(hdr.tag, encode_xml_plist(.Dict { entries: move ok_entries }))
+                        let _ = try std.sys.Net.send(cfd, pkt.view_of())
+
+                        // Now upgraded to lockdownd stream: answer QueryType and GetValue
+                        let r1_res: Result<PlistValue, MuxError> = try {
+                            .Ok(lockdownd_recv_plist(cfd)?)
+                        } catch {
+                            std.sys.IoError { .. } => .Err(mux_error("io", "eof")),
+                            MuxError { code, message } => .Err(MuxError { code, message }),
+                        }
+                        if r1_res is .Ok(_) {
+                            let qt_resp: Vec<(str, PlistValue)> = [
+                                ("Request", .Str { value: "QueryType" }),
+                                ("Type", .Str { value: "com.apple.mobile.lockdown" }),
+                            ]
+                            let _ = try lockdownd_send_plist(cfd, .Dict { entries: move qt_resp })
+                        }
+                        let r2_res: Result<PlistValue, MuxError> = try {
+                            .Ok(lockdownd_recv_plist(cfd)?)
+                        } catch {
+                            std.sys.IoError { .. } => .Err(mux_error("io", "eof")),
+                            MuxError { code, message } => .Err(MuxError { code, message }),
+                        }
+                        if r2_res is .Ok(_) {
+                            let val_entries: Vec<(str, PlistValue)> = [
+                                ("DeviceName", .Str { value: "Loopback iPhone 16 Pro" }),
+                                ("ProductType", .Str { value: "iPhone17,1" }),
+                                ("ProductVersion", .Str { value: "27.0" }),
+                                ("BuildVersion", .Str { value: "24A100" }),
+                            ]
+                            let gv_resp: Vec<(str, PlistValue)> = [
+                                ("Request", .Str { value: "GetValue" }),
+                                ("Value", .Dict { entries: move val_entries }),
+                            ]
+                            let _ = try lockdownd_send_plist(cfd, .Dict { entries: move gv_resp })
+                        }
+                        let _ = try std.sys.Net.close(move cfd)
+                    } else {
+                        let _ = try std.sys.Net.close(move cfd)
+                    }
+                    n = n + 1u64
+                }
+                let _ = try std.sys.Net.close(move listener)
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            let _ = ready.recv()?
+
+            // 1. ListDevices
+            let devs = probe_usbmuxd_devices(sock)
+            assert devs.len() == 1u64
+            assert devs[0].device_id == 42
+            assert devs[0].udid == "00008140-LOOPBACK1"
+
+            // 2. ReadPairRecord
+            let pair_bytes = usbmuxd_read_pair_record(sock, "00008140-LOOPBACK1")?
+            assert (std.text.from_utf8_slice(pair_bytes.view_of()) ?? "") == "MOCK-PAIR-RECORD-XML"
+
+            // 3. Connect -> lockdownd QueryType + GetValue
+            let info = probe_lockdownd_basic_info(sock, 42)?
+            assert info.query_type == "com.apple.mobile.lockdown"
+            assert info.device_name == "Loopback iPhone 16 Pro"
+            assert info.product_type == "iPhone17,1"
+            assert info.product_version == "27.0"
+            assert info.build_version == "24A100"
+
+            let _ = server.join()
+        }
+    }
+}

@@ -1,0 +1,548 @@
+/// CoreDevice Configuration & Orientation RSD protocol codec and validators.
+///
+/// Pure-Blood port of `crates/agent-iphone-protocol/src/configuration.rs`,
+/// aligned with `idevice::services::core_device::{configuration_service, orientation_service}`.
+namespace agent_iphone_protocol
+
+/// CoreDevice RSD service names for device appearance/accessibility configuration and orientation.
+pub const CONFIGURATION_RSD_SERVICE: str = "com.apple.coredevice.configuration"
+pub const DEVICECONTROL_RSD_SERVICE: str = "com.apple.coredevice.devicecontrol"
+
+/// Canonical CoreDevice Configuration action identifiers.
+pub const COREDEVICE_ACTION_GET_UI_STYLE: str = "com.apple.coredevice.action.getuserinterfacestyle"
+pub const COREDEVICE_ACTION_SET_UI_STYLE: str = "com.apple.coredevice.action.setuserinterfacestyle"
+pub const COREDEVICE_ACTION_SET_LIQUID_GLASS: str = "com.apple.coredevice.action.setliquidglassconfiguration"
+pub const COREDEVICE_ACTION_GET_COLOR_FILTER: str = "com.apple.coredevice.action.getcolorfilter"
+pub const COREDEVICE_ACTION_SET_COLOR_FILTER: str = "com.apple.coredevice.action.setcolorfilter"
+pub const COREDEVICE_ACTION_GET_TEXT_SIZE: str = "com.apple.coredevice.action.getdevicetextsize"
+pub const COREDEVICE_ACTION_SET_TEXT_SIZE: str = "com.apple.coredevice.action.setdevicetextsize"
+pub const COREDEVICE_ACTION_GET_REDUCE_MOTION: str = "com.apple.coredevice.action.getreducemotion"
+pub const COREDEVICE_ACTION_SET_REDUCE_MOTION: str = "com.apple.coredevice.action.setreducemotion"
+pub const COREDEVICE_ACTION_SET_INCREASE_CONTRAST: str = "com.apple.coredevice.action.setdeviceincreasecontrast"
+pub const COREDEVICE_ACTION_GET_SHOW_BORDERS: str = "com.apple.coredevice.action.getshowborders"
+pub const COREDEVICE_ACTION_SET_SHOW_BORDERS: str = "com.apple.coredevice.action.setshowborders"
+pub const COREDEVICE_ACTION_GET_REDUCE_TRANSPARENCY: str = "com.apple.coredevice.action.getreducetransparency"
+pub const COREDEVICE_ACTION_SET_REDUCE_TRANSPARENCY: str = "com.apple.coredevice.action.setreducetransparency"
+
+/// CoreDevice remote orientation control feature identifier.
+pub const COREDEVICE_FEATURE_ORIENTATION: str =
+    "com.apple.coredevice.feature.remote.devicecontrol.orientation"
+
+priv fn cfg_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn ascii_lower_cfg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// iOS appearance style (`UIUserInterfaceStyle`).
+@derive(Copy, Eq, Show)
+pub enum DeviceAppearance {
+    Light
+    Dark
+}
+
+pub fn DeviceAppearance.as_str(a: DeviceAppearance) -> str {
+    match a {
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn DeviceAppearance.xpc_code(a: DeviceAppearance) -> i64 {
+    match a {
+        .Light => 1
+        .Dark => 2
+    }
+}
+
+pub fn DeviceAppearance.parse(raw: str) -> Option<DeviceAppearance> {
+    let norm = ascii_lower_cfg(raw.trim())
+    if norm == "light" || norm == "1" {
+        .Some(.Light)
+    } else if norm == "dark" || norm == "2" {
+        .Some(.Dark)
+    } else {
+        .None
+    }
+}
+
+/// iOS Accessibility Color Filter modes.
+@derive(Copy, Eq, Show)
+pub enum DeviceColorFilter {
+    None
+    Grayscale
+    RedGreen
+    GreenRed
+    BlueYellow
+    ColorTint
+}
+
+pub fn DeviceColorFilter.as_str(f: DeviceColorFilter) -> str {
+    match f {
+        .None => "none"
+        .Grayscale => "grayscale"
+        .RedGreen => "red_green"
+        .GreenRed => "green_red"
+        .BlueYellow => "blue_yellow"
+        .ColorTint => "color_tint"
+    }
+}
+
+pub fn DeviceColorFilter.parse(raw: str) -> Option<DeviceColorFilter> {
+    let norm = ascii_lower_cfg(raw.trim()).replace("-", "_")
+    if norm == "none" || norm == "off" || norm == "0" {
+        .Some(.None)
+    } else if norm == "grayscale" || norm == "greyscale" || norm == "1" {
+        .Some(.Grayscale)
+    } else if norm == "red_green" || norm == "protanopia" || norm == "2" {
+        .Some(.RedGreen)
+    } else if norm == "green_red" || norm == "deuteranopia" || norm == "3" {
+        .Some(.GreenRed)
+    } else if norm == "blue_yellow" || norm == "tritanopia" || norm == "4" {
+        .Some(.BlueYellow)
+    } else if norm == "color_tint" || norm == "tint" || norm == "5" {
+        .Some(.ColorTint)
+    } else {
+        .None
+    }
+}
+
+/// Relative or absolute device rotation target for `devicecontrol.orientation`.
+@derive(Copy, Eq, Show)
+pub enum DeviceRotationDirection {
+    Left
+    Right
+    Portrait
+    PortraitUpsideDown
+    LandscapeLeft
+    LandscapeRight
+}
+
+pub fn DeviceRotationDirection.as_str(d: DeviceRotationDirection) -> str {
+    match d {
+        .Left => "left"
+        .Right => "right"
+        .Portrait => "portrait"
+        .PortraitUpsideDown => "portrait_upside_down"
+        .LandscapeLeft => "landscape_left"
+        .LandscapeRight => "landscape_right"
+    }
+}
+
+pub fn DeviceRotationDirection.is_relative(d: DeviceRotationDirection) -> bool {
+    match d {
+        .Left | .Right => true
+        _ => false
+    }
+}
+
+pub fn DeviceRotationDirection.parse(raw: str) -> Option<DeviceRotationDirection> {
+    let norm = ascii_lower_cfg(raw.trim()).replace("-", "_")
+    if norm == "left" || norm == "ccw" {
+        .Some(.Left)
+    } else if norm == "right" || norm == "cw" {
+        .Some(.Right)
+    } else if norm == "portrait" || norm == "0" {
+        .Some(.Portrait)
+    } else if norm == "portrait_upside_down" || norm == "upside_down" || norm == "180" {
+        .Some(.PortraitUpsideDown)
+    } else if norm == "landscape_left" || norm == "270" {
+        .Some(.LandscapeLeft)
+    } else if norm == "landscape_right" || norm == "landscape" || norm == "90" {
+        .Some(.LandscapeRight)
+    } else {
+        .None
+    }
+}
+
+/// Snapshot of device appearance & accessibility configuration settings.
+@derive(Eq, Show, std.Json)
+pub struct DeviceConfigurationSnapshot {
+    pub appearance: Option<str> = .None
+    pub color_filter: Option<str> = .None
+    pub text_size: Option<str> = .None
+    pub reduce_motion: Option<bool> = .None
+    pub increase_contrast: Option<bool> = .None
+    pub show_borders: Option<bool> = .None
+    pub reduce_transparency: Option<bool> = .None
+    pub liquid_glass_intensity: Option<f64> = .None
+}
+
+/// Observed or requested device orientation state.
+@derive(Eq, Show, std.Json)
+pub struct DeviceOrientationState {
+    pub orientation: str
+    pub locked: Option<bool> = .None
+    pub source: str = "coredevice"
+}
+
+/// Validate a unit-interval CoreDevice float parameter (`0.0 <= v <= 1.0`, finite).
+/// Rejects `NaN`, `+/-Inf`, and out-of-range values so invalid floats never hit XPC wire.
+pub fn sanitize_coredevice_unit_float(v: f64, field_name: str) -> f64 fails { ProtocolError } {
+    if !v.is_finite() {
+        fail cfg_err("cfg_non_finite", "$field_name must be finite")
+    }
+    if v < 0.0 || v > 1.0 {
+        fail cfg_err("cfg_out_of_range", "$field_name must be in [0.0, 1.0], got $v")
+    }
+    v
+}
+
+/// Validate and canonicalize an iOS Dynamic Type content size category string.
+pub fn validate_device_text_size(raw: str) -> str fails { ProtocolError } {
+    let trimmed = raw.trim()
+    let norm = ascii_lower_cfg(trimmed)
+    if norm == "xs" || norm == "extrasmall" || norm == "uictcontentsizecategoryxs" {
+        return "UICTContentSizeCategoryXS"
+    }
+    if norm == "s" || norm == "small" || norm == "uictcontentsizecategorys" {
+        return "UICTContentSizeCategoryS"
+    }
+    if norm == "m" || norm == "medium" || norm == "uictcontentsizecategorym" {
+        return "UICTContentSizeCategoryM"
+    }
+    if norm == "l" || norm == "large" || norm == "default" || norm == "uictcontentsizecategoryl" {
+        return "UICTContentSizeCategoryL"
+    }
+    if norm == "xl" || norm == "extralarge" || norm == "uictcontentsizecategoryxl" {
+        return "UICTContentSizeCategoryXL"
+    }
+    if norm == "xxl" || norm == "extraextralarge" || norm == "uictcontentsizecategoryxxl" {
+        return "UICTContentSizeCategoryXXL"
+    }
+    if norm == "xxxl" || norm == "extraextraextralarge" || norm == "uictcontentsizecategoryxxxl" {
+        return "UICTContentSizeCategoryXXXL"
+    }
+    if norm == "ax1" || norm == "accessibilitym" || norm == "uictcontentsizecategoryaccessibilitym" {
+        return "UICTContentSizeCategoryAccessibilityM"
+    }
+    if norm == "ax2" || norm == "accessibilityl" || norm == "uictcontentsizecategoryaccessibilityl" {
+        return "UICTContentSizeCategoryAccessibilityL"
+    }
+    if norm == "ax3" || norm == "accessibilityxl" || norm == "uictcontentsizecategoryaccessibilityxl" {
+        return "UICTContentSizeCategoryAccessibilityXL"
+    }
+    if norm == "ax4" || norm == "accessibilityxxl" || norm == "uictcontentsizecategoryaccessibilityxxl" {
+        return "UICTContentSizeCategoryAccessibilityXXL"
+    }
+    if norm == "ax5" || norm == "accessibilityxxxl" || norm == "uictcontentsizecategoryaccessibilityxxxl" {
+        return "UICTContentSizeCategoryAccessibilityXXXL"
+    }
+    fail cfg_err("cfg_invalid_text_size", "unsupported iOS Dynamic Type size: $trimmed")
+}
+
+/// Normalize a CoreDevice / UIInterfaceOrientation string or code into a canonical orientation name.
+pub fn normalize_coredevice_orientation_name(raw: str) -> str {
+    let norm = ascii_lower_cfg(raw.trim()).replace("-", "_")
+    if norm == "portrait" || norm == "1" || norm == "0" || norm == "uiinterfaceorientationportrait" {
+        return "portrait"
+    }
+    if norm == "portrait_upside_down"
+        || norm == "portraitupsidedown"
+        || norm == "2"
+        || norm == "180"
+        || norm == "uiinterfaceorientationportraitupsidedown"
+    {
+        return "portrait_upside_down"
+    }
+    if norm == "landscape_right"
+        || norm == "landscaperight"
+        || norm == "3"
+        || norm == "90"
+        || norm == "uiinterfaceorientationlandscaperight"
+    {
+        return "landscape_right"
+    }
+    if norm == "landscape_left"
+        || norm == "landscapeleft"
+        || norm == "4"
+        || norm == "270"
+        || norm == "uiinterfaceorientationlandscapeleft"
+    {
+        return "landscape_left"
+    }
+    "unknown"
+}
+
+/// Build a CoreDevice Configuration RemoteXPC invocation dictionary.
+pub fn build_configuration_action_xpc(action: str, params: Vec<(str, XpcValue)>) -> XpcValue {
+    let entries: Vec<(str, XpcValue)> = [
+        ("CoreDevice.action", .String { value: action.clone() }),
+        ("CoreDevice.input", .Dict { entries: params.clone() }),
+    ]
+    XpcValue.Dict { entries: move entries }
+}
+
+pub fn build_get_appearance_xpc() -> XpcValue {
+    build_configuration_action_xpc(COREDEVICE_ACTION_GET_UI_STYLE, [])
+}
+
+pub fn build_set_appearance_xpc(appearance: DeviceAppearance) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_UI_STYLE,
+        [
+            ("style", .String { value: appearance.as_str() }),
+            ("userInterfaceStyle", .Int64 { value: appearance.xpc_code() }),
+        ],
+    )
+}
+
+pub fn build_set_reduce_motion_xpc(enabled: bool) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_REDUCE_MOTION,
+        [("enabled", .Bool { value: enabled })],
+    )
+}
+
+pub fn build_set_increase_contrast_xpc(enabled: bool) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_INCREASE_CONTRAST,
+        [("enabled", .Bool { value: enabled })],
+    )
+}
+
+pub fn build_set_show_borders_xpc(enabled: bool) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_SHOW_BORDERS,
+        [("enabled", .Bool { value: enabled })],
+    )
+}
+
+pub fn build_set_reduce_transparency_xpc(enabled: bool) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_REDUCE_TRANSPARENCY,
+        [("enabled", .Bool { value: enabled })],
+    )
+}
+
+pub fn build_set_liquid_glass_xpc(intensity: f64) -> XpcValue fails { ProtocolError } {
+    let clean = sanitize_coredevice_unit_float(intensity, "liquid_glass_intensity")?
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_LIQUID_GLASS,
+        [("intensity", .Double { value: clean })],
+    )
+}
+
+pub fn build_set_color_filter_xpc(filter: DeviceColorFilter) -> XpcValue {
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_COLOR_FILTER,
+        [("filter", .String { value: filter.as_str() })],
+    )
+}
+
+pub fn build_set_text_size_xpc(size: str) -> XpcValue fails { ProtocolError } {
+    let canonical = validate_device_text_size(size)?
+    build_configuration_action_xpc(
+        COREDEVICE_ACTION_SET_TEXT_SIZE,
+        [("textSize", .String { value: canonical })],
+    )
+}
+
+pub fn build_get_orientation_xpc() -> XpcValue {
+    XpcValue.Dict {
+        entries: [
+            ("CoreDevice.featureIdentifier", .String { value: COREDEVICE_FEATURE_ORIENTATION }),
+            ("CoreDevice.action", .String { value: "get" }),
+        ],
+    }
+}
+
+pub fn build_set_orientation_xpc(direction: DeviceRotationDirection) -> XpcValue {
+    let action_name = if direction.is_relative() { "rotate" } else { "set" }
+    XpcValue.Dict {
+        entries: [
+            ("CoreDevice.featureIdentifier", .String { value: COREDEVICE_FEATURE_ORIENTATION }),
+            ("CoreDevice.action", .String { value: action_name }),
+            ("direction", .String { value: direction.as_str() }),
+        ],
+    }
+}
+
+priv fn unwrap_coredevice_output(val: XpcValue) -> XpcValue {
+    match val.dict_get("CoreDevice.output") {
+        .Some(inner) => inner,
+        .None => val.clone(),
+    }
+}
+
+/// Extract `DeviceAppearance` from a CoreDevice RemoteXPC response dictionary.
+pub fn parse_appearance_from_xpc(val: XpcValue) -> Option<DeviceAppearance> {
+    let out = unwrap_coredevice_output(val)
+    if out.dict_get("style") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return DeviceAppearance.parse(s)
+        }
+    }
+    if out.dict_get("userInterfaceStyle") is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            if n == 1 { return .Some(.Light) }
+            if n == 2 { return .Some(.Dark) }
+        }
+        if v.as_str() is .Some(s) {
+            return DeviceAppearance.parse(s)
+        }
+    }
+    .None
+}
+
+/// Extract a boolean setting value from a CoreDevice RemoteXPC response dictionary.
+pub fn parse_bool_setting_from_xpc(val: XpcValue, key: str) -> Option<bool> {
+    let out = unwrap_coredevice_output(val)
+    if out.dict_get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+    }
+    if out.dict_get("enabled") is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+/// Parse a combined CoreDevice configuration response dictionary into `DeviceConfigurationSnapshot`.
+pub fn parse_configuration_snapshot_from_xpc(val: XpcValue) -> DeviceConfigurationSnapshot {
+    let out = unwrap_coredevice_output(val)
+    let app_opt: Option<str> = match parse_appearance_from_xpc(out.clone()) {
+        .Some(a) => .Some(a.as_str()),
+        .None => .None,
+    }
+    let cf_opt: Option<str> = match out.dict_get("colorFilter") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => match DeviceColorFilter.parse(s) {
+                .Some(f) => .Some(f.as_str()),
+                .None => .Some(s),
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let ts_opt: Option<str> = match out.dict_get("textSize") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let lg_opt: Option<f64> = match out.dict_get("liquidGlassIntensity") {
+        .Some(.Double { value }) => if value.is_finite() { .Some(value) } else { .None },
+        _ => .None,
+    }
+    DeviceConfigurationSnapshot {
+        appearance: app_opt,
+        color_filter: cf_opt,
+        text_size: ts_opt,
+        reduce_motion: match out.dict_get("reduceMotion") { .Some(v) => v.as_bool(), .None => .None },
+        increase_contrast: match out.dict_get("increaseContrast") { .Some(v) => v.as_bool(), .None => .None },
+        show_borders: match out.dict_get("showBorders") { .Some(v) => v.as_bool(), .None => .None },
+        reduce_transparency: match out.dict_get("reduceTransparency") { .Some(v) => v.as_bool(), .None => .None },
+        liquid_glass_intensity: lg_opt,
+    }
+}
+
+/// Parse a CoreDevice orientation response dictionary into `DeviceOrientationState`.
+pub fn parse_orientation_state_from_xpc(val: XpcValue) -> DeviceOrientationState {
+    let out = unwrap_coredevice_output(val)
+    let raw_orient = match out.dict_get("orientation") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => match v.as_i64() {
+                .Some(n) => std.text.show<i64>(n),
+                .None => "unknown",
+            },
+        },
+        .None => "unknown",
+    }
+    let locked_opt: Option<bool> = match out.dict_get("locked") {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+    DeviceOrientationState {
+        orientation: normalize_coredevice_orientation_name(raw_orient),
+        locked: locked_opt,
+        source: "coredevice",
+    }
+}
+
+test "proto_configuration_xpc_roundtrip_and_validators" {
+    assert DeviceAppearance.parse("DARK") == .Some(.Dark)
+    assert DeviceAppearance.parse("light") == .Some(.Light)
+    assert DeviceColorFilter.parse("red-green") == .Some(.RedGreen)
+    assert DeviceRotationDirection.parse("landscape-right") == .Some(.LandscapeRight)
+    assert DeviceRotationDirection.Left.is_relative()
+    assert !DeviceRotationDirection.Portrait.is_relative()
+
+    // Unit float sanitizer rejects NaN / Inf / out-of-range.
+    assert sanitize_coredevice_unit_float(0.75, "intensity")? == 0.75
+    let bad_hi: Result<f64, ProtocolError> = try sanitize_coredevice_unit_float(1.5, "intensity")
+    assert bad_hi.is_err()
+    let bad_lo: Result<f64, ProtocolError> = try sanitize_coredevice_unit_float(-0.1, "intensity")
+    assert bad_lo.is_err()
+
+    // Dynamic Type validator normalizes shorthand and rejects invalid categories.
+    assert validate_device_text_size("xl")? == "UICTContentSizeCategoryXL"
+    assert validate_device_text_size("AX3")? == "UICTContentSizeCategoryAccessibilityXL"
+    let bad_sz: Result<str, ProtocolError> = try validate_device_text_size("mega-jumbo")
+    assert bad_sz.is_err()
+
+    // XPC binary wire roundtrip for appearance & liquid glass requests.
+    let set_dark = build_set_appearance_xpc(.Dark)
+    let wire = encode_xpc_object(set_dark)?
+    let dec = decode_xpc_object(wire.view_of())?
+    assert dec.dict_get("CoreDevice.action") == .Some(.String { value: COREDEVICE_ACTION_SET_UI_STYLE })
+
+    let lg = build_set_liquid_glass_xpc(0.5)?
+    let lg_wire = encode_xpc_object(lg)?
+    let lg_dec = decode_xpc_object(lg_wire.view_of())?
+    assert lg_dec.dict_get("CoreDevice.action") == .Some(.String { value: COREDEVICE_ACTION_SET_LIQUID_GLASS })
+
+    // Snapshot & orientation response parsing.
+    let resp = XpcValue.Dict {
+        entries: [
+            (
+                "CoreDevice.output",
+                .Dict {
+                    entries: [
+                        ("userInterfaceStyle", .Int64 { value: 2 }),
+                        ("colorFilter", .String { value: "grayscale" }),
+                        ("textSize", .String { value: "UICTContentSizeCategoryL" }),
+                        ("reduceMotion", .Bool { value: true }),
+                        ("increaseContrast", .Bool { value: false }),
+                        ("liquidGlassIntensity", .Double { value: 0.4 }),
+                    ],
+                },
+            ),
+        ],
+    }
+    let snap = parse_configuration_snapshot_from_xpc(resp)
+    assert snap.appearance == .Some("dark")
+    assert snap.color_filter == .Some("grayscale")
+    assert snap.reduce_motion == .Some(true)
+    assert snap.increase_contrast == .Some(false)
+
+    let orient_resp = XpcValue.Dict {
+        entries: [
+            (
+                "CoreDevice.output",
+                .Dict {
+                    entries: [
+                        ("orientation", .Int64 { value: 3 }),
+                        ("locked", .Bool { value: false }),
+                    ],
+                },
+            ),
+        ],
+    }
+    let ost = parse_orientation_state_from_xpc(orient_resp)
+    assert ost.orientation == "landscape_right"
+    assert ost.locked == .Some(false)
+}

@@ -1,0 +1,686 @@
+/// Platform-neutral safety & access-control policy for `agent_iphone_core`.
+///
+/// Hard invariants:
+/// - Read-only by default (`allow_control = false`).
+/// - Single human halt latch (`PauseState`, `operator_only = true`) persisted atomically
+///   in `<runtime_dir>/pause_state.json`. Never introduce automatic kill-switches or
+///   HID input quarantine latches.
+/// - Zero hardcoded default financial-app blocklists (opt-in via `denylist_patterns` only).
+namespace agent_iphone_core
+
+pub const CONTROL_ENV_VAR: str = "AGENT_IPHONE_ALLOW_CONTROL"
+pub const LEGACY_CONTROL_ENV_VAR: str = "IPHONE_AGENT_ALLOW_CONTROL"
+pub const REQUIRE_HUMAN_APPROVAL_ENV: str = "AGENT_IPHONE_REQUIRE_HUMAN_APPROVAL"
+pub const DEFAULT_IDEMPOTENCY_CACHE_CAPACITY: u64 = 256
+pub const PAUSE_STATE_FILENAME: str = "pause_state.json"
+
+pub const MUTATING_ACTIONS: [str; 36] = [
+    "tap",
+    "double_tap",
+    "long_press",
+    "fill",
+    "fill_secret",
+    "swipe",
+    "drag",
+    "stroke",
+    "strokes",
+    "svg_path",
+    "slider",
+    "type_text",
+    "press_key",
+    "press_button",
+    "home",
+    "rotate",
+    "launch_app",
+    "terminate_app",
+    "open_url",
+    "install_app",
+    "uninstall_app",
+    "set_location",
+    "clear_location",
+    "set_appearance",
+    "set_reduce_motion",
+    "set_text_size",
+    "push_file",
+    "ax_press",
+    "ax_action",
+    "handle_alert",
+    "clipboard_set",
+    "set_clipboard",
+    "pinch",
+    "scroll",
+    "dnd",
+    "webview_eval",
+]
+
+pub const READ_ONLY_ACTIONS: [str; 34] = [
+    "observe",
+    "clipboard",
+    "clipboard_get",
+    "get_clipboard",
+    "wait",
+    "wait_auth",
+    "wait_change",
+    "wait_stable",
+    "wait_ready",
+    "control_lock_wait",
+    "sleep",
+    "status",
+    "devices",
+    "capabilities",
+    "schema",
+    "doctor",
+    "list_devices",
+    "list_apps",
+    "apps",
+    "pause",
+    "resume",
+    "pair_wifi",
+    "pull_file",
+    "ax_elements",
+    "home_icons",
+    "read",
+    "find",
+    "screenshot",
+    "syslog",
+    "record",
+    "scripts",
+    "script",
+    "connect",
+    "diagnose",
+]
+
+pub const NAV_ESCAPE_KEYS: [str; 6] = [
+    "home",
+    "back",
+    "escape",
+    "esc",
+    "ac_home",
+    "ac_back",
+]
+
+/// False-positive safe labels that must NOT trigger `APPROVAL_REQUIRED`.
+pub const DEFAULT_SAFE_LABELS: [str; 23] = [
+    "검색어 지우기",
+    "허용 안 함",
+    "취소",
+    "닫기",
+    "아니오",
+    "나중에",
+    "건너뛰기",
+    "뒤로",
+    "삭제 취소",
+    "결제 취소",
+    "주문 취소",
+    "이체 취소",
+    "Clear",
+    "Clear text",
+    "Clear Search",
+    "Cancel",
+    "Dismiss",
+    "Close",
+    "Don't Allow",
+    "Not Now",
+    "No",
+    "Skip",
+    "Back",
+]
+
+/// High-risk action button keywords gated behind explicit confirmation (`APPROVAL_REQUIRED`).
+pub const DEFAULT_RISKY_LABEL_KEYWORDS: [str; 17] = [
+    "즉시결제",
+    "분할결제",
+    "리볼빙",
+    "송금",
+    "이체",
+    "결제하기",
+    "구매하기",
+    "주문하기",
+    "영구 삭제",
+    "계정 삭제",
+    "회원 탈퇴",
+    "카드 해지",
+    "Transfer",
+    "Send Money",
+    "Pay Now",
+    "Purchase",
+    "Delete Account",
+]
+
+/// Messenger bundle prefixes subject to the `Enter`-to-send safety guard.
+/// (Opt-in financial/other app blocks belong strictly in `ControlPolicy.denylist_patterns`.)
+pub const MESSENGER_BUNDLE_PREFIXES: [str; 10] = [
+    "com.iwilab.KakaoTalk",
+    "ph.telegra.Telegraph",
+    "org.telegram",
+    "com.tinyspeck.chatlyio",
+    "com.slack",
+    "jp.naver.line",
+    "com.apple.MobileSMS",
+    "com.hammerandchisel.discord",
+    "com.discord",
+    "net.whatsapp.WhatsApp",
+]
+
+/// Messenger display names subject to the `Enter`-to-send safety guard.
+pub const MESSENGER_APP_NAMES: [str; 12] = [
+    "KakaoTalk",
+    "카카오톡",
+    "Telegram",
+    "텔레그램",
+    "Slack",
+    "LINE",
+    "라인",
+    "Messages",
+    "메시지",
+    "Discord",
+    "디스코드",
+    "WhatsApp",
+]
+
+/// ASCII lowercase helper that leaves non-ASCII UTF-8 bytes intact.
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let ch = raw[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+pub fn normalize_action_name(action: str) -> str {
+    let trimmed = ascii_lower(action.trim())
+    match trimmed {
+        "type" => "type_text",
+        "key" => "press_key",
+        "button" => "press_button",
+        "launch" | "open_app" => "launch_app",
+        "terminate" | "kill_app" => "terminate_app",
+        "open_link" => "open_url",
+        "set_slider" => "slider",
+        "draw_path" | "polyline" => "stroke",
+        "draw_paths" | "polylines" => "strokes",
+        "draw_svg" => "svg_path",
+        "get_clipboard" | "pbpaste" => "clipboard_get",
+        "set_clipboard" | "pbcopy" => "clipboard_set",
+        "alert" | "dismiss_alert" => "handle_alert",
+        "ax_perform_action" | "ax" => "ax_action",
+        _ => trimmed,
+    }
+}
+
+pub fn is_mutating_action(action: str) -> bool {
+    let norm = normalize_action_name(action)
+    for i in 0..MUTATING_ACTIONS.len() {
+        if MUTATING_ACTIONS[i] == norm {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_read_only_action(action: str) -> bool {
+    let norm = normalize_action_name(action)
+    if norm == "config" {
+        return true
+    }
+    for i in 0..READ_ONLY_ACTIONS.len() {
+        if READ_ONLY_ACTIONS[i] == norm {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_nav_escape_key(key: str) -> bool {
+    let norm = ascii_lower(key.trim())
+    for i in 0..NAV_ESCAPE_KEYS.len() {
+        if NAV_ESCAPE_KEYS[i] == norm {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_safe_label(label: str) -> bool {
+    let norm = ascii_lower(label.trim())
+    if norm.is_empty() {
+        return false
+    }
+    for i in 0..DEFAULT_SAFE_LABELS.len() {
+        if ascii_lower(DEFAULT_SAFE_LABELS[i].trim()) == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `label` matches a high-risk keyword and is NOT on `DEFAULT_SAFE_LABELS`.
+pub fn check_risky_label(label: str) -> bool {
+    let trimmed = label.trim()
+    if trimmed.is_empty() || is_safe_label(trimmed) {
+        return false
+    }
+    let lowered = ascii_lower(trimmed)
+    for i in 0..DEFAULT_RISKY_LABEL_KEYWORDS.len() {
+        let kw = ascii_lower(DEFAULT_RISKY_LABEL_KEYWORDS[i])
+        if lowered.contains(kw) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_messenger_app(bundle_id: str, app_name: str) -> bool {
+    let bid = ascii_lower(bundle_id.trim())
+    if !bid.is_empty() {
+        for i in 0..MESSENGER_BUNDLE_PREFIXES.len() {
+            if bid.starts_with(ascii_lower(MESSENGER_BUNDLE_PREFIXES[i])) {
+                return true
+            }
+        }
+    }
+    let name = ascii_lower(app_name.trim())
+    if !name.is_empty() {
+        for i in 0..MESSENGER_APP_NAMES.len() {
+            if name == ascii_lower(MESSENGER_APP_NAMES[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if sending `key` in `(bundle_id, app_name)` is blocked by the
+/// messenger Enter-to-send safety guard.
+pub fn is_messenger_enter_blocked(bundle_id: str, app_name: str, key: str) -> bool {
+    if !is_messenger_app(bundle_id, app_name) {
+        return false
+    }
+    let k = ascii_lower(key.trim())
+    k == "enter" || k == "return" || k == "kp_enter" || k == "\n" || k == "\r"
+}
+
+/// Access-control & safety policy configuration.
+@derive(Eq, Show)
+pub struct ControlPolicy {
+    pub allow_control: bool = false
+    pub require_human_approval: bool = false
+    pub dry_run: bool = false
+    pub min_action_interval_ms: u64 = 0
+    pub allowlist_patterns: Vec<str> = []
+    pub denylist_patterns: Vec<str> = []
+}
+
+/// Evaluates `denylist_patterns` (first) and `allowlist_patterns` (second) against `subject`.
+pub fn check_policy_rules(policy: ControlPolicy, subject: str) fails { CoreError } {
+    for i in 0..policy.denylist_patterns.len() {
+        let pat = policy.denylist_patterns[i]
+        let m = try {
+            regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+        } catch {
+            regex.Refused { .. } => fail CoreError.coded("INVALID_POLICY_RULE", "bad deny regex: ${pat}"),
+        }
+        if regex.is_match(m, subject) {
+            fail CoreError.coded(
+                "DENIED_BY_POLICY_RULE",
+                "Action '${subject}' denied by policy rule '${pat}'",
+            )
+        }
+    }
+    if !policy.allowlist_patterns.is_empty() {
+        let matched = false
+        for i in 0..policy.allowlist_patterns.len() {
+            let pat = policy.allowlist_patterns[i]
+            let m = try {
+                regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+            } catch {
+                regex.Refused { .. } => fail CoreError.coded("INVALID_POLICY_RULE", "bad allow regex: ${pat}"),
+            }
+            if regex.is_match(m, subject) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail CoreError.coded(
+                "NOT_IN_POLICY_ALLOWLIST",
+                "Action '${subject}' is not permitted by configured allowlist policy.",
+            )
+        }
+    }
+}
+
+/// Replace all non-overlapping matches of `pattern` in `input` with `replacement`.
+priv fn regex_replace_all(input: str, pattern: str, replacement: str) -> str {
+    let m = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        regex.Refused { .. } => return input.clone(),
+    }
+    if !regex.is_match(m, input) {
+        return input.clone()
+    }
+    let raw: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        match m.find_bytes_at(raw, pos) {
+            .Some(sp) => {
+                if sp.lo > pos {
+                    out.push_bytes(raw[pos..sp.lo])
+                }
+                out.push_str(replacement)
+                if sp.hi > pos {
+                    pos = sp.hi
+                } else {
+                    if pos < raw.len() {
+                        out.push_byte(raw[pos])
+                    }
+                    pos = pos + 1
+                }
+            }
+            .None => {
+                if pos < raw.len() {
+                    out.push_bytes(raw[pos..raw.len()])
+                }
+                break
+            }
+        }
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Scrub bearer tokens, API/sk- keys, JWTs, PEM private keys, GitHub/Slack/AWS/Google keys,
+/// SSN/Korean RRN, credit/debit card numbers, bank accounts, emails, phone numbers,
+/// password/token key-value pairs, and OTP verification codes before logging.
+pub fn redact_for_logging(input: str) -> str {
+    let out = input.clone()
+    // 1. Private key PEM blocks
+    out = regex_replace_all(
+        out,
+        r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+        "<redacted:private_key>",
+    )
+    // 2. JWT tokens
+    out = regex_replace_all(
+        out,
+        r#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#,
+        "<redacted:jwt>",
+    )
+    // 3. Bearer tokens
+    out = regex_replace_all(
+        out,
+        r#"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"#,
+        "Bearer <redacted:token>",
+    )
+    // 4. GitHub PATs
+    out = regex_replace_all(
+        out,
+        r#"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"#,
+        "<redacted:github_token>",
+    )
+    // 5. Slack tokens
+    out = regex_replace_all(
+        out,
+        r#"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"#,
+        "<redacted:slack_token>",
+    )
+    // 6. AWS Access Key IDs
+    out = regex_replace_all(
+        out,
+        r#"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#,
+        "<redacted:aws_key>",
+    )
+    // 7. Google API keys
+    out = regex_replace_all(
+        out,
+        r#"\bAIza[0-9A-Za-z_-]{30,}\b"#,
+        "<redacted:google_api_key>",
+    )
+    // 8. OpenAI / Anthropic / Stripe sk- / pk- API keys
+    out = regex_replace_all(
+        out,
+        r#"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b|\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b"#,
+        "<redacted:api_key>",
+    )
+    // 9. US SSN (XXX-XX-XXXX) and Korean RRN (YYMMDD-[1-4]XXXXXX)
+    out = regex_replace_all(out, r#"\b\d{3}-\d{2}-\d{4}\b"#, "<redacted:ssn>")
+    out = regex_replace_all(out, r#"\b\d{6}-[1-4]\d{6}\b"#, "<redacted:kr_rrn>")
+    // 10. Credit / debit card numbers (13-19 digits with optional dashes/spaces)
+    out = regex_replace_all(out, r#"\b(?:\d{4}[-\s]?){3}\d{3,4}\b"#, "<redacted:card>")
+    // 11. Korean bank account numbers
+    out = regex_replace_all(
+        out,
+        r#"\b\d{3,4}-\d{2,4}-\d{4,7}(?:-\d{1,2})?\b"#,
+        "<redacted:account>",
+    )
+    // 12. Email addresses
+    out = regex_replace_all(
+        out,
+        r#"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#,
+        "<redacted:email>",
+    )
+    // 13. Key-value & JSON secret assignments ("password":"...", password=..., token:..., api_key=..., pin=..., session_key=...)
+    out = regex_replace_all(
+        out,
+        r#"(?i)["']?\b(?:password|passwd|pwd|secret|token|api_key|apikey|access_key|pin|passcode|session_key|approval_token|resume_token|pairing_code)\b["']?\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?"#,
+        "<redacted:secret>",
+    )
+    // 14. OTP / verification codes in explicit auth context
+    out = regex_replace_all(
+        out,
+        r#"(?i)(?:인증번호|보안코드|otp|verification code|passcode)[\s:]*\d{4,8}\b"#,
+        "<redacted:otp>",
+    )
+    out
+}
+
+/// Single human halt latch (`OPERATOR_ONLY`).
+///
+/// Persisted atomically in `<runtime_dir>/pause_state.json`.
+/// Hard invariant: sole manual halt mechanism (`agent-iphone stop` / `agent-iphone resume`).
+@derive(Eq, Show, std.Json)
+pub struct PauseState {
+    pub paused: bool = false
+    pub reason: str = ""
+    pub paused_at_ms: u64 = 0
+    pub operator_only: bool = true
+}
+
+pub fn pause_state_path(runtime_dir: str) -> str {
+    std.path.join(runtime_dir, PAUSE_STATE_FILENAME)
+}
+
+/// Load `PauseState` from `<runtime_dir>/pause_state.json`.
+///
+/// Fails closed (`paused = true`) if the file exists on disk but is unreadable or corrupted.
+pub fn load_pause_state(runtime_dir: str) -> PauseState needs { std.sys.Fs } {
+    let path = pause_state_path(runtime_dir)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return PauseState {}
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return PauseState {
+                paused: true,
+                reason: "pause_state.json unreadable (fail-closed)",
+                paused_at_ms: 0,
+                operator_only: true,
+            }
+        }
+        std.Malformed { .. } => {
+            return PauseState {
+                paused: true,
+                reason: "pause_state.json invalid UTF-8 (fail-closed)",
+                paused_at_ms: 0,
+                operator_only: true,
+            }
+        }
+    }
+    try {
+        std.json.decode<PauseState>(raw)?
+    } catch {
+        std.json.Bad { .. } => PauseState {
+            paused: true,
+            reason: "pause_state.json corrupted JSON (fail-closed)",
+            paused_at_ms: 0,
+            operator_only: true,
+        },
+    }
+}
+
+/// Atomically persist `PauseState` to `<runtime_dir>/pause_state.json` (durable atomic rename, 0600 on new file).
+pub fn save_pause_state(runtime_dir: str, state: PauseState) needs { std.sys.Fs } fails { CoreError } {
+    try {
+        std.sys.Fs.make_dir_all(runtime_dir)?
+        let path = pause_state_path(runtime_dir)
+        let encoded = std.json.encode(state)
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed to persist pause_state.json"),
+    }
+}
+
+pub fn wall_epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1_000_000i64).to_u64()
+    }
+}
+
+/// Activate the single human halt latch (`OPERATOR_ONLY`).
+pub fn set_human_pause(runtime_dir: str, reason: str) -> PauseState needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let st = PauseState {
+        paused: true,
+        reason: reason.clone(),
+        paused_at_ms: wall_epoch_ms(),
+        operator_only: true,
+    }
+    save_pause_state(runtime_dir, st.clone())?
+    st
+}
+
+/// Clear the single human halt latch (`OPERATOR_ONLY`).
+pub fn clear_human_pause(runtime_dir: str) -> PauseState needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let st = PauseState {
+        paused: false,
+        reason: "",
+        paused_at_ms: wall_epoch_ms(),
+        operator_only: true,
+    }
+    save_pause_state(runtime_dir, st.clone())?
+    st
+}
+
+/// Bounded FIFO ring cache of `command_id` / `request_id` -> cached JSON response strings.
+/// Default capacity: `DEFAULT_IDEMPOTENCY_CACHE_CAPACITY` (256).
+pub struct IdempotencyCache {
+    pub capacity: u64 = DEFAULT_IDEMPOTENCY_CACHE_CAPACITY
+    pub order: Vec<str> = []
+    pub entries: Map<str, str> = Map.new<str, str>()
+}
+
+pub fn IdempotencyCache.new() -> IdempotencyCache {
+    IdempotencyCache {
+        capacity: DEFAULT_IDEMPOTENCY_CACHE_CAPACITY,
+        order: Vec.new<str>(),
+        entries: Map.new<str, str>(),
+    }
+}
+
+pub fn IdempotencyCache.with_capacity(cap: u64) -> IdempotencyCache {
+    let effective = if cap == 0u64 { 1u64 } else { cap }
+    IdempotencyCache {
+        capacity: effective,
+        order: Vec.with_capacity<str>(effective),
+        entries: Map.new<str, str>(),
+    }
+}
+
+pub fn IdempotencyCache.len(cache: IdempotencyCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn IdempotencyCache.is_empty(cache: IdempotencyCache) -> bool {
+    cache.entries.len() == 0u64
+}
+
+pub fn IdempotencyCache.contains(cache: IdempotencyCache, key: str) -> bool {
+    cache.entries.contains(key)
+}
+
+pub fn IdempotencyCache.get(cache: IdempotencyCache, key: str) -> Option<str> {
+    match cache.entries.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn IdempotencyCache.insert(mut cache: IdempotencyCache, key: str, value: str) {
+    if cache.entries.contains(key) {
+        cache.entries.insert(key.clone(), value.clone())
+        return
+    }
+    let cap = if cache.capacity == 0u64 { 1u64 } else { cache.capacity }
+    while cache.order.len() >= cap {
+        let evicted = cache.order[0].clone()
+        // Shift ring left by 1 (capacity <= 256 so O(cap) is tiny and zero-alloc).
+        let next_order = Vec.with_capacity<str>(cap)
+        for i in 1..cache.order.len() {
+            next_order.push(cache.order[i].clone())
+        }
+        cache.order = move next_order
+        let _ = cache.entries.remove(evicted)
+    }
+    cache.order.push(key.clone())
+    cache.entries.insert(key.clone(), value.clone())
+}
+
+pub fn IdempotencyCache.clear(mut cache: IdempotencyCache) {
+    cache.order.clear()
+    cache.entries = Map.new<str, str>()
+}
+
+/// Minimum-interval action rate limiter (`RATE_LIMITED`).
+pub struct ActionRateLimiter {
+    pub min_interval_ms: u64 = 0
+    pub last_action_ms: Option<u64> = .None
+}
+
+pub fn ActionRateLimiter.new(min_interval_ms: u64) -> ActionRateLimiter {
+    ActionRateLimiter {
+        min_interval_ms,
+        last_action_ms: .None,
+    }
+}
+
+/// Checks whether enough time has elapsed since the previous action and updates the timestamp.
+pub fn ActionRateLimiter.check_and_record(mut lim: ActionRateLimiter, now_ms: u64) fails { CoreError } {
+    if lim.min_interval_ms == 0u64 {
+        lim.last_action_ms = .Some(now_ms)
+        return
+    }
+    if lim.last_action_ms is .Some(prev) {
+        if now_ms >= prev {
+            let elapsed = now_ms - prev
+            if elapsed < lim.min_interval_ms {
+                fail CoreError.coded(
+                    "RATE_LIMITED",
+                    "Actions too fast (${elapsed}ms < ${lim.min_interval_ms}ms minimum interval).",
+                )
+            }
+        }
+    }
+    lim.last_action_ms = .Some(now_ms)
+}

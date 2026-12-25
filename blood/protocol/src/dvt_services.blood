@@ -1,0 +1,649 @@
+/// DVT Instruments service catalog, channel identifiers, DTX invocation builders,
+/// and bplist telemetry parsers (`ConditionInducer`, `graphics.opengl`, `Energy`, `sysmontap`).
+///
+/// Pure-Blood port of `crates/agent-iphone-protocol/src/dvt_services.rs` and
+/// `idevice::services::dvt::{condition_inducer, graphics, energy_monitor, sysmontap}`.
+namespace agent_iphone_protocol
+
+/// CoreDevice RSD / Lockdown DVT Instruments service names.
+pub const DVT_RSD_SERVICE: str = "com.apple.instruments.dtservicehub"
+pub const DVT_LOCKDOWN_SERVICE: str = "com.apple.instruments.remoteserver.DVTSecureSocketProxy"
+
+/// Canonical DVT channel identifiers.
+pub const DVT_CHANNEL_CONDITION_INDUCER: str =
+    "com.apple.instruments.server.services.ConditionInducer"
+pub const DVT_CHANNEL_GRAPHICS: str = "com.apple.instruments.server.services.graphics.opengl"
+pub const DVT_CHANNEL_ENERGY: str = "com.apple.xcode.debug-gauge-data-providers.Energy"
+pub const DVT_CHANNEL_SYSMONTAP: str = "com.apple.instruments.server.services.sysmontap"
+pub const DVT_CHANNEL_DEVICEINFO: str = "com.apple.instruments.server.services.deviceinfo"
+pub const DVT_CHANNEL_PROCESSCONTROL: str =
+    "com.apple.instruments.server.services.processcontrol"
+pub const DVT_CHANNEL_SCREENSHOT: str = "com.apple.instruments.server.services.screenshot"
+
+/// Sampling bounds for graphics / energy / sysmontap queries.
+pub const DVT_MIN_SAMPLE_DURATION_MS: u64 = 100u64
+pub const DVT_MAX_SAMPLE_DURATION_MS: u64 = 30_000u64
+pub const DVT_DEFAULT_SAMPLE_DURATION_MS: u64 = 1_000u64
+pub const DVT_MIN_SYSMONTAP_INTERVAL_MS: u64 = 100u64
+pub const DVT_MAX_SYSMONTAP_INTERVAL_MS: u64 = 5_000u64
+pub const DVT_DEFAULT_SYSMONTAP_INTERVAL_MS: u64 = 500u64
+
+priv fn dvt_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn ascii_lower_dvt(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Metadata entry describing one DVT Instruments channel.
+@derive(Eq, Show, std.Json)
+pub struct DvtServiceDescriptor {
+    pub short_name: str
+    pub channel: str
+    pub summary: str
+    pub supports_streaming: bool
+}
+
+/// One Condition Inducer profile inside a condition group (e.g. `SlowNetwork3G`).
+@derive(Eq, Show, std.Json)
+pub struct ConditionInducerProfileInfo {
+    pub identifier: str
+    pub description: str
+}
+
+/// One Condition Inducer group reported by `availableConditionInducers`.
+@derive(Eq, Show, std.Json)
+pub struct ConditionInducerGroupInfo {
+    pub identifier: str
+    pub is_active: bool
+    pub is_destructive: bool
+    pub profiles: Vec<ConditionInducerProfileInfo>
+}
+
+/// Sampled GPU / CoreAnimation frame-rate metrics from `graphics.opengl`.
+@derive(Eq, Show, std.Json)
+pub struct GraphicsMetrics {
+    pub fps: f64
+    pub core_animation_fps: Option<f64> = .None
+    pub gpu_device_utilization_pct: Option<f64> = .None
+    pub renderer_utilization_pct: Option<f64> = .None
+    pub tiler_utilization_pct: Option<f64> = .None
+    pub sample_count: u64 = 0u64
+}
+
+/// Sampled per-PID energy overhead from `debug-gauge-data-providers.Energy`.
+@derive(Eq, Show, std.Json)
+pub struct EnergyMetrics {
+    pub pid: i64
+    pub total_energy: f64
+    pub cpu_overhead: Option<f64> = .None
+    pub gpu_overhead: Option<f64> = .None
+    pub networking_overhead: Option<f64> = .None
+    pub display_overhead: Option<f64> = .None
+    pub sample_count: u64 = 0u64
+}
+
+/// Configuration for a `sysmontap` CPU/memory telemetry capture window.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SysmonTapConfig {
+    pub interval_ms: u64 = DVT_DEFAULT_SYSMONTAP_INTERVAL_MS
+    pub sample_duration_ms: u64 = DVT_DEFAULT_SAMPLE_DURATION_MS
+    pub include_processes: bool = true
+}
+
+/// One process CPU/memory snapshot from `sysmontap`.
+@derive(Eq, Show, std.Json)
+pub struct SysmonProcessSample {
+    pub pid: i64
+    pub name: str
+    pub cpu_usage_pct: f64
+    pub memory_bytes: u64
+}
+
+/// Aggregated system CPU/memory metrics from `sysmontap`.
+@derive(Eq, Show, std.Json)
+pub struct SysmonMetrics {
+    pub system_cpu_pct: f64
+    pub user_cpu_pct: f64
+    pub idle_cpu_pct: f64
+    pub total_memory_bytes: u64
+    pub used_memory_bytes: u64
+    pub sample_count: u64 = 0u64
+    pub top_processes: Vec<SysmonProcessSample> = []
+}
+
+/// Return the canonical catalog of supported DVT Instruments channels.
+pub fn dvt_service_catalog() -> Vec<DvtServiceDescriptor> {
+    [
+        DvtServiceDescriptor {
+            short_name: "condition_inducer",
+            channel: DVT_CHANNEL_CONDITION_INDUCER,
+            summary: "Network link conditioner, thermal & GPU state simulation",
+            supports_streaming: false,
+        },
+        DvtServiceDescriptor {
+            short_name: "graphics",
+            channel: DVT_CHANNEL_GRAPHICS,
+            summary: "CoreAnimation FPS and GPU/renderer/tiler utilization sampling",
+            supports_streaming: true,
+        },
+        DvtServiceDescriptor {
+            short_name: "energy",
+            channel: DVT_CHANNEL_ENERGY,
+            summary: "Per-process CPU/GPU/network/display energy gauge metrics",
+            supports_streaming: true,
+        },
+        DvtServiceDescriptor {
+            short_name: "sysmontap",
+            channel: DVT_CHANNEL_SYSMONTAP,
+            summary: "System CPU, memory, and per-process resource sampling",
+            supports_streaming: true,
+        },
+        DvtServiceDescriptor {
+            short_name: "deviceinfo",
+            channel: DVT_CHANNEL_DEVICEINFO,
+            summary: "Running processes, hardware info, and filesystem metadata",
+            supports_streaming: false,
+        },
+        DvtServiceDescriptor {
+            short_name: "processcontrol",
+            channel: DVT_CHANNEL_PROCESSCONTROL,
+            summary: "App launch, signal, and process lifecycle management",
+            supports_streaming: false,
+        },
+        DvtServiceDescriptor {
+            short_name: "screenshot",
+            channel: DVT_CHANNEL_SCREENSHOT,
+            summary: "DVT framebuffer PNG screenshot capture",
+            supports_streaming: false,
+        },
+    ]
+}
+
+/// Resolve either a short service alias (e.g. `"graphics"`, `"condition"`) or full channel
+/// identifier to its canonical DVT channel string.
+pub fn lookup_dvt_channel(name_or_channel: str) -> Option<str> {
+    let norm = ascii_lower_dvt(name_or_channel.trim()).replace("-", "_")
+    if norm == "condition_inducer" || norm == "condition" || norm == "network_conditioner" {
+        return .Some(DVT_CHANNEL_CONDITION_INDUCER)
+    }
+    if norm == "graphics" || norm == "fps" || norm == "gpu" {
+        return .Some(DVT_CHANNEL_GRAPHICS)
+    }
+    if norm == "energy" || norm == "power" || norm == "battery" {
+        return .Some(DVT_CHANNEL_ENERGY)
+    }
+    if norm == "sysmontap" || norm == "sysmon" || norm == "cpu" || norm == "memory" {
+        return .Some(DVT_CHANNEL_SYSMONTAP)
+    }
+    if norm == "deviceinfo" {
+        return .Some(DVT_CHANNEL_DEVICEINFO)
+    }
+    if norm == "processcontrol" {
+        return .Some(DVT_CHANNEL_PROCESSCONTROL)
+    }
+    if norm == "screenshot" {
+        return .Some(DVT_CHANNEL_SCREENSHOT)
+    }
+    let cat = dvt_service_catalog()
+    let i: u64 = 0u64
+    while i < cat.len() {
+        if ascii_lower_dvt(cat[i].channel) == norm {
+            return .Some(cat[i].channel.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Clamp a DVT sampling window duration to `[100, 30000]` ms.
+pub fn clamp_dvt_sample_duration_ms(ms: u64) -> u64 {
+    std.num.clamp<u64>(ms, DVT_MIN_SAMPLE_DURATION_MS, DVT_MAX_SAMPLE_DURATION_MS)
+}
+
+/// Clamp a `sysmontap` polling interval to `[100, 5000]` ms.
+pub fn clamp_sysmontap_interval_ms(ms: u64) -> u64 {
+    std.num.clamp<u64>(ms, DVT_MIN_SYSMONTAP_INTERVAL_MS, DVT_MAX_SYSMONTAP_INTERVAL_MS)
+}
+
+/// Validate non-empty Condition Inducer group and profile identifiers.
+pub fn validate_condition_inducer_ids(
+    condition_id: str,
+    profile_id: str,
+) -> bool fails { ProtocolError } {
+    if condition_id.trim().is_empty() {
+        fail dvt_err("dvt_invalid_condition", "condition_id must be non-empty")
+    }
+    if profile_id.trim().is_empty() {
+        fail dvt_err("dvt_invalid_profile", "profile_id must be non-empty")
+    }
+    true
+}
+
+// ============================================================================
+// DTX Wire Request Frame Builders
+// ============================================================================
+
+/// Build a DTX `_requestChannelWithCode:identifier:` frame on control channel `0`.
+pub fn build_dvt_open_channel_dtx(
+    identifier: u32,
+    channel_code: u32,
+    channel_name: str,
+) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("_requestChannelWithCode:identifier:")
+    let name_arch = encode_ns_keyed_archive_str(channel_name)
+    let aux: Vec<DtxAuxValue> = [
+        .U32 { value: channel_code },
+        .Archived { bytes: move name_arch },
+    ]
+    encode_dtx_invoke(identifier, 0i32, 0u32, true, aux.view_of(), sel.view_of())
+}
+
+/// Build a `ConditionInducer` `availableConditionInducers` DTX request frame.
+pub fn build_dvt_condition_list_dtx(identifier: u32, channel: i32) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("availableConditionInducers")
+    let empty_aux: Vec<DtxAuxValue> = []
+    encode_dtx_invoke(identifier, channel, 0u32, true, empty_aux.view_of(), sel.view_of())
+}
+
+/// Build a `ConditionInducer` `enableConditionWithIdentifier:profileIdentifier:` DTX request.
+pub fn build_dvt_condition_enable_dtx(
+    identifier: u32,
+    channel: i32,
+    condition_id: str,
+    profile_id: str,
+) -> Vec<u8> fails { ProtocolError } {
+    let _ = validate_condition_inducer_ids(condition_id, profile_id)?
+    let sel = encode_ns_keyed_archive_str("enableConditionWithIdentifier:profileIdentifier:")
+    let c_arch = encode_ns_keyed_archive_str(condition_id.trim())
+    let p_arch = encode_ns_keyed_archive_str(profile_id.trim())
+    let aux: Vec<DtxAuxValue> = [
+        .Archived { bytes: move c_arch },
+        .Archived { bytes: move p_arch },
+    ]
+    encode_dtx_invoke(identifier, channel, 0u32, true, aux.view_of(), sel.view_of())
+}
+
+/// Build a `ConditionInducer` `disableActiveCondition` DTX request frame.
+pub fn build_dvt_condition_disable_dtx(identifier: u32, channel: i32) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("disableActiveCondition")
+    let empty_aux: Vec<DtxAuxValue> = []
+    encode_dtx_invoke(identifier, channel, 0u32, true, empty_aux.view_of(), sel.view_of())
+}
+
+/// Build a `graphics.opengl` `startSamplingAtTimeInterval:` DTX request frame.
+pub fn build_dvt_graphics_start_dtx(
+    identifier: u32,
+    channel: i32,
+    interval_secs: f64,
+) -> Vec<u8> {
+    let clean_interval = if interval_secs.is_finite() && interval_secs > 0.0 {
+        std.f64.clamp(interval_secs, 0.05, 5.0)
+    } else {
+        0.5
+    }
+    let sel = encode_ns_keyed_archive_str("startSamplingAtTimeInterval:")
+    let aux: Vec<DtxAuxValue> = [.Double { value: clean_interval }]
+    encode_dtx_invoke(identifier, channel, 0u32, true, aux.view_of(), sel.view_of())
+}
+
+/// Build a `graphics.opengl` `stopSampling` DTX request frame.
+pub fn build_dvt_graphics_stop_dtx(identifier: u32, channel: i32) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("stopSampling")
+    let empty_aux: Vec<DtxAuxValue> = []
+    encode_dtx_invoke(identifier, channel, 0u32, true, empty_aux.view_of(), sel.view_of())
+}
+
+/// Build an `Energy` `startSamplingForPIDs:` DTX request frame for a single positive PID.
+pub fn build_dvt_energy_start_dtx(
+    identifier: u32,
+    channel: i32,
+    pid: i64,
+) -> Vec<u8> fails { ProtocolError } {
+    if pid <= 0 {
+        fail dvt_err("dvt_invalid_pid", "energy monitoring requires a positive PID, got $pid")
+    }
+    let sel = encode_ns_keyed_archive_str("startSamplingForPIDs:")
+    let pid_arch = encode_ns_keyed_archive_value(.Array { items: [.Int { value: pid }] })
+    let aux: Vec<DtxAuxValue> = [.Archived { bytes: move pid_arch }]
+    encode_dtx_invoke(identifier, channel, 0u32, true, aux.view_of(), sel.view_of())
+}
+
+/// Build an `Energy` `sampleAttributes:forPIDs:` DTX request frame for a single positive PID.
+pub fn build_dvt_energy_sample_dtx(
+    identifier: u32,
+    channel: i32,
+    pid: i64,
+) -> Vec<u8> fails { ProtocolError } {
+    if pid <= 0 {
+        fail dvt_err("dvt_invalid_pid", "energy sampling requires a positive PID, got $pid")
+    }
+    let sel = encode_ns_keyed_archive_str("sampleAttributes:forPIDs:")
+    let attrs_arch = encode_ns_keyed_archive_value(.Array {
+        items: [
+            .Str { value: "energy.cost" },
+            .Str { value: "energy.cpu.overhead" },
+            .Str { value: "energy.gpu.overhead" },
+            .Str { value: "energy.networking.overhead" },
+            .Str { value: "energy.display.overhead" },
+        ],
+    })
+    let pid_arch = encode_ns_keyed_archive_value(.Array { items: [.Int { value: pid }] })
+    let aux: Vec<DtxAuxValue> = [
+        .Archived { bytes: move attrs_arch },
+        .Archived { bytes: move pid_arch },
+    ]
+    encode_dtx_invoke(identifier, channel, 0u32, true, aux.view_of(), sel.view_of())
+}
+
+/// Build a `sysmontap` `start` DTX request frame.
+pub fn build_dvt_sysmontap_start_dtx(identifier: u32, channel: i32) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("start")
+    let empty_aux: Vec<DtxAuxValue> = []
+    encode_dtx_invoke(identifier, channel, 0u32, true, empty_aux.view_of(), sel.view_of())
+}
+
+/// Build a `sysmontap` `stop` DTX request frame.
+pub fn build_dvt_sysmontap_stop_dtx(identifier: u32, channel: i32) -> Vec<u8> {
+    let sel = encode_ns_keyed_archive_str("stop")
+    let empty_aux: Vec<DtxAuxValue> = []
+    encode_dtx_invoke(identifier, channel, 0u32, true, empty_aux.view_of(), sel.view_of())
+}
+
+// ============================================================================
+// Bplist Telemetry Response Parsers
+// ============================================================================
+
+priv fn bplist_as_f64(v: BplistValue) -> Option<f64> {
+    match v {
+        .Real(f) => if f.is_finite() { .Some(f) } else { .None },
+        .Int(n) => .Some(n.to_f64()),
+        .UInt(u) => .Some(u.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn bplist_dict_f64(d: BplistValue, key: str) -> Option<f64> {
+    match d.dict_get(key) {
+        .Some(v) => bplist_as_f64(v),
+        .None => .None,
+    }
+}
+
+/// Parse `ConditionInducer` `availableConditionInducers` bplist array into structured groups.
+pub fn parse_condition_groups_bplist(val: BplistValue) -> Vec<ConditionInducerGroupInfo> {
+    let out: Vec<ConditionInducerGroupInfo> = []
+    let .Some(items) = val.as_array() else { return out }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        let ident = match item.dict_get("identifier") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if !ident.is_empty() {
+            let is_active = match item.dict_get("isActive") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            let is_destructive = match item.dict_get("isDestructive") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            let profiles: Vec<ConditionInducerProfileInfo> = []
+            if item.dict_get("profiles") is .Some(pv) {
+                if pv.as_array() is .Some(parr) {
+                    let pi: u64 = 0u64
+                    while pi < parr.len() {
+                        let p = parr[pi]
+                        let pid_str = match p.dict_get("identifier") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        let pdesc = match p.dict_get("description") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        if !pid_str.is_empty() {
+                            profiles.push(ConditionInducerProfileInfo {
+                                identifier: pid_str,
+                                description: pdesc,
+                            })
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+            }
+            out.push(ConditionInducerGroupInfo {
+                identifier: ident,
+                is_active,
+                is_destructive,
+                profiles: move profiles,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parse a `graphics.opengl` sample dictionary into `GraphicsMetrics`.
+pub fn parse_graphics_metrics_bplist(val: BplistValue) -> GraphicsMetrics {
+    let ca_fps = bplist_dict_f64(val.clone(), "CoreAnimationFramesPerSecond")
+    let raw_fps = bplist_dict_f64(val.clone(), "FPS") ?? (ca_fps ?? 0.0)
+    let gpu = bplist_dict_f64(val.clone(), "Device Utilization %")
+    let rend = bplist_dict_f64(val.clone(), "Renderer Utilization %")
+    let tiler = bplist_dict_f64(val, "Tiler Utilization %")
+    GraphicsMetrics {
+        fps: raw_fps,
+        core_animation_fps: ca_fps,
+        gpu_device_utilization_pct: gpu,
+        renderer_utilization_pct: rend,
+        tiler_utilization_pct: tiler,
+        sample_count: 1u64,
+    }
+}
+
+/// Parse an `Energy` sample dictionary for `pid` into `EnergyMetrics`.
+pub fn parse_energy_metrics_bplist(pid: i64, val: BplistValue) -> EnergyMetrics {
+    let pid_key = std.text.show<i64>(pid)
+    let target = match val.dict_get(pid_key) {
+        .Some(inner) => inner,
+        .None => val.clone(),
+    }
+    let total = bplist_dict_f64(target.clone(), "energy.cost")
+        ?? (bplist_dict_f64(target.clone(), "totalEnergy") ?? 0.0)
+    EnergyMetrics {
+        pid,
+        total_energy: total,
+        cpu_overhead: bplist_dict_f64(target.clone(), "energy.cpu.overhead"),
+        gpu_overhead: bplist_dict_f64(target.clone(), "energy.gpu.overhead"),
+        networking_overhead: bplist_dict_f64(target.clone(), "energy.networking.overhead"),
+        display_overhead: bplist_dict_f64(target, "energy.display.overhead"),
+        sample_count: 1u64,
+    }
+}
+
+/// Parse a `sysmontap` sample dictionary into `SysmonMetrics`.
+pub fn parse_sysmon_metrics_bplist(val: BplistValue) -> SysmonMetrics {
+    let sys_cpu = bplist_dict_f64(val.clone(), "SystemCPUUsage") ?? 0.0
+    let usr_cpu = bplist_dict_f64(val.clone(), "UserCPUUsage") ?? 0.0
+    let idle_cpu = bplist_dict_f64(val.clone(), "IdleCPUUsage")
+        ?? std.f64.max(0.0, 100.0 - sys_cpu - usr_cpu)
+    let total_mem = match val.dict_get("TotalMemoryBytes") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let used_mem = match val.dict_get("UsedMemoryBytes") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let procs: Vec<SysmonProcessSample> = []
+    if val.dict_get("Processes") is .Some(pv) {
+        if pv.as_array() is .Some(parr) {
+            let i: u64 = 0u64
+            while i < parr.len() {
+                let p = parr[i]
+                let ppid = match p.dict_get("pid") {
+                    .Some(v) => v.as_i64() ?? 0,
+                    .None => 0,
+                }
+                let pname = match p.dict_get("name") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let pcpu = bplist_dict_f64(p.clone(), "cpuUsage") ?? 0.0
+                let pmem = match p.dict_get("memoryBytes") {
+                    .Some(v) => v.as_u64() ?? 0u64,
+                    .None => 0u64,
+                }
+                if ppid > 0 || !pname.is_empty() {
+                    procs.push(SysmonProcessSample {
+                        pid: ppid,
+                        name: pname,
+                        cpu_usage_pct: pcpu,
+                        memory_bytes: pmem,
+                    })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    SysmonMetrics {
+        system_cpu_pct: sys_cpu,
+        user_cpu_pct: usr_cpu,
+        idle_cpu_pct: idle_cpu,
+        total_memory_bytes: total_mem,
+        used_memory_bytes: used_mem,
+        sample_count: 1u64,
+        top_processes: move procs,
+    }
+}
+
+test "proto_dvt_services_catalog_dtx_and_bplist_parsers" {
+    let cat = dvt_service_catalog()
+    assert cat.len() == 7u64
+    assert lookup_dvt_channel("condition_inducer") == .Some(DVT_CHANNEL_CONDITION_INDUCER)
+    assert lookup_dvt_channel("fps") == .Some(DVT_CHANNEL_GRAPHICS)
+    assert lookup_dvt_channel("battery") == .Some(DVT_CHANNEL_ENERGY)
+    assert lookup_dvt_channel("sysmon") == .Some(DVT_CHANNEL_SYSMONTAP)
+    assert lookup_dvt_channel("unknown-svc") == .None
+
+    assert clamp_dvt_sample_duration_ms(10u64) == DVT_MIN_SAMPLE_DURATION_MS
+    assert clamp_dvt_sample_duration_ms(999_999u64) == DVT_MAX_SAMPLE_DURATION_MS
+    assert clamp_sysmontap_interval_ms(25u64) == DVT_MIN_SYSMONTAP_INTERVAL_MS
+
+    // DTX open channel & ConditionInducer enable frame roundtrip.
+    let open_wire = build_dvt_open_channel_dtx(1u32, 2u32, DVT_CHANNEL_GRAPHICS)
+    let (open_msg, open_n) = decode_dtx_stream_message(open_wire.view_of())?
+    assert open_n == open_wire.len()
+    assert extract_dtx_selector(open_msg) == "_requestChannelWithCode:identifier:"
+
+    let cond_wire = build_dvt_condition_enable_dtx(2u32, 3i32, "SlowNetworkCondition", "SlowNetwork3G")?
+    let (cond_msg, cond_n) = decode_dtx_stream_message(cond_wire.view_of())?
+    assert cond_n == cond_wire.len()
+    assert extract_dtx_selector(cond_msg) == "enableConditionWithIdentifier:profileIdentifier:"
+    let bad_cond: Result<Vec<u8>, ProtocolError> = try build_dvt_condition_enable_dtx(2u32, 3i32, "", "SlowNetwork3G")
+    assert bad_cond.is_err()
+
+    let bad_energy: Result<Vec<u8>, ProtocolError> = try build_dvt_energy_start_dtx(3u32, 4i32, 0)
+    assert bad_energy.is_err()
+
+    // ConditionInducer bplist parser roundtrip.
+    let cond_bp = BplistValue.Array {
+        items: [
+            .Dict {
+                entries: [
+                    ("identifier", .Str { value: "SlowNetworkCondition" }),
+                    ("isActive", .Bool { value: false }),
+                    ("isDestructive", .Bool { value: false }),
+                    (
+                        "profiles",
+                        .Array {
+                            items: [
+                                .Dict {
+                                    entries: [
+                                        ("identifier", .Str { value: "SlowNetwork3G" }),
+                                        ("description", .Str { value: "3G Network" }),
+                                    ],
+                                },
+                            ],
+                        },
+                    ),
+                ],
+            },
+        ],
+    }
+    let cond_enc = encode_bplist(cond_bp)
+    let groups = parse_condition_groups_bplist(parse_bplist(cond_enc.view_of())?)
+    assert groups.len() == 1u64
+    assert groups[0].identifier == "SlowNetworkCondition"
+    assert groups[0].profiles.len() == 1u64
+    assert groups[0].profiles[0].identifier == "SlowNetwork3G"
+
+    // Graphics, Energy, and SysmonTap bplist parsers.
+    let gfx = parse_graphics_metrics_bplist(.Dict {
+        entries: [
+            ("CoreAnimationFramesPerSecond", .Real { value: 119.5 }),
+            ("Device Utilization %", .Int { value: 24 }),
+            ("Renderer Utilization %", .Int { value: 18 }),
+        ],
+    })
+    assert gfx.fps == 119.5
+    assert gfx.gpu_device_utilization_pct == .Some(24.0)
+
+    let nrg = parse_energy_metrics_bplist(4242, .Dict {
+        entries: [
+            (
+                "4242",
+                .Dict {
+                    entries: [
+                        ("energy.cost", .Real { value: 3.25 }),
+                        ("energy.cpu.overhead", .Real { value: 1.5 }),
+                    ],
+                },
+            ),
+        ],
+    })
+    assert nrg.pid == 4242
+    assert nrg.total_energy == 3.25
+    assert nrg.cpu_overhead == .Some(1.5)
+
+    let sys = parse_sysmon_metrics_bplist(.Dict {
+        entries: [
+            ("SystemCPUUsage", .Real { value: 12.0 }),
+            ("UserCPUUsage", .Real { value: 28.0 }),
+            ("TotalMemoryBytes", .UInt { value: 6_442_450_944u64 }),
+            ("UsedMemoryBytes", .UInt { value: 3_221_225_472u64 }),
+            (
+                "Processes",
+                .Array {
+                    items: [
+                        .Dict {
+                            entries: [
+                                ("pid", .Int { value: 4242 }),
+                                ("name", .Str { value: "MobileSafari" }),
+                                ("cpuUsage", .Real { value: 14.5 }),
+                                ("memoryBytes", .UInt { value: 268_435_456u64 }),
+                            ],
+                        },
+                    ],
+                },
+            ),
+        ],
+    })
+    assert sys.idle_cpu_pct == 60.0
+    assert sys.top_processes.len() == 1u64
+    assert sys.top_processes[0].name == "MobileSafari"
+}

@@ -1,0 +1,294 @@
+/// Unix Domain Socket JSON-RPC 2.0 daemon IPC (`std.sys.Unix` + `std.sys.Net`).
+///
+/// Uses `std.sys.Unix.listen_with_mode(path, backlog, 0o600)` for atomic owner-only socket creation,
+/// `std.sys.Unix.peer(fd)` for unforgeable kernel `SO_PEERCRED` PID/UID/GID inspection, and
+/// newline-delimited JSON-RPC framing bounded by `MAX_IPC_FRAME_BYTES` (4 MiB).
+namespace agent_iphone_core
+
+pub const MAX_IPC_FRAME_BYTES: u64 = 4_194_304
+pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 45
+pub const SOCKET_ENV_VAR: str = "AGENT_IPHONE_SOCKET"
+pub const IDLE_STREAM_TIMEOUT_ENV: str = "AGENT_IPHONE_IDLE_STREAM_TIMEOUT"
+pub const IDLE_KEEP_AWAKE_TIMEOUT_ENV: str = "AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT"
+pub const OPERATOR_UID_ENV: str = "AGENT_IPHONE_OPERATOR_UID"
+
+/// Unforgeable kernel peer credentials (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
+@derive(Copy, Eq, Show, std.Json)
+pub struct PeerCredentials {
+    pub pid: Option<u32> = .None
+    pub uid: Option<u32> = .None
+    pub gid: Option<u32> = .None
+}
+
+/// Runtime configuration for `agent-iphone daemon start`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DaemonConfig {
+    pub idle_stream_timeout_s: f64 = 45.0
+    pub idle_keep_awake_timeout_s: f64 = 0.0
+    pub operator_uid: Option<u32> = .None
+}
+
+pub fn DaemonConfig.default() -> DaemonConfig {
+    DaemonConfig {}
+}
+
+/// Resolve the default daemon Unix domain socket path (`$AGENT_IPHONE_SOCKET` or `<runtime_dir>/daemon.sock`).
+pub fn default_ipc_endpoint() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(SOCKET_ENV_VAR) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    std.path.join(resolve_runtime_dir(), "daemon.sock")
+}
+
+priv fn clamp_timeout_with_margin(timeout_param: f64, default_s: f64, max_s: f64) -> u64 {
+    let base = if std.f64.is_finite(timeout_param) && timeout_param > 0.0 {
+        timeout_param
+    } else {
+        default_s
+    }
+    let clamped = if base < 1.0 {
+        1.0
+    } else if base > max_s {
+        max_s
+    } else {
+        base
+    }
+    (clamped + 30.0).to_u64()
+}
+
+/// Compute a safe client-side IPC timeout (seconds) for a daemon JSON-RPC call.
+pub fn recommended_ipc_timeout_secs(method: str, timeout_param: f64) -> u64 {
+    match method {
+        "ping" | "daemon_status" | "capabilities" | "phone_capabilities" | "daemon_sleep" | "daemon_shutdown" => 15u64,
+        "control_lock" | "phone_control_lock" => {
+            if std.f64.is_finite(timeout_param) && timeout_param > 0.0 {
+                clamp_timeout_with_margin(timeout_param, 300.0, 3600.0)
+            } else {
+                20u64
+            }
+        }
+        "wait_ready" | "wait-ready" | "watch_ready" | "watch-ready" | "phone_wait_ready" => {
+            clamp_timeout_with_margin(timeout_param, 600.0, 3600.0)
+        }
+        "wait" | "phone_wait" => clamp_timeout_with_margin(timeout_param, 15.0, 3600.0),
+        "wait_auth" | "phone_wait_auth" => clamp_timeout_with_margin(timeout_param, 120.0, 3600.0),
+        "audio_capture" | "phone_audio_capture" => clamp_timeout_with_margin(timeout_param, 5.0, 120.0),
+        "script" | "phone_script" => clamp_timeout_with_margin(timeout_param, 30.0, 300.0),
+        "batch" | "phone_batch" => 120u64,
+        "observe" | "phone_observe" | "crashes" | "phone_crashes" | "qa" | "phone_qa" => 75u64,
+        "push" | "push_file" | "phone_push" | "pull" | "pull_file" | "phone_pull" => 120u64,
+        _ => DEFAULT_IPC_TIMEOUT_SECS,
+    }
+}
+
+/// Extract `PeerCredentials` from a connected Unix domain socket using kernel `SO_PEERCRED`.
+pub fn peer_credentials_of(fd: std.os.Fd) -> PeerCredentials needs { std.sys.Unix } {
+    let raw_peer: Option<std.os.UnixPeer> = try {
+        .Some(std.sys.Unix.peer(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match raw_peer {
+        .Some(p) => {
+            let pid_opt: Option<u32> = match p.pid() {
+                .Some(raw_pid) => if raw_pid > 0i32 { .Some(raw_pid.to_u32()) } else { .None },
+                .None => .None,
+            }
+            PeerCredentials {
+                pid: pid_opt,
+                uid: .Some(p.uid()),
+                gid: .Some(p.gid()),
+            }
+        }
+        .None => PeerCredentials {},
+    }
+}
+
+/// Read one newline-delimited UTF-8 frame from `fd`, bounded by `MAX_IPC_FRAME_BYTES`.
+/// Returns `.None` on clean EOF before any bytes arrive.
+priv fn recv_ipc_line(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { CoreError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let limit = MAX_IPC_FRAME_BYTES + 1u64
+    loop {
+        if buf.len() >= limit {
+            fail CoreError.coded(
+                "IPC_FRAME_TOO_LARGE",
+                "Incoming IPC JSON-RPC frame exceeded maximum size of ${MAX_IPC_FRAME_BYTES} bytes.",
+            )
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "IPC socket recv failed"),
+        }
+        if n == 0u64 {
+            if buf.is_empty() {
+                return .None
+            }
+            break
+        }
+        let view = chunk.view_of()
+        let found_nl = false
+        for i in 0..view.len() {
+            let b = view[i]
+            if b == 10u8 {
+                found_nl = true
+                break
+            }
+            if b != 13u8 {
+                buf.push_byte(b)
+            }
+            if buf.len() > MAX_IPC_FRAME_BYTES {
+                fail CoreError.coded(
+                    "IPC_FRAME_TOO_LARGE",
+                    "Incoming IPC JSON-RPC frame exceeded maximum size of ${MAX_IPC_FRAME_BYTES} bytes.",
+                )
+            }
+        }
+        if found_nl {
+            break
+        }
+    }
+    let line = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CoreError.coded("INVALID_JSON_RPC", "Invalid UTF-8 in IPC frame"),
+    }
+    .Some(line)
+}
+
+priv fn send_ipc_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { CoreError } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    if !line.ends_with("\n") {
+        out.push_byte(10u8)
+    }
+    try {
+        std.sys.Net.send(fd, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "IPC socket send failed"),
+    }
+}
+
+/// Send one newline-delimited JSON-RPC 2.0 request line over a Unix Domain Socket and return the response line.
+pub fn ipc_call_raw(
+    socket_path: str,
+    request_line: str,
+) -> str needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded(
+                "IPC_UNREACHABLE",
+                "Failed connecting to daemon Unix socket ${socket_path}",
+            )
+        }
+    }
+    defer {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    }
+    send_ipc_line(fd, request_line)?
+    match recv_ipc_line(fd)? {
+        .Some(resp) => resp,
+        .None => fail CoreError.coded("IPC_CLOSED", "Daemon closed connection before responding"),
+    }
+}
+
+priv fn is_shutdown_request(line: str) -> bool {
+    let parsed = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match parsed.get_view("method") {
+        .Some(mv) => match mv.as_str() {
+            .Some(m) => m.trim() == "daemon_shutdown",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Bind a `0o600` Unix Domain Socket listener at `socket_path` (creating parent dirs and removing any stale socket).
+pub fn ipc_bind_listener(
+    socket_path: str,
+) -> std.os.Fd from {} needs { std.sys.Fs, std.sys.Unix } fails { CoreError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(socket_path)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed creating socket parent dir ${parent}"),
+            }
+        }
+    }
+    let exists = try { std.sys.Fs.exists(socket_path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove(socket_path)? } catch { std.sys.IoError { .. } => () }
+    }
+    try {
+        std.sys.Unix.listen_with_mode(socket_path, 64i32, 0o600u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded("IO_ERROR", "Failed binding 0600 Unix socket ${socket_path}")
+        }
+    }
+}
+
+/// Serve JSON-RPC 2.0 requests on an already-bound `listener` until `"daemon_shutdown"` or accept error,
+/// then close `listener` and unlink `socket_path`.
+pub fn ipc_serve_listener(
+    move listener: std.os.Fd,
+    socket_path: str,
+    handler: |str, PeerCredentials| -> str,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { CoreError } {
+    defer {
+        let _ = try { std.sys.Net.close(move listener)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(socket_path)? } catch { std.sys.IoError { .. } => () }
+    }
+    let stop = false
+    while !stop {
+        let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+        let conn = match move conn_res {
+            .Ok(fd) => move fd,
+            .Err(_) => break,
+        }
+        let peer = peer_credentials_of(conn)
+        let req_res: Result<Option<str>, CoreError> = try recv_ipc_line(conn)
+        match req_res {
+            .Ok(.Some(line)) => {
+                if is_shutdown_request(line) {
+                    stop = true
+                }
+                let reply = handler(line, peer)
+                let _ = try { send_ipc_line(conn, reply)? } catch { CoreError { .. } => () }
+            }
+            .Ok(.None) => ()
+            .Err(err) => {
+                let err_resp = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":${err.to_json_envelope()}}"
+                let _ = try { send_ipc_line(conn, err_resp)? } catch { CoreError { .. } => () }
+            }
+        }
+        let _ = try { std.sys.Net.close(move conn)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Bind a `0o600` Unix Domain Socket at `socket_path` and run the JSON-RPC 2.0 server loop
+/// until a `"daemon_shutdown"` request is received or the listener closes.
+pub fn ipc_serve_loop(
+    socket_path: str,
+    handler: |str, PeerCredentials| -> str,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let listener = ipc_bind_listener(socket_path)?
+    ipc_serve_listener(move listener, socket_path, handler)?
+}

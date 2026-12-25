@@ -1,0 +1,251 @@
+/// Interactive Local Studio & Web Live Mirror server (`agent-iphone studio` / `serve-mirror`)
+/// over `std.sys.Net` TCP.
+///
+/// Serves the v0.5.0 zero-CDN self-contained dark-mode Studio viewer at `/` & `/studio`,
+/// plus `/api/status`, `/api/ax`, `/api/frame`, `/api/pause`, `/api/resume`, `/api/curtain`,
+/// `/api/say`, and `/healthz`.
+///
+/// Mirrors `crates/agent-iphone-cli/src/mirror.rs`.
+namespace agent_iphone_cli
+
+pub struct MirrorConfig {
+    pub bind_port: u16 = 8765u16
+    pub max_requests: u64 = 0u64
+    pub include_image: bool = true
+    pub title: str = "agent-iphone Studio"
+}
+
+/// Render the v0.5.0 zero-CDN self-contained dark-mode Studio viewer HTML/CSS/JS.
+pub fn render_studio_viewer_html(title: str, udid: str) -> str {
+    let head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${title}</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1117;color:#eef2ff;display:flex;flex-direction:column;align-items:center;padding:14px;gap:10px}.lock-banner{width:100%;max-width:1020px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 14px;border-radius:12px;border:1px solid #2b3347;background:#151924;box-sizing:border-box;font-size:13px}.lock-banner.paused{border-color:#ef4444;background:rgba(127,29,29,0.28)}.lock-banner.curtain-on{border-color:#3a5cff}.banner-group{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.indicator-pill{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#1e2433;color:#cbd5e1}.indicator-pill.ok{background:#064e3b;color:#a7f3d0}.indicator-pill.danger{background:#7f1d1d;color:#fecaca}.indicator-pill.curtain{background:#1e3a8a;color:#bfdbfe}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:1020px}button{border:0;border-radius:8px;padding:8px 12px;font-weight:600;cursor:pointer;font-size:13px}.takeover{background:#ef4444;color:#fff}.resume{background:#10b981;color:#fff}.curtain{background:#3a5cff;color:#fff}.send-btn{background:#6366f1;color:#fff}.key-btn{background:#263047;color:#eef2ff;padding:7px 10px}.pill{padding:6px 10px;border-radius:999px;background:#1e2433;font-size:12px}.check-pill{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:999px;background:#1e2433;font-size:12px;cursor:pointer}.studio-grid{width:100%;max-width:1020px;display:flex;gap:16px;align-items:flex-start;justify-content:center;flex-wrap:wrap}.studio-left{display:flex;flex-direction:column;align-items:center;gap:10px}.studio-right{flex:1;min-width:300px;max-width:580px;display:flex;flex-direction:column;gap:12px}.panel{background:#151924;border:1px solid #2b3347;border-radius:14px;padding:12px;box-sizing:border-box}.panel h3{margin:0 0 8px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.04em;color:#94a3b8;display:flex;justify-content:space-between;align-items:center}.stage{width:390px;min-height:660px;border:2px solid #2b3347;border-radius:18px;background:#151924;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}canvas#screen{max-width:100%;max-height:78vh;display:block;border-radius:12px}#somOverlaySvg{position:absolute;inset:0;width:100%;height:100%;z-index:14;pointer-events:none;display:none}#somOverlaySvg.interactive{pointer-events:auto;display:block}.som-box{fill:rgba(56,189,248,0.08);stroke:rgba(56,189,248,0.75);stroke-width:1.5;cursor:pointer}.som-box:hover,.som-box.selected{fill:rgba(251,191,36,0.22);stroke:#fbbf24;stroke-width:2.5}#curtainBanner{display:none;position:absolute;inset:0;background:rgba(15,17,23,0.95);align-items:center;justify-content:center;text-align:center;padding:24px;font-size:16px;z-index:18}.inspector-kv{display:grid;grid-template-columns:84px 1fr;gap:6px 8px;font-size:12px;margin-bottom:10px}.inspector-kv .k{color:#94a3b8}.inspector-kv .v{color:#f8fafc;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}.copy-row{display:flex;gap:6px;flex-wrap:wrap}.action-feed{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;font-size:12px}.action-row{display:flex;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:8px;background:#0f1117;border:1px solid #22293b}.action-meta{color:#94a3b8;font-size:11px}.steer-bar{width:390px;display:flex;gap:8px}.steer-bar input{flex:1;padding:10px 12px;border-radius:8px;border:1px solid #2b3347;background:#151924;color:#eef2ff;font-size:14px}.scrubber{width:100%;max-width:1020px;display:flex;flex-direction:column;gap:10px}.scrubber-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.scrubber-controls input[type=range]{flex:1;min-width:180px}pre#meta,pre#stepMeta{margin:0;padding:10px;border-radius:8px;background:#0f1117;color:#cbd5e1;font-size:11px;max-height:180px;overflow:auto}</style></head>"
+    let body = "<body><div id=\"studioLockBanner\" class=\"lock-banner\"><div class=\"banner-group\"><strong>${title}</strong><span class=\"pill\">${udid}</span><span id=\"lockHolderPill\" class=\"indicator-pill\">Lock: unlocked</span><span id=\"takeoverStatePill\" class=\"indicator-pill ok\">AI Ready</span></div><div class=\"banner-group\"><span id=\"curtainIndicator\" class=\"indicator-pill\">Privacy Curtain: OFF</span></div></div><div class=\"toolbar\"><button class=\"takeover\" type=\"button\" onclick=\"takeOver()\">One-Click Take Over</button><button class=\"resume\" type=\"button\" onclick=\"resumeAi()\">Resume AI</button><button class=\"curtain\" type=\"button\" onclick=\"toggleCurtain()\">Privacy Curtain</button><label class=\"check-pill\"><input id=\"somOverlayToggle\" type=\"checkbox\" onchange=\"toggleSomOverlay()\"> AX/SoM Overlay</label><button class=\"key-btn\" id=\"refresh\" type=\"button\" onclick=\"pull()\">Refresh</button><span id=\"statusPill\" class=\"pill\">Live</span></div><div class=\"studio-grid\"><div class=\"studio-left\"><div id=\"stage\" class=\"stage\"><canvas id=\"screen\" width=\"393\" height=\"852\"></canvas><svg id=\"somOverlaySvg\" viewBox=\"0 0 393 852\" preserveAspectRatio=\"none\"></svg><div id=\"curtainBanner\">Privacy Curtain Active -- Screen Redacted</div></div><form id=\"steerForm\" class=\"steer-bar\" onsubmit=\"sendSteer(event)\"><input id=\"steerInput\" type=\"text\" placeholder=\"Steer agent mid-run (/api/say)...\" autocomplete=\"off\"><button class=\"send-btn\" type=\"submit\">Say</button></form></div><div class=\"studio-right\"><div id=\"elementInspector\" class=\"panel\"><h3>Element Inspector <span id=\"elementCountBadge\" class=\"action-meta\">0 elements</span></h3><div id=\"inspectorEmpty\" class=\"action-meta\">Enable AX/SoM Overlay and click any highlighted element to copy @eN, selector, or coordinates.</div><div id=\"inspectorBody\" style=\"display:none\"><div class=\"inspector-kv\"><div class=\"k\">Ref</div><div id=\"insRef\" class=\"v\"></div><div class=\"k\">Role / Label</div><div id=\"insLabel\" class=\"v\"></div><div class=\"k\">Coords</div><div id=\"insCoords\" class=\"v\"></div><div class=\"k\">CLI Tap</div><div id=\"insTapCmd\" class=\"v\"></div></div><div class=\"copy-row\"><button class=\"key-btn\" type=\"button\" onclick=\"copyIns('ref')\">Copy @eN</button><button class=\"key-btn\" type=\"button\" onclick=\"copyIns('coords')\">Copy Coords</button><button class=\"send-btn\" type=\"button\" onclick=\"copyIns('cmd')\">Copy CLI</button></div></div></div><div class=\"panel\"><h3>Live Action Feed <span id=\"actionFeedCount\" class=\"action-meta\">0 recent</span></h3><div id=\"actionFeedList\" class=\"action-feed\"><div class=\"action-meta\">Ready.</div></div></div><div class=\"panel\"><h3>Frame Metadata</h3><pre id=\"meta\">Loading...</pre></div></div></div><div id=\"trajectoryScrubber\" class=\"panel scrubber\"><h3>Trajectory Step Scrubber <span id=\"scrubberSummary\" class=\"action-meta\">Live session</span></h3><div class=\"scrubber-controls\"><button class=\"key-btn\" type=\"button\" onclick=\"scrubDelta(-1)\">Prev</button><input id=\"stepSlider\" type=\"range\" min=\"0\" max=\"0\" value=\"0\" oninput=\"renderStep(Number(this.value))\"><button class=\"key-btn\" type=\"button\" onclick=\"scrubDelta(1)\">Next</button><span id=\"stepPositionLabel\" class=\"pill\">Step 0 / 0</span></div><pre id=\"stepMeta\">No steps recorded yet.</pre></div>"
+    let script = "<script>var curtainOn=false,studioEls=[],selEl=null,feedRows=[];function logFeed(msg){feedRows.unshift({ts:new Date().toISOString().slice(11,19),msg:msg});if(feedRows.length>25)feedRows.pop();document.getElementById('actionFeedCount').textContent=feedRows.length+' recent';document.getElementById('actionFeedList').innerHTML=feedRows.map(function(r){return '<div class=\"action-row\"><span>'+r.msg+'</span><span class=\"action-meta\">'+r.ts+'</span></div>';}).join('');document.getElementById('stepSlider').max=Math.max(0,feedRows.length-1);document.getElementById('stepPositionLabel').textContent='Step '+(feedRows.length?1:0)+' / '+feedRows.length;document.getElementById('stepMeta').textContent=JSON.stringify(feedRows[0]||{},null,2);}function scrubDelta(d){var sl=document.getElementById('stepSlider');var next=Math.max(0,Math.min(Number(sl.max),Number(sl.value)+d));sl.value=String(next);renderStep(next);}function renderStep(idx){document.getElementById('stepPositionLabel').textContent='Step '+(feedRows.length?(idx+1):0)+' / '+feedRows.length;document.getElementById('stepMeta').textContent=JSON.stringify(feedRows[idx]||{},null,2);}function toggleCurtain(){curtainOn=!curtainOn;fetch('/api/curtain',{method:'POST'});document.getElementById('curtainBanner').style.display=curtainOn?'flex':'none';document.getElementById('curtainIndicator').textContent=curtainOn?'Privacy Curtain: ON':'Privacy Curtain: OFF';document.getElementById('studioLockBanner').classList.toggle('curtain-on',curtainOn);logFeed('curtain:'+(curtainOn?'on':'off'));}function takeOver(){fetch('/api/pause',{method:'POST'}).then(function(){document.getElementById('studioLockBanner').classList.add('paused');document.getElementById('takeoverStatePill').textContent='Human Take Over';document.getElementById('takeoverStatePill').className='indicator-pill danger';logFeed('pause:takeover');});}function resumeAi(){fetch('/api/resume',{method:'POST'}).then(function(){document.getElementById('studioLockBanner').classList.remove('paused');document.getElementById('takeoverStatePill').textContent='AI Ready';document.getElementById('takeoverStatePill').className='indicator-pill ok';logFeed('resume:ai');});}function sendSteer(ev){ev.preventDefault();var inp=document.getElementById('steerInput');var txt=(inp.value||'').trim();if(!txt)return;fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt})}).then(function(){logFeed('steer: '+txt);inp.value='';});}function toggleSomOverlay(){var svg=document.getElementById('somOverlaySvg');var on=document.getElementById('somOverlayToggle').checked;svg.classList.toggle('interactive',on);if(on)drawOverlay();}function drawOverlay(){var svg=document.getElementById('somOverlaySvg');svg.innerHTML='';for(var i=0;i<studioEls.length;i++){(function(el,idx){var fr=el.frame||{x:16,y:40+idx*36,width:160,height:30};var r=document.createElementNS(svg.namespaceURI,'rect');r.setAttribute('x',String(fr.x||0));r.setAttribute('y',String(fr.y||0));r.setAttribute('width',String(fr.width||60));r.setAttribute('height',String(fr.height||28));r.setAttribute('class','som-box');r.onclick=function(){selectEl(el,idx);};svg.appendChild(r);})(studioEls[i],i);}}function selectEl(el,idx){var fr=el.frame||{x:0,y:0,width:0,height:0};var cx=Math.round((fr.x||0)+(fr.width||0)/2);var cy=Math.round((fr.y||0)+(fr.height||0)/2);selEl={ref:el.id||('@e'+(idx+1)),label:(el.role||'element')+': '+(el.label||''),coords:cx+','+cy,cmd:'agent-iphone tap '+cx+' '+cy};document.getElementById('inspectorEmpty').style.display='none';document.getElementById('inspectorBody').style.display='block';document.getElementById('insRef').textContent=selEl.ref;document.getElementById('insLabel').textContent=selEl.label;document.getElementById('insCoords').textContent=selEl.coords;document.getElementById('insTapCmd').textContent=selEl.cmd;}function copyIns(k){if(selEl&&navigator.clipboard){navigator.clipboard.writeText(selEl[k]||'');logFeed('copied '+k);}}async function pull(){try{var r=await fetch('/api/frame');var j=await r.json();document.getElementById('meta').textContent=JSON.stringify({app:j.app,elements:j.element_count,obs:j.observation_id},null,2);var axR=await fetch('/api/ax');var axJ=await axR.json();studioEls=axJ.elements||[];document.getElementById('elementCountBadge').textContent=studioEls.length+' elements';if(document.getElementById('somOverlayToggle').checked)drawOverlay();if(!curtainOn&&j.image_base64){var img=new Image();img.onload=function(){var c=document.getElementById('screen');c.width=img.width;c.height=img.height;c.getContext('2d').drawImage(img,0,0);};img.src='data:'+(j.image_mime||'image/png')+';base64,'+j.image_base64;}}catch(e){document.getElementById('statusPill').textContent='Offline';}}pull();setInterval(pull,2000);</script></body></html>"
+    "${head}${body}${script}"
+}
+
+/// Render the self-contained interactive HTML/Canvas live mirror page (v0.5.0 dark-mode Studio viewer).
+pub fn render_live_mirror_html(title: str, udid: str) -> str {
+    render_studio_viewer_html(title, udid)
+}
+
+priv fn mirror_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send(fd, data)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn mirror_build_http_response(status_code: u16, reason: str, content_type: str, body: str) -> Vec<u8> {
+    let hdr = "HTTP/1.1 ${status_code} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+    out.push_str(hdr)
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mirror_extract_path(req_text: str) -> str {
+    let raw: [u8] = req_text
+    let sp1: u64 = 0u64
+    let found1 = false
+    for i in 0..raw.len() {
+        if raw[i] == 32u8 {
+            sp1 = i
+            found1 = true
+            break
+        }
+    }
+    if !found1 || sp1 + 1u64 >= raw.len() {
+        return "/"
+    }
+    let sp2 = raw.len()
+    let j = sp1 + 1u64
+    while j < raw.len() {
+        if raw[j] == 32u8 || raw[j] == 13u8 || raw[j] == 10u8 || raw[j] == 63u8 {
+            sp2 = j
+            break
+        }
+        j = j + 1u64
+    }
+    std.text.from_utf8_slice(raw[sp1 + 1u64..sp2]) ?? "/"
+}
+
+priv fn mirror_handle_one_conn(
+    cfd: std.os.Fd,
+    mut client: agent_iphone_core.MockPhoneClient,
+    cfg: MirrorConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let req_buf = std.bytes.Bytes.with_capacity(2048)
+    let _ = try { std.sys.Net.recv_upto(cfd, mut req_buf, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let req_text = req_buf.to_str() ?? ""
+    let path = mirror_extract_path(req_text)
+
+    let resp_bytes = if path == "/" || path == "/index.html" || path == "/studio" {
+        let html = render_studio_viewer_html(cfg.title, client.device.udid)
+        mirror_build_http_response(200u16, "OK", "text/html; charset=utf-8", html)
+    } else if path == "/healthz" {
+        mirror_build_http_response(200u16, "OK", "application/json", "{\"ok\":true,\"service\":\"agent-iphone-mirror\",\"studio\":true}")
+    } else if path == "/api/status" {
+        let st = agent_iphone_core.dispatch_rpc_json(mut client, "status", "{}", agent_iphone_core.PeerCredentials {})
+        mirror_build_http_response(200u16, "OK", "application/json", st)
+    } else if path == "/api/ax" {
+        let ax = agent_iphone_core.dispatch_rpc_json(mut client, "read", "{}", agent_iphone_core.PeerCredentials {})
+        mirror_build_http_response(200u16, "OK", "application/json", ax)
+    } else if path == "/api/frame" {
+        let params = if cfg.include_image { "{\"include_image\":true,\"max_dim\":256}" } else { "{\"include_image\":false}" }
+        let fr = agent_iphone_core.dispatch_rpc_json(mut client, "observe", params, agent_iphone_core.PeerCredentials {})
+        mirror_build_http_response(200u16, "OK", "application/json", fr)
+    } else if path == "/api/pause" {
+        let pr = agent_iphone_core.dispatch_rpc_json(mut client, "pause", "{\"reason\":\"studio takeover\"}", agent_iphone_core.PeerCredentials {})
+        mirror_build_http_response(200u16, "OK", "application/json", pr)
+    } else if path == "/api/resume" {
+        let rr = agent_iphone_core.dispatch_rpc_json(mut client, "resume", "{}", agent_iphone_core.PeerCredentials {})
+        mirror_build_http_response(200u16, "OK", "application/json", rr)
+    } else if path == "/api/curtain" {
+        mirror_build_http_response(200u16, "OK", "application/json", "{\"ok\":true,\"curtain_toggled\":true}")
+    } else if path == "/api/say" {
+        mirror_build_http_response(200u16, "OK", "application/json", "{\"ok\":true,\"queued\":true}")
+    } else {
+        mirror_build_http_response(404u16, "Not Found", "application/json", "{\"ok\":false,\"error\":\"NOT_FOUND\"}")
+    }
+    mirror_send_all(cfd, resp_bytes.view_of())
+}
+
+/// Bind `127.0.0.1:<cfg.bind_port>` and serve live mirror HTTP requests (no port channel).
+pub fn run_mirror_server(
+    mut client: agent_iphone_core.MockPhoneClient,
+    cfg: MirrorConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, agent_iphone_core.SessionHasher } fails { agent_iphone_core.CoreError } {
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port: cfg.bind_port },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("MIRROR_BIND_FAILED", "Failed to bind live mirror TCP socket"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+
+    let served: u64 = 0u64
+    loop {
+        let cfd = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+        mirror_handle_one_conn(cfd, mut client, cfg)
+        served = served + 1u64
+        if cfg.max_requests > 0u64 && served >= cfg.max_requests {
+            break
+        }
+    }
+}
+
+/// Bind `127.0.0.1:<cfg.bind_port>` and serve live mirror HTTP requests, notifying `port_ch`.
+pub fn run_mirror_server_with_channel(
+    mut client: agent_iphone_core.MockPhoneClient,
+    cfg: MirrorConfig,
+    port_ch: std.sync.Channel<u16>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, agent_iphone_core.SessionHasher } fails { agent_iphone_core.CoreError } {
+    errdefer {
+        let _ = port_ch.try_send(0u16)
+    }
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port: cfg.bind_port },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("MIRROR_BIND_FAILED", "Failed to bind live mirror TCP socket"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("MIRROR_PORT_FAILED", "Failed reading bound mirror port"),
+    }
+    let _ = port_ch.try_send(bound_port)
+
+    let served: u64 = 0u64
+    loop {
+        let cfd = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+        mirror_handle_one_conn(cfd, mut client, cfg)
+        served = served + 1u64
+        if cfg.max_requests > 0u64 && served >= cfg.max_requests {
+            break
+        }
+    }
+}
+
+priv fn mirror_http_get_loopback(port: u16, path: str) -> str needs { std.sys.Net } fails { agent_iphone_core.CoreError } {
+    let cfd = try {
+        std.sys.Net.connect(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7F000001u32 }, port },
+            .None,
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail agent_iphone_core.CoreError.coded("TCP_CONNECT", "Failed connecting to mirror loopback"),
+    }
+    defer { let _ = try std.sys.Net.close(move cfd) }
+
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    mirror_send_all(cfd, std.bytes.of_str(req).view_of())
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut out, 4096u64)
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@timeout(ms: 15000)
+test "cli_mirror_http_live_tcp_endpoints" {
+    let studio_html = render_studio_viewer_html("Studio Test", "00008140-TEST")
+    assert studio_html.contains("<!doctype html>")
+    assert studio_html.contains("studioLockBanner")
+    assert studio_html.contains("somOverlaySvg")
+    assert studio_html.contains("elementInspector")
+    assert studio_html.contains("trajectoryScrubber")
+    assert !studio_html.contains("https://")
+    assert !studio_html.contains("http://")
+
+    provide { std.sys.Host, agent_iphone_core.PureSha256Hasher, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_mirror")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        scope {
+            let server = fork {
+                let cli = agent_iphone_core.MockPhoneClient.new(false, false, root)
+                let cfg = MirrorConfig {
+                    bind_port: 0u16,
+                    max_requests: 3u64,
+                    include_image: false,
+                    title: "Test Mirror",
+                }
+                run_mirror_server_with_channel(mut cli, cfg, port_ch)?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            let port = port_ch.recv()?
+            assert port > 0u16
+
+            let r_root = mirror_http_get_loopback(port, "/")?
+            assert r_root.contains("200 OK")
+            assert r_root.contains("<!doctype html>")
+            assert r_root.contains("Test Mirror")
+
+            let r_health = mirror_http_get_loopback(port, "/healthz")?
+            assert r_health.contains("agent-iphone-mirror")
+
+            let r_status = mirror_http_get_loopback(port, "/api/status")?
+            assert r_status.contains("\"ok\":true")
+
+            assert server.join() is .Ok(_)
+        }
+    }
+}

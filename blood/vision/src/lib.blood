@@ -1,0 +1,571 @@
+/// Layer 2: Pure-Blood vision & image analysis for `agent-iphone` using `pkg/image` and `pkg/regex`.
+namespace agent_iphone_vision
+
+pub const VERSION: str = "0.5.0-blood"
+
+@derive(Eq, Show)
+pub enum VisionError {
+    InvalidParams { message: str }
+    Image { message: str }
+    Io { message: str }
+    Unavailable { message: str }
+    Execution { message: str }
+    BudgetExceeded { message: str }
+}
+
+pub fn image_err(e: image.Error) -> VisionError {
+    match e {
+        .Malformed => VisionError.Image { message: "malformed image data" }
+        .Unsupported => VisionError.Image { message: "unsupported image format or dimensions" }
+        .PixelLimit { w, h } => VisionError.Image { message: "pixel limit exceeded for ${w}x${h}" }
+    }
+}
+
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0 {
+        if b > 0 { q - 1 } else { q + 1 }
+    } else {
+        q
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_sp = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_sp {
+            if !in_ws {
+                buf.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            buf.push_byte(b)
+            in_ws = false
+        }
+        i = i + 1u64
+    }
+    let out = buf.to_str() ?? s.clone()
+    out.trim()
+}
+
+/// Construct a solid RGBA8 `image.Image` filled with `(r, g, b, a)`.
+pub fn rgba_image_new(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64()
+    let pixels = Vec.with_capacity<u8>(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+        i = i + 1u64
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Layer 2 (`agent_iphone_vision`) test suite
+// ---------------------------------------------------------------------------
+
+test "vision_coordinates_spaces_and_orientations" {
+    assert CoordinateSpace.parse("pixels")? == .Pixel
+    assert CoordinateSpace.parse("pts")? == .Point
+    assert CoordinateSpace.parse("norm")? == .Normalized
+    assert CoordinateSpace.parse("hid")? == .Hid
+    assert CoordinateSpace.Point.as_str() == "point"
+
+    assert Orientation.Portrait.rotation_degrees() == 0u16
+    assert Orientation.LandscapeRight.rotation_degrees() == 90u16
+    assert Orientation.PortraitUpsideDown.rotation_degrees() == 180u16
+    assert Orientation.LandscapeLeft.rotation_degrees() == 270u16
+    assert Orientation.LandscapeRight.hid_rotation() == "rot90"
+    assert Orientation.LandscapeRight.as_canonical_str() == "landscape_right"
+    assert Orientation.LandscapeRight.as_legacy_str() == "landscape"
+    assert Orientation.parse_rot("rot270") == Option<Orientation>.Some(.LandscapeLeft)
+
+    let geom = ScreenGeometry.new(1179u32, 2556u32, "portrait", 3.0)?
+    assert geom.point_width() == 393u32
+    assert geom.point_height() == 852u32
+
+    let (h0x, h0y) = to_hid_point(0.0, 0.0, .Pixel, Option<ScreenGeometry>.Some(geom.clone()))?
+    assert h0x == 0u16 && h0y == 0u16
+    let (hmx, hmy) = to_hid_point(1178.0, 2555.0, .Pixel, Option<ScreenGeometry>.Some(geom.clone()))?
+    assert hmx == HID_MAX && hmy == HID_MAX
+    let (hnx, hny) = to_hid_point(0.5, 0.5, .Normalized, Option<ScreenGeometry>.None)?
+    assert hnx == 32768u16 && hny == 32768u16
+
+    // Point(x, y) and Pixel(x * scale, y * scale) must produce identical HID coordinates.
+    let pt_hid = to_hid_point(150.0, 400.0, .Point, Option<ScreenGeometry>.Some(geom.clone()))?
+    let px_hid = to_hid_point(450.0, 1200.0, .Pixel, Option<ScreenGeometry>.Some(geom.clone()))?
+    assert pt_hid == px_hid
+
+    // Orientation transform & roundtrip across all 4 orientations.
+    let (rx, ry) = transform_hid_point(0.25, 0.5, .LandscapeRight)?
+    assert std.f64.abs(rx - 0.5) < 0.0001 && std.f64.abs(ry - 0.75) < 0.0001
+    let (ix, iy) = inverse_transform_hid_point(rx, ry, .LandscapeRight)?
+    assert std.f64.abs(ix - 0.25) < 0.0001 && std.f64.abs(iy - 0.5) < 0.0001
+
+    let land_geom = ScreenGeometry.new(2556u32, 1179u32, "landscape_right", 3.0)?
+    let (ohx, ohy) = to_oriented_hid_point(300.0, 700.0, .Pixel, Option<ScreenGeometry>.Some(land_geom.clone()))?
+    let (back_x, back_y) = from_hid_point(ohx, ohy, .Pixel, Option<ScreenGeometry>.Some(land_geom))?
+    assert std.f64.abs(back_x - 300.0) <= 1.0 && std.f64.abs(back_y - 700.0) <= 1.0
+}
+
+test "vision_diff_black_blank_and_resize" {
+    assert recommended_ignore_top_ratio(1179u32, 2556u32) == DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO
+    assert recommended_ignore_top_ratio(2556u32, 1179u32) == 0.04
+
+    let black = rgba_image_new(64u32, 128u32, 2u8, 2u8, 2u8, 255u8)
+    assert is_black_frame(black, 0.25)?
+    assert is_blank_frame(black, 0.06)?
+
+    let white = rgba_image_new(64u32, 128u32, 255u8, 255u8, 255u8, 255u8)
+    assert !is_black_frame(white, 0.25)?
+    assert is_blank_frame(white, 0.06)?
+
+    // Dark canvas with sparse high-contrast stroke is neither blank nor black.
+    let dark = rgba_image_new(200u32, 400u32, 18u8, 18u8, 18u8, 255u8)
+    fill_rect(mut dark, 40, 200, 120, 201, 240u8, 240u8, 240u8, 255u8)
+    assert !is_blank_frame(dark, DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO)?
+    assert !is_black_frame(dark, DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO)?
+
+    // Status bar mutation ignored; body mutation detected.
+    let a = rgba_image_new(100u32, 200u32, 20u8, 20u8, 20u8, 255u8)
+    let b = rgba_image_new(100u32, 200u32, 20u8, 20u8, 20u8, 255u8)
+    fill_rect(mut b, 0, 0, 99, 19, 250u8, 250u8, 250u8, 255u8)
+    let d1 = compute_visual_diff(a, b, 0.25, 12u8)?
+    assert d1.changed_pixel_ratio == 0.0
+    assert !d1.dimensions_changed
+
+    fill_rect(mut a, 0, 100, 99, 199, 200u8, 200u8, 200u8, 255u8)
+    let d2 = compute_visual_diff(a, b, 0.25, 12u8)?
+    assert d2.changed_pixel_ratio > 0.6
+
+    // Cross-dimension diff resizes cleanly via pkg/image.
+    let small = rgba_image_new(50u32, 100u32, 20u8, 20u8, 20u8, 255u8)
+    let d3 = compute_visual_diff(b, small, 0.25, 12u8)?
+    assert d3.dimensions_changed
+    assert d3.changed_pixel_ratio == 0.0
+
+    let (cropped, rect) = crop_region(a, 10u32, 20u32, 30u32, 40u32)?
+    assert cropped.w == 30u32 && cropped.h == 40u32
+    assert rect[0u64] == 10u32 && rect[1u64] == 20u32 && rect[2u64] == 30u32 && rect[3u64] == 40u32
+}
+
+test "vision_budget_downscale_and_encode" {
+    assert MAX_RAW_SCREENSHOT_BYTES == 1_468_006u64
+    assert base64_encoded_len(MAX_RAW_SCREENSHOT_BYTES) < MAX_BASE64_SCREENSHOT_BYTES
+    assert fit_dimensions_in_box(1179u32, 2556u32, 1280u32) == (590u32, 1280u32)
+    assert fit_dimensions_in_box(2556u32, 1179u32, 1280u32) == (1280u32, 590u32)
+    assert fit_dimensions_in_box(390u32, 844u32, 1280u32) == (390u32, 844u32)
+
+    let mock = make_mock_screen_image(390u32, 844u32)
+    let scaled = downscale_to_box(mock, 422u32)?
+    assert scaled.h == 422u32 && scaled.w == 195u32
+
+    let enc = encode_fast_screenshot(mock, 640u32, 75u8)?
+    assert enc.mime_type == "image/jpeg"
+    assert enc.height == 640u32
+    assert enc.raw_bytes_len <= MAX_RAW_SCREENSHOT_BYTES
+    assert enc.base64_len < MAX_BASE64_SCREENSHOT_BYTES
+    assert enc.bytes.len() == enc.raw_bytes_len
+    assert enc.bytes[0u64] == 0xFFu8 && enc.bytes[1u64] == 0xD8u8
+}
+
+test "vision_ocr_tsv_stabilize_diff_resolve_and_obs_id" {
+    let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t20\t100\t40\t20\t95.0\tWi-Fi\n5\t1\t1\t1\t1\t2\t65\t100\t50\t20\t91.0\tSettings\n5\t1\t2\t1\t1\t1\t20\t200\t80\t22\t20.0\tLowConf\n5\t1\t3\t1\t1\t1\t20\t300\t90\t24\t88.5\tBluetooth\n"
+    let els = parse_tesseract_tsv(tsv, 35.0)
+    assert els.len() == 2u64
+    assert els[0u64].ref_id == "@e1"
+    assert els[0u64].label == "Wi-Fi Settings"
+    assert els[1u64].ref_id == "@e2"
+    assert els[1u64].label == "Bluetooth"
+
+    // Target resolution by ref, label, and generation suffix.
+    let by_ref = resolve_element_target(els.view_of(), Option<str>.Some("@e2#g4"), Option<str>.None, Option<str>.None, Option<str>.None)
+    assert by_ref is .Some(found) && found.label == "Bluetooth"
+    let by_lbl = resolve_element_target(els.view_of(), Option<str>.None, Option<str>.Some("wi-fi"), Option<str>.None, Option<str>.None)
+    assert by_lbl is .Some(found2) && found2.ref_id == "@e1"
+
+    // Ref stabilization preserves @e1/@e2 and assigns @e3 to new item.
+    let curr: Vec<UiElement> = [
+        UiElement.new("@x1", "Wi-Fi Settings", Bounds { x: 22, y: 101, width: 95, height: 20 }, "text", 93.0, "ocr"),
+        UiElement.new("@x2", "Bluetooth", Bounds { x: 20, y: 300, width: 90, height: 24 }, "text", 89.0, "ocr"),
+        UiElement.new("@x3", "Cellular", Bounds { x: 20, y: 360, width: 90, height: 24 }, "text", 90.0, "ocr"),
+    ]
+    let seq: u64 = 3u64
+    stabilize_element_refs(els.view_of(), mut curr, mut seq)
+    assert curr[0u64].ref_id == "@e1"
+    assert curr[1u64].ref_id == "@e2"
+    assert curr[2u64].ref_id == "@e3"
+
+    // Observation ID formatting & observation diff.
+    let sha1 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let sha2 = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    let oid1 = format_observation_id(sha1, 1u64)
+    let oid2 = format_observation_id(sha2, 2u64)
+    assert oid1 == "obs_1_ba7816bf"
+    assert oid2 == "obs_2_248d6a61"
+
+    let rec1 = ObservationRecord { observation_id: oid1, image_sha256: sha1, elements: move els }
+    let rec2 = ObservationRecord { observation_id: oid2, image_sha256: sha2, elements: move curr }
+    let od = diff_observations(Option<ObservationRecord>.Some(move rec1), rec2)
+    assert od.changed
+    assert od.added.len() == 1u64
+    assert od.added[0u64].label == "Cellular"
+}
+
+test "vision_som_markup_grid_and_inline_encode" {
+    let screen = make_mock_screen_image(390u32, 844u32)
+    let sw_el = UiElement {
+        ref_id: "@e2",
+        text: "Wi-Fi",
+        label: "Wi-Fi",
+        role: "switch",
+        bounds: Bounds { x: 310, y: 260, width: 52, height: 30 },
+        confidence: 0.95,
+        source: "ax",
+        enabled: true,
+        identifier: "wifi.sw",
+        value: "on",
+    }
+    let btn_el = UiElement.new("@e1", "Continue", Bounds { x: 20, y: 400, width: 200, height: 44 }, "button", 0.99, "ocr")
+    let els: Vec<UiElement> = [move btn_el, move sw_el]
+
+    let som = draw_som_markup(screen, els.view_of())
+    let has_cobalt = false
+    let has_emerald = false
+    let i: u64 = 0u64
+    while i + 3u64 < som.pixels.len() {
+        let r = som.pixels[i]
+        let g = som.pixels[i + 1u64]
+        let b = som.pixels[i + 2u64]
+        if r == SOM_COBALT.0 && g == SOM_COBALT.1 && b == SOM_COBALT.2 { has_cobalt = true }
+        if r == SOM_SWITCH_ON.0 && g == SOM_SWITCH_ON.1 && b == SOM_SWITCH_ON.2 { has_emerald = true }
+        i = i + 4u64
+    }
+    assert has_cobalt
+    assert has_emerald
+
+    let gridded = draw_coordinate_grid(screen, 100u32)?
+    assert gridded.w == 390u32 && gridded.h == 844u32
+
+    let block = encode_inline_image(som, .Png, 512u32, 80u8)?
+    assert block.mime_type == "image/png"
+    assert block.height == 512u32
+    assert block.byte_len > 0u64
+    assert !block.data_base64.is_empty()
+}
+
+test "vision_guards_banner_and_incoming_call" {
+    // 1. Floating top push banner detected.
+    let screen = rgba_image_new(390u32, 844u32, 245u8, 245u8, 247u8, 255u8)
+    fill_rect(mut screen, 20, 50, 369, 134, 42u8, 42u8, 46u8, 255u8)
+    let banner = detect_top_push_banner(screen, Option<image.Image>.None)
+    assert banner.detected
+
+    // 2. Split two-column widgets rejected by midline gutter filter.
+    let split = rgba_image_new(390u32, 844u32, 245u8, 245u8, 247u8, 255u8)
+    fill_rect(mut split, 20, 50, 184, 134, 42u8, 42u8, 46u8, 255u8)
+    fill_rect(mut split, 205, 50, 369, 134, 42u8, 42u8, 46u8, 255u8)
+    let split_res = detect_top_push_banner(split, Option<image.Image>.None)
+    assert !split_res.detected
+    assert split_res.reason == "rejected_midline_gutter"
+
+    // 3. Fullscreen incoming call red/green circles detected.
+    let call = rgba_image_new(390u32, 844u32, 20u8, 24u8, 34u8, 255u8)
+    let cy: i32 = 692
+    let rx: i32 = 94
+    let gx: i32 = 296
+    let rad: i32 = 34
+    let y = cy - rad
+    while y <= cy + rad {
+        let x = rx - rad
+        while x <= rx + rad {
+            let dx = x - rx
+            let dy = y - cy
+            if dx * dx + dy * dy <= rad * rad {
+                alpha_blend_pixel(mut call, x, y, 235u8, 50u8, 45u8, 255u8)
+            }
+            x = x + 1
+        }
+        let x2 = gx - rad
+        while x2 <= gx + rad {
+            let dx = x2 - gx
+            let dy = y - cy
+            if dx * dx + dy * dy <= rad * rad {
+                alpha_blend_pixel(mut call, x2, y, 48u8, 210u8, 88u8, 255u8)
+            }
+            x2 = x2 + 1
+        }
+        y = y + 1
+    }
+    let call_res = detect_incoming_call(call)
+    assert call_res.detected
+    assert call_res.mode == Option<str>.Some("fullscreen")
+}
+
+test "vision_otp_redact_cjk_english_and_image" {
+    assert contains_otp_keyword("인증번호 482913을 입력하세요")
+    assert contains_otp_keyword("Your verification code is 123-456")
+    assert contains_otp_keyword("認証コード: 889900")
+    assert !contains_otp_keyword("Settings Wi-Fi Bluetooth")
+
+    let sp1 = find_otp_code_spans("인증번호: 482913")
+    assert sp1.len() == 1u64
+    let sp2 = find_otp_code_spans("Code 123-456 expires at 12:34, call 010-1234-5678, price 50000원")
+    assert sp2.len() == 1u64
+    assert scrub_otp_text("Your verification code is 482913.") == "Your verification code is [OTP_REDACTED]."
+    assert scrub_otp_text("OTP: X4B2-9M7Q") == "OTP: [OTP_REDACTED]"
+
+    let img = rgba_image_new(300u32, 200u32, 240u8, 240u8, 240u8, 255u8)
+    let els: Vec<UiElement> = [
+        UiElement.new("@e1", "인증번호", Bounds { x: 20, y: 40, width: 80, height: 24 }, "text", 0.99, "ocr"),
+        UiElement.new("@e2", "482913", Bounds { x: 20, y: 80, width: 100, height: 30 }, "text", 0.98, "ocr"),
+    ]
+    let report = redact_otp_boxes_in_image(mut img, els.view_of(), OtpRedactionConfig.default())
+    assert report.has_redactions()
+    assert report.redacted_count == 1u64
+    assert report.redacted_boxes[0u64].ref_id == "@e2"
+    assert !report.redacted_boxes[0u64].scrubbed_text.contains("482913")
+    // Verify center of @e2 was painted solid black (0, 0, 0, 255).
+    let px_idx = (95u64 * 300u64 + 70u64) * 4u64
+    assert img.pixels[px_idx] == 0u8 && img.pixels[px_idx + 1u64] == 0u8 && img.pixels[px_idx + 2u64] == 0u8
+}
+
+test "vision_fusion_and_wireframe" {
+    let ax_els: Vec<agent_iphone_protocol.AxElement> = [
+        agent_iphone_protocol.AxElement {
+            id: "ax1",
+            role: "button",
+            label: "",
+            identifier: "wifi.cell",
+            frame: agent_iphone_protocol.AxRect { x: 20.0, y: 100.0, width: 200.0, height: 44.0 },
+        },
+        agent_iphone_protocol.AxElement {
+            id: "ax2",
+            role: "button",
+            label: "Bluetooth",
+            identifier: "bt.cell",
+            frame: agent_iphone_protocol.AxRect { x: 20.0, y: 160.0, width: 200.0, height: 44.0 },
+        },
+    ]
+    let ocr_els: Vec<UiElement> = [
+        UiElement.new("@o1", "Wi-Fi", Bounds { x: 24, y: 104, width: 180, height: 36 }, "text", 94.0, "ocr"),
+        UiElement.new("@o2", "Play Now", Bounds { x: 80, y: 420, width: 140, height: 48 }, "text", 91.5, "ocr"),
+    ]
+    let fused = fuse_ax_and_ocr(ax_els.view_of(), ocr_els.view_of(), FusionOptions.default())
+    assert fused.len() == 3u64
+    assert fused[0u64].provenance == .Fused
+    assert fused[0u64].element.ref_id == "@e1"
+    assert fused[0u64].element.label == "Wi-Fi"
+    assert fused[0u64].element.identifier == "wifi.cell"
+    assert fused[1u64].provenance == .AxOnly
+    assert fused[1u64].element.ref_id == "@e2"
+    assert fused[2u64].provenance == .OcrOnly
+    assert fused[2u64].element.ref_id == "@e3"
+    assert fused[2u64].element.label == "Play Now"
+
+    assert classify_wireframe_role("XCUIElementTypeButton") == .Button
+    assert classify_wireframe_role("XCUIElementTypeSecureTextField") == .TextField
+    assert classify_wireframe_role("XCUIElementTypeSwitch") == .Toggle
+    assert classify_wireframe_role("XCUIElementTypeStaticText") == .Text
+
+    let screen = agent_iphone_protocol.AxScreen {
+        app: agent_iphone_protocol.AxAppInfo { name: "Settings", bundle_id: "com.apple.Preferences", pid: 42 },
+        elements: move ax_els,
+        total_raw_nodes: 2u64,
+        screen_width: 390.0,
+        screen_height: 844.0,
+    }
+    let wf_img = render_ax_wireframe_image(screen, 390u32, 844u32)
+    assert wf_img.w == 390u32 && wf_img.h == 844u32
+    let wf_png = synthesize_ax_wireframe_png(screen, 390u32, 844u32)?
+    // PNG magic header: 89 50 4E 47
+    assert wf_png.len() > 64u64
+    assert wf_png[0u64] == 0x89u8 && wf_png[1u64] == 0x50u8 && wf_png[2u64] == 0x4Eu8 && wf_png[3u64] == 0x47u8
+}
+
+test "vision_coordinates_validation_and_all_orientations" {
+    let bad_space = try {
+        let _ = CoordinateSpace.parse("bogus")?
+        false
+    } catch {
+        VisionError.InvalidParams { .. } => true
+        VisionError.Image { .. }
+        | VisionError.Io { .. }
+        | VisionError.Unavailable { .. }
+        | VisionError.Execution { .. }
+        | VisionError.BudgetExceeded { .. } => false
+    }
+    assert bad_space
+
+    let bad_norm = try {
+        let _ = to_hid_point(1.5, 0.5, .Normalized, Option<ScreenGeometry>.None)?
+        false
+    } catch {
+        VisionError.InvalidParams { .. } => true
+        VisionError.Image { .. }
+        | VisionError.Io { .. }
+        | VisionError.Unavailable { .. }
+        | VisionError.Execution { .. }
+        | VisionError.BudgetExceeded { .. } => false
+    }
+    assert bad_norm
+
+    let orients: [Orientation; 4] = [
+        .Portrait,
+        .LandscapeRight,
+        .PortraitUpsideDown,
+        .LandscapeLeft,
+    ]
+    for o in orients {
+        let (rx, ry) = transform_hid_point(0.2, 0.7, o)?
+        let (ix, iy) = inverse_transform_hid_point(rx, ry, o)?
+        assert std.f64.abs(ix - 0.2) < 0.0001 && std.f64.abs(iy - 0.7) < 0.0001
+    }
+}
+
+test "vision_budget_png_and_bytes_roundtrip" {
+    let img = make_mock_screen_image(200u32, 400u32)
+    let png_cfg = ScreenshotBudgetConfig {
+        max_bytes: MAX_RAW_SCREENSHOT_BYTES,
+        max_dim: 400u32,
+        preferred_format: .Png,
+        initial_jpeg_quality: 75u8,
+    }
+    let enc_png = enforce_image_budget(img, png_cfg)?
+    assert enc_png.mime_type == "image/png"
+    assert enc_png.bytes[0u64] == 0x89u8 && enc_png.bytes[1u64] == 0x50u8
+
+    // Roundtrip encoded PNG bytes through `encode_fast_screenshot_bytes`.
+    let fast = encode_fast_screenshot_bytes(enc_png.bytes.view_of(), 200u32, 75u8)?
+    assert fast.mime_type == "image/jpeg"
+    assert fast.height == 200u32
+    assert fast.bytes[0u64] == 0xFFu8 && fast.bytes[1u64] == 0xD8u8
+}
+
+test "vision_otp_split_digits_fullwidth_and_secure_field" {
+    // Fullwidth digits scrubbed cleanly.
+    assert scrub_otp_text("認証コード：４８２９１３") == "認証コード：[OTP_REDACTED]"
+    // Non-OTP numbers untouched.
+    assert scrub_otp_text("Call 010-1234-5678 at 12:34 for $123456") == "Call 010-1234-5678 at 12:34 for $123456"
+
+    // Split single-digit OTP boxes near an OTP heading.
+    let els: Vec<UiElement> = [
+        UiElement.new("@e1", "Enter OTP code", Bounds { x: 20, y: 40, width: 200, height: 24 }, "text", 0.99, "ocr"),
+        UiElement.new("@e2", "4", Bounds { x: 20, y: 80, width: 24, height: 32 }, "text", 0.99, "ocr"),
+        UiElement.new("@e3", "8", Bounds { x: 52, y: 80, width: 24, height: 32 }, "text", 0.99, "ocr"),
+        UiElement.new("@e4", "2", Bounds { x: 84, y: 80, width: 24, height: 32 }, "text", 0.99, "ocr"),
+        UiElement.new("@e5", "9", Bounds { x: 116, y: 80, width: 24, height: 32 }, "text", 0.99, "ocr"),
+        UiElement {
+            ref_id: "@e6",
+            text: "",
+            label: "One-time passcode",
+            role: "XCUIElementTypeSecureTextField",
+            bounds: Bounds { x: 20, y: 150, width: 200, height: 40 },
+            confidence: 1.0,
+            source: "ax",
+            enabled: true,
+            identifier: "otp.field",
+            value: "998877",
+        },
+    ]
+    let detections = detect_otp_elements(els.view_of(), OtpRedactionConfig.default())
+    assert detections.len() == 5u64
+}
+
+test "vision_guards_baseline_diff_and_top_call_banner" {
+    // 1. Baseline-localized banner diff.
+    let base = rgba_image_new(390u32, 844u32, 238u8, 238u8, 240u8, 255u8)
+    let cur = rgba_image_new(390u32, 844u32, 238u8, 238u8, 240u8, 255u8)
+    fill_rect(mut cur, 18, 52, 372, 136, 48u8, 48u8, 54u8, 255u8)
+    let bres = detect_top_push_banner(cur, Option<image.Image>.Some(move base))
+    assert bres.detected
+
+    // 2. Top-banner incoming call with red & green action circles.
+    let top_call = rgba_image_new(390u32, 844u32, 242u8, 242u8, 247u8, 255u8)
+    fill_rect(mut top_call, 12, 48, 378, 132, 28u8, 28u8, 32u8, 255u8)
+    let cy: i32 = 90
+    let rx: i32 = 286
+    let gx: i32 = 342
+    let rad: i32 = 18
+    let y = cy - rad
+    while y <= cy + rad {
+        let x = rx - rad
+        while x <= rx + rad {
+            let dx = x - rx
+            let dy = y - cy
+            if dx * dx + dy * dy <= rad * rad {
+                alpha_blend_pixel(mut top_call, x, y, 235u8, 50u8, 45u8, 255u8)
+            }
+            x = x + 1
+        }
+        let x2 = gx - rad
+        while x2 <= gx + rad {
+            let dx = x2 - gx
+            let dy = y - cy
+            if dx * dx + dy * dy <= rad * rad {
+                alpha_blend_pixel(mut top_call, x2, y, 48u8, 210u8, 88u8, 255u8)
+            }
+            x2 = x2 + 1
+        }
+        y = y + 1
+    }
+    let tc_res = detect_incoming_call(top_call)
+    assert tc_res.detected
+    assert tc_res.mode == Option<str>.Some("top_banner")
+}

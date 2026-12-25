@@ -1,0 +1,390 @@
+/// RemotePairing TLV8 codec & verified OpenSSL HKDF-SHA256 / ChaCha20-Poly1305 / X25519
+/// encrypted session framing (`RelaySessionCrypto` / `RemotePairingCipher`).
+///
+/// SECURITY INVARIANT: All cryptographic primitives route exclusively through verified
+/// OpenSSL 3.x (`ossl_*` in `ossl.blood`). Never import or call Blood `std.crypto` or `pkg/tls`.
+namespace agent_iphone_protocol
+
+// Standard Apple RemotePairing / HAP TLV8 tags.
+pub const TLV_METHOD: u8 = 0x00
+pub const TLV_IDENTIFIER: u8 = 0x01
+pub const TLV_SALT: u8 = 0x02
+pub const TLV_PUBLIC_KEY: u8 = 0x03
+pub const TLV_PROOF: u8 = 0x04
+pub const TLV_ENCRYPTED_DATA: u8 = 0x05
+pub const TLV_STATE: u8 = 0x06
+pub const TLV_ERROR: u8 = 0x07
+pub const TLV_RETRY_DELAY: u8 = 0x08
+pub const TLV_CERTIFICATE: u8 = 0x09
+pub const TLV_SIGNATURE: u8 = 0x0A
+pub const TLV_PERMISSIONS: u8 = 0x0B
+pub const TLV_FRAGMENT_DATA: u8 = 0x0C
+pub const TLV_FRAGMENT_LAST: u8 = 0x0D
+pub const TLV_FLAGS: u8 = 0x13
+
+/// One decoded TLV8 tag-value item.
+@derive(Eq, Show)
+pub struct TlvItem {
+    pub tag: u8
+    pub value: Vec<u8>
+}
+
+priv fn pairing_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "pairing", message: msg.clone() }
+}
+
+/// Encode TLV8 items following Apple's HAP / RemotePairing fragmentation convention
+/// (values longer than 255 bytes are split into consecutive chunks with the same tag).
+pub fn encode_tlv8(items: [TlvItem]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < items.len {
+        let tag = items[i].tag
+        let val = items[i].value.view_of()
+        if val.len == 0u64 {
+            out.push_byte(tag)
+            out.push_byte(0u8)
+        } else {
+            let off: u64 = 0
+            while off < val.len {
+                let rem = val.len - off
+                let chunk_len = if rem > 255u64 { 255u64 } else { rem }
+                out.push_byte(tag)
+                out.push_byte(chunk_len.to_u8())
+                out.push_bytes(val[off..off + chunk_len])
+                off = off + chunk_len
+            }
+        }
+        i = i + 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a TLV8 byte buffer, automatically coalescing consecutive chunks that share
+/// the same tag (following Apple HAP / RemotePairing >255-byte fragmentation rules).
+pub fn decode_tlv8(buf: [u8]) -> Vec<TlvItem> fails { ProtocolError } {
+    let items: Vec<TlvItem> = []
+    let pos: u64 = 0
+    while pos < buf.len {
+        if buf.len - pos < 2u64 {
+            fail pairing_err("truncated TLV8 header")
+        }
+        let tag = buf[pos]
+        let len = buf[pos + 1].to_u64()
+        pos = pos + 2u64
+        if buf.len - pos < len {
+            fail pairing_err("truncated TLV8 value")
+        }
+        let chunk = buf[pos..pos + len]
+        pos = pos + len
+
+        // Coalesce consecutive items with the same tag (e.g. >255-byte certificates/ciphertexts).
+        if !items.is_empty() && items[items.len() - 1u64].tag == tag {
+            let last_idx = items.len() - 1u64
+            let j: u64 = 0
+            while j < chunk.len {
+                items[last_idx].value.push(chunk[j])
+                j = j + 1
+            }
+        } else {
+            let val = Vec.with_capacity<u8>(len)
+            let j: u64 = 0
+            while j < chunk.len {
+                val.push(chunk[j])
+                j = j + 1
+            }
+            items.push(TlvItem { tag, value: move val })
+        }
+    }
+    items
+}
+
+/// Look up the first TLV8 item matching `tag`.
+pub fn tlv8_find(items: [TlvItem], tag: u8) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i < items.len {
+        if items[i].tag == tag {
+            return .Some(items[i].value.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Role in an authenticated X25519 + HKDF-SHA256 + ChaCha20-Poly1305 session.
+@derive(Copy, Eq, Show)
+pub enum RelayRole {
+    Controller
+    Bridge
+}
+
+priv fn make_le_nonce(prefix4: [u8], counter: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_bytes(prefix4)
+    b.push_u64_le(counter)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_be_nonce(prefix4: [u8], counter: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_bytes(prefix4)
+    b.push_u64_be(counter)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn crypto_to_proto(e: CryptoError) -> ProtocolError {
+    ProtocolError { code: "crypto", message: e.message.clone() }
+}
+
+/// RemotePairing directional ChaCha20-Poly1305 session cipher backed strictly by OpenSSL.
+///
+/// Derives independent directional 32-byte keys from an X25519 shared secret via
+/// OpenSSL HKDF-SHA256 (`ossl_hkdf_sha256`) and seals/opens frames using OpenSSL
+/// ChaCha20-Poly1305 (`ossl_chacha20_poly1305_seal` / `ossl_chacha20_poly1305_open`)
+/// with monotonic 64-bit little-endian counters (4-byte zero prefix + 8-byte LE seq).
+pub struct RemotePairingCipher {
+    priv tx_key: Vec<u8>
+    priv rx_key: Vec<u8>
+    priv tx_seq: u64
+    priv rx_seq: u64
+}
+
+pub fn RemotePairingCipher.from_shared_secret(
+    shared_secret: [u8],
+    salt: [u8],
+    tx_info: [u8],
+    rx_info: [u8],
+) -> RemotePairingCipher needs { OpenSsl } fails { ProtocolError } {
+    let tx_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha256(shared_secret, salt, tx_info, 32u64)
+    let tx_key = match tx_res {
+        .Ok(k) => k,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    let rx_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha256(shared_secret, salt, rx_info, 32u64)
+    let rx_key = match rx_res {
+        .Ok(k) => k,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    RemotePairingCipher {
+        tx_key: move tx_key,
+        rx_key: move rx_key,
+        tx_seq: 0u64,
+        rx_seq: 0u64,
+    }
+}
+
+pub fn RemotePairingCipher.seal_frame(
+    mut c: RemotePairingCipher,
+    aad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { ProtocolError } {
+    let prefix: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let nonce = make_le_nonce(prefix, c.tx_seq)
+    let res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_seal(
+        c.tx_key.view_of(),
+        nonce.view_of(),
+        aad,
+        plaintext,
+    )
+    let ct = match res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    c.tx_seq = c.tx_seq + 1u64
+    ct
+}
+
+pub fn RemotePairingCipher.open_frame(
+    mut c: RemotePairingCipher,
+    aad: [u8],
+    ciphertext_and_tag: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { ProtocolError } {
+    let prefix: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let nonce = make_le_nonce(prefix, c.rx_seq)
+    let res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_open(
+        c.rx_key.view_of(),
+        nonce.view_of(),
+        aad,
+        ciphertext_and_tag,
+    )
+    let pt = match res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    c.rx_seq = c.rx_seq + 1u64
+    pt
+}
+
+/// Directional X25519 + HKDF-SHA256 + ChaCha20-Poly1305 session crypto matching
+/// `RelaySessionCrypto` in `wan_relay.rs`, routed strictly through OpenSSL FFI.
+pub struct RelaySessionCrypto {
+    priv tx_key: Vec<u8>
+    priv rx_key: Vec<u8>
+    priv tx_iv_prefix: Vec<u8>
+    priv rx_iv_prefix: Vec<u8>
+    priv tx_seq: u64
+    priv rx_seq: u64
+}
+
+pub fn RelaySessionCrypto.derive(
+    role: RelayRole,
+    my_priv: [u8],
+    peer_pub: [u8],
+    session_salt: [u8],
+) -> RelaySessionCrypto needs { OpenSsl } fails { ProtocolError } {
+    let ss_res: Result<Vec<u8>, CryptoError> = try ossl_x25519_derive(my_priv, peer_pub)
+    let shared = match ss_res {
+        .Ok(s) => s,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    let c2b_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha256(
+        shared.view_of(),
+        session_salt,
+        "agent-iphone-relay-c2b-v1",
+        36u64,
+    )
+    let c2b = match c2b_res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    let b2c_res: Result<Vec<u8>, CryptoError> = try ossl_hkdf_sha256(
+        shared.view_of(),
+        session_salt,
+        "agent-iphone-relay-b2c-v1",
+        36u64,
+    )
+    let b2c = match b2c_res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+
+    let c2b_key = c2b.slice(0u64, 32u64)
+    let c2b_iv = c2b.slice(32u64, 36u64)
+    let b2c_key = b2c.slice(0u64, 32u64)
+    let b2c_iv = b2c.slice(32u64, 36u64)
+
+    match role {
+        .Controller => RelaySessionCrypto {
+            tx_key: move c2b_key,
+            rx_key: move b2c_key,
+            tx_iv_prefix: move c2b_iv,
+            rx_iv_prefix: move b2c_iv,
+            tx_seq: 0u64,
+            rx_seq: 0u64,
+        },
+        .Bridge => RelaySessionCrypto {
+            tx_key: move b2c_key,
+            rx_key: move c2b_key,
+            tx_iv_prefix: move b2c_iv,
+            rx_iv_prefix: move c2b_iv,
+            tx_seq: 0u64,
+            rx_seq: 0u64,
+        },
+    }
+}
+
+pub fn RelaySessionCrypto.encrypt_record(
+    mut s: RelaySessionCrypto,
+    plaintext: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { ProtocolError } {
+    let nonce = make_be_nonce(s.tx_iv_prefix.view_of(), s.tx_seq)
+    let aad_b = std.bytes.Bytes.with_capacity(8)
+    aad_b.push_u64_be(s.tx_seq)
+    let res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_seal(
+        s.tx_key.view_of(),
+        nonce.view_of(),
+        aad_b.view_of(),
+        plaintext,
+    )
+    let ct = match res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    s.tx_seq = s.tx_seq + 1u64
+    ct
+}
+
+pub fn RelaySessionCrypto.decrypt_record(
+    mut s: RelaySessionCrypto,
+    ciphertext_and_tag: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { ProtocolError } {
+    let nonce = make_be_nonce(s.rx_iv_prefix.view_of(), s.rx_seq)
+    let aad_b = std.bytes.Bytes.with_capacity(8)
+    aad_b.push_u64_be(s.rx_seq)
+    let res: Result<Vec<u8>, CryptoError> = try ossl_chacha20_poly1305_open(
+        s.rx_key.view_of(),
+        nonce.view_of(),
+        aad_b.view_of(),
+        ciphertext_and_tag,
+    )
+    let pt = match res {
+        .Ok(v) => v,
+        .Err(e) => fail crypto_to_proto(e),
+    }
+    s.rx_seq = s.rx_seq + 1u64
+    pt
+}
+
+test "proto_pairing_tlv8_and_openssl_session_crypto" {
+    // 1. TLV8 round-trip including >255-byte fragmentation/coalescing.
+    let big_cert = Vec.with_capacity<u8>(600)
+    let i: u64 = 0
+    while i < 600u64 {
+        big_cert.push((i % 251u64).to_u8())
+        i = i + 1
+    }
+    let items: Vec<TlvItem> = [
+        TlvItem { tag: TLV_STATE, value: [0x01u8] },
+        TlvItem { tag: TLV_CERTIFICATE, value: big_cert.clone() },
+        TlvItem { tag: TLV_IDENTIFIER, value: std.bytes.of_str("HOST-UUID-01") },
+    ]
+    let wire = encode_tlv8(items.view_of())
+    assert wire.len() > 610u64
+    let decoded = decode_tlv8(wire.view_of())?
+    assert decoded.len() == 3u64
+    assert tlv8_find(decoded.view_of(), TLV_STATE) == .Some([0x01u8])
+    assert tlv8_find(decoded.view_of(), TLV_CERTIFICATE) == .Some(big_cert)
+    assert tlv8_find(decoded.view_of(), TLV_IDENTIFIER) == .Some(std.bytes.of_str("HOST-UUID-01"))
+
+    // 2. X25519 + HKDF-SHA256 + ChaCha20-Poly1305 verified OpenSSL session framing.
+    provide { OpenSsl } {
+        let ctrl_kp = ossl_x25519_keygen()?
+        let bridge_kp = ossl_x25519_keygen()?
+        let salt = ossl_rand_bytes(16u64)?
+
+        let ctrl = RelaySessionCrypto.derive(.Controller, ctrl_kp.priv_key.view_of(), bridge_kp.pub_key.view_of(), salt.view_of())?
+        let bridge = RelaySessionCrypto.derive(.Bridge, bridge_kp.priv_key.view_of(), ctrl_kp.pub_key.view_of(), salt.view_of())?
+
+        let ct1 = ctrl.encrypt_record("ping from controller")?
+        let pt1 = bridge.decrypt_record(ct1.view_of())?
+        assert (std.text.from_utf8_slice(pt1.view_of()) ?? "") == "ping from controller"
+
+        let ct2 = bridge.encrypt_record("pong from bridge")?
+        let pt2 = ctrl.decrypt_record(ct2.view_of())?
+        assert (std.text.from_utf8_slice(pt2.view_of()) ?? "") == "pong from bridge"
+
+        // Tampered ciphertext MUST fail OpenSSL AEAD authentication.
+        let bad_ct = ct1.clone()
+        bad_ct[0] = bad_ct[0] ^ 0xFFu8
+        let tamper_res: Result<Vec<u8>, ProtocolError> = try bridge.decrypt_record(bad_ct.view_of())
+        assert tamper_res.is_err()
+
+        // RemotePairingCipher directional framing via OpenSSL HKDF + AEAD.
+        let shared = ossl_x25519_derive(ctrl_kp.priv_key.view_of(), bridge_kp.pub_key.view_of())?
+        let host_c = RemotePairingCipher.from_shared_secret(
+            shared.view_of(),
+            "Control-Salt",
+            "Control-Write-Encryption-Key",
+            "Control-Read-Encryption-Key",
+        )?
+        let dev_c = RemotePairingCipher.from_shared_secret(
+            shared.view_of(),
+            "Control-Salt",
+            "Control-Read-Encryption-Key",
+            "Control-Write-Encryption-Key",
+        )?
+        let sealed = host_c.seal_frame("hdr", "pair-verify-m3")?
+        let opened = dev_c.open_frame("hdr", sealed.view_of())?
+        assert (std.text.from_utf8_slice(opened.view_of()) ?? "") == "pair-verify-m3"
+    }
+}

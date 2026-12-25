@@ -1,0 +1,294 @@
+/// Physical Apple USB enumeration, protected-bridge filtering, ZLP-avoiding bulk
+/// framing, and `libusb-1.0` C-FFI bindings (`agent_iphone_mux`).
+///
+/// Mirrors `crates/agent-iphone-mux/src/usb.rs`.
+namespace agent_iphone_mux
+
+/// Protected Apple bridge/host PIDs that MUST NEVER be probed, mode-switched, or claimed.
+pub const PID_APPLE_SILICON_RESTORE_LOW: u16 = 0x1901u16
+pub const PID_APPLE_SILICON_RESTORE_HIGH: u16 = 0x1904u16
+pub const PID_APPLE_SILICON_BRIDGE: u16 = 0x1905u16
+pub const PID_APPLE_T2_COPROCESSOR: u16 = 0x8600u16
+
+/// Preferred Apple USB initial mode.
+pub const MODE_INITIAL: u8 = 1u8
+
+/// Identity of an attached Apple iOS device exposed by the USB multiplex layer.
+@derive(Eq, Show)
+pub struct AppleUsbDeviceInfo {
+    pub udid: str
+    pub serial: str
+    pub vendor_id: u16
+    pub product_id: u16
+    pub bus: u8
+    pub address: u8
+    pub location_id: u32
+}
+
+/// True when `(vendor_id, product_id)` identifies a protected Apple host/bridge
+/// (`05ac:8600` Intel T1/T2 bridge or `05ac:1905` Apple Silicon Mac).
+pub fn is_protected_apple_bridge(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == VID_APPLE
+        && (product_id == PID_APPLE_T2_COPROCESSOR || product_id == PID_APPLE_SILICON_BRIDGE)
+}
+
+/// True when `product_id` is an Apple iOS device that speaks the USB multiplex protocol.
+pub fn is_mux_capable_product(product_id: u16) -> bool {
+    if is_protected_apple_bridge(VID_APPLE, product_id) {
+        return false
+    }
+    (product_id >= PID_RANGE_LOW && product_id <= PID_RANGE_MAX)
+        || (product_id >= PID_APPLE_SILICON_RESTORE_LOW
+            && product_id <= PID_APPLE_SILICON_RESTORE_HIGH)
+}
+
+/// Inserts the standard Apple hyphen after the first 8 characters for 24-char modern UDIDs.
+pub fn format_udid(serial: str) -> str {
+    let clean = serial.trim()
+    let raw: [u8] = clean
+    if raw.len == 24u64 {
+        let out = std.bytes.Bytes.with_capacity(25)
+        out.push_bytes(raw[0..8])
+        out.push_byte(0x2Du8)
+        out.push_bytes(raw[8..24])
+        return out.to_str() ?? clean.clone()
+    }
+    clean.clone()
+}
+
+priv fn hex_byte_2(b: u8) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(hex[(b.to_u64() / 16u64) % 16u64])
+    out.push_byte(hex[b.to_u64() % 16u64])
+    out.to_str() ?? "00"
+}
+
+/// Format UDID or fall back to deterministic `usb-<bus>-<addr>` key if serial unavailable.
+pub fn format_udid_or_fallback(serial: str, bus: u8, address: u8) -> str {
+    let trimmed = serial.trim()
+    if trimmed.is_empty() {
+        return "usb-${hex_byte_2(bus)}-${hex_byte_2(address)}"
+    }
+    format_udid(trimmed)
+}
+
+/// Split lengths `(first_len, second_len)` for ZLP-avoiding USB bulk-OUT writes:
+/// exact non-zero multiples of `max_packet_size` split into `(len - 1, 1)`.
+pub fn split_zlp_avoiding_lens(data_len: u64, max_packet_size: u64) -> (u64, u64) {
+    if data_len == 0u64 {
+        return (0u64, 0u64)
+    }
+    if max_packet_size > 1u64 && data_len > 1u64 && (data_len % max_packet_size) == 0u64 {
+        return (data_len - 1u64, 1u64)
+    }
+    (data_len, 0u64)
+}
+
+pub shareable extern service LibUsb {
+    priv fn list_apple_devices(
+        mut out_buf: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "aiph_usb_list_apple_devices"
+    priv fn open_mux(bus: u8, addr: u8) -> Option<std.ffi.MutPtr<u8>> = "aiph_usb_open_mux"
+    priv fn max_packet_size(handle: std.ffi.MutPtr<u8>) -> u16 = "aiph_usb_max_packet_size"
+    priv fn bulk_write(
+        handle: std.ffi.MutPtr<u8>,
+        data: [u8],
+        timeout_ms: u32,
+    ) -> i32 = "aiph_usb_bulk_write"
+    priv fn bulk_read(
+        handle: std.ffi.MutPtr<u8>,
+        mut out_buf: [u8],
+        timeout_ms: u32,
+        mut actual: std.ffi.CSize,
+    ) -> i32 = "aiph_usb_bulk_read"
+    priv fn close(handle: std.ffi.MutPtr<u8>) = "aiph_usb_close"
+}
+
+priv fn parse_hex_u16(s: str) -> u16 {
+    let raw: [u8] = s.trim()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        let digit: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u64()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u64()
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8 + 10u8).to_u64()
+        } else {
+            return acc.to_u16()
+        }
+        acc = (acc * 16u64) + digit
+        i = i + 1u64
+    }
+    acc.to_u16()
+}
+
+priv fn parse_dec_u8(s: str) -> u8 {
+    let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+    match parsed {
+        .Some(v) => if v >= 0 && v <= 255 { v.to_u8() } else { 0u8 },
+        .None => 0u8,
+    }
+}
+
+priv fn split_csv_5(line: str) -> (str, str, str, str, str) {
+    let raw: [u8] = line
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len && parts.len() < 4u64 {
+        if raw[i] == 0x2Cu8 {
+            let seg = std.text.from_utf8_slice(raw[start..i]) ?? ""
+            parts.push(seg)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let tail = std.text.from_utf8_slice(raw[start..raw.len]) ?? ""
+    parts.push(tail)
+    let p0 = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+    let p1 = if parts.len() > 1u64 { parts[1].clone() } else { "" }
+    let p2 = if parts.len() > 2u64 { parts[2].clone() } else { "" }
+    let p3 = if parts.len() > 3u64 { parts[3].clone() } else { "" }
+    let p4 = if parts.len() > 4u64 { parts[4].clone() } else { "" }
+    (p0, p1, p2, p3, p4)
+}
+
+/// Parse CSV lines emitted by `aiph_usb_list_apple_devices`.
+pub fn parse_usb_device_lines(raw_text: str) -> Vec<AppleUsbDeviceInfo> {
+    let out: Vec<AppleUsbDeviceInfo> = []
+    let bytes: [u8] = raw_text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == 0x0Au8 {
+            if i > start {
+                let line = (std.text.from_utf8_slice(bytes[start..i]) ?? "").trim()
+                if !line.is_empty() {
+                    let (bus_s, addr_s, vid_s, pid_s, serial_s) = split_csv_5(line)
+                    let bus = parse_dec_u8(bus_s)
+                    let addr = parse_dec_u8(addr_s)
+                    let vid = parse_hex_u16(vid_s)
+                    let pid = parse_hex_u16(pid_s)
+                    if vid == VID_APPLE && is_mux_capable_product(pid) {
+                        let serial = serial_s.trim().clone()
+                        let udid = format_udid_or_fallback(serial, bus, addr)
+                        let loc = (bus.to_u32() << 16) | addr.to_u32()
+                        out.push(AppleUsbDeviceInfo {
+                            udid,
+                            serial,
+                            vendor_id: vid,
+                            product_id: pid,
+                            bus,
+                            address: addr,
+                            location_id: loc,
+                        })
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Strictly read-only enumeration of attached mux-capable Apple iOS USB devices
+/// via `libusb-1.0`. Never claims interfaces or disrupts active sessions.
+pub fn list_apple_usb_devices() -> Vec<AppleUsbDeviceInfo> needs { LibUsb } {
+    let cap: u64 = 16384u64
+    let buf = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        buf.push(0u8)
+        i = i + 1u64
+    }
+    let written = std.ffi.CSize.from_u64(0u64)
+    let rc = LibUsb.list_apple_devices(mut buf.slice_mut(0u64, cap), mut written)
+    if rc != 0i32 || written.to_u64() == 0u64 {
+        return []
+    }
+    let n = written.to_u64()
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    parse_usb_device_lines(text)
+}
+
+/// Live opened USB bulk mux device handle.
+pub struct UsbMuxHandle {
+    priv raw: std.ffi.MutPtr<u8>
+    pub max_packet_size: u16
+    pub closed: bool
+}
+
+pub fn UsbMuxHandle.open(bus: u8, address: u8) -> UsbMuxHandle needs { LibUsb } fails { MuxError } {
+    let maybe = LibUsb.open_mux(bus, address)
+    let .Some(ptr) = maybe else {
+        fail mux_error("usb_open_failed", "cannot open or claim Apple USB mux interface on bus/address")
+    }
+    let mps = LibUsb.max_packet_size(ptr)
+    UsbMuxHandle {
+        raw: ptr,
+        max_packet_size: if mps == 0u16 { 512u16 } else { mps },
+        closed: false,
+    }
+}
+
+pub fn UsbMuxHandle.write_bulk(h: UsbMuxHandle, data: [u8], timeout_ms: u32) needs { LibUsb } fails { MuxError } {
+    if h.closed {
+        fail mux_error("usb_closed", "USB mux handle is closed")
+    }
+    let rc = LibUsb.bulk_write(h.raw, data, timeout_ms)
+    if rc != 0i32 {
+        fail mux_error("usb_bulk_write", "libusb bulk_write failed")
+    }
+}
+
+pub fn UsbMuxHandle.read_bulk(h: UsbMuxHandle, max_len: u64, timeout_ms: u32) -> Vec<u8> needs { LibUsb } fails { MuxError } {
+    if h.closed {
+        fail mux_error("usb_closed", "USB mux handle is closed")
+    }
+    let cap = if max_len == 0u64 { USB_MRU } else { max_len }
+    let buf = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        buf.push(0u8)
+        i = i + 1u64
+    }
+    let actual = std.ffi.CSize.from_u64(0u64)
+    let rc = LibUsb.bulk_read(h.raw, mut buf.slice_mut(0u64, cap), timeout_ms, mut actual)
+    if rc != 0i32 {
+        fail mux_error("usb_bulk_read", "libusb bulk_read failed")
+    }
+    buf.truncate(actual.to_u64())
+    buf
+}
+
+pub fn UsbMuxHandle.close(mut h: UsbMuxHandle) needs { LibUsb } {
+    if !h.closed {
+        LibUsb.close(h.raw)
+        h.closed = true
+    }
+}
+
+/// Pure service abstraction for USB device discovery so upper layers stay FFI-free.
+pub shareable service UsbDiscoveryService {
+    fn list_usb_devices() -> Vec<AppleUsbDeviceInfo>
+}
+
+/// Live `libusb-1.0` implementation of `UsbDiscoveryService`.
+pub layer LibUsbDiscovery: UsbDiscoveryService needs { LibUsb } {
+    fn list_usb_devices() -> Vec<AppleUsbDeviceInfo> {
+        list_apple_usb_devices()
+    }
+}
+
+/// No-op mock layer for sandboxed unit tests without `LibUsb`.
+pub layer NullUsbDiscovery: UsbDiscoveryService {
+    fn list_usb_devices() -> Vec<AppleUsbDeviceInfo> {
+        []
+    }
+}

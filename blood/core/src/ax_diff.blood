@@ -1,0 +1,754 @@
+/// Incremental structural AX auto-diff (`+`/`-`/`~`) with volatile status-bar filtering
+/// and automatic full-tree fallback when screen churn exceeds threshold (`agent_iphone_core`).
+namespace agent_iphone_core
+
+/// Minimum retained-node ratio required to emit an incremental diff instead of a full tree.
+pub const AX_DIFF_MIN_OVERLAP_RATIO: f64 = 0.20
+
+/// Maximum changed-node ratio before automatically falling back to a full tree.
+pub const AX_DIFF_MAX_DELTA_RATIO: f64 = 0.60
+
+/// Result of `compute_ax_diff` (shared across Core, CLI, and MCP).
+@derive(Eq, Show, std.Json)
+pub struct AxDiffResult {
+    pub changed: bool
+    pub full_fallback: bool
+    pub summary: str
+    pub added_count: i64
+    pub removed_count: i64
+    pub changed_count: i64
+    pub diff_text: str
+}
+
+/// Flattened ref-bearing node summary used for 3-pass ref stabilization and structural diffing.
+@derive(Eq, Show)
+pub struct AxDiffNodeSummary {
+    pub ref_id: str
+    pub ax_id: str
+    pub role: str
+    pub label: Option<str>
+    pub value: Option<str>
+    pub identifier: Option<str>
+    pub enabled: bool
+    pub selected: bool
+    pub checked: bool
+    pub expanded: bool
+    pub focused: bool
+    pub depth: u64
+    pub parent_breadcrumb: Option<str>
+    pub frame: agent_iphone_protocol.AxRect
+    pub rendered_line: str
+}
+
+priv fn axdiff_is_ascii_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 48u8 || bytes[i] > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn axdiff_has_clock_token(label: str) -> bool {
+    let parts = label.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.contains(":") {
+            let segs = tok.split(":")
+            if segs.len() == 2u64 {
+                let h = segs[0u64]
+                let m = segs[1u64]
+                if h.len() >= 1u64 && h.len() <= 2u64 && m.len() == 2u64
+                    && axdiff_is_ascii_digits(h) && axdiff_is_ascii_digits(m)
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` for volatile iOS status-bar chrome (clock `9:41`, battery `%`, cellular/Wi-Fi
+/// signal) in the top status-bar / Dynamic Island band so routine clock ticks do not trigger
+/// spurious AX diffs.
+pub fn is_volatile_status_bar_node(
+    label: str,
+    role: str,
+    frame: agent_iphone_protocol.AxRect,
+    screen_height: f64,
+) -> bool {
+    if frame.width <= 0.0 && frame.height <= 0.0 {
+        return false
+    }
+    let eff_h = if screen_height > 1.0 { screen_height } else { 844.0 }
+    let top_band = std.f64.max(eff_h * 0.075, 58.0)
+    if frame.y + frame.height > top_band {
+        return false
+    }
+    let r = ascii_lower(role.trim())
+    if r == "status_bar" || r == "statusbar" {
+        return true
+    }
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let low = ascii_lower(trimmed)
+    if low.contains("battery")
+        || trimmed.contains("배터리")
+        || low.contains("wi-fi")
+        || low.contains("signal")
+        || low.contains("bars")
+        || low.contains("cellular")
+        || low.ends_with("%")
+    {
+        return true
+    }
+    axdiff_has_clock_token(trimmed)
+}
+
+/// Intersection-over-Union of two `AxRect` bounding boxes.
+pub fn ax_rect_iou(a: agent_iphone_protocol.AxRect, b: agent_iphone_protocol.AxRect) -> f64 {
+    let ix1 = std.f64.max(a.x, b.x)
+    let iy1 = std.f64.max(a.y, b.y)
+    let ix2 = std.f64.min(a.x + a.width, b.x + b.width)
+    let iy2 = std.f64.min(a.y + a.height, b.y + b.height)
+    let iw = std.f64.max(ix2 - ix1, 0.0)
+    let ih = std.f64.max(iy2 - iy1, 0.0)
+    let inter = iw * ih
+    if inter <= 0.0 {
+        return 0.0
+    }
+    let a_area = std.f64.max(a.width, 0.0) * std.f64.max(a.height, 0.0)
+    let b_area = std.f64.max(b.width, 0.0) * std.f64.max(b.height, 0.0)
+    let union_area = a_area + b_area - inter
+    if union_area > 0.0 { inter / union_area } else { 0.0 }
+}
+
+/// Euclidean distance between the centers of two `AxRect`s.
+pub fn ax_rect_center_dist(a: agent_iphone_protocol.AxRect, b: agent_iphone_protocol.AxRect) -> f64 {
+    let dx = (a.x + a.width * 0.5) - (b.x + b.width * 0.5)
+    let dy = (a.y + a.height * 0.5) - (b.y + b.height * 0.5)
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn axdiff_has_frame(f: agent_iphone_protocol.AxRect) -> bool {
+    f.width > 0.0 || f.height > 0.0
+}
+
+priv fn axdiff_infer_screen_height(
+    prev: Vec<agent_iphone_protocol.AxElement>,
+    curr: Vec<agent_iphone_protocol.AxElement>,
+) -> f64 {
+    let max_h = 844.0
+    for i in 0u64..prev.len() {
+        let f = prev[i].frame
+        let bottom = f.y + f.height
+        if bottom > max_h {
+            max_h = bottom
+        }
+    }
+    for i in 0u64..curr.len() {
+        let f = curr[i].frame
+        let bottom = f.y + f.height
+        if bottom > max_h {
+            max_h = bottom
+        }
+    }
+    max_h
+}
+
+priv fn axdiff_flatten_tree(
+    nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    depth: u64,
+    parent_crumb: Option<str>,
+    mut out: Vec<AxDiffNodeSummary>,
+) {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        let n = nodes[nid]
+        if n.ref_id is .Some(rid) {
+            out.push(AxDiffNodeSummary {
+                ref_id: rid.clone(),
+                ax_id: n.ax_id.clone(),
+                role: n.role.clone(),
+                label: n.label.clone(),
+                value: n.value.clone(),
+                identifier: n.identifier.clone(),
+                enabled: n.enabled,
+                selected: n.selected,
+                checked: n.checked,
+                expanded: n.expanded,
+                focused: n.focused,
+                depth,
+                parent_breadcrumb: parent_crumb.clone(),
+                frame: n.frame,
+                rendered_line: format_dsl_node_line(n, false),
+            })
+        }
+        let next_crumb: Option<str> = match n.label {
+            .Some(l) => {
+                if !l.is_empty() {
+                    .Some("${n.role} \"${l}\"")
+                } else {
+                    parent_crumb.clone()
+                }
+            }
+            .None => parent_crumb.clone(),
+        }
+        axdiff_flatten_tree(nodes, n.children, depth + 1u64, next_crumb, mut out)
+    }
+}
+
+priv fn axdiff_parse_ref_num(ref_id: str) -> Option<u64> {
+    let trimmed = ref_id.trim()
+    let bare = if trimmed.starts_with("@") && trimmed.len() > 1u64 {
+        let v: view str = trimmed[1u64..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+    if bare.len() < 2u64 || !(bare.starts_with("e") || bare.starts_with("E")) {
+        return .None
+    }
+    let digits_v: view str = bare[1u64..bare.len()]
+    let digits = digits_v.to_owned()
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn axdiff_rewrite_ref_in_tree(
+    mut tree: AxDslTree,
+    ref_list: Vec<str>,
+) {
+    let cursor: Vec<u64> = [0u64]
+    let root_ids = tree.roots.clone()
+    axdiff_write_refs_dfs(mut tree.nodes, root_ids, ref_list, mut cursor)
+}
+
+priv fn axdiff_write_refs_dfs(
+    mut nodes: Vec<AxDslNode>,
+    ids: Vec<u64>,
+    ref_list: Vec<str>,
+    mut cursor: Vec<u64>,
+) {
+    for i in 0u64..ids.len() {
+        let nid = ids[i]
+        if nodes[nid].ref_id.is_some() && cursor[0u64] < ref_list.len() {
+            let idx = cursor[0u64]
+            nodes[nid].ref_id = .Some(ref_list[idx].clone())
+            cursor[0u64] = idx + 1u64
+        }
+        let kids = nodes[nid].children.clone()
+        axdiff_write_refs_dfs(mut nodes, kids, ref_list, mut cursor)
+    }
+}
+
+priv fn axdiff_stabilize_refs(
+    prev_nodes: Vec<AxDiffNodeSummary>,
+    curr_nodes: Vec<AxDiffNodeSummary>,
+) -> (Vec<str>, f64) {
+    let p_len = prev_nodes.len()
+    let c_len = curr_nodes.len()
+    if p_len == 0u64 || c_len == 0u64 {
+        let fresh = Vec.with_capacity<str>(c_len)
+        for i in 0u64..c_len {
+            fresh.push(curr_nodes[i].ref_id.clone())
+        }
+        return (fresh, 0.0)
+    }
+
+    let used_prev = Vec.filled<bool>(p_len, false)
+    let matched_prev = Vec.filled<i64>(c_len, -1i64)
+
+    // Pass 1: exact (identifier, role) + nearest centroid
+    for ci in 0u64..c_len {
+        let c = curr_nodes[ci]
+        if c.identifier is .Some(cid) {
+            if !cid.is_empty() {
+                let best_pi: i64 = -1i64
+                let best_dist = 1.0e18
+                for pi in 0u64..p_len {
+                    if used_prev[pi] {
+                        continue
+                    }
+                    let p = prev_nodes[pi]
+                    if p.role != c.role {
+                        continue
+                    }
+                    if p.identifier != .Some(cid.clone()) {
+                        continue
+                    }
+                    let dist = if axdiff_has_frame(c.frame) && axdiff_has_frame(p.frame) {
+                        ax_rect_center_dist(c.frame, p.frame)
+                    } else {
+                        0.0
+                    }
+                    if best_pi < 0i64 || dist < best_dist {
+                        best_pi = pi.to_i64()
+                        best_dist = dist
+                    }
+                }
+                if best_pi >= 0i64 {
+                    used_prev[best_pi.to_u64()] = true
+                    matched_prev[ci] = best_pi
+                }
+            }
+        }
+    }
+
+    // Pass 2: exact (role, label) preferring matching parent_breadcrumb + nearest center
+    for ci in 0u64..c_len {
+        if matched_prev[ci] >= 0i64 {
+            continue
+        }
+        let c = curr_nodes[ci]
+        if c.label is .Some(clbl) {
+            if !clbl.is_empty() {
+                let best_pi: i64 = -1i64
+                let best_dist = 1.0e18
+                for pi in 0u64..p_len {
+                    if used_prev[pi] {
+                        continue
+                    }
+                    let p = prev_nodes[pi]
+                    if p.role != c.role {
+                        continue
+                    }
+                    if p.label != .Some(clbl.clone()) {
+                        continue
+                    }
+                    let crumb_penalty = if p.parent_breadcrumb == c.parent_breadcrumb { 0.0 } else { 25.0 }
+                    let dist = if axdiff_has_frame(c.frame) && axdiff_has_frame(p.frame) {
+                        ax_rect_center_dist(c.frame, p.frame) + crumb_penalty
+                    } else {
+                        crumb_penalty
+                    }
+                    if best_pi < 0i64 || dist < best_dist {
+                        best_pi = pi.to_i64()
+                        best_dist = dist
+                    }
+                }
+                if best_pi >= 0i64 {
+                    used_prev[best_pi.to_u64()] = true
+                    matched_prev[ci] = best_pi
+                }
+            }
+        }
+    }
+
+    // Pass 3: same role + strong geometric overlap (IoU >= 0.55)
+    for ci in 0u64..c_len {
+        if matched_prev[ci] >= 0i64 {
+            continue
+        }
+        let c = curr_nodes[ci]
+        if !axdiff_has_frame(c.frame) {
+            continue
+        }
+        let best_pi: i64 = -1i64
+        let best_iou = 0.0
+        for pi in 0u64..p_len {
+            if used_prev[pi] {
+                continue
+            }
+            let p = prev_nodes[pi]
+            if p.role != c.role || !axdiff_has_frame(p.frame) {
+                continue
+            }
+            let iou = ax_rect_iou(c.frame, p.frame)
+            if iou >= 0.55 && (best_pi < 0i64 || iou > best_iou) {
+                best_pi = pi.to_i64()
+                best_iou = iou
+            }
+        }
+        if best_pi >= 0i64 {
+            used_prev[best_pi.to_u64()] = true
+            matched_prev[ci] = best_pi
+        }
+    }
+
+    let matched_count: u64 = 0u64
+    for ci in 0u64..c_len {
+        if matched_prev[ci] >= 0i64 {
+            matched_count = matched_count + 1u64
+        }
+    }
+    let denom = std.num.max<u64>(std.num.max<u64>(c_len, p_len), 1u64)
+    let overlap_ratio = matched_count.to_f64() / denom.to_f64()
+
+    let next_seq: u64 = 1u64
+    for pi in 0u64..p_len {
+        if axdiff_parse_ref_num(prev_nodes[pi].ref_id) is .Some(n) {
+            if n + 1u64 > next_seq {
+                next_seq = n + 1u64
+            }
+        }
+    }
+
+    let assigned = Vec.with_capacity<str>(c_len)
+    for ci in 0u64..c_len {
+        let mpi = matched_prev[ci]
+        if mpi >= 0i64 {
+            assigned.push(prev_nodes[mpi.to_u64()].ref_id.clone())
+        } else {
+            assigned.push("@e${next_seq}")
+            next_seq = next_seq + 1u64
+        }
+    }
+    (assigned, overlap_ratio)
+}
+
+priv fn axdiff_join_lines(lines: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str(lines[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn axdiff_join_changes(changes: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..changes.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(changes[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn axdiff_opt_str_or_empty(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn axdiff_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Compute incremental structural AX diff between `prev` and `curr` element lists with
+/// volatile status-bar filtering and automatic full-tree fallback on wholesale screen change.
+pub fn compute_ax_diff(
+    prev: Vec<agent_iphone_protocol.AxElement>,
+    curr: Vec<agent_iphone_protocol.AxElement>,
+) -> AxDiffResult {
+    let screen_h = axdiff_infer_screen_height(prev, curr)
+    compute_ax_diff_with_options(prev, curr, default_ax_dsl_options(), screen_h)
+}
+
+/// Compute incremental structural AX diff with explicit rendering options and screen height.
+pub fn compute_ax_diff_with_options(
+    prev: Vec<agent_iphone_protocol.AxElement>,
+    curr: Vec<agent_iphone_protocol.AxElement>,
+    opts: AxDslOptions,
+    screen_height: f64,
+) -> AxDiffResult {
+    let prev_tree = build_distilled_dsl_tree(prev, false)
+    let curr_tree = build_distilled_dsl_tree(curr, false)
+
+    let prev_flat = Vec.new<AxDiffNodeSummary>()
+    axdiff_flatten_tree(prev_tree.nodes, prev_tree.roots, 0u64, .None, mut prev_flat)
+
+    let curr_flat_initial = Vec.new<AxDiffNodeSummary>()
+    axdiff_flatten_tree(curr_tree.nodes, curr_tree.roots, 0u64, .None, mut curr_flat_initial)
+
+    if prev_flat.is_empty() && curr_flat_initial.is_empty() {
+        let msg = "# unchanged (0 nodes)"
+        return AxDiffResult {
+            changed: false,
+            full_fallback: false,
+            summary: msg.clone(),
+            added_count: 0i64,
+            removed_count: 0i64,
+            changed_count: 0i64,
+            diff_text: msg,
+        }
+    }
+
+    if prev_flat.is_empty() {
+        let full_text = render_ax_dsl(curr, opts)
+        let added = curr_flat_initial.len().to_i64()
+        return AxDiffResult {
+            changed: true,
+            full_fallback: true,
+            summary: "full fallback (no previous snapshot, +${added})",
+            added_count: added,
+            removed_count: 0i64,
+            changed_count: 0i64,
+            diff_text: full_text,
+        }
+    }
+
+    // Stabilize current refs against previous snapshot
+    let (assigned_refs, overlap_ratio) = axdiff_stabilize_refs(prev_flat, curr_flat_initial)
+
+    if overlap_ratio < AX_DIFF_MIN_OVERLAP_RATIO && !prev_flat.is_empty() && !curr_flat_initial.is_empty() {
+        let full_text = render_ax_dsl(curr, opts)
+        let added = curr_flat_initial.len().to_i64()
+        let removed = prev_flat.len().to_i64()
+        return AxDiffResult {
+            changed: true,
+            full_fallback: true,
+            summary: "full fallback (screen changed, +${added} -${removed})",
+            added_count: added,
+            removed_count: removed,
+            changed_count: 0i64,
+            diff_text: full_text,
+        }
+    }
+
+    // Rewrite stabilized refs into `curr_tree` and re-flatten so rendered_line reflects stable refs
+    axdiff_rewrite_ref_in_tree(mut curr_tree, assigned_refs)
+    let curr_flat = Vec.new<AxDiffNodeSummary>()
+    axdiff_flatten_tree(curr_tree.nodes, curr_tree.roots, 0u64, .None, mut curr_flat)
+
+    // Filter volatile status-bar nodes (clock, battery, Wi-Fi/cellular signal) from both snapshots
+    let prev_filtered = Vec.with_capacity<AxDiffNodeSummary>(prev_flat.len())
+    for i in 0u64..prev_flat.len() {
+        let n = prev_flat[i]
+        let lbl = axdiff_opt_str_or_empty(n.label)
+        if !is_volatile_status_bar_node(lbl, n.role, n.frame, screen_height) {
+            prev_filtered.push(n.clone())
+        }
+    }
+
+    let curr_filtered = Vec.with_capacity<AxDiffNodeSummary>(curr_flat.len())
+    for i in 0u64..curr_flat.len() {
+        let n = curr_flat[i]
+        let lbl = axdiff_opt_str_or_empty(n.label)
+        if !is_volatile_status_bar_node(lbl, n.role, n.frame, screen_height) {
+            curr_filtered.push(n.clone())
+        }
+    }
+
+    let prev_index = Map.new<str, u64>()
+    for i in 0u64..prev_filtered.len() {
+        prev_index.insert(prev_filtered[i].ref_id.clone(), i)
+    }
+    let curr_index = Map.new<str, u64>()
+    for i in 0u64..curr_filtered.len() {
+        curr_index.insert(curr_filtered[i].ref_id.clone(), i)
+    }
+
+    let diff_lines = Vec.new<str>()
+    let added_count: i64 = 0i64
+    let removed_count: i64 = 0i64
+    let changed_count: i64 = 0i64
+    let unchanged_count: i64 = 0i64
+
+    for i in 0u64..curr_filtered.len() {
+        let node = curr_filtered[i]
+        let prev_pos: Option<u64> = match prev_index.get_view(node.ref_id) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+        match prev_pos {
+            .None => {
+                added_count = added_count + 1i64
+                let crumb = match node.parent_breadcrumb {
+                    .Some(c) => " (in ${c})",
+                    .None => "",
+                }
+                diff_lines.push("+ ${node.rendered_line}${crumb}")
+            }
+            .Some(pi) => {
+                let old = prev_filtered[pi]
+                let changes = Vec.new<str>()
+                if old.label != node.label {
+                    changes.push("label: \"${axdiff_opt_str_or_empty(old.label)}\" -> \"${axdiff_opt_str_or_empty(node.label)}\"")
+                }
+                if old.value != node.value {
+                    changes.push("val: \"${axdiff_opt_str_or_empty(old.value)}\" -> \"${axdiff_opt_str_or_empty(node.value)}\"")
+                }
+                if old.enabled != node.enabled {
+                    changes.push("enabled: ${axdiff_bool_str(old.enabled)} -> ${axdiff_bool_str(node.enabled)}")
+                }
+                if old.checked != node.checked {
+                    changes.push("checked: ${axdiff_bool_str(old.checked)} -> ${axdiff_bool_str(node.checked)}")
+                }
+                if old.selected != node.selected {
+                    changes.push("selected: ${axdiff_bool_str(old.selected)} -> ${axdiff_bool_str(node.selected)}")
+                }
+                if old.expanded != node.expanded {
+                    changes.push("expanded: ${axdiff_bool_str(old.expanded)} -> ${axdiff_bool_str(node.expanded)}")
+                }
+                if old.focused != node.focused {
+                    changes.push("focused: ${axdiff_bool_str(old.focused)} -> ${axdiff_bool_str(node.focused)}")
+                }
+                if changes.is_empty() {
+                    unchanged_count = unchanged_count + 1i64
+                } else {
+                    changed_count = changed_count + 1i64
+                    let joined = axdiff_join_changes(changes)
+                    diff_lines.push("~ ${node.rendered_line} [${joined}]")
+                }
+            }
+        }
+    }
+
+    for i in 0u64..prev_filtered.len() {
+        let old = prev_filtered[i]
+        if !curr_index.contains(old.ref_id) {
+            removed_count = removed_count + 1i64
+            diff_lines.push("- ${old.rendered_line}")
+        }
+    }
+
+    let total_delta = added_count + removed_count + changed_count
+    if total_delta == 0i64 {
+        let msg = "# unchanged (${unchanged_count} nodes, refs preserved)"
+        return AxDiffResult {
+            changed: false,
+            full_fallback: false,
+            summary: msg.clone(),
+            added_count: 0i64,
+            removed_count: 0i64,
+            changed_count: 0i64,
+            diff_text: msg,
+        }
+    }
+
+    let denom_f = std.num.max<u64>(curr_filtered.len(), 1u64).to_f64()
+    let delta_ratio = total_delta.to_f64() / denom_f
+    if delta_ratio >= AX_DIFF_MAX_DELTA_RATIO && curr_filtered.len() >= 4u64 {
+        let full_text = render_ax_dsl(curr, opts)
+        return AxDiffResult {
+            changed: true,
+            full_fallback: true,
+            summary: "full fallback (delta too large, +${added_count} -${removed_count} ~${changed_count})",
+            added_count,
+            removed_count,
+            changed_count,
+            diff_text: full_text,
+        }
+    }
+
+    let (truncated_body, _) = truncate_head_tail(diff_lines, opts.max_lines)
+    let header = "# diff (+${added_count} -${removed_count} ~${changed_count}, unchanged=${unchanged_count}, refs preserved)"
+    let all_lines = Vec.with_capacity<str>(truncated_body.len() + 1u64)
+    all_lines.push(header.clone())
+    for i in 0u64..truncated_body.len() {
+        all_lines.push(truncated_body[i].clone())
+    }
+
+    AxDiffResult {
+        changed: true,
+        full_fallback: false,
+        summary: header,
+        added_count,
+        removed_count,
+        changed_count,
+        diff_text: axdiff_join_lines(all_lines),
+    }
+}
+
+// ============================================================================
+// Unit Tests (`test "core_ax_diff_*"`)
+// ============================================================================
+
+priv fn axdiff_test_el(id: str, role: str, label: str, val: str, y: f64) -> agent_iphone_protocol.AxElement {
+    agent_iphone_protocol.AxElement {
+        id: id.clone(),
+        role: role.clone(),
+        label: label.clone(),
+        value: val.clone(),
+        hint: "",
+        identifier: id.clone(),
+        traits: [],
+        frame: agent_iphone_protocol.AxRect { x: 16.0, y, width: 361.0, height: 44.0 },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth: 1u64,
+        parent_index: -1i64,
+        sibling_hash: "",
+    }
+}
+
+test "core_ax_diff_ignores_volatile_status_bar_ticks_and_emits_incremental_delta" {
+    let clk1 = axdiff_test_el("clk", "static_text", "9:41", "", 4.0)
+    let bat1 = axdiff_test_el("bat", "static_text", "92% battery power", "", 6.0)
+    let wifi1 = axdiff_test_el("wifi", "switch", "Wi-Fi", "0", 120.0)
+    let bt1 = axdiff_test_el("bt", "button", "Bluetooth", "On", 180.0)
+    let gen1 = axdiff_test_el("gen", "button", "General", "", 240.0)
+    let disp1 = axdiff_test_el("disp", "button", "Display", "", 300.0)
+    let s1: Vec<agent_iphone_protocol.AxElement> = [clk1, bat1, wifi1, bt1, gen1, disp1]
+
+    // Clock & battery tick only -> unchanged!
+    let clk2 = axdiff_test_el("clk", "static_text", "9:42", "", 4.0)
+    let bat2 = axdiff_test_el("bat", "static_text", "91% battery power", "", 6.0)
+    let s2: Vec<agent_iphone_protocol.AxElement> = [
+        clk2,
+        bat2,
+        axdiff_test_el("wifi", "switch", "Wi-Fi", "0", 120.0),
+        axdiff_test_el("bt", "button", "Bluetooth", "On", 180.0),
+        axdiff_test_el("gen", "button", "General", "", 240.0),
+        axdiff_test_el("disp", "button", "Display", "", 300.0),
+    ]
+    let tick_diff = compute_ax_diff(s1, s2)
+    assert !tick_diff.changed
+    assert !tick_diff.full_fallback
+    assert tick_diff.added_count == 0i64
+    assert tick_diff.removed_count == 0i64
+    assert tick_diff.changed_count == 0i64
+
+    // Toggle Wi-Fi switch on + add banner -> incremental ~ and + preserving refs!
+    let s3: Vec<agent_iphone_protocol.AxElement> = [
+        axdiff_test_el("clk", "static_text", "9:42", "", 4.0),
+        axdiff_test_el("bat", "static_text", "91% battery power", "", 6.0),
+        axdiff_test_el("wifi", "switch", "Wi-Fi", "1", 120.0),
+        axdiff_test_el("bt", "button", "Bluetooth", "On", 180.0),
+        axdiff_test_el("gen", "button", "General", "", 240.0),
+        axdiff_test_el("disp", "button", "Display", "", 300.0),
+        axdiff_test_el("banner", "static_text", "Connected to HomeNet", "", 360.0),
+    ]
+    let inc = compute_ax_diff(s2, s3)
+    assert inc.changed
+    assert !inc.full_fallback
+    assert inc.changed_count == 1i64
+    assert inc.added_count == 1i64
+    assert inc.removed_count == 0i64
+    assert inc.diff_text.contains("~ [e3] switch (checked) \"Wi-Fi\"")
+    assert inc.diff_text.contains("+ [e7] text \"Connected to HomeNet\"")
+}
+
+test "core_ax_diff_full_fallback_on_empty_prev_and_wholesale_screen_change" {
+    let empty: Vec<agent_iphone_protocol.AxElement> = []
+    let curr: Vec<agent_iphone_protocol.AxElement> = [
+        axdiff_test_el("a1", "button", "Login", "", 200.0),
+        axdiff_test_el("a2", "button", "Sign Up", "", 260.0),
+    ]
+    let first = compute_ax_diff(empty, curr)
+    assert first.changed
+    assert first.full_fallback
+    assert first.diff_text.contains("button \"Login\"")
+
+    // Wholesale screen transition (0% overlap) -> full fallback
+    let other: Vec<agent_iphone_protocol.AxElement> = [
+        axdiff_test_el("z1", "button", "Inbox", "", 100.0),
+        axdiff_test_el("z2", "button", "Sent", "", 160.0),
+        axdiff_test_el("z3", "button", "Drafts", "", 220.0),
+        axdiff_test_el("z4", "button", "Trash", "", 280.0),
+    ]
+    let switched = compute_ax_diff(curr, other)
+    assert switched.changed
+    assert switched.full_fallback
+    assert switched.diff_text.contains("button \"Inbox\"")
+}

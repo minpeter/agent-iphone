@@ -1,0 +1,105 @@
+/// Layer 3 canonical errors and structured action outcome semantics for `agent_iphone_core`.
+///
+/// Hard invariant: NEVER auto-retry when `outcome` is `ActionOutcome.Unknown`.
+namespace agent_iphone_core
+
+/// Explicit delivery/execution outcome of a device or policy operation.
+///
+/// - `Done`: operation definitively succeeded on target.
+/// - `NotSent`: operation was rejected before mutating target state (safe to fix & retry).
+/// - `Unknown`: operation was dispatched or interrupted in flight; target state is uncertain.
+///   Hard invariant: callers MUST NEVER auto-retry on `Unknown`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActionOutcome {
+    Done
+    NotSent
+    Unknown
+}
+
+pub fn ActionOutcome.as_str(o: ActionOutcome) -> str {
+    match o {
+        .Done => "done",
+        .NotSent => "not_sent",
+        .Unknown => "unknown",
+    }
+}
+
+/// Hard invariant check: `Unknown` MUST NEVER be auto-retried.
+pub fn ActionOutcome.may_auto_retry(o: ActionOutcome) -> bool {
+    match o {
+        .Unknown => false,
+        .NotSent => true,
+        .Done => false,
+    }
+}
+
+/// Platform-neutral coded error returned across Core, IPC, MCP, and CLI layers.
+@derive(Eq, Show)
+pub struct CoreError {
+    pub code: str
+    pub message: str
+    pub outcome: ActionOutcome = .NotSent
+    pub hint: str = ""
+}
+
+pub fn CoreError.coded(code: str, message: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: "",
+    }
+}
+
+pub fn CoreError.with_hint(code: str, message: str, hint: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: hint.clone(),
+    }
+}
+
+pub fn CoreError.with_outcome(
+    code: str,
+    message: str,
+    outcome: ActionOutcome,
+    hint: str,
+) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome,
+        hint: hint.clone(),
+    }
+}
+
+/// Convenience constructor for uncertain in-flight errors (`outcome: "unknown"`).
+pub fn CoreError.unknown_outcome(code: str, message: str, hint: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .Unknown,
+        hint: hint.clone(),
+    }
+}
+
+/// Returns `true` iff this error has `outcome: "unknown"` and MUST NOT be auto-retried.
+pub fn CoreError.is_unknown_outcome(err: CoreError) -> bool {
+    err.outcome is .Unknown
+}
+
+/// Compact single-line JSON error envelope matching the `agent-iphone` CLI / IPC / MCP contract.
+pub fn CoreError.to_json_envelope(err: CoreError) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", err.code)
+    w.field_str("message", err.message)
+    w.field_str("outcome", err.outcome.as_str())
+    if !err.hint.is_empty() {
+        w.field_str("hint", err.hint)
+    }
+    w.end_object()
+    w.finish()
+}

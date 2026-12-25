@@ -1,0 +1,446 @@
+/// Pure-Blood multi-codec RTP audio decoder, RMS dBFS / `-50 dBFS` silence gate,
+/// RIFF/WAVE PCM16 synthesizer, and OggOpus CRC-32 / `OpusHead` framing (`agent_iphone_protocol`).
+///
+/// Mirrors `crates/agent-iphone-protocol/src/audio_codec.rs`.
+namespace agent_iphone_protocol
+
+/// Standard RTP static payload types supported natively in pure Blood.
+pub const RTP_PT_PCMU: u8 = 0u8
+pub const RTP_PT_DVI4_8K: u8 = 5u8
+pub const RTP_PT_DVI4_16K: u8 = 6u8
+pub const RTP_PT_PCMA: u8 = 8u8
+pub const RTP_PT_L16_STEREO: u8 = 10u8
+pub const RTP_PT_L16_MONO: u8 = 11u8
+pub const RTP_PT_DVI4_11K: u8 = 16u8
+pub const RTP_PT_DVI4_22K: u8 = 17u8
+
+/// Default silence gate threshold in dBFS matching Rust `agent-iphone`.
+pub const DEFAULT_SILENCE_GATE_DBFS: f64 = -50.0
+/// Floor dBFS returned for all-zero digital silence.
+pub const SILENCE_FLOOR_DBFS: f64 = -96.0
+
+@derive(Eq, Show)
+pub struct DecodedPcmAudio {
+    pub codec: str
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples: Vec<i16>
+}
+
+@derive(Show)
+pub struct AudioLevelAnalysis {
+    pub sample_count: u64
+    pub sample_rate: u32
+    pub channels: u16
+    pub duration_ms: u64
+    pub peak_abs: u16
+    pub rms_dbfs: f64
+    pub silence_gate_dbfs: f64
+    pub is_silent: bool
+}
+
+@derive(Eq, Show)
+pub struct WavHeaderInfo {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub data_bytes: u32
+}
+
+priv fn ima_index_delta(nibble: u8) -> i32 {
+    match nibble & 0x07u8 {
+        4u8 => 2i32,
+        5u8 => 4i32,
+        6u8 => 6i32,
+        7u8 => 8i32,
+        _ => -1i32,
+    }
+}
+
+priv fn ima_step_size(idx: i32) -> i32 {
+    let table: [i32] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707,
+        1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132,
+        7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+        27086, 29794, 32767,
+    ]
+    let clamped = if idx < 0i32 { 0i32 } else if idx > 88i32 { 88i32 } else { idx }
+    table[clamped.to_u64()]
+}
+
+/// Decode one ITU-T G.711 u-law (`PCMU`, RTP PT 0) octet to 16-bit signed linear PCM.
+pub fn decode_ulaw_sample(byte: u8) -> i16 {
+    let inv = byte ^ 0xFFu8
+    let sign = inv & 0x80u8
+    let exponent = ((inv >> 4) & 0x07u8).to_i32()
+    let mantissa = (inv & 0x0Fu8).to_i32()
+    let magnitude = ((mantissa << 3) + 0x84i32) << exponent
+    let sample = magnitude - 0x84i32
+    if sign != 0u8 {
+        (-sample).to_i16()
+    } else {
+        sample.to_i16()
+    }
+}
+
+/// Decode one ITU-T G.711 A-law (`PCMA`, RTP PT 8) octet to 16-bit signed linear PCM.
+pub fn decode_alaw_sample(byte: u8) -> i16 {
+    let x = byte ^ 0x55u8
+    let sign = x & 0x80u8
+    let exponent = ((x >> 4) & 0x07u8).to_i32()
+    let mantissa = (x & 0x0Fu8).to_i32()
+    let sample = if exponent == 0i32 {
+        (mantissa << 4) + 8i32
+    } else {
+        ((mantissa << 4) + 0x108i32) << (exponent - 1i32)
+    }
+    if sign != 0u8 {
+        sample.to_i16()
+    } else {
+        (-sample).to_i16()
+    }
+}
+
+/// Decode an RFC 3551 `DVI4` (IMA-ADPCM) RTP payload into 16-bit signed PCM samples.
+pub fn decode_dvi4_packet(payload: [u8], mut out: Vec<i16>) {
+    if payload.len < 4u64 {
+        return
+    }
+    let pred_u16 = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    let predictor: i32 = if pred_u16 >= 32768u16 {
+        pred_u16.to_i32() - 65536i32
+    } else {
+        pred_u16.to_i32()
+    }
+    let raw_idx = payload[2].to_i32()
+    let step_index: i32 = if raw_idx > 88i32 { 88i32 } else { raw_idx }
+
+    let i: u64 = 4u64
+    while i < payload.len {
+        let byte = payload[i]
+        let nibs: [u8] = [(byte >> 4) & 0x0Fu8, byte & 0x0Fu8]
+        let ni: u64 = 0u64
+        while ni < 2u64 {
+            let nibble = nibs[ni]
+            let step = ima_step_size(step_index)
+            let diff = step >> 3
+            if (nibble & 1u8) != 0u8 {
+                diff = diff + (step >> 2)
+            }
+            if (nibble & 2u8) != 0u8 {
+                diff = diff + (step >> 1)
+            }
+            if (nibble & 4u8) != 0u8 {
+                diff = diff + step
+            }
+            if (nibble & 8u8) != 0u8 {
+                predictor = predictor - diff
+            } else {
+                predictor = predictor + diff
+            }
+            if predictor > 32767i32 {
+                predictor = 32767i32
+            } else if predictor < -32768i32 {
+                predictor = -32768i32
+            }
+            step_index = step_index + ima_index_delta(nibble)
+            if step_index < 0i32 {
+                step_index = 0i32
+            } else if step_index > 88i32 {
+                step_index = 88i32
+            }
+            out.push(predictor.to_i16())
+            ni = ni + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Decode a static RTP audio packet (`PCMU`, `PCMA`, `L16`, `DVI4`) into linear 16-bit PCM.
+pub fn decode_static_rtp_audio(payload_type: u8, payload: [u8]) -> DecodedPcmAudio fails { ProtocolError } {
+    let samples: Vec<i16> = []
+    if payload_type == RTP_PT_PCMU {
+        for i in 0..payload.len {
+            samples.push(decode_ulaw_sample(payload[i]))
+        }
+        return DecodedPcmAudio { codec: "pcmu", sample_rate: 8000u32, channels: 1u16, samples: move samples }
+    }
+    if payload_type == RTP_PT_PCMA {
+        for i in 0..payload.len {
+            samples.push(decode_alaw_sample(payload[i]))
+        }
+        return DecodedPcmAudio { codec: "pcma", sample_rate: 8000u32, channels: 1u16, samples: move samples }
+    }
+    if payload_type == RTP_PT_L16_STEREO || payload_type == RTP_PT_L16_MONO {
+        let i: u64 = 0u64
+        while i + 1u64 < payload.len {
+            let v = (payload[i].to_u16() << 8) | payload[i + 1u64].to_u16()
+            let s: i32 = if v >= 32768u16 { v.to_i32() - 65536i32 } else { v.to_i32() }
+            samples.push(s.to_i16())
+            i = i + 2u64
+        }
+        let ch = if payload_type == RTP_PT_L16_STEREO { 2u16 } else { 1u16 }
+        return DecodedPcmAudio { codec: "l16", sample_rate: 44100u32, channels: ch, samples: move samples }
+    }
+    if payload_type == RTP_PT_DVI4_8K
+        || payload_type == RTP_PT_DVI4_16K
+        || payload_type == RTP_PT_DVI4_11K
+        || payload_type == RTP_PT_DVI4_22K
+    {
+        decode_dvi4_packet(payload, mut samples)
+        let rate: u32 = match payload_type {
+            5u8 => 8000u32,
+            6u8 => 16000u32,
+            16u8 => 11025u32,
+            _ => 22050u32,
+        }
+        return DecodedPcmAudio { codec: "dvi4", sample_rate: rate, channels: 1u16, samples: move samples }
+    }
+    fail ProtocolError {
+        code: "unsupported_rtp_pt",
+        message: "Unsupported static RTP audio payload type ${payload_type}",
+    }
+}
+
+/// Pure Blood natural logarithm (`ln(x)`) for positive `x` (Newton / range reduction).
+priv fn approx_log10(x: f64) -> f64 {
+    if x <= 0.0 {
+        return -10.0
+    }
+    // Range-reduce x = m * 10^k where m in [1, 10)
+    let m = x
+    let k: f64 = 0.0
+    while m >= 10.0 {
+        m = m / 10.0
+        k = k + 1.0
+    }
+    while m < 1.0 {
+        m = m * 10.0
+        k = k - 1.0
+    }
+    // Further reduce m into [sqrt(0.1), sqrt(10)] via m/sqrt(10) if m > 3.16227766
+    let half_shift: f64 = 0.0
+    if m > 3.1622776601683795 {
+        m = m / 3.1622776601683795
+        half_shift = 0.5
+    }
+    // ln(m) = 2 * (y + y^3/3 + y^5/5 + y^7/7 + y^9/9 + y^11/11), y = (m-1)/(m+1)
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let term = y
+    let ln_m = term
+    term = term * y2; ln_m = ln_m + term / 3.0
+    term = term * y2; ln_m = ln_m + term / 5.0
+    term = term * y2; ln_m = ln_m + term / 7.0
+    term = term * y2; ln_m = ln_m + term / 9.0
+    term = term * y2; ln_m = ln_m + term / 11.0
+    ln_m = ln_m * 2.0
+    // log10(m) = ln(m) / ln(10)
+    k + half_shift + (ln_m / 2.302585092994046)
+}
+
+priv fn approx_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    let i: u64 = 0u64
+    while i < 24u64 {
+        g = 0.5 * (g + x / g)
+        i = i + 1u64
+    }
+    g
+}
+
+/// Compute RMS dBFS, peak amplitude, duration, and `-50 dBFS` silence gate status for PCM16 samples.
+pub fn analyze_pcm16_level(
+    samples: [i16],
+    sample_rate: u32,
+    channels: u16,
+    silence_gate_dbfs: f64,
+) -> AudioLevelAnalysis {
+    let n = samples.len
+    if n == 0u64 {
+        return AudioLevelAnalysis {
+            sample_count: 0u64,
+            sample_rate,
+            channels,
+            duration_ms: 0u64,
+            peak_abs: 0u16,
+            rms_dbfs: SILENCE_FLOOR_DBFS,
+            silence_gate_dbfs,
+            is_silent: true,
+        }
+    }
+    let sum_sq: f64 = 0.0
+    let peak: u16 = 0u16
+    for i in 0..n {
+        let s = samples[i].to_i32()
+        let mag = if s < 0i32 { -s } else { s }
+        if mag.to_u16() > peak {
+            peak = mag.to_u16()
+        }
+        let norm = s.to_f64() / 32768.0
+        sum_sq = sum_sq + (norm * norm)
+    }
+    let rms = approx_sqrt(sum_sq / n.to_f64())
+    let dbfs = if rms <= 0.0000158489319246 {
+        SILENCE_FLOOR_DBFS
+    } else {
+        20.0 * approx_log10(rms)
+    }
+    let ch = if channels == 0u16 { 1u64 } else { channels.to_u64() }
+    let sr = if sample_rate == 0u32 { 1u64 } else { sample_rate.to_u64() }
+    let frames = n / ch
+    let dur_ms = (frames * 1000u64) / sr
+    AudioLevelAnalysis {
+        sample_count: n,
+        sample_rate,
+        channels,
+        duration_ms: dur_ms,
+        peak_abs: peak,
+        rms_dbfs: dbfs,
+        silence_gate_dbfs,
+        is_silent: dbfs < silence_gate_dbfs,
+    }
+}
+
+/// Encode 16-bit signed linear PCM samples as a canonical 44-byte header RIFF/WAVE file.
+pub fn encode_wav_pcm16(sample_rate: u32, channels: u16, samples: [i16]) -> Vec<u8> {
+    let ch = if channels == 0u16 { 1u16 } else { channels }
+    let data_bytes = (samples.len * 2u64).to_u32()
+    let byte_rate = sample_rate * ch.to_u32() * 2u32
+    let block_align = ch * 2u16
+    let riff_size = 36u32 + data_bytes
+
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16) // PCM
+    out.push_u16_le(ch)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16u16) // bits per sample
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..samples.len {
+        let raw_u16: u16 = if samples[i] < 0i16 {
+            (samples[i].to_i32() + 65536i32).to_u16()
+        } else {
+            samples[i].to_u16()
+        }
+        out.push_u16_le(raw_u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Inspect and validate a canonical 44-byte RIFF/WAVE PCM16 header.
+pub fn inspect_wav_header(buf: [u8]) -> WavHeaderInfo fails { ProtocolError } {
+    if buf.len < 44u64 {
+        fail ProtocolError { code: "wav_truncated", message: "WAV buffer shorter than 44 bytes" }
+    }
+    if buf[0] != 0x52u8 || buf[1] != 0x49u8 || buf[2] != 0x46u8 || buf[3] != 0x46u8
+        || buf[8] != 0x57u8 || buf[9] != 0x41u8 || buf[10] != 0x56u8 || buf[11] != 0x45u8
+    {
+        fail ProtocolError { code: "wav_bad_magic", message: "Invalid RIFF/WAVE header magic" }
+    }
+    let channels = buf[22].to_u16() | (buf[23].to_u16() << 8)
+    let sample_rate = buf[24].to_u32()
+        | (buf[25].to_u32() << 8)
+        | (buf[26].to_u32() << 16)
+        | (buf[27].to_u32() << 24)
+    let bits = buf[34].to_u16() | (buf[35].to_u16() << 8)
+    let data_bytes = buf[40].to_u32()
+        | (buf[41].to_u32() << 8)
+        | (buf[42].to_u32() << 16)
+        | (buf[43].to_u32() << 24)
+    WavHeaderInfo {
+        sample_rate,
+        channels,
+        bits_per_sample: bits,
+        data_bytes,
+    }
+}
+
+/// RFC 3533 Ogg page CRC-32 (polynomial `0x04C11DB7`, MSB-first, init 0, no final XOR).
+pub fn ogg_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    for i in 0..data.len {
+        crc = crc ^ (data[i].to_u32() << 24)
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1) ^ 0x04C11DB7u32
+            } else {
+                crc = crc << 1
+            }
+            bit = bit + 1u64
+        }
+    }
+    crc
+}
+
+/// Build an RFC 7845 `OpusHead` identification header packet (19 bytes).
+pub fn build_opus_head_packet(channels: u8, input_sample_rate: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(19u64)
+    out.push_str("OpusHead")
+    out.push_byte(1u8) // version
+    out.push_byte(if channels == 0u8 { 2u8 } else { channels })
+    out.push_u16_le(312u16) // standard Opus pre-skip at 48 kHz
+    out.push_u32_le(input_sample_rate)
+    out.push_u16_le(0u16) // output gain 0 dB
+    out.push_byte(0u8) // channel mapping family 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "proto_audio_codec_g711_dvi4_rms_silence_gate_and_wav" {
+    // 1. G.711 u-law / A-law silence & active samples
+    assert decode_ulaw_sample(0xFFu8) == 0i16
+    assert decode_alaw_sample(0xD5u8) == 8i16 || decode_alaw_sample(0xD5u8) == -8i16
+    let pcmu_pkt: Vec<u8> = [0xFFu8, 0x80u8, 0x00u8, 0x7Fu8]
+    let pcmu = decode_static_rtp_audio(RTP_PT_PCMU, pcmu_pkt.view_of())?
+    assert pcmu.codec == "pcmu"
+    assert pcmu.sample_rate == 8000u32
+    assert pcmu.samples.len() == 4u64
+    assert pcmu.samples[0] == 0i16
+    assert pcmu.samples[1] > 30000i16
+    assert pcmu.samples[2] < -30000i16
+
+    // 2. DVI4 IMA-ADPCM decoding (4-byte header + 2 nibble bytes = 4 samples)
+    let dvi_pkt: Vec<u8> = [0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x37u8, 0xA2u8]
+    let dvi = decode_static_rtp_audio(RTP_PT_DVI4_16K, dvi_pkt.view_of())?
+    assert dvi.codec == "dvi4"
+    assert dvi.sample_rate == 16000u32
+    assert dvi.samples.len() == 4u64
+
+    // 3. Silence gate (-50 dBFS): digital silence is silent, loud tone is non-silent
+    let silence: Vec<i16> = [0i16, 0i16, 0i16, 0i16]
+    let silent_ana = analyze_pcm16_level(silence.view_of(), 16000u32, 1u16, DEFAULT_SILENCE_GATE_DBFS)
+    assert silent_ana.is_silent
+    assert silent_ana.rms_dbfs <= -95.0
+
+    let loud: Vec<i16> = [16384i16, -16384i16, 16384i16, -16384i16]
+    let loud_ana = analyze_pcm16_level(loud.view_of(), 16000u32, 1u16, DEFAULT_SILENCE_GATE_DBFS)
+    assert !loud_ana.is_silent
+    assert loud_ana.rms_dbfs > -7.0 && loud_ana.rms_dbfs < -5.0
+    assert loud_ana.peak_abs == 16384u16
+
+    // 4. RIFF/WAVE PCM16 roundtrip + OpusHead + Ogg CRC-32
+    let wav = encode_wav_pcm16(48000u32, 2u16, loud.view_of())
+    assert wav.len() == 52u64
+    let hdr = inspect_wav_header(wav.view_of())?
+    assert hdr.sample_rate == 48000u32
+    assert hdr.channels == 2u16
+    assert hdr.bits_per_sample == 16u16
+    assert hdr.data_bytes == 8u32
+
+    let opus_head = build_opus_head_packet(2u8, 48000u32)
+    assert opus_head.len() == 19u64
+    assert ogg_crc32(opus_head.view_of()) != 0u32
+}

@@ -1,0 +1,781 @@
+/// Verified OpenSSL 3.x C-FFI bindings (`libssl` / `libcrypto`) for `agent-iphone`.
+///
+/// Security invariant: iOS RemotePairing (SRP-6a, Ed25519, X25519, HKDF-SHA512,
+/// ChaCha20-Poly1305, TLS 1.2 PSK), XPC TLS 1.3, WebAuthn ES256 verification, and
+/// session-key hashing MUST route through this OpenSSL bridge — never through Blood's
+/// unaudited `std.crypto` or `pkg/tls`.
+namespace agent_iphone_protocol
+
+@derive(Eq, Show)
+pub struct CryptoError {
+    pub code: i32
+    pub message: str
+}
+
+pub shareable extern service OpenSsl {
+    priv fn version_num() -> u64 = "aiph_ossl_version_num"
+    priv fn rand_bytes(mut out: [u8]) -> i32 = "aiph_ossl_rand_bytes"
+    priv fn sha256(input: [u8], mut out: [u8]) -> i32 = "aiph_ossl_sha256"
+    priv fn sha512(input: [u8], mut out: [u8]) -> i32 = "aiph_ossl_sha512"
+    priv fn sha1(input: [u8], mut out: [u8]) -> i32 = "aiph_ossl_sha1"
+    priv fn md5(input: [u8], mut out: [u8]) -> i32 = "aiph_ossl_md5"
+    priv fn hmac_sha256(key: [u8], msg: [u8], mut out: [u8]) -> i32 = "aiph_ossl_hmac_sha256"
+    priv fn hkdf_sha256(
+        ikm: [u8],
+        salt: [u8],
+        info: [u8],
+        mut out: [u8],
+    ) -> i32 = "aiph_ossl_hkdf_sha256"
+    priv fn hkdf_sha512(
+        ikm: [u8],
+        salt: [u8],
+        info: [u8],
+        mut out: [u8],
+    ) -> i32 = "aiph_ossl_hkdf_sha512"
+    priv fn chacha20_poly1305_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        pt: [u8],
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_chacha20_poly1305_seal"
+    priv fn chacha20_poly1305_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ct_and_tag: [u8],
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_chacha20_poly1305_open"
+    priv fn x25519_keygen(mut priv_out: [u8], mut pub_out: [u8]) -> i32 = "aiph_ossl_x25519_keygen"
+    priv fn x25519_derive(
+        priv_key: [u8],
+        peer_pub: [u8],
+        mut secret_out: [u8],
+    ) -> i32 = "aiph_ossl_x25519_derive"
+    priv fn ed25519_keygen(mut priv_out: [u8], mut pub_out: [u8]) -> i32 = "aiph_ossl_ed25519_keygen"
+    priv fn ed25519_sign(
+        priv_key: [u8],
+        msg: [u8],
+        mut sig_out: [u8],
+    ) -> i32 = "aiph_ossl_ed25519_sign"
+    priv fn ed25519_verify(
+        pub_key: [u8],
+        msg: [u8],
+        sig: [u8],
+    ) -> i32 = "aiph_ossl_ed25519_verify"
+    priv fn p256_verify_raw(
+        pubkey: [u8],
+        msg: [u8],
+        der_sig: [u8],
+    ) -> i32 = "aiph_ossl_p256_verify_raw"
+    priv fn srp3072_client_public(
+        a_priv: [u8],
+        mut a_pub_out: [u8],
+        mut a_pub_len: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_srp3072_client_public"
+    priv fn srp3072_client_process(
+        a_priv: [u8],
+        user: [u8],
+        pass: [u8],
+        salt: [u8],
+        b_pub: [u8],
+        mut key_out: [u8],
+        mut m1_out: [u8],
+        mut m2_out: [u8],
+    ) -> i32 = "aiph_ossl_srp3072_client_process"
+    priv fn srp3072_server_public(
+        b_priv: [u8],
+        user: [u8],
+        pass: [u8],
+        salt: [u8],
+        mut b_pub_out: [u8],
+        mut b_pub_len: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_srp3072_server_public"
+    priv fn srp3072_server_verify(
+        b_priv: [u8],
+        user: [u8],
+        pass: [u8],
+        salt: [u8],
+        a_pub: [u8],
+        client_m1: [u8],
+        mut key_out: [u8],
+        mut m2_out: [u8],
+    ) -> i32 = "aiph_ossl_srp3072_server_verify"
+    priv fn ct_eq(a: [u8], b: [u8]) -> i32 = "aiph_ossl_ct_eq"
+    priv fn tls13_ctx_new_client() -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls13_ctx_new_client"
+    priv fn tls13_bio_new_client(
+        ctx: std.ffi.MutPtr<u8>,
+        host: [u8],
+    ) -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls13_bio_new_client"
+    priv fn tls_psk_ctx_new_client(psk: [u8]) -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls_psk_ctx_new_client"
+    priv fn tls_psk_ctx_new_server(psk: [u8]) -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls_psk_ctx_new_server"
+    priv fn tls_ctx_free(ctx: std.ffi.MutPtr<u8>) = "aiph_ossl_tls_ctx_free"
+    priv fn tls_bio_new(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls_bio_new"
+    priv fn tls_bio_new_server(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "aiph_ossl_tls_bio_new_server"
+    priv fn tls_bio_free(ssl: std.ffi.MutPtr<u8>) = "aiph_ossl_tls_bio_free"
+    priv fn tls_bio_is_ready(ssl: std.ffi.MutPtr<u8>) -> i32 = "aiph_ossl_tls_bio_is_ready"
+    priv fn tls_bio_verify_peer_ok(ssl: std.ffi.MutPtr<u8>) -> i32 = "aiph_ossl_tls_bio_verify_peer_ok"
+    priv fn tls_bio_do_handshake(ssl: std.ffi.MutPtr<u8>) -> i32 = "aiph_ossl_tls_bio_do_handshake"
+    priv fn tls_bio_feed_net(ssl: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "aiph_ossl_tls_bio_feed_net"
+    priv fn tls_bio_drain_net(
+        ssl: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_tls_bio_drain_net"
+    priv fn tls_bio_write_app(
+        ssl: std.ffi.MutPtr<u8>,
+        data: [u8],
+        mut written: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_tls_bio_write_app"
+    priv fn tls_bio_read_app(
+        ssl: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+        mut read_len: std.ffi.CSize,
+    ) -> i32 = "aiph_ossl_tls_bio_read_app"
+}
+
+priv fn alloc_zero_vec(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(0u8)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn ossl_version_num() -> u64 needs { OpenSsl } {
+    OpenSsl.version_num()
+}
+
+pub fn ossl_rand_bytes(len: u64) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(len)
+    let rc = OpenSsl.rand_bytes(mut out.slice_mut(0, len))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL RAND_bytes failed" }
+    }
+    out
+}
+
+pub fn ossl_sha256(data: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(32u64)
+    let rc = OpenSsl.sha256(data, mut out.slice_mut(0, 32))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SHA-256 failed" }
+    }
+    out
+}
+
+pub fn ossl_sha512(data: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(64u64)
+    let rc = OpenSsl.sha512(data, mut out.slice_mut(0, 64))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SHA-512 failed" }
+    }
+    out
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let hex_chars: [u8] = "0123456789abcdef"
+    let buf = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i].to_u64()
+        buf.push_byte(hex_chars[b / 16])
+        buf.push_byte(hex_chars[b % 16])
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn ossl_sha256_hex(data: [u8]) -> str needs { OpenSsl } fails { CryptoError } {
+    let digest = ossl_sha256(data)?
+    bytes_to_hex(digest.view_of())
+}
+
+pub fn ossl_sha1(data: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(20u64)
+    let rc = OpenSsl.sha1(data, mut out.slice_mut(0, 20))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SHA-1 failed" }
+    }
+    out
+}
+
+pub fn ossl_md5(data: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(16u64)
+    let rc = OpenSsl.md5(data, mut out.slice_mut(0, 16))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL MD5 failed" }
+    }
+    out
+}
+
+pub fn ossl_hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(32u64)
+    let rc = OpenSsl.hmac_sha256(key, msg, mut out.slice_mut(0, 32))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL HMAC-SHA256 failed" }
+    }
+    out
+}
+
+pub fn ossl_hkdf_sha256(ikm: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(out_len)
+    let rc = OpenSsl.hkdf_sha256(ikm, salt, info, mut out.slice_mut(0, out_len))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL HKDF-SHA256 failed" }
+    }
+    out
+}
+
+pub fn ossl_hkdf_sha512(ikm: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(out_len)
+    let rc = OpenSsl.hkdf_sha512(ikm, salt, info, mut out.slice_mut(0, out_len))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL HKDF-SHA512 failed" }
+    }
+    out
+}
+
+pub fn ossl_chacha20_poly1305_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let cap = plaintext.len() + 16
+    let out = alloc_zero_vec(cap)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = OpenSsl.chacha20_poly1305_seal(key, nonce, aad, plaintext, mut out.slice_mut(0, cap), mut written)
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL ChaCha20-Poly1305 seal failed" }
+    }
+    out.truncate(written.to_u64())
+    out
+}
+
+pub fn ossl_chacha20_poly1305_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ct_and_tag: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    if ct_and_tag.len() < 16 {
+        fail CryptoError { code: -1, message: "ciphertext shorter than 16-byte AEAD tag" }
+    }
+    let cap = ct_and_tag.len() - 16
+    let alloc_len = if cap == 0 { 1 } else { cap }
+    let out = alloc_zero_vec(alloc_len)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = OpenSsl.chacha20_poly1305_open(
+        key,
+        nonce,
+        aad,
+        ct_and_tag,
+        mut out.slice_mut(0, cap),
+        mut written,
+    )
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL ChaCha20-Poly1305 authentication failed" }
+    }
+    out.truncate(written.to_u64())
+    out
+}
+
+pub struct X25519Keypair {
+    pub priv_key: Vec<u8>
+    pub pub_key: Vec<u8>
+}
+
+pub fn ossl_x25519_keygen() -> X25519Keypair needs { OpenSsl } fails { CryptoError } {
+    let priv_k = alloc_zero_vec(32u64)
+    let pub_k = alloc_zero_vec(32u64)
+    let rc = OpenSsl.x25519_keygen(mut priv_k.slice_mut(0, 32), mut pub_k.slice_mut(0, 32))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL X25519 keygen failed" }
+    }
+    X25519Keypair { priv_key: move priv_k, pub_key: move pub_k }
+}
+
+pub fn ossl_x25519_derive(priv_key: [u8], peer_pub: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let secret = alloc_zero_vec(32u64)
+    let rc = OpenSsl.x25519_derive(priv_key, peer_pub, mut secret.slice_mut(0, 32))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL X25519 derive failed" }
+    }
+    secret
+}
+
+pub struct Ed25519Keypair {
+    pub priv_key: Vec<u8>
+    pub pub_key: Vec<u8>
+}
+
+pub fn ossl_ed25519_keygen() -> Ed25519Keypair needs { OpenSsl } fails { CryptoError } {
+    let priv_k = alloc_zero_vec(32u64)
+    let pub_k = alloc_zero_vec(32u64)
+    let rc = OpenSsl.ed25519_keygen(mut priv_k.slice_mut(0, 32), mut pub_k.slice_mut(0, 32))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL Ed25519 keygen failed" }
+    }
+    Ed25519Keypair { priv_key: move priv_k, pub_key: move pub_k }
+}
+
+pub fn ossl_ed25519_sign(priv_key: [u8], msg: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let sig = alloc_zero_vec(64u64)
+    let rc = OpenSsl.ed25519_sign(priv_key, msg, mut sig.slice_mut(0, 64))
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL Ed25519 sign failed" }
+    }
+    sig
+}
+
+pub fn ossl_ed25519_verify(pub_key: [u8], msg: [u8], sig: [u8]) -> bool needs { OpenSsl } {
+    OpenSsl.ed25519_verify(pub_key, msg, sig) == 0
+}
+
+pub fn ossl_p256_verify(pubkey_uncompressed_65: [u8], msg: [u8], der_sig: [u8]) -> bool needs { OpenSsl } {
+    OpenSsl.p256_verify_raw(pubkey_uncompressed_65, msg, der_sig) == 0
+}
+
+pub fn ossl_ct_eq(a: [u8], b: [u8]) -> bool needs { OpenSsl } {
+    OpenSsl.ct_eq(a, b) == 1
+}
+
+/// Output of client-side SRP-6a-3072-SHA512 computation via OpenSSL.
+pub struct SrpClientResult {
+    pub session_key: Vec<u8>
+    pub client_proof_m1: Vec<u8>
+    pub expected_server_m2: Vec<u8>
+}
+
+pub fn ossl_srp3072_client_public(a_priv: [u8]) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(384u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let rc = OpenSsl.srp3072_client_public(a_priv, mut out.slice_mut(0, 384), mut n)
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SRP-3072 client_public failed" }
+    }
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn ossl_srp3072_client_process(
+    a_priv: [u8],
+    user: [u8],
+    pass: [u8],
+    salt: [u8],
+    b_pub: [u8],
+) -> SrpClientResult needs { OpenSsl } fails { CryptoError } {
+    let key = alloc_zero_vec(64u64)
+    let m1 = alloc_zero_vec(64u64)
+    let m2 = alloc_zero_vec(64u64)
+    let rc = OpenSsl.srp3072_client_process(
+        a_priv,
+        user,
+        pass,
+        salt,
+        b_pub,
+        mut key.slice_mut(0, 64),
+        mut m1.slice_mut(0, 64),
+        mut m2.slice_mut(0, 64),
+    )
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SRP-3072 client_process failed" }
+    }
+    SrpClientResult {
+        session_key: move key,
+        client_proof_m1: move m1,
+        expected_server_m2: move m2,
+    }
+}
+
+pub struct SrpServerResult {
+    pub session_key: Vec<u8>
+    pub server_proof_m2: Vec<u8>
+}
+
+pub fn ossl_srp3072_server_public(
+    b_priv: [u8],
+    user: [u8],
+    pass: [u8],
+    salt: [u8],
+) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    let out = alloc_zero_vec(384u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let rc = OpenSsl.srp3072_server_public(b_priv, user, pass, salt, mut out.slice_mut(0, 384), mut n)
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SRP-3072 server_public failed" }
+    }
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn ossl_srp3072_server_verify(
+    b_priv: [u8],
+    user: [u8],
+    pass: [u8],
+    salt: [u8],
+    a_pub: [u8],
+    client_m1: [u8],
+) -> SrpServerResult needs { OpenSsl } fails { CryptoError } {
+    let key = alloc_zero_vec(64u64)
+    let m2 = alloc_zero_vec(64u64)
+    let rc = OpenSsl.srp3072_server_verify(
+        b_priv,
+        user,
+        pass,
+        salt,
+        a_pub,
+        client_m1,
+        mut key.slice_mut(0, 64),
+        mut m2.slice_mut(0, 64),
+    )
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL SRP-3072 server_verify failed" }
+    }
+    SrpServerResult {
+        session_key: move key,
+        server_proof_m2: move m2,
+    }
+}
+
+/// Memory-BIO OpenSSL TLS 1.2 PSK session (client or server) for Apple CDTunnel.
+pub struct OpenSslTlsPskSession {
+    priv ctx: std.ffi.MutPtr<u8>
+    priv ssl: std.ffi.MutPtr<u8>
+    pub closed: bool
+}
+
+pub fn OpenSslTlsPskSession.new_client(psk: [u8]) -> OpenSslTlsPskSession needs { OpenSsl } fails { CryptoError } {
+    let .Some(ctx) = OpenSsl.tls_psk_ctx_new_client(psk) else {
+        fail CryptoError { code: -2, message: "OpenSSL TLS-PSK client ctx creation failed" }
+    }
+    let .Some(ssl) = OpenSsl.tls_bio_new(ctx) else {
+        OpenSsl.tls_ctx_free(ctx)
+        fail CryptoError { code: -2, message: "OpenSSL TLS-PSK client BIO creation failed" }
+    }
+    OpenSslTlsPskSession { ctx, ssl, closed: false }
+}
+
+pub fn OpenSslTlsPskSession.new_server(psk: [u8]) -> OpenSslTlsPskSession needs { OpenSsl } fails { CryptoError } {
+    let .Some(ctx) = OpenSsl.tls_psk_ctx_new_server(psk) else {
+        fail CryptoError { code: -2, message: "OpenSSL TLS-PSK server ctx creation failed" }
+    }
+    let .Some(ssl) = OpenSsl.tls_bio_new_server(ctx) else {
+        OpenSsl.tls_ctx_free(ctx)
+        fail CryptoError { code: -2, message: "OpenSSL TLS-PSK server BIO creation failed" }
+    }
+    OpenSslTlsPskSession { ctx, ssl, closed: false }
+}
+
+pub fn OpenSslTlsPskSession.is_ready(s: OpenSslTlsPskSession) -> bool needs { OpenSsl } {
+    !s.closed && OpenSsl.tls_bio_is_ready(s.ssl) == 1
+}
+
+/// Advance TLS handshake. Returns `true` when complete, `false` when more BIO I/O is needed.
+pub fn OpenSslTlsPskSession.do_handshake(s: OpenSslTlsPskSession) -> bool needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS session is closed" }
+    }
+    let rc = OpenSsl.tls_bio_do_handshake(s.ssl)
+    if rc == 1 {
+        return true
+    }
+    if rc == 0 {
+        return false
+    }
+    fail CryptoError { code: rc, message: "OpenSSL TLS-PSK handshake failed" }
+}
+
+pub fn OpenSslTlsPskSession.feed_net(s: OpenSslTlsPskSession, net_bytes: [u8]) needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS session is closed" }
+    }
+    let rc = OpenSsl.tls_bio_feed_net(s.ssl, net_bytes)
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL TLS BIO feed_net failed" }
+    }
+}
+
+pub fn OpenSslTlsPskSession.drain_net(s: OpenSslTlsPskSession) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS session is closed" }
+    }
+    let cap: u64 = 65536u64
+    let buf = alloc_zero_vec(cap)
+    let written = std.ffi.CSize.from_u64(0u64)
+    let rc = OpenSsl.tls_bio_drain_net(s.ssl, mut buf.slice_mut(0, cap), mut written)
+    if rc != 0 {
+        fail CryptoError { code: rc, message: "OpenSSL TLS BIO drain_net failed" }
+    }
+    buf.truncate(written.to_u64())
+    buf
+}
+
+pub fn OpenSslTlsPskSession.write_app(s: OpenSslTlsPskSession, plaintext: [u8]) -> u64 needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS session is closed" }
+    }
+    let written = std.ffi.CSize.from_u64(0u64)
+    let rc = OpenSsl.tls_bio_write_app(s.ssl, plaintext, mut written)
+    if rc < 0 {
+        fail CryptoError { code: rc, message: "OpenSSL TLS write_app failed" }
+    }
+    written.to_u64()
+}
+
+pub fn OpenSslTlsPskSession.read_app(s: OpenSslTlsPskSession, max_len: u64) -> Vec<u8> needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS session is closed" }
+    }
+    let cap = if max_len == 0u64 { 32768u64 } else { max_len }
+    let buf = alloc_zero_vec(cap)
+    let got = std.ffi.CSize.from_u64(0u64)
+    let rc = OpenSsl.tls_bio_read_app(s.ssl, mut buf.slice_mut(0, cap), mut got)
+    if rc < 0 {
+        fail CryptoError { code: rc, message: "OpenSSL TLS read_app failed" }
+    }
+    buf.truncate(got.to_u64())
+    buf
+}
+
+pub fn OpenSslTlsPskSession.close(mut s: OpenSslTlsPskSession) needs { OpenSsl } {
+    if !s.closed {
+        OpenSsl.tls_bio_free(s.ssl)
+        OpenSsl.tls_ctx_free(s.ctx)
+        s.closed = true
+    }
+}
+
+/// Verified OpenSSL TLS 1.3 client session with mandatory `SSL_VERIFY_PEER`,
+/// system CA roots, SNI (for non-IP hosts), `X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`,
+/// host/IP verification, and post-handshake peer certificate assertion.
+pub struct OpenSslTls13ClientSession {
+    priv ctx: std.ffi.MutPtr<u8>,
+    priv ssl: std.ffi.MutPtr<u8>,
+    pub closed: bool,
+}
+
+pub fn OpenSslTls13ClientSession.new(host: str) -> OpenSslTls13ClientSession needs { OpenSsl } fails { CryptoError } {
+    if host.trim().is_empty() {
+        fail CryptoError { code: -1, message: "TLS 1.3 client requires a non-empty hostname or IP" }
+    }
+    let maybe_ctx = OpenSsl.tls13_ctx_new_client()
+    let .Some(ctx) = maybe_ctx else {
+        fail CryptoError { code: -1, message: "OpenSSL TLS 1.3 verified client context init failed" }
+    }
+    let maybe_ssl = OpenSsl.tls13_bio_new_client(ctx, host)
+    match maybe_ssl {
+        .Some(ssl) => OpenSslTls13ClientSession { ctx, ssl, closed: false },
+        .None => {
+            OpenSsl.tls_ctx_free(ctx)
+            fail CryptoError { code: -2, message: "OpenSSL TLS 1.3 client hostname/SNI setup failed" }
+        }
+    }
+}
+
+pub fn OpenSslTls13ClientSession.is_ready(s: OpenSslTls13ClientSession) -> bool needs { OpenSsl } {
+    !s.closed && OpenSsl.tls_bio_is_ready(s.ssl) == 1
+}
+
+pub fn OpenSslTls13ClientSession.verify_peer_ok(s: OpenSslTls13ClientSession) -> bool needs { OpenSsl } {
+    !s.closed && OpenSsl.tls_bio_verify_peer_ok(s.ssl) == 1
+}
+
+pub fn OpenSslTls13ClientSession.do_handshake(s: OpenSslTls13ClientSession) -> bool needs { OpenSsl } fails { CryptoError } {
+    if s.closed {
+        fail CryptoError { code: -1, message: "TLS 1.3 session is closed" }
+    }
+    let rc = OpenSsl.tls_bio_do_handshake(s.ssl)
+    if rc < 0 {
+        fail CryptoError { code: rc, message: "OpenSSL TLS 1.3 verified handshake failed" }
+    }
+    rc == 1
+}
+
+pub fn OpenSslTls13ClientSession.close(mut s: OpenSslTls13ClientSession) needs { OpenSsl } {
+    if !s.closed {
+        OpenSsl.tls_bio_free(s.ssl)
+        OpenSsl.tls_ctx_free(s.ctx)
+        s.closed = true
+    }
+}
+
+/// Smoke probe confirming verified OpenSSL TLS 1.3 client context + SNI/hostname/IP
+/// verification setup works cleanly (with `SSL_VERIFY_PEER` unconditionally enforced).
+pub fn ossl_tls13_probe_ready() -> bool needs { OpenSsl } {
+    let maybe_ctx = OpenSsl.tls13_ctx_new_client()
+    let .Some(ctx) = maybe_ctx else { return false }
+    // Verify empty hostname is strictly rejected.
+    if OpenSsl.tls13_bio_new_client(ctx, "") is .Some(bad_ssl) {
+        OpenSsl.tls_bio_free(bad_ssl)
+        OpenSsl.tls_ctx_free(ctx)
+        return false
+    }
+    // Verify DNS hostname (SNI + X509_VERIFY_PARAM_set1_host + NO_PARTIAL_WILDCARDS).
+    let maybe_dns = OpenSsl.tls13_bio_new_client(ctx, "example.com")
+    let .Some(dns_ssl) = maybe_dns else {
+        OpenSsl.tls_ctx_free(ctx)
+        return false
+    }
+    let dns_unverified = OpenSsl.tls_bio_verify_peer_ok(dns_ssl) == 0
+    OpenSsl.tls_bio_free(dns_ssl)
+
+    // Verify IP literal (X509_VERIFY_PARAM_set1_ip_asc, no SNI).
+    let maybe_ip = OpenSsl.tls13_bio_new_client(ctx, "127.0.0.1")
+    let .Some(ip_ssl) = maybe_ip else {
+        OpenSsl.tls_ctx_free(ctx)
+        return false
+    }
+    let ip_unverified = OpenSsl.tls_bio_verify_peer_ok(ip_ssl) == 0
+    OpenSsl.tls_bio_free(ip_ssl)
+    OpenSsl.tls_ctx_free(ctx)
+    dns_unverified && ip_unverified
+}
+
+/// Service abstraction for SHA-256 hex digesting so downstream layers can remain FFI-free
+/// while entrypoints wire verified OpenSSL (`OpenSslSha256`) at the process boundary.
+pub shareable service Sha256Service {
+    fn sha256_hex(data: [u8]) -> str fails { CryptoError }
+}
+
+/// Verified OpenSSL (`libcrypto`) implementation of `Sha256Service`.
+pub layer OpenSslSha256: Sha256Service needs { OpenSsl } {
+    fn sha256_hex(data: [u8]) -> str fails { CryptoError } {
+        ossl_sha256_hex(data)?
+    }
+}
+
+/// Pure service abstraction for probing the verified OpenSSL 3.x crypto backend
+/// so upper layers (`core`, `mcp`, `cli`) stay completely FFI-free.
+pub shareable service CryptoProbe {
+    fn openssl_version_num() -> u64
+    fn tls13_ready() -> bool
+}
+
+/// Production OpenSSL 3.x probe backed by `OpenSsl`.
+pub layer OpenSslCryptoProbe: CryptoProbe needs { OpenSsl } {
+    fn openssl_version_num() -> u64 {
+        ossl_version_num()
+    }
+    fn tls13_ready() -> bool {
+        ossl_tls13_probe_ready()
+    }
+}
+
+/// Deterministic mock probe for sandboxed unit tests without FFI.
+pub layer MockCryptoProbe: CryptoProbe {
+    fn openssl_version_num() -> u64 {
+        0x30000000u64
+    }
+    fn tls13_ready() -> bool {
+        true
+    }
+}
+
+test "openssl sha256 sha512 hmac hkdf aead x25519 ed25519 srp3072 tls12_psk tls13" {
+    provide { OpenSsl } {
+        assert ossl_version_num() > 0u64
+        let h = ossl_sha256_hex("abc")?
+        assert h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let h512 = ossl_sha512("abc")?
+        assert h512.len() == 64u64
+        assert bytes_to_hex(h512.view_of()).starts_with("ddaf35a193617abacc417349ae204131")
+
+        let mac = ossl_hmac_sha256("key", "The quick brown fox jumps over the lazy dog")?
+        assert bytes_to_hex(mac.view_of()) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+
+        let okm = ossl_hkdf_sha256("ikm", "salt", "info", 32)?
+        assert okm.len() == 32u64
+        let okm512 = ossl_hkdf_sha512("ikm", "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info", 32)?
+        assert okm512.len() == 32u64
+
+        let nonce = ossl_rand_bytes(12)?
+        let ct = ossl_chacha20_poly1305_seal(okm.view_of(), nonce.view_of(), "aad", "hello coredevice")?
+        let pt = ossl_chacha20_poly1305_open(okm.view_of(), nonce.view_of(), "aad", ct.view_of())?
+        assert (std.text.from_utf8_slice(pt.view_of()) ?? "") == "hello coredevice"
+
+        let alice = ossl_x25519_keygen()?
+        let bob = ossl_x25519_keygen()?
+        let s1 = ossl_x25519_derive(alice.priv_key.view_of(), bob.pub_key.view_of())?
+        let s2 = ossl_x25519_derive(bob.priv_key.view_of(), alice.pub_key.view_of())?
+        assert s1 == s2
+
+        // Ed25519 keygen, sign, verify, and tamper rejection.
+        let ed = ossl_ed25519_keygen()?
+        let sig = ossl_ed25519_sign(ed.priv_key.view_of(), "pair-verify-transcript")?
+        assert ossl_ed25519_verify(ed.pub_key.view_of(), "pair-verify-transcript", sig.view_of())
+        assert !ossl_ed25519_verify(ed.pub_key.view_of(), "tampered-transcript", sig.view_of())
+
+        // Full RFC 5054 3072-bit SRP-6a SHA-512 client <-> server handshake via OpenSSL BIGNUM!
+        let salt = ossl_rand_bytes(16)?
+        let a_priv = ossl_rand_bytes(32)?
+        let b_priv = ossl_rand_bytes(32)?
+        let a_pub = ossl_srp3072_client_public(a_priv.view_of())?
+        let b_pub = ossl_srp3072_server_public(b_priv.view_of(), "Pair-Setup", "000000", salt.view_of())?
+        let cli_srp = ossl_srp3072_client_process(
+            a_priv.view_of(),
+            "Pair-Setup",
+            "000000",
+            salt.view_of(),
+            b_pub.view_of(),
+        )?
+        let srv_srp = ossl_srp3072_server_verify(
+            b_priv.view_of(),
+            "Pair-Setup",
+            "000000",
+            salt.view_of(),
+            a_pub.view_of(),
+            cli_srp.client_proof_m1.view_of(),
+        )?
+        assert ossl_ct_eq(cli_srp.session_key.view_of(), srv_srp.session_key.view_of())
+        assert ossl_ct_eq(cli_srp.expected_server_m2.view_of(), srv_srp.server_proof_m2.view_of())
+        // Wrong PIN MUST fail server verification!
+        let bad_srp: Result<SrpServerResult, CryptoError> = try ossl_srp3072_server_verify(
+            b_priv.view_of(),
+            "Pair-Setup",
+            "999999",
+            salt.view_of(),
+            a_pub.view_of(),
+            cli_srp.client_proof_m1.view_of(),
+        )
+        assert bad_srp.is_err()
+
+        // Full real OpenSSL TLS 1.2 PSK client <-> server handshake & encrypted record roundtrip!
+        let psk = s1.clone()
+        let tls_c = OpenSslTlsPskSession.new_client(psk.view_of())?
+        let tls_s = OpenSslTlsPskSession.new_server(psk.view_of())?
+        let rounds: u64 = 0u64
+        while (!tls_c.is_ready() || !tls_s.is_ready()) && rounds < 16u64 {
+            let _ = tls_c.do_handshake()?
+            let c2s = tls_c.drain_net()?
+            if !c2s.is_empty() {
+                tls_s.feed_net(c2s.view_of())?
+            }
+            let _ = tls_s.do_handshake()?
+            let s2c = tls_s.drain_net()?
+            if !s2c.is_empty() {
+                tls_c.feed_net(s2c.view_of())?
+            }
+            rounds = rounds + 1u64
+        }
+        assert tls_c.is_ready()
+        assert tls_s.is_ready()
+        let wrote = tls_c.write_app("CDTunnel-hello-over-OpenSSL-PSK")?
+        assert wrote == 31u64
+        let wire = tls_c.drain_net()?
+        assert !wire.is_empty()
+        tls_s.feed_net(wire.view_of())?
+        let got = tls_s.read_app(1024u64)?
+        assert (std.text.from_utf8_slice(got.view_of()) ?? "") == "CDTunnel-hello-over-OpenSSL-PSK"
+        tls_c.close()
+        tls_s.close()
+
+        assert ossl_tls13_probe_ready()
+    }
+}

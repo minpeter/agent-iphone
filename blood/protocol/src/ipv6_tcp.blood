@@ -1,0 +1,1453 @@
+/// Userspace IPv6 + TCP single-stream client over raw OpenSSL 3.x TLS 1.2 PSK `CDTunnel`
+/// plus live Apple Wi-Fi RemotePairing v19 -> `createListener` -> TLS-PSK `CDTunnel` ->
+/// RemoteXPC HTTP/2 RSD handshake (`agent_iphone_protocol`).
+///
+/// Strictly read-only: performs Pair-Verify, establishes an ephemeral `CDTunnel`, queries
+/// `remoted` RSD (`Services` + `Properties`), and cleanly tears down TCP FIN + TLS + control channel.
+namespace agent_iphone_protocol
+
+pub const IPV6_HDR_LEN: u64 = 40u64
+pub const TCP_HDR_LEN: u64 = 20u64
+pub const IPV6_NEXT_TCP: u8 = 6u8
+
+pub const TCP_FLAG_FIN: u8 = 0x01u8
+pub const TCP_FLAG_SYN: u8 = 0x02u8
+pub const TCP_FLAG_RST: u8 = 0x04u8
+pub const TCP_FLAG_PSH: u8 = 0x08u8
+pub const TCP_FLAG_ACK: u8 = 0x10u8
+
+priv fn net_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+priv fn read_u16_be_v6(buf: [u8], off: u64) -> u16 {
+    ((buf[off].to_u16() << 8) | buf[off + 1u64].to_u16())
+}
+
+priv fn read_u32_be_v6(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1u64].to_u32() << 16)
+        | (buf[off + 2u64].to_u32() << 8)
+        | buf[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+priv fn v6_u32_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn v6_u32_sub(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn v6_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let raw: [u8] = s
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        let digit: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | digit
+        i = i + 1u64
+    }
+    .Some(acc.to_u16())
+}
+
+/// Parse an RFC 4291 textual IPv6 address (with optional `%zone` suffix) into 16 network-order bytes.
+pub fn parse_ipv6_bytes(addr_str: str) -> Vec<u8> fails { ProtocolError } {
+    let trimmed = addr_str.trim()
+    // Strip optional %interface zone identifier
+    let pct_parts = trimmed.split("%")
+    let clean = pct_parts[0]
+    let halves = clean.split("::")
+    if halves.len() > 2u64 {
+        fail net_err("ipv6_parse", "Multiple '::' in IPv6 address '${addr_str}'")
+    }
+    let words: Vec<u16> = []
+    if halves.len() == 1u64 {
+        let parts = halves[0].split(":")
+        if parts.len() != 8u64 {
+            fail net_err("ipv6_parse", "IPv6 address '${addr_str}' must have 8 groups")
+        }
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let .Some(w) = parse_hex_u16(parts[i]) else {
+                fail net_err("ipv6_parse", "Invalid IPv6 hex group '${parts[i]}'")
+            }
+            words.push(w)
+            i = i + 1u64
+        }
+    } else {
+        let left_words: Vec<u16> = []
+        if !halves[0].is_empty() {
+            let lparts = halves[0].split(":")
+            let i: u64 = 0u64
+            while i < lparts.len() {
+                let .Some(w) = parse_hex_u16(lparts[i]) else {
+                    fail net_err("ipv6_parse", "Invalid IPv6 left hex group '${lparts[i]}'")
+                }
+                left_words.push(w)
+                i = i + 1u64
+            }
+        }
+        let right_words: Vec<u16> = []
+        if !halves[1].is_empty() {
+            let rparts = halves[1].split(":")
+            let j: u64 = 0u64
+            while j < rparts.len() {
+                let .Some(w) = parse_hex_u16(rparts[j]) else {
+                    fail net_err("ipv6_parse", "Invalid IPv6 right hex group '${rparts[j]}'")
+                }
+                right_words.push(w)
+                j = j + 1u64
+            }
+        }
+        if left_words.len() + right_words.len() > 8u64 {
+            fail net_err("ipv6_parse", "Too many groups in IPv6 address '${addr_str}'")
+        }
+        let zeros = 8u64 - left_words.len() - right_words.len()
+        let a: u64 = 0u64
+        while a < left_words.len() {
+            words.push(left_words[a])
+            a = a + 1u64
+        }
+        let z: u64 = 0u64
+        while z < zeros {
+            words.push(0u16)
+            z = z + 1u64
+        }
+        let b: u64 = 0u64
+        while b < right_words.len() {
+            words.push(right_words[b])
+            b = b + 1u64
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(16u64)
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let w = words[k]
+        out.push(((w >> 8) & 0xFFu16).to_u8())
+        out.push((w & 0xFFu16).to_u8())
+        k = k + 1u64
+    }
+    out
+}
+
+/// Compute RFC 2460 / RFC 1071 IPv6 TCP checksum over pseudo-header + TCP segment.
+pub fn ipv6_tcp_checksum(src_ip: [u8], dst_ip: [u8], tcp_seg: [u8]) -> u16 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        sum = sum + ((src_ip[i].to_u32() << 8) | src_ip[i + 1u64].to_u32())
+        sum = sum + ((dst_ip[i].to_u32() << 8) | dst_ip[i + 1u64].to_u32())
+        i = i + 2u64
+    }
+    let seg_len = tcp_seg.len.to_u32()
+    sum = sum + ((seg_len >> 16) & 0xFFFFu32) + (seg_len & 0xFFFFu32)
+    sum = sum + IPV6_NEXT_TCP.to_u32()
+
+    let j: u64 = 0u64
+    while j + 1u64 < tcp_seg.len {
+        sum = sum + ((tcp_seg[j].to_u32() << 8) | tcp_seg[j + 1u64].to_u32())
+        j = j + 2u64
+    }
+    if j < tcp_seg.len {
+        sum = sum + (tcp_seg[j].to_u32() << 8)
+    }
+    while (sum >> 16) != 0u32 {
+        sum = (sum & 0xFFFFu32) + (sum >> 16)
+    }
+    ((~sum) & 0xFFFFu32).to_u16()
+}
+
+/// Build a complete raw IPv6 + TCP packet ready to transmit through a `CDTunnel`.
+pub fn build_ipv6_tcp_packet(
+    src_ip: [u8],
+    dst_ip: [u8],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let tcp_len = TCP_HDR_LEN + payload.len
+    let tcp = std.bytes.Bytes.with_capacity(tcp_len)
+    tcp.push_u16_be(src_port)
+    tcp.push_u16_be(dst_port)
+    tcp.push_u32_be(seq)
+    tcp.push_u32_be(ack)
+    tcp.push_byte(0x50u8) // data offset = 5 (20 bytes)
+    tcp.push_byte(flags)
+    tcp.push_u16_be(window)
+    tcp.push_u16_be(0u16) // checksum placeholder
+    tcp.push_u16_be(0u16) // urgent pointer
+    tcp.push_bytes(payload)
+
+    let tcp_vec = std.bytes.Bytes.into_vec(move tcp)
+    let csum = ipv6_tcp_checksum(src_ip, dst_ip, tcp_vec.view_of())
+    tcp_vec[16] = ((csum >> 8) & 0xFFu16).to_u8()
+    tcp_vec[17] = (csum & 0xFFu16).to_u8()
+
+    let pkt = std.bytes.Bytes.with_capacity(IPV6_HDR_LEN + tcp_len)
+    pkt.push_byte(0x60u8)
+    pkt.push_byte(0u8)
+    pkt.push_byte(0u8)
+    pkt.push_byte(0u8)
+    pkt.push_u16_be(tcp_len.to_u16())
+    pkt.push_byte(IPV6_NEXT_TCP)
+    pkt.push_byte(64u8)
+    pkt.push_bytes(src_ip)
+    pkt.push_bytes(dst_ip)
+    pkt.push_bytes(tcp_vec.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+/// Decoded inbound IPv6 TCP packet.
+@derive(Eq, Show)
+pub struct ParsedIpv6TcpPacket {
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u8
+    pub window: u16
+    pub payload: Vec<u8>
+}
+
+/// Parse an inbound raw IPv6 packet if it carries TCP.
+pub fn parse_ipv6_tcp_packet(pkt: [u8]) -> Option<ParsedIpv6TcpPacket> {
+    if pkt.len < IPV6_HDR_LEN + TCP_HDR_LEN {
+        return .None
+    }
+    if (pkt[0] >> 4) != 6u8 || pkt[6] != IPV6_NEXT_TCP {
+        return .None
+    }
+    let ip_payload_len = read_u16_be_v6(pkt, 4u64).to_u64()
+    if ip_payload_len < TCP_HDR_LEN || IPV6_HDR_LEN + ip_payload_len > pkt.len {
+        return .None
+    }
+    let tcp_off = IPV6_HDR_LEN
+    let src_port = read_u16_be_v6(pkt, tcp_off)
+    let dst_port = read_u16_be_v6(pkt, tcp_off + 2u64)
+    let seq = read_u32_be_v6(pkt, tcp_off + 4u64)
+    let ack = read_u32_be_v6(pkt, tcp_off + 8u64)
+    let data_off = ((pkt[tcp_off + 12u64] >> 4).to_u64()) * 4u64
+    let flags = pkt[tcp_off + 13u64]
+    let window = read_u16_be_v6(pkt, tcp_off + 14u64)
+    if data_off < TCP_HDR_LEN || data_off > ip_payload_len {
+        return .None
+    }
+    let pay_start = tcp_off + data_off
+    let pay_end = tcp_off + ip_payload_len
+    let payload = Vec.with_capacity<u8>(pay_end - pay_start)
+    let i = pay_start
+    while i < pay_end {
+        payload.push(pkt[i])
+        i = i + 1u64
+    }
+    .Some(ParsedIpv6TcpPacket {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        payload: move payload,
+    })
+}
+
+// ============================================================================
+// Raw TCP & Raw TLS 1.2 PSK Stream Helpers (Matching Real Apple iOS Wire Format)
+// ============================================================================
+
+/// Send a raw `RPPairing` frame (`"RPPairing" + u16_be + json`) directly on TCP.
+pub fn rppairing_tcp_send_raw(
+    fd: std.os.Fd,
+    json_body: str,
+) needs { std.sys.Net } fails { ProtocolError } {
+    let wire = encode_rppairing_frame(json_body)?
+    tcp_send_all(fd, wire.view_of())?
+}
+
+/// Receive one raw `RPPairing` frame (`"RPPairing" + u16_be + json`) directly from TCP.
+pub fn rppairing_tcp_recv_raw(fd: std.os.Fd) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let hdr = tcp_recv_exact(fd, 11u64)?
+    let magic = std.text.from_utf8_slice(hdr.view_of()[0..9]) ?? ""
+    if magic != RPPAIRING_MAGIC {
+        fail net_err("rp_bad_magic", "Unexpected RPPairing wire magic '${magic}'")
+    }
+    let body_len = ((hdr[9].to_u64() << 8) | hdr[10].to_u64())
+    if body_len == 0u64 {
+        return ""
+    }
+    let body = tcp_recv_exact(fd, body_len)?
+    std.text.from_utf8_slice(body.view_of()) ?? ""
+}
+
+/// Drive a raw OpenSSL 3.x TLS 1.2 PSK client handshake over a real TCP stream (zero extra framing).
+pub fn tls_psk_raw_client_handshake(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+) needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let rounds: u64 = 0u64
+    while !tls.is_ready() && rounds < 64u64 {
+        let _ = try { tls.do_handshake()? } catch {
+            CryptoError { message, .. } => fail net_err("tls_hs", message),
+        }
+        let out = try { tls.drain_net()? } catch {
+            CryptoError { message, .. } => fail net_err("tls_drain", message),
+        }
+        if !out.is_empty() {
+            tcp_send_all(fd, out.view_of())?
+        }
+        if tls.is_ready() {
+            break
+        }
+        let wire = std.bytes.Bytes.with_capacity(4096u64)
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut wire, 16384u64)
+        match n_res {
+            .Ok(0u64) => fail net_err("tls_eof", "Peer closed TCP during TLS-PSK handshake"),
+            .Ok(_) => {
+                try { tls.feed_net(wire.view_of())? } catch {
+                    CryptoError { message, .. } => fail net_err("tls_feed", message),
+                }
+            }
+            .Err(_) => fail net_err("tls_io", "TCP I/O error during TLS-PSK handshake"),
+        }
+        rounds = rounds + 1u64
+    }
+    if !tls.is_ready() {
+        fail net_err("tls_hs_incomplete", "TLS-PSK handshake did not complete")
+    }
+}
+
+/// Encrypt and send raw application bytes over an OpenSSL TLS-PSK TCP connection.
+pub fn tls_psk_raw_write_all(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    data: [u8],
+) needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let sent: u64 = 0u64
+    while sent < data.len {
+        let end = if sent + 12000u64 < data.len { sent + 12000u64 } else { data.len }
+        let n = try { tls.write_app(data[sent..end])? } catch {
+            CryptoError { message, .. } => fail net_err("tls_write", message),
+        }
+        if n == 0u64 {
+            fail net_err("tls_write_zero", "TLS write_app returned 0 bytes")
+        }
+        sent = sent + n
+        let wire = try { tls.drain_net()? } catch {
+            CryptoError { message, .. } => fail net_err("tls_drain", message),
+        }
+        if !wire.is_empty() {
+            tcp_send_all(fd, wire.view_of())?
+        }
+    }
+}
+
+/// Buffered reader state preserving leftover decrypted bytes across TLS-PSK reads.
+pub struct TlsPlainReader {
+    pub buf: Vec<u8> = []
+    pub off: u64 = 0u64
+}
+
+priv fn tls_psk_raw_read_exact(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+    want: u64,
+) -> Vec<u8> needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    while rdr.buf.len() - rdr.off < want {
+        // Compact consumed prefix before appending more decrypted bytes.
+        if rdr.off > 0u64 && rdr.off >= 4096u64 {
+            let rem = rdr.buf.len() - rdr.off
+            let fresh = Vec.with_capacity<u8>(rem + want)
+            let k: u64 = 0u64
+            while k < rem {
+                fresh.push(rdr.buf[rdr.off + k])
+                k = k + 1u64
+            }
+            rdr.buf = move fresh
+            rdr.off = 0u64
+        }
+        let plain_chunk = try { tls.read_app(16384u64)? } catch {
+            CryptoError { message, .. } => fail net_err("tls_read", message),
+        }
+        if !plain_chunk.is_empty() {
+            let i: u64 = 0u64
+            while i < plain_chunk.len() {
+                rdr.buf.push(plain_chunk[i])
+                i = i + 1u64
+            }
+        } else {
+            let wire = std.bytes.Bytes.with_capacity(4096u64)
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut wire, 16384u64)
+            match n_res {
+                .Ok(0u64) => fail net_err("tls_eof", "Peer closed TLS-PSK tunnel while reading ${want} bytes"),
+                .Ok(_) => {
+                    try { tls.feed_net(wire.view_of())? } catch {
+                        CryptoError { message, .. } => fail net_err("tls_feed", message),
+                    }
+                }
+                .Err(_) => fail net_err("tls_io", "TCP I/O error reading from TLS-PSK tunnel"),
+            }
+        }
+    }
+    let out = Vec.with_capacity<u8>(want)
+    let j: u64 = 0u64
+    while j < want {
+        out.push(rdr.buf[rdr.off + j])
+        j = j + 1u64
+    }
+    rdr.off = rdr.off + want
+    if rdr.off == rdr.buf.len() {
+        rdr.buf = []
+        rdr.off = 0u64
+    }
+    out
+}
+
+priv fn tls_psk_raw_read_exact_until(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+    want: u64,
+    deadline_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    while rdr.buf.len() - rdr.off < want {
+        if rdr.off > 0u64 && rdr.off >= 4096u64 {
+            let rem = rdr.buf.len() - rdr.off
+            let fresh = Vec.with_capacity<u8>(rem + want)
+            let k: u64 = 0u64
+            while k < rem {
+                fresh.push(rdr.buf[rdr.off + k])
+                k = k + 1u64
+            }
+            rdr.buf = move fresh
+            rdr.off = 0u64
+        }
+        let plain_chunk = try { tls.read_app(16384u64)? } catch {
+            CryptoError { message, .. } => fail net_err("tls_read", message),
+        }
+        if !plain_chunk.is_empty() {
+            let i: u64 = 0u64
+            while i < plain_chunk.len() {
+                rdr.buf.push(plain_chunk[i])
+                i = i + 1u64
+            }
+        } else {
+            if v6_wall_ms() >= deadline_ms {
+                return .None
+            }
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let wire = std.bytes.Bytes.with_capacity(4096u64)
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut wire, 16384u64)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            match n_res {
+                .Ok(0u64) => fail net_err("tls_eof", "Peer closed TLS-PSK tunnel while waiting for DTX"),
+                .Ok(_) => {
+                    try { tls.feed_net(wire.view_of())? } catch {
+                        CryptoError { message, .. } => fail net_err("tls_feed", message),
+                    }
+                }
+                .Err(_) => {
+                    if v6_wall_ms() >= deadline_ms {
+                        return .None
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<u8>(want)
+    let j: u64 = 0u64
+    while j < want {
+        out.push(rdr.buf[rdr.off + j])
+        j = j + 1u64
+    }
+    rdr.off = rdr.off + want
+    if rdr.off == rdr.buf.len() {
+        rdr.buf = []
+        rdr.off = 0u64
+    }
+    .Some(move out)
+}
+
+priv fn cdtunnel_recv_ipv6_packet_until(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+    deadline_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    let .Some(hdr) = tls_psk_raw_read_exact_until(fd, mut tls, mut rdr, IPV6_HDR_LEN, deadline_ms)? else {
+        return .None
+    }
+    let pay_len = read_u16_be_v6(hdr.view_of(), 4u64).to_u64()
+    let pay_deadline = v6_wall_ms() + 3000u64
+    let eff_pay_deadline = if deadline_ms > pay_deadline { deadline_ms } else { pay_deadline }
+    let pay: Vec<u8> = if pay_len > 0u64 {
+        match tls_psk_raw_read_exact_until(fd, mut tls, mut rdr, pay_len, eff_pay_deadline)? {
+            .Some(b) => b,
+            .None => fail net_err("ipv6_trunc", "Timed out mid-IPv6 packet payload (${pay_len} bytes)"),
+        }
+    } else {
+        []
+    }
+    let pkt = Vec.with_capacity<u8>(IPV6_HDR_LEN + pay_len)
+    let i: u64 = 0u64
+    while i < hdr.len() {
+        pkt.push(hdr[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < pay.len() {
+        pkt.push(pay[j])
+        j = j + 1u64
+    }
+    .Some(move pkt)
+}
+
+priv fn cdtunnel_recv_ipv6_packet(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+) -> Vec<u8> needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let hdr = tls_psk_raw_read_exact(fd, mut tls, mut rdr, IPV6_HDR_LEN)?
+    let pay_len = read_u16_be_v6(hdr.view_of(), 4u64).to_u64()
+    let pay = if pay_len > 0u64 {
+        tls_psk_raw_read_exact(fd, mut tls, mut rdr, pay_len)?
+    } else {
+        []
+    }
+    let pkt = Vec.with_capacity<u8>(IPV6_HDR_LEN + pay_len)
+    let i: u64 = 0u64
+    while i < hdr.len() {
+        pkt.push(hdr[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < pay.len() {
+        pkt.push(pay[j])
+        j = j + 1u64
+    }
+    pkt
+}
+
+// ============================================================================
+// Live Read-Only Physical iOS Wi-Fi CoreDevice Probe (PairVerify -> CDTunnel -> RSD)
+// ============================================================================
+
+/// Complete read-only live probe result from a real physical iOS CoreDevice tunnel.
+@derive(Eq, Show)
+pub struct LiveCoreDeviceProbeResult {
+    pub udid: str
+    pub host: str
+    pub control_port: u16
+    pub data_port: u16
+    pub host_identifier: str
+    pub tunnel: CdTunnelInfo
+    pub rsd: RsdHandshakeInfo
+    pub indigo_hid_available: bool
+    pub universal_hid_available: bool
+    pub remote_ax_available: bool
+}
+
+/// Complete read-only live accessibility read result over real physical CoreDevice DTX `remoteAXService`.
+@derive(Eq, Show)
+pub struct LiveCoreDeviceAxResult {
+    pub probe: LiveCoreDeviceProbeResult
+    pub screen: AxScreen
+    pub ax_port: u16
+    pub got_additional_dump: bool
+    pub dtx_messages_seen: u64
+    pub raw_dump_bytes: u64
+    pub elapsed_ms: u64
+}
+
+priv fn parse_v4_or_v6_sockaddr(host: str, port: u16) -> std.sys.SocketAddr fails { ProtocolError } {
+    let h = host.trim()
+    let v4_res: Result<std.sys.Ipv4Addr, std.Malformed> = try std.sys.Ipv4Addr.parse(h)
+    if v4_res is .Ok(ip4) {
+        return .V4 { ip: ip4, port }
+    }
+    let v6_res: Result<std.sys.Ipv6Addr, std.Malformed> = try std.sys.Ipv6Addr.parse(h)
+    if v6_res is .Ok(ip6) {
+        return std.sys.SocketAddr.v6(ip6, port)
+    }
+    fail net_err("bad_host", "Invalid CoreDevice host '${host}'")
+}
+
+priv fn rp_check_m4_ok(m4_json: str) fails { ProtocolError } {
+    let root = try { std.json.Value.parse(m4_json)? } catch {
+        std.json.Bad { .. } => fail net_err("rp_m4_json", "Invalid Pair-Verify M4 JSON"),
+    }
+    let .Some(msg) = root.get_view("message") else { fail net_err("rp_m4", "M4 missing message") }
+    let .Some(plain) = msg.get_view("plain") else { fail net_err("rp_m4", "M4 missing plain") }
+    let .Some(p0) = plain.get_view("_0") else { fail net_err("rp_m4", "M4 missing plain._0") }
+    let .Some(ev) = p0.get_view("event") else { fail net_err("rp_m4", "M4 missing event") }
+    let .Some(e0) = ev.get_view("_0") else { fail net_err("rp_m4", "M4 missing event._0") }
+    if e0.get_view("pairingRejectedWithError").is_some() {
+        fail net_err("rp_m4_rejected", "Device rejected Pair-Verify M3")
+    }
+    let .Some(pd) = e0.get_view("pairingData") else { fail net_err("rp_m4", "M4 missing pairingData") }
+    let .Some(pd0) = pd.get_view("_0") else { fail net_err("rp_m4", "M4 missing pairingData._0") }
+    let b64 = match pd0.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let raw = try { std.enc.base64_decode_vec(b64, .Standard)? } catch {
+        std.Malformed { .. } => fail net_err("rp_m4_b64", "Invalid M4 base64"),
+    }
+    let items = decode_tlv8(raw.view_of())?
+    if tlv8_find(items.view_of(), TLV_ERROR).is_some() {
+        fail net_err("rp_m4_tlv_error", "Device returned TLV_ERROR in Pair-Verify M4 (host_id or key mismatch)")
+    }
+}
+
+priv fn rp_extract_m2_tlv(m2_json: str) -> Vec<u8> fails { ProtocolError } {
+    let root = try { std.json.Value.parse(m2_json)? } catch {
+        std.json.Bad { .. } => fail net_err("rp_m2_json", "Invalid Pair-Verify M2 JSON"),
+    }
+    let .Some(msg) = root.get_view("message") else { fail net_err("rp_m2", "M2 missing message") }
+    let .Some(plain) = msg.get_view("plain") else { fail net_err("rp_m2", "M2 missing plain") }
+    let .Some(p0) = plain.get_view("_0") else { fail net_err("rp_m2", "M2 missing plain._0") }
+    let .Some(ev) = p0.get_view("event") else { fail net_err("rp_m2", "M2 missing event") }
+    let .Some(e0) = ev.get_view("_0") else { fail net_err("rp_m2", "M2 missing event._0") }
+    if e0.get_view("pairingRejectedWithError").is_some() {
+        fail net_err("rp_m2_rejected", "Device rejected Pair-Verify M1")
+    }
+    let .Some(pd) = e0.get_view("pairingData") else { fail net_err("rp_m2", "M2 missing pairingData") }
+    let .Some(pd0) = pd.get_view("_0") else { fail net_err("rp_m2", "M2 missing pairingData._0") }
+    let b64 = match pd0.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
+    try { std.enc.base64_decode_vec(b64, .Standard)? } catch {
+        std.Malformed { .. } => fail net_err("rp_m2_b64", "Invalid M2 base64"),
+    }
+}
+
+/// Run a complete RemoteXPC HTTP/2 RSD handshake over a live IPv6/TCP stream inside `CDTunnel`.
+priv fn run_rsd_handshake_over_cdtunnel(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+    cd_info: CdTunnelInfo,
+) -> RsdHandshakeInfo needs { std.sys.Net, OpenSsl } fails { ProtocolError } {
+    let src_ip = parse_ipv6_bytes(cd_info.client_address)?
+    let dst_ip = parse_ipv6_bytes(cd_info.server_address)?
+    if cd_info.server_rsd_port == 0u16 {
+        fail net_err("rsd_port_zero", "CDTunnel serverRSDPort is 0")
+    }
+    let dst_port = cd_info.server_rsd_port
+    let src_port: u16 = 54321u16
+    let our_seq: u32 = 0x10203040u32
+    let peer_seq: u32 = 0u32
+
+    // 1. TCP 3-way handshake: SYN -> SYN|ACK -> ACK
+    let syn = build_ipv6_tcp_packet(
+        src_ip.view_of(),
+        dst_ip.view_of(),
+        src_port,
+        dst_port,
+        our_seq,
+        0u32,
+        TCP_FLAG_SYN,
+        65535u16,
+        [],
+    )
+    tls_psk_raw_write_all(fd, mut tls, syn.view_of())?
+
+    let connected = false
+    let tries: u64 = 0u64
+    while !connected && tries < 64u64 {
+        let pkt = cdtunnel_recv_ipv6_packet(fd, mut tls, mut rdr)?
+        if parse_ipv6_tcp_packet(pkt.view_of()) is .Some(tp) {
+            if tp.src_port == dst_port && tp.dst_port == src_port {
+                if (tp.flags & TCP_FLAG_RST) != 0u8 {
+                    fail net_err("tcp_rst", "RSD port ${dst_port} returned TCP RST")
+                }
+                if (tp.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK) {
+                    our_seq = v6_u32_add(our_seq, 1u32)
+                    peer_seq = v6_u32_add(tp.seq, 1u32)
+                    let ack_pkt = build_ipv6_tcp_packet(
+                        src_ip.view_of(),
+                        dst_ip.view_of(),
+                        src_port,
+                        dst_port,
+                        our_seq,
+                        peer_seq,
+                        TCP_FLAG_ACK,
+                        65535u16,
+                        [],
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, ack_pkt.view_of())?
+                    connected = true
+                }
+            }
+        }
+        tries = tries + 1u64
+    }
+    if !connected {
+        fail net_err("tcp_syn_timeout", "Did not receive TCP SYN-ACK from RSD port ${dst_port}")
+    }
+
+    // 2. Build RemoteXPC HTTP/2 handshake + RSD device handshake XPC payload
+    let burst = build_remotexpc_handshake_bytes()?
+    let uuid_bytes = try { ossl_rand_bytes(16u64)? } catch {
+        CryptoError { message, .. } => fail net_err("rand", message),
+    }
+    uuid_bytes[6] = (uuid_bytes[6] & 0x0Fu8) | 0x40u8
+    uuid_bytes[8] = (uuid_bytes[8] & 0x3Fu8) | 0x80u8
+    let rsd_xpc = build_rsd_device_handshake_xpc(uuid_bytes)
+    let rsd_msg = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_DATA | XPC_FLAG_ALWAYS_SET,
+        message_id: 1u64,
+        body: .Some(rsd_xpc),
+    })?
+    let rsd_h2 = encode_http2_frame(Http2Frame {
+        frame_type: H2_TYPE_DATA,
+        flags: 0u8,
+        stream_id: XPC_ROOT_CHANNEL,
+        payload: move rsd_msg,
+    })
+
+    let out_stream = std.bytes.Bytes.with_capacity(burst.len() + rsd_h2.len())
+    out_stream.push_bytes(burst.view_of())
+    out_stream.push_bytes(rsd_h2.view_of())
+    let out_vec = std.bytes.Bytes.into_vec(move out_stream)
+
+    // Send out_vec in <= 1200-byte TCP segments
+    let off: u64 = 0u64
+    while off < out_vec.len() {
+        let end = if off + 1200u64 < out_vec.len() { off + 1200u64 } else { out_vec.len() }
+        let seg = build_ipv6_tcp_packet(
+            src_ip.view_of(),
+            dst_ip.view_of(),
+            src_port,
+            dst_port,
+            our_seq,
+            peer_seq,
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            65535u16,
+            out_vec.view_of()[off..end],
+        )
+        tls_psk_raw_write_all(fd, mut tls, seg.view_of())?
+        our_seq = our_seq + (end - off).to_u32()
+        off = end
+    }
+
+    // 3. Receive HTTP/2 frames over IPv6/TCP, reassemble stream 1 XPC messages, decode RSD!
+    let h2_buf: Vec<u8> = []
+    let xpc_root_buf: Vec<u8> = []
+    let max_pkts: u64 = 512u64
+    let pkts_seen: u64 = 0u64
+
+    while pkts_seen < max_pkts {
+        // First parse any complete HTTP/2 frames already in h2_buf
+        let made_progress = true
+        while made_progress {
+            made_progress = false
+            if decode_http2_frame(h2_buf.view_of()) is .Some((frame, consumed)) {
+                made_progress = true
+                // Drain `consumed` bytes from h2_buf
+                let rem = h2_buf.len() - consumed
+                let next_h2 = Vec.with_capacity<u8>(rem)
+                let ci: u64 = 0u64
+                while ci < rem {
+                    next_h2.push(h2_buf[consumed + ci])
+                    ci = ci + 1u64
+                }
+                h2_buf = move next_h2
+
+                // Reply to server SETTINGS (non-ACK) with SETTINGS ACK
+                if frame.frame_type == H2_TYPE_SETTINGS && (frame.flags & 0x01u8) == 0u8 {
+                    let sack = encode_http2_frame(Http2Frame {
+                        frame_type: H2_TYPE_SETTINGS,
+                        flags: 0x01u8,
+                        stream_id: 0u32,
+                        payload: [],
+                    })
+                    let seg = build_ipv6_tcp_packet(
+                        src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                        our_seq, peer_seq, TCP_FLAG_ACK | TCP_FLAG_PSH, 65535u16, sack.view_of(),
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, seg.view_of())?
+                    our_seq = our_seq + sack.len().to_u32()
+                } else if frame.frame_type == H2_TYPE_PING && (frame.flags & 0x01u8) == 0u8 {
+                    let pack = encode_http2_frame(Http2Frame {
+                        frame_type: H2_TYPE_PING,
+                        flags: 0x01u8,
+                        stream_id: 0u32,
+                        payload: frame.payload.clone(),
+                    })
+                    let seg = build_ipv6_tcp_packet(
+                        src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                        our_seq, peer_seq, TCP_FLAG_ACK | TCP_FLAG_PSH, 65535u16, pack.view_of(),
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, seg.view_of())?
+                    our_seq = our_seq + pack.len().to_u32()
+                } else if frame.frame_type == H2_TYPE_DATA && frame.stream_id == XPC_ROOT_CHANNEL {
+                    let plen = frame.payload.len()
+                    if plen > 0u64 {
+                        let pi: u64 = 0u64
+                        while pi < plen {
+                            xpc_root_buf.push(frame.payload[pi])
+                            pi = pi + 1u64
+                        }
+                        // Replenish HTTP/2 flow-control windows (connection + stream 1)
+                        let wu_bytes = std.bytes.Bytes.with_capacity(4u64)
+                        wu_bytes.push_u32_be(plen.to_u32())
+                        let wu_vec = std.bytes.Bytes.into_vec(move wu_bytes)
+                        let f_wu0 = encode_http2_frame(Http2Frame {
+                            frame_type: H2_TYPE_WINDOW_UPDATE,
+                            flags: 0u8,
+                            stream_id: 0u32,
+                            payload: wu_vec.clone(),
+                        })
+                        let f_wu1 = encode_http2_frame(Http2Frame {
+                            frame_type: H2_TYPE_WINDOW_UPDATE,
+                            flags: 0u8,
+                            stream_id: XPC_ROOT_CHANNEL,
+                            payload: move wu_vec,
+                        })
+                        let wub = std.bytes.Bytes.with_capacity(f_wu0.len() + f_wu1.len())
+                        wub.push_bytes(f_wu0.view_of())
+                        wub.push_bytes(f_wu1.view_of())
+                        let wuv = std.bytes.Bytes.into_vec(move wub)
+                        let seg = build_ipv6_tcp_packet(
+                            src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                            our_seq, peer_seq, TCP_FLAG_ACK | TCP_FLAG_PSH, 65535u16, wuv.view_of(),
+                        )
+                        tls_psk_raw_write_all(fd, mut tls, seg.view_of())?
+                        our_seq = our_seq + wuv.len().to_u32()
+                    }
+                }
+            }
+        }
+
+        // Check if xpc_root_buf now holds a complete XPCMessage!
+        let xpc_progress = true
+        while xpc_progress {
+            xpc_progress = false
+            if xpc_root_buf.len() >= XPC_WRAPPER_LEN {
+                let x_res: Result<(XpcMessage, u64), ProtocolError> = try decode_xpc_message(xpc_root_buf.view_of())
+                if x_res is .Ok((xmsg, xcons)) {
+                    xpc_progress = true
+                    let rem = xpc_root_buf.len() - xcons
+                    let next_x = Vec.with_capacity<u8>(rem)
+                    let xi: u64 = 0u64
+                    while xi < rem {
+                        next_x.push(xpc_root_buf[xcons + xi])
+                        xi = xi + 1u64
+                    }
+                    xpc_root_buf = move next_x
+
+                    if xmsg.body is .Some(body) {
+                        if body.dict_get("Services").is_some() {
+                            // Clean TCP FIN before returning
+                            let fin = build_ipv6_tcp_packet(
+                                src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                                our_seq, peer_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, 65535u16, [],
+                            )
+                            let _ = try tls_psk_raw_write_all(fd, mut tls, fin.view_of())
+                            return parse_rsd_handshake_xpc(body)?
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pull next IPv6 TCP packet from CDTunnel
+        let pkt = cdtunnel_recv_ipv6_packet(fd, mut tls, mut rdr)?
+        pkts_seen = pkts_seen + 1u64
+        if parse_ipv6_tcp_packet(pkt.view_of()) is .Some(tp) {
+            if tp.src_port == dst_port && tp.dst_port == src_port {
+                if (tp.flags & TCP_FLAG_RST) != 0u8 {
+                    fail net_err("tcp_rst", "RSD peer sent TCP RST before handshake completed")
+                }
+                if !tp.payload.is_empty() {
+                    if tp.seq == peer_seq {
+                        let pi: u64 = 0u64
+                        while pi < tp.payload.len() {
+                            h2_buf.push(tp.payload[pi])
+                            pi = pi + 1u64
+                        }
+                        peer_seq = v6_u32_add(peer_seq, tp.payload.len().to_u32())
+                    }
+                    let ack_pkt = build_ipv6_tcp_packet(
+                        src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                        our_seq, peer_seq, TCP_FLAG_ACK, 65535u16, [],
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, ack_pkt.view_of())?
+                }
+                if (tp.flags & TCP_FLAG_FIN) != 0u8 {
+                    peer_seq = v6_u32_add(peer_seq, 1u32)
+                    let fack = build_ipv6_tcp_packet(
+                        src_ip.view_of(), dst_ip.view_of(), src_port, dst_port,
+                        our_seq, peer_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, 65535u16, [],
+                    )
+                    let _ = try tls_psk_raw_write_all(fd, mut tls, fack.view_of())
+                    break
+                }
+            }
+        }
+    }
+
+    fail net_err("rsd_incomplete", "RSD handshake did not yield Services dictionary")
+}
+
+/// Open a userspace IPv6/TCP stream to `remoteAXService` inside an already-established `CDTunnel`,
+/// subscribe via raw DTX `clientNeedsAccessibility:(true)` (skipping capability handshake that
+/// hangs `axauditd`), collect `InitialDump` (+ optional `AdditionalData` merge within 800ms),
+/// cleanly unsubscribe (`clientNeedsAccessibility:(false)`) + TCP FIN, and build `AxScreen`.
+priv fn run_remote_ax_over_cdtunnel(
+    fd: std.os.Fd,
+    mut tls: OpenSslTlsPskSession,
+    mut rdr: TlsPlainReader,
+    cd_info: CdTunnelInfo,
+    ax_port: u16,
+    include_offscreen: bool,
+    want_full: bool,
+    timeout_ms: u64,
+) -> (AxScreen, bool, u64, u64) needs { std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    let src_ip = parse_ipv6_bytes(cd_info.client_address)?
+    let dst_ip = parse_ipv6_bytes(cd_info.server_address)?
+    let src_port: u16 = 54322u16
+    let our_seq: u32 = 0x20304050u32
+    let peer_seq: u32 = 0u32
+    let eff_timeout = if timeout_ms == 0u64 { 10_000u64 } else { timeout_ms }
+    let start_ms = v6_wall_ms()
+    let overall_deadline = start_ms + eff_timeout
+
+    // 1. TCP 3-way handshake to remoteAXService port (ignoring any straggler RSD FIN/ACK packets).
+    let syn = build_ipv6_tcp_packet(
+        src_ip.view_of(),
+        dst_ip.view_of(),
+        src_port,
+        ax_port,
+        our_seq,
+        0u32,
+        TCP_FLAG_SYN,
+        65535u16,
+        [],
+    )
+    tls_psk_raw_write_all(fd, mut tls, syn.view_of())?
+
+    let connected = false
+    let syn_tries: u64 = 0u64
+    while !connected && syn_tries < 128u64 {
+        let .Some(pkt) = cdtunnel_recv_ipv6_packet_until(fd, mut tls, mut rdr, overall_deadline)? else {
+            fail net_err("ax_tcp_syn_timeout", "Timed out waiting for TCP SYN-ACK from remoteAXService port ${ax_port}")
+        }
+        if parse_ipv6_tcp_packet(pkt.view_of()) is .Some(tp) {
+            if tp.src_port == ax_port && tp.dst_port == src_port {
+                if (tp.flags & TCP_FLAG_RST) != 0u8 {
+                    fail net_err("ax_tcp_rst", "remoteAXService port ${ax_port} returned TCP RST")
+                }
+                if (tp.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK) {
+                    our_seq = v6_u32_add(our_seq, 1u32)
+                    peer_seq = v6_u32_add(tp.seq, 1u32)
+                    let ack_pkt = build_ipv6_tcp_packet(
+                        src_ip.view_of(),
+                        dst_ip.view_of(),
+                        src_port,
+                        ax_port,
+                        our_seq,
+                        peer_seq,
+                        TCP_FLAG_ACK,
+                        65535u16,
+                        [],
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, ack_pkt.view_of())?
+                    connected = true
+                }
+            }
+        }
+        syn_tries = syn_tries + 1u64
+    }
+    if !connected {
+        fail net_err("ax_tcp_syn_timeout", "Did not receive TCP SYN-ACK from remoteAXService port ${ax_port}")
+    }
+
+    // 2. Send DTX clientNeedsAccessibility:(true)
+    let sub_wire = build_remote_ax_subscribe_dtx(1u32, true)
+    let sub_seg = build_ipv6_tcp_packet(
+        src_ip.view_of(),
+        dst_ip.view_of(),
+        src_port,
+        ax_port,
+        our_seq,
+        peer_seq,
+        TCP_FLAG_ACK | TCP_FLAG_PSH,
+        65535u16,
+        sub_wire.view_of(),
+    )
+    tls_psk_raw_write_all(fd, mut tls, sub_seg.view_of())?
+    our_seq = v6_u32_add(our_seq, sub_wire.len().to_u32())
+
+    // 3. Stream incoming IPv6/TCP segments and reassemble multi-fragment DTX messages
+    let dtx_buf: Vec<u8> = []
+    let dtx_off: u64 = 0u64
+    let initial_dump: Option<AxDump> = .None
+    let got_additional = false
+    let dtx_msgs_seen: u64 = 0u64
+    let raw_dump_bytes: u64 = 0u64
+    let active_deadline = overall_deadline
+    let max_pkts: u64 = 4096u64
+    let pkts_seen: u64 = 0u64
+    let done = false
+
+    while !done && pkts_seen < max_pkts {
+        // Parse any complete DTX frames already buffered
+        let progress = true
+        while progress && !done {
+            progress = false
+            let avail = dtx_buf.len() - dtx_off
+            if avail >= DTX_MESSAGE_HEADER_LEN {
+                let dec = try_decode_dtx_stream_message(dtx_buf.view_of()[dtx_off..dtx_buf.len()])?
+                if dec is .Complete { msg, consumed } {
+                    progress = true
+                    dtx_off = dtx_off + consumed
+                    dtx_msgs_seen = dtx_msgs_seen + 1u64
+                    if dtx_off == dtx_buf.len() {
+                        dtx_buf = []
+                        dtx_off = 0u64
+                    } else if dtx_off >= 8192u64 {
+                        let rem = dtx_buf.len() - dtx_off
+                        let fresh = Vec.with_capacity<u8>(rem)
+                        let ci: u64 = 0u64
+                        while ci < rem {
+                            fresh.push(dtx_buf[dtx_off + ci])
+                            ci = ci + 1u64
+                        }
+                        dtx_buf = move fresh
+                        dtx_off = 0u64
+                    }
+
+                    let sel = extract_dtx_selector(msg)
+                    if sel == REMOTE_AX_SELECTOR_PUSH {
+                        if extract_dtx_first_buffer(msg) is .Some(payload_buf) {
+                            let p_res: Result<AxPayload, ProtocolError> = try parse_ax_payload(payload_buf.view_of())
+                            if p_res is .Ok(.Dump { dump }) {
+                                if dump.elements.len() > 0u64 && dump.applications.len() > 0u64 {
+                                    raw_dump_bytes = raw_dump_bytes + payload_buf.len()
+                                    if dump.kind == .Initial {
+                                        let has_ids = dump.has_identifiers()
+                                        initial_dump = .Some(move dump)
+                                        if !want_full || has_ids {
+                                            done = true
+                                        } else {
+                                            let second_pass_dl = v6_wall_ms() + 800u64
+                                            active_deadline = if second_pass_dl < overall_deadline {
+                                                second_pass_dl
+                                            } else {
+                                                overall_deadline
+                                            }
+                                        }
+                                    } else {
+                                        let taken_init = std.mem.replace(mut initial_dump, .None)
+                                        match move taken_init {
+                                            .Some(init) => {
+                                                if init.same_elements(dump) {
+                                                    init.absorb(dump)
+                                                    got_additional = true
+                                                    done = true
+                                                }
+                                                initial_dump = .Some(move init)
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if done {
+            break
+        }
+
+        let pkt_opt = cdtunnel_recv_ipv6_packet_until(fd, mut tls, mut rdr, active_deadline)?
+        let .Some(pkt) = pkt_opt else {
+            // If we already received InitialDump and only timed out waiting for Additional, succeed cleanly!
+            if initial_dump.is_some() {
+                break
+            }
+            fail net_err("ax_timeout", "Timed out waiting for remoteAXService InitialDump (${dtx_msgs_seen} DTX messages seen)")
+        }
+        pkts_seen = pkts_seen + 1u64
+        if parse_ipv6_tcp_packet(pkt.view_of()) is .Some(tp) {
+            if tp.src_port == ax_port && tp.dst_port == src_port {
+                if (tp.flags & TCP_FLAG_RST) != 0u8 {
+                    if initial_dump.is_some() {
+                        break
+                    }
+                    fail net_err("ax_tcp_rst", "remoteAXService peer sent TCP RST before InitialDump")
+                }
+                if !tp.payload.is_empty() {
+                    let plen_u32 = tp.payload.len().to_u32()
+                    if tp.seq == peer_seq {
+                        let pi: u64 = 0u64
+                        while pi < tp.payload.len() {
+                            dtx_buf.push(tp.payload[pi])
+                            pi = pi + 1u64
+                        }
+                        peer_seq = v6_u32_add(peer_seq, plen_u32)
+                    } else {
+                        let behind = v6_u32_sub(peer_seq, tp.seq)
+                        if behind < plen_u32 {
+                            let start_i = behind.to_u64()
+                            let pi = start_i
+                            while pi < tp.payload.len() {
+                                dtx_buf.push(tp.payload[pi])
+                                pi = pi + 1u64
+                            }
+                            peer_seq = v6_u32_add(peer_seq, plen_u32 - behind)
+                        }
+                    }
+                    let ack_pkt = build_ipv6_tcp_packet(
+                        src_ip.view_of(),
+                        dst_ip.view_of(),
+                        src_port,
+                        ax_port,
+                        our_seq,
+                        peer_seq,
+                        TCP_FLAG_ACK,
+                        65535u16,
+                        [],
+                    )
+                    tls_psk_raw_write_all(fd, mut tls, ack_pkt.view_of())?
+                }
+                if (tp.flags & TCP_FLAG_FIN) != 0u8 {
+                    peer_seq = v6_u32_add(peer_seq, 1u32)
+                    let fack = build_ipv6_tcp_packet(
+                        src_ip.view_of(),
+                        dst_ip.view_of(),
+                        src_port,
+                        ax_port,
+                        our_seq,
+                        peer_seq,
+                        TCP_FLAG_FIN | TCP_FLAG_ACK,
+                        65535u16,
+                        [],
+                    )
+                    let _ = try tls_psk_raw_write_all(fd, mut tls, fack.view_of())
+                    break
+                }
+            }
+        }
+    }
+
+    // 4. Best-effort unsubscribe (`clientNeedsAccessibility:(false)`) + clean TCP FIN
+    let unsub_wire = build_remote_ax_subscribe_dtx(2u32, false)
+    let unsub_seg = build_ipv6_tcp_packet(
+        src_ip.view_of(),
+        dst_ip.view_of(),
+        src_port,
+        ax_port,
+        our_seq,
+        peer_seq,
+        TCP_FLAG_ACK | TCP_FLAG_PSH,
+        65535u16,
+        unsub_wire.view_of(),
+    )
+    let _ = try tls_psk_raw_write_all(fd, mut tls, unsub_seg.view_of())
+    our_seq = v6_u32_add(our_seq, unsub_wire.len().to_u32())
+    let fin_pkt = build_ipv6_tcp_packet(
+        src_ip.view_of(),
+        dst_ip.view_of(),
+        src_port,
+        ax_port,
+        our_seq,
+        peer_seq,
+        TCP_FLAG_FIN | TCP_FLAG_ACK,
+        65535u16,
+        [],
+    )
+    let _ = try tls_psk_raw_write_all(fd, mut tls, fin_pkt.view_of())
+
+    match move initial_dump {
+        .Some(final_dump) => {
+            let screen = build_screen_from_dump(final_dump, include_offscreen)
+            (screen, got_additional, dtx_msgs_seen, raw_dump_bytes)
+        }
+        .None => fail net_err("ax_empty", "remoteAXService returned zero non-empty accessibility dumps"),
+    }
+}
+
+/// Shared Wi-Fi CoreDevice session runner: Pair-Verify -> encrypted `createListener` ->
+/// OpenSSL 3.x TLS 1.2 PSK -> raw `CDTunnel` -> RemoteXPC HTTP/2 RSD, plus optional
+/// read-only DTX `remoteAXService` live AX tree extraction over the same tunnel.
+priv fn run_wifi_coredevice_session(
+    udid: str,
+    host: str,
+    control_port: u16,
+    pairing_path: str,
+    do_fetch_ax: bool,
+    include_offscreen: bool,
+    want_full: bool,
+    timeout_ms: u64,
+) -> (LiveCoreDeviceProbeResult, Option<LiveCoreDeviceAxResult>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    let t0_ms = v6_wall_ms()
+    let rec = load_rp_pairing_file_for_host(udid, pairing_path, "")?
+    let eff_port = if control_port == 0u16 { DEFAULT_WIFI_PAIRING_PORT } else { control_port }
+    let ctrl_addr = parse_v4_or_v6_sockaddr(host, eff_port)?
+
+    let ctrl_fd = try {
+        std.sys.Net.connect(ctrl_addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+    } catch {
+        std.sys.IoError { .. } => fail net_err("ctrl_connect", "Failed TCP connect to CoreDevice ${host}:${eff_port}"),
+    }
+    defer { let _ = try std.sys.Net.close(move ctrl_fd) }
+
+    // Step 1: attemptPairVerify (seq 0)
+    rppairing_tcp_send_raw(ctrl_fd, build_attempt_pair_verify_json(0u64))?
+    let _hs_resp = rppairing_tcp_recv_raw(ctrl_fd)?
+
+    // Step 2: Pair-Verify M1 -> M2 (seq 1)
+    let (pv, m1_tlv) = PairVerifyClient.start()?
+    rppairing_tcp_send_raw(
+        ctrl_fd,
+        build_pairing_data_json(1u64, "verifyManualPairing", m1_tlv.view_of(), true, ""),
+    )?
+    let m2_json = rppairing_tcp_recv_raw(ctrl_fd)?
+    let m2_tlv = rp_extract_m2_tlv(m2_json)?
+
+    // Step 3: Pair-Verify M3 -> M4 (seq 2)
+    let (m3_tlv, keys) = pv.finish_m2_build_m3(m2_tlv.view_of(), rec)?
+    rppairing_tcp_send_raw(
+        ctrl_fd,
+        build_pairing_data_json(2u64, "verifyManualPairing", m3_tlv.view_of(), false, ""),
+    )?
+    let m4_json = rppairing_tcp_recv_raw(ctrl_fd)?
+    rp_check_m4_ok(m4_json)?
+
+    // Step 4: Encrypted createListener (seq 3, encrypted_seq 0)
+    let cl_pt = build_create_listener_request_json(keys.tunnel_psk.view_of())
+    let nonce0 = build_rp_main_nonce(0u64)
+    let empty_aad: [u8; 0] = []
+    let cl_ct = try {
+        ossl_chacha20_poly1305_seal(
+            keys.client_encrypt_key.view_of(),
+            nonce0.view_of(),
+            empty_aad,
+            cl_pt,
+        )?
+    } catch {
+        CryptoError { message, .. } => fail net_err("cl_encrypt", message),
+    }
+    rppairing_tcp_send_raw(
+        ctrl_fd,
+        build_rppairing_encrypted_envelope("host", 3u64, cl_ct.view_of()),
+    )?
+    let cl_resp_json = rppairing_tcp_recv_raw(ctrl_fd)?
+    let cl_resp_ct = extract_rppairing_stream_encrypted(cl_resp_json)?
+    let cl_resp_pt = try {
+        ossl_chacha20_poly1305_open(
+            keys.server_encrypt_key.view_of(),
+            nonce0.view_of(),
+            empty_aad,
+            cl_resp_ct.view_of(),
+        )?
+    } catch {
+        CryptoError { message, .. } => fail net_err("cl_decrypt", message),
+    }
+    let cl_resp_str = std.text.from_utf8_slice(cl_resp_pt.view_of()) ?? ""
+    let data_port = parse_create_listener_port(cl_resp_str)?
+
+    // Step 5: Connect data TCP socket to (host, data_port) & run raw OpenSSL TLS 1.2 PSK!
+    let data_addr = parse_v4_or_v6_sockaddr(host, data_port)?
+    let data_fd = try {
+        std.sys.Net.connect(data_addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+    } catch {
+        std.sys.IoError { .. } => fail net_err("data_connect", "Failed TCP connect to CoreDevice data port ${host}:${data_port}"),
+    }
+    defer { let _ = try std.sys.Net.close(move data_fd) }
+
+    let tls = try {
+        OpenSslTlsPskSession.new_client(keys.tunnel_psk.view_of())?
+    } catch {
+        CryptoError { message, .. } => fail net_err("tls_init", message),
+    }
+
+    let sess_res: Result<(LiveCoreDeviceProbeResult, Option<LiveCoreDeviceAxResult>), ProtocolError> = try {
+        tls_psk_raw_client_handshake(data_fd, mut tls)?
+
+        // Step 6: Raw CDTunnel handshake ("CDTunnel" + u16_be + JSON)
+        let cd_req = encode_cdtunnel_handshake_request(DEFAULT_CDTUNNEL_MTU)
+        tls_psk_raw_write_all(data_fd, mut tls, cd_req.view_of())?
+
+        let rdr = TlsPlainReader {}
+        let cd_hdr = tls_psk_raw_read_exact(data_fd, mut tls, mut rdr, 10u64)?
+        let cd_len = read_u16_be_v6(cd_hdr.view_of(), 8u64).to_u64()
+        let cd_body = tls_psk_raw_read_exact(data_fd, mut tls, mut rdr, cd_len)?
+        let cd_full = std.bytes.Bytes.with_capacity(10u64 + cd_len)
+        cd_full.push_bytes(cd_hdr.view_of())
+        cd_full.push_bytes(cd_body.view_of())
+        let cd_vec = std.bytes.Bytes.into_vec(move cd_full)
+        let cd_info = decode_cdtunnel_handshake_response(cd_vec.view_of())?
+
+        // Step 7: Userspace IPv6/TCP + RemoteXPC HTTP/2 RSD handshake inside CDTunnel!
+        let rsd = run_rsd_handshake_over_cdtunnel(data_fd, mut tls, mut rdr, cd_info)?
+        let has_indigo = rsd.find_service(RSD_SVC_INDIGO_HID).is_some()
+        let has_uhid = rsd.find_service(RSD_SVC_UNIVERSAL_HID).is_some()
+        let ax_svc_opt = rsd.find_service(RSD_SVC_REMOTE_AX)
+        let probe = LiveCoreDeviceProbeResult {
+            udid: udid.clone(),
+            host: host.clone(),
+            control_port: eff_port,
+            data_port,
+            host_identifier: rec.identifier.clone(),
+            tunnel: cd_info.clone(),
+            rsd: rsd.clone(),
+            indigo_hid_available: has_indigo,
+            universal_hid_available: has_uhid,
+            remote_ax_available: ax_svc_opt.is_some(),
+        }
+
+        if !do_fetch_ax {
+            (probe, .None)
+        } else {
+            let .Some(ax_svc) = ax_svc_opt else {
+                fail net_err(
+                    "ax_unavailable",
+                    "Device does not advertise ${RSD_SVC_REMOTE_AX}. Enable Developer Mode and mount DDI.",
+                )
+            }
+            // Step 8: Userspace IPv6/TCP + DTX remoteAXService live AX tree read over the same CDTunnel!
+            let (screen, got_add, msgs_seen, raw_bytes) = run_remote_ax_over_cdtunnel(
+                data_fd,
+                mut tls,
+                mut rdr,
+                cd_info,
+                ax_svc.port,
+                include_offscreen,
+                want_full,
+                timeout_ms,
+            )?
+            let elapsed = v6_wall_ms() - t0_ms
+            let ax_res = LiveCoreDeviceAxResult {
+                probe: probe.clone(),
+                screen: move screen,
+                ax_port: ax_svc.port,
+                got_additional_dump: got_add,
+                dtx_messages_seen: msgs_seen,
+                raw_dump_bytes: raw_bytes,
+                elapsed_ms: elapsed,
+            }
+            (probe, .Some(move ax_res))
+        }
+    }
+    tls.close()
+    match sess_res {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+}
+
+/// Strictly read-only live probe against a real physical iOS device over Wi-Fi CoreDevice.
+pub fn probe_wifi_coredevice_rsd(
+    udid: str,
+    host: str,
+    control_port: u16,
+    pairing_path: str,
+) -> LiveCoreDeviceProbeResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    let (probe, _) = run_wifi_coredevice_session(
+        udid,
+        host,
+        control_port,
+        pairing_path,
+        false,
+        false,
+        false,
+        10_000u64,
+    )?
+    probe
+}
+
+/// Strictly read-only live accessibility tree fetch against a real physical iOS device over
+/// Wi-Fi CoreDevice (`PairVerify -> createListener -> TLS-PSK -> CDTunnel -> RSD -> DTX remoteAXService`).
+pub fn fetch_wifi_coredevice_ax(
+    udid: str,
+    host: str,
+    control_port: u16,
+    pairing_path: str,
+    include_offscreen: bool,
+    want_full: bool,
+    timeout_ms: u64,
+) -> LiveCoreDeviceAxResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, OpenSsl } fails { ProtocolError } {
+    let (_, ax_opt) = run_wifi_coredevice_session(
+        udid,
+        host,
+        control_port,
+        pairing_path,
+        true,
+        include_offscreen,
+        want_full,
+        timeout_ms,
+    )?
+    match move ax_opt {
+        .Some(ax) => ax,
+        .None => fail net_err("ax_missing", "Internal error: AX result missing"),
+    }
+}
+
+test "proto_ipv6_tcp_packet_checksum_and_uuid3_host_id" {
+    provide { OpenSsl } {
+        // Verify exact pymobiledevice3 UUIDv3(NAMESPACE_DNS, hostname).upper() parity!
+        assert compute_uuid3_dns_upper("workstation")? == "7A1A9344-4619-3121-9C30-9C38ECD5A746"
+        assert compute_uuid3_dns_upper("localhost")? == "DD8A91F6-CA32-30E0-983C-8F309D653045"
+
+        // Verify IPv6 parsing + TCP packet build/parse + non-zero checksum round-trip
+        let src = parse_ipv6_bytes("fd12:3456:789a::1")?
+        let dst = parse_ipv6_bytes("fd12:3456:789a::2")?
+        assert src.len() == 16u64
+        assert dst.len() == 16u64
+        assert src[0] == 0xFDu8 && src[1] == 0x12u8 && src[15] == 0x01u8
+        assert dst[15] == 0x02u8
+
+        let pkt = build_ipv6_tcp_packet(
+            src.view_of(),
+            dst.view_of(),
+            54321u16,
+            58783u16,
+            1000u32,
+            2000u32,
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            65535u16,
+            "hello-rsd",
+        )
+        let .Some(parsed) = parse_ipv6_tcp_packet(pkt.view_of()) else {
+            assert false
+            return
+        }
+        assert parsed.src_port == 54321u16
+        assert parsed.dst_port == 58783u16
+        assert parsed.seq == 1000u32
+        assert parsed.ack == 2000u32
+        assert parsed.flags == (TCP_FLAG_ACK | TCP_FLAG_PSH)
+        assert (std.text.from_utf8_slice(parsed.payload.view_of()) ?? "") == "hello-rsd"
+
+        // Verify createListener JSON codec
+        let port = parse_create_listener_port("{\"response\":{\"_1\":{\"createListener\":{\"port\":51924}}}}")?
+        assert port == 51924u16
+    }
+}

@@ -1,0 +1,387 @@
+/// Accessibility (AX) + OCR IoU fusion engine.
+///
+/// Deduplicates overlapping `agent_iphone_protocol.AxElement` and `UiElement` OCR boxes using
+/// Intersection-over-Union (IoU) and optional directional containment, preserving rich AX
+/// semantics/identifiers while backfilling empty AX labels from OCR and appending OCR-only hits.
+namespace agent_iphone_vision
+
+pub const DEFAULT_FUSION_IOU_THRESHOLD: f64 = 0.35
+pub const DEFAULT_FUSION_ROW_BAND_PX: i32 = 16
+pub const DEFAULT_MAX_CONTAINMENT_AREA_RATIO: f64 = 12.0
+
+@derive(Copy, Eq, Show)
+pub enum ElementProvenance {
+    AxOnly
+    OcrOnly
+    Fused
+}
+
+@derive(Copy, Eq, Show)
+pub struct FusionOptions {
+    pub iou_threshold: f64 = DEFAULT_FUSION_IOU_THRESHOLD
+    pub containment_threshold: Option<f64> = .None
+    pub max_containment_area_ratio: f64 = DEFAULT_MAX_CONTAINMENT_AREA_RATIO
+    pub backfill_empty_ax_label: bool = true
+    pub row_band_px: i32 = DEFAULT_FUSION_ROW_BAND_PX
+}
+
+pub fn FusionOptions.default() -> FusionOptions {
+    FusionOptions {}
+}
+
+@derive(Eq, Show)
+pub struct FusedElement {
+    pub element: UiElement
+    pub provenance: ElementProvenance
+    pub matched_iou: Option<f64>
+    pub ocr_label: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct FusionResult {
+    pub elements: Vec<FusedElement>
+    pub ax_only_count: u64
+    pub ocr_only_count: u64
+    pub fused_count: u64
+}
+
+/// Convert an `agent_iphone_protocol.AxElement` into a Vision `UiElement`.
+pub fn ax_element_to_ui_element(ax: agent_iphone_protocol.AxElement, ref_id: str) -> UiElement {
+    let b = Bounds {
+        x: std.f64.round(ax.frame.x).to_i32(),
+        y: std.f64.round(ax.frame.y).to_i32(),
+        width: std.f64.round(ax.frame.width).to_i32(),
+        height: std.f64.round(ax.frame.height).to_i32(),
+    }
+    let lbl = if !ax.label.trim().is_empty() { ax.label.clone() } else { ax.value.clone() }
+    UiElement {
+        ref_id: ref_id.clone(),
+        text: lbl.clone(),
+        label: move lbl,
+        role: ax.role.clone(),
+        bounds: b,
+        confidence: 1.0,
+        source: "ax",
+        enabled: ax.enabled,
+        identifier: ax.identifier.clone(),
+        value: ax.value.clone(),
+    }
+}
+
+priv fn strip_xcui_prefix(role: str) -> str {
+    let r = ascii_lower(role.trim())
+    if r.starts_with("xcuielementtype") {
+        r[15u64..r.len()].clone()
+    } else {
+        r
+    }
+}
+
+priv fn is_structural_container_role(role: str) -> bool {
+    let s = strip_xcui_prefix(role)
+    s == "group"
+        || s == "window"
+        || s == "application"
+        || s == "scrollview"
+        || s == "scroll_area"
+        || s == "scrollarea"
+        || s == "webarea"
+        || s == "web_area"
+        || s == "webview"
+        || s == "collectionview"
+        || s == "table"
+        || s == "layoutarea"
+        || s == "splitgroup"
+}
+
+priv fn is_generic_ax_role(role: str) -> bool {
+    let s = strip_xcui_prefix(role)
+    s.is_empty() || s == "other" || s == "unknown" || s == "element" || s == "any"
+}
+
+priv fn directional_ocr_in_ax_containment(ax: UiElement, ocr: Bounds, max_area_ratio: f64) -> f64 {
+    if ax.bounds.width <= 0 || ax.bounds.height <= 0 || ocr.width <= 0 || ocr.height <= 0 || is_structural_container_role(ax.role) {
+        return 0.0
+    }
+    let ax1 = ax.bounds.x.to_i64()
+    let ay1 = ax.bounds.y.to_i64()
+    let ax2 = ax1 + ax.bounds.width.to_i64()
+    let ay2 = ay1 + ax.bounds.height.to_i64()
+    let ox1 = ocr.x.to_i64()
+    let oy1 = ocr.y.to_i64()
+    let ox2 = ox1 + ocr.width.to_i64()
+    let oy2 = oy1 + ocr.height.to_i64()
+
+    let ix1 = std.num.max<i64>(ax1, ox1)
+    let iy1 = std.num.max<i64>(ay1, oy1)
+    let ix2 = std.num.min<i64>(ax2, ox2)
+    let iy2 = std.num.min<i64>(ay2, oy2)
+    if ix2 <= ix1 || iy2 <= iy1 {
+        return 0.0
+    }
+    let inter = ((ix2 - ix1) * (iy2 - iy1)).to_f64()
+    let ax_area = ax.bounds.area().to_f64()
+    let ocr_area = ocr.area().to_f64()
+    if ax_area < ocr_area * 0.75 {
+        return 0.0
+    }
+    if std.f64.is_finite(max_area_ratio) && max_area_ratio > 0.0 && (ax_area / ocr_area) > max_area_ratio {
+        return 0.0
+    }
+    inter / ocr_area
+}
+
+@derive(Copy)
+priv struct MatchedOcrIdx {
+    iou: f64
+    ocr_idx: u64
+}
+
+/// Fuse Accessibility (`agent_iphone_protocol.AxElement`) and OCR (`UiElement`) detections
+/// into a single deduplicated, reading-order-sorted `@e1..@eN` list with provenance metadata.
+pub fn fuse_ax_and_ocr(
+    ax_elements: [agent_iphone_protocol.AxElement],
+    ocr_elements: [UiElement],
+    opts: FusionOptions,
+) -> Vec<FusedElement> {
+    let res = fuse_ax_and_ocr_result(ax_elements, ocr_elements, opts)
+    res.elements
+}
+
+/// Full fusion result including provenance counts.
+pub fn fuse_ax_and_ocr_result(
+    ax_elements: [agent_iphone_protocol.AxElement],
+    ocr_elements: [UiElement],
+    opts: FusionOptions,
+) -> FusionResult {
+    let ax_ui: Vec<UiElement> = []
+    let ai: u64 = 0u64
+    while ai < ax_elements.len() {
+        let rid = if !ax_elements[ai].id.trim().is_empty() {
+            ax_elements[ai].id.clone()
+        } else {
+            "@ax${ai + 1u64}"
+        }
+        ax_ui.push(ax_element_to_ui_element(ax_elements[ai], rid))
+        ai = ai + 1u64
+    }
+
+    let iou_thresh = std.f64.clamp(opts.iou_threshold, 0.0, 1.0)
+    let max_ratio = if std.f64.is_finite(opts.max_containment_area_ratio) && opts.max_containment_area_ratio > 0.0 {
+        opts.max_containment_area_ratio
+    } else {
+        DEFAULT_MAX_CONTAINMENT_AREA_RATIO
+    }
+
+    let ax_matches: Vec<Vec<MatchedOcrIdx>> = []
+    ai = 0u64
+    while ai < ax_ui.len() {
+        ax_matches.push([])
+        ai = ai + 1u64
+    }
+    let unmatched_ocr: Vec<FusedElement> = []
+
+    let oi: u64 = 0u64
+    while oi < ocr_elements.len() {
+        let ocr = ocr_elements[oi]
+        let has_best = false
+        let best_ax_idx: u64 = 0u64
+        let best_iou = 0.0
+        let best_contain = 0.0
+
+        ai = 0u64
+        while ai < ax_ui.len() {
+            let ax = ax_ui[ai]
+            if ax.bounds.width > 0 && ax.bounds.height > 0 {
+                let iou = ax.bounds.iou(ocr.bounds)
+                let contain = if opts.containment_threshold is .Some(_) || iou >= iou_thresh {
+                    directional_ocr_in_ax_containment(ax, ocr.bounds, max_ratio)
+                } else {
+                    0.0
+                }
+                let matched_by_iou = iou >= iou_thresh
+                let matched_by_contain = match opts.containment_threshold {
+                    .Some(ct) => contain >= ct
+                    .None => false
+                }
+                if matched_by_iou || matched_by_contain {
+                    let is_better = !has_best
+                        || iou > best_iou
+                        || (std.f64.abs(iou - best_iou) < 0.000000001 && contain > best_contain)
+                    if is_better {
+                        has_best = true
+                        best_ax_idx = ai
+                        best_iou = iou
+                        best_contain = contain
+                    }
+                }
+            }
+            ai = ai + 1u64
+        }
+
+        if has_best {
+            ax_matches[best_ax_idx].push(MatchedOcrIdx { iou: best_iou, ocr_idx: oi })
+        } else {
+            let el = ocr.clone()
+            if el.source.trim().is_empty() {
+                el.source = "ocr"
+            }
+            let olbl = el.label.clone()
+            unmatched_ocr.push(FusedElement {
+                element: move el,
+                provenance: .OcrOnly,
+                matched_iou: Option<f64>.None,
+                ocr_label: Option<str>.Some(move olbl),
+            })
+        }
+        oi = oi + 1u64
+    }
+
+    let combined: Vec<FusedElement> = []
+    let row_band = std.num.max<i32>(1, opts.row_band_px)
+
+    ai = 0u64
+    while ai < ax_ui.len() {
+        let el = ax_ui[ai].clone()
+        let spans = ax_matches[ai].clone()
+        if spans.len() > 0u64 {
+            let best_i: u64 = 0u64
+            let si: u64 = 1u64
+            while si < spans.len() {
+                let a = spans[best_i]
+                let b = spans[si]
+                let conf_a = ocr_elements[a.ocr_idx].confidence
+                let conf_b = ocr_elements[b.ocr_idx].confidence
+                if b.iou > a.iou || (b.iou == a.iou && conf_b > conf_a) {
+                    best_i = si
+                }
+                si = si + 1u64
+            }
+            let best_iou = spans[best_i].iou
+            let best_ocr = ocr_elements[spans[best_i].ocr_idx]
+            let best_conf = best_ocr.confidence
+            let best_role = best_ocr.role.clone()
+            let best_value = best_ocr.value.clone()
+            if best_value.trim().is_empty() {
+                for sp in spans {
+                    let v = ocr_elements[sp.ocr_idx].value.trim()
+                    if !v.is_empty() {
+                        best_value = v.clone()
+                        break
+                    }
+                }
+            }
+
+            spans.sort_by { a, b =>
+                let ba = ocr_elements[a.ocr_idx].bounds
+                let bb = ocr_elements[b.ocr_idx].bounds
+                let ra = div_euclid_i32(ba.y, row_band)
+                let rb = div_euclid_i32(bb.y, row_band)
+                if ra != rb { ra.cmp(rb) }
+                else if ba.x != bb.x { ba.x.cmp(bb.x) }
+                else { ba.y.cmp(bb.y) }
+            }
+
+            let part_bands: Vec<i32> = []
+            let part_texts: Vec<str> = []
+            for sp in spans {
+                let oel = ocr_elements[sp.ocr_idx]
+                let lbl = oel.label.trim()
+                if !lbl.is_empty() {
+                    let dup = for prev_t in part_texts {
+                        if eq_ignore_ascii_case(prev_t, lbl) {
+                            break true
+                        }
+                    } else { false }
+                    if !dup {
+                        part_bands.push(div_euclid_i32(oel.bounds.y, row_band))
+                        part_texts.push(lbl.clone())
+                    }
+                }
+            }
+
+            let combined_ocr_lbl = ""
+            let pi: u64 = 0u64
+            while pi < part_texts.len() {
+                if pi > 0u64 {
+                    if part_bands[pi] != part_bands[pi - 1u64] {
+                        combined_ocr_lbl.push(" — ")
+                    } else {
+                        combined_ocr_lbl.push(" ")
+                    }
+                }
+                combined_ocr_lbl.push(part_texts[pi])
+                pi = pi + 1u64
+            }
+
+            if opts.backfill_empty_ax_label && el.label.trim().is_empty() && !combined_ocr_lbl.trim().is_empty() {
+                el.label = combined_ocr_lbl.clone()
+                el.text = combined_ocr_lbl.clone()
+            }
+            if el.value.trim().is_empty() && !best_value.trim().is_empty() {
+                el.value = move best_value
+            }
+            if is_generic_ax_role(el.role) {
+                let cr = best_role.trim()
+                if !cr.is_empty() && !eq_ignore_ascii_case(cr, "text") && !is_generic_ax_role(cr) {
+                    el.role = cr.clone()
+                }
+            }
+            el.confidence = best_conf
+            el.source = "ax+ocr"
+            let rounded_iou = std.f64.round(best_iou * 10000.0) / 10000.0
+            combined.push(FusedElement {
+                element: move el,
+                provenance: .Fused,
+                matched_iou: Option<f64>.Some(rounded_iou),
+                ocr_label: Option<str>.Some(move combined_ocr_lbl),
+            })
+        } else {
+            if el.source.trim().is_empty() {
+                el.source = "ax"
+            }
+            combined.push(FusedElement {
+                element: move el,
+                provenance: .AxOnly,
+                matched_iou: Option<f64>.None,
+                ocr_label: Option<str>.None,
+            })
+        }
+        ai = ai + 1u64
+    }
+
+    for u in move unmatched_ocr {
+        combined.push(move u)
+    }
+
+    combined.sort_by { a, b =>
+        let ba = a.element.bounds
+        let bb = b.element.bounds
+        let ra = div_euclid_i32(ba.y, row_band)
+        let rb = div_euclid_i32(bb.y, row_band)
+        if ra != rb { ra.cmp(rb) }
+        else if ba.x != bb.x { ba.x.cmp(bb.x) }
+        else { ba.y.cmp(bb.y) }
+    }
+
+    let ax_only_count: u64 = 0u64
+    let ocr_only_count: u64 = 0u64
+    let fused_count: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < combined.len() {
+        combined[idx].element.ref_id = "@e${idx + 1u64}"
+        match combined[idx].provenance {
+            .AxOnly => ax_only_count = ax_only_count + 1u64
+            .OcrOnly => ocr_only_count = ocr_only_count + 1u64
+            .Fused => fused_count = fused_count + 1u64
+        }
+        idx = idx + 1u64
+    }
+
+    FusionResult {
+        elements: move combined,
+        ax_only_count: ax_only_count,
+        ocr_only_count: ocr_only_count,
+        fused_count: fused_count,
+    }
+}

@@ -1,0 +1,335 @@
+/// Safe lock-state resolution with iOS 27.3 beta `getlockstate` regression handling.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/lockstate.rs`.
+/// Critical invariant:
+/// - NEVER crash when `getlockstate` is unimplemented.
+/// - NEVER fall back to Lockdown's `PasswordProtected` alone to infer locked.
+namespace agent_iphone_protocol
+
+/// Always-On Display (AOD) / screen luminance state reported by CoreDevice / DisplayService.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayAodState {
+    Active
+    InactiveOn
+    ActiveDimmed
+    Off
+    Unknown
+}
+
+pub fn DisplayAodState.from_wire(raw: str) -> DisplayAodState {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "active" || lower == "on" || lower == "active_on" || lower == "activeon" || lower == "lit" {
+        return .Active
+    }
+    if lower == "inactive_on" || lower == "inactiveon" || lower == "aod" || lower == "always_on" || lower == "alwayson" {
+        return .InactiveOn
+    }
+    if lower == "active_dimmed" || lower == "activedimmed" || lower == "dimmed" {
+        return .ActiveDimmed
+    }
+    if lower == "off" || lower == "blanked" || lower == "inactive_off" || lower == "inactiveoff" {
+        return .Off
+    }
+    .Unknown
+}
+
+pub fn DisplayAodState.is_non_interactive(s: DisplayAodState) -> bool {
+    match s {
+        .InactiveOn | .ActiveDimmed | .Off => true,
+        .Active | .Unknown => false,
+    }
+}
+
+/// Immutable point-in-time snapshot of Darwin Push Engine state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DarwinPushSnapshot {
+    pub springboard_locked: Option<bool> = .None
+    pub screen_blanked: Option<bool> = .None
+    pub keybag_locked: Option<bool> = .None
+    pub aod_state: DisplayAodState = .Unknown
+    pub lock_state_dirty: bool = false
+    pub event_count: u64 = 0
+}
+
+/// Signal observed from a fast Accessibility (`remoteAXService`) probe.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AxProbeSignal {
+    AvailableUnlocked
+    CoverSheetDetected
+    EmptyTree
+    TimedOut
+    Unavailable
+}
+
+/// Fine-grained effective lock classification combining CoreDevice, Darwin push, AOD,
+/// `PasswordProtected`, and AX probe signals.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EffectiveLockClassification {
+    Unlocked
+    Locked
+    AodLocked
+    Unknown
+}
+
+pub fn EffectiveLockClassification.should_fail_fast_locked(c: EffectiveLockClassification) -> bool {
+    match c {
+        .Locked | .AodLocked => true,
+        .Unlocked | .Unknown => false,
+    }
+}
+
+/// Outcome of querying device lock state.
+@derive(Eq, Show, std.Json)
+pub struct LockStateResult {
+    pub locked: Option<bool> = .None
+    pub source: str = "unavailable"
+    pub warning: Option<str> = .None
+}
+
+/// Inputs to `classify_effective_lock_state` / `evaluate_effective_lock_state`.
+@derive(Copy, Eq, Show)
+pub struct EffectiveLockInputs {
+    pub getlockstate: Option<bool> = .None
+    pub password_protected: Option<bool> = .None
+    pub darwin_push: Option<DarwinPushSnapshot> = .None
+    pub aod_state: DisplayAodState = .Unknown
+    pub ax_probe: AxProbeSignal = .Unavailable
+}
+
+/// Auxiliary LockScreen / CoverSheet detector from an `AxScreen` reading.
+///
+/// Returns `Some(true)` only when positive LockScreen / CoverSheet identifiers or
+/// app names are present; returns `None` when ambiguous so unlocked screens are not
+/// falsely marked locked.
+pub fn classify_lock_from_ax(screen: AxScreen) -> Option<bool> {
+    let app_name = screen.app.name
+    if !app_name.is_empty() {
+        if app_name == "잠금 화면"
+            || std.text.eq_ignore_ascii_case(app_name, "Lock Screen")
+            || std.text.eq_ignore_ascii_case(app_name, "CoverSheet")
+        {
+            return .Some(true)
+        }
+    }
+
+    let flashlight = false
+    let camera = false
+    let i: u64 = 0
+    while i < screen.elements.len() {
+        let el = screen.elements[i]
+        if !el.identifier.is_empty() {
+            let id_lc = std.text.ascii_lower_str(el.identifier)
+            if id_lc.contains("coversheet")
+                || id_lc.contains("lockscreen")
+                || id_lc.contains("passcode")
+                || id_lc == "swipe-up-to-unlock"
+            {
+                return .Some(true)
+            }
+        }
+        if !el.label.is_empty() {
+            let lbl = el.label
+            let lower = std.text.ascii_lower_str(lbl)
+            if lower == "face id"
+                || lower.contains("swipe up to unlock")
+                || lower.contains("press home to unlock")
+                || lbl.contains("위로 쓸어올려 열기")
+                || lbl.contains("홈 버튼 눌러서")
+            {
+                return .Some(true)
+            }
+            if lbl == "알림 보기" || lower.contains("view notifications") {
+                return .Some(true)
+            }
+            if lbl.contains("손전등") || lower.contains("flashlight") {
+                flashlight = true
+            }
+            if lbl.contains("카메라") || lower == "camera" {
+                camera = true
+            }
+        }
+        i = i + 1
+    }
+    if flashlight && camera {
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn effective_aod_from_inputs(inputs: EffectiveLockInputs) -> DisplayAodState {
+    if inputs.darwin_push is .Some(p) {
+        if p.aod_state != .Unknown {
+            return p.aod_state
+        }
+    }
+    inputs.aod_state
+}
+
+/// Classify the effective lock state deterministically from all available telemetry.
+pub fn classify_effective_lock_state(inputs: EffectiveLockInputs) -> EffectiveLockClassification {
+    let effective_aod = effective_aod_from_inputs(inputs)
+
+    // 1. Authoritative CoreDevice `getlockstate` when present.
+    if inputs.getlockstate is .Some(locked) {
+        if locked {
+            return if effective_aod.is_non_interactive() { .AodLocked } else { .Locked }
+        }
+        return .Unlocked
+    }
+
+    // 2. Positive AX CoverSheet detection always means locked.
+    if inputs.ax_probe == .CoverSheetDetected {
+        return .Locked
+    }
+
+    // 3. Darwin Push Engine signals.
+    if inputs.darwin_push is .Some(push) {
+        if push.springboard_locked == .Some(true) || push.keybag_locked == .Some(true) {
+            return if effective_aod.is_non_interactive() || push.screen_blanked == .Some(true) {
+                .AodLocked
+            } else {
+                .Locked
+            }
+        }
+        if push.screen_blanked == .Some(true) {
+            return .AodLocked
+        }
+        if push.springboard_locked == .Some(false) && !effective_aod.is_non_interactive() {
+            return .Unlocked
+        }
+    }
+
+    // 4. Non-interactive AOD / blanked display fails fast as AodLocked unless AX proves unlocked.
+    if effective_aod.is_non_interactive() {
+        if inputs.ax_probe == .AvailableUnlocked {
+            return .Unlocked
+        }
+        return .AodLocked
+    }
+
+    // 5. Positive unlocked AX screen confirms unlocked.
+    if inputs.ax_probe == .AvailableUnlocked {
+        return .Unlocked
+    }
+
+    // 6. `PasswordProtected` alone MUST NEVER classify the device as locked!
+    .Unknown
+}
+
+/// Centralized lock-state evaluator returning structured `LockStateResult`.
+pub fn evaluate_effective_lock_state(inputs: EffectiveLockInputs) -> LockStateResult {
+    let cls = classify_effective_lock_state(inputs)
+    match cls {
+        .Unlocked => {
+            let source = if inputs.getlockstate == .Some(false) {
+                "getlockstate"
+            } else if inputs.darwin_push is .Some(p) {
+                if p.springboard_locked == .Some(false) { "darwin_push" } else { "ax_probe" }
+            } else {
+                "ax_probe"
+            }
+            LockStateResult { locked: .Some(false), source, warning: .None }
+        }
+        .Locked => {
+            let source = if inputs.getlockstate == .Some(true) {
+                "getlockstate"
+            } else if inputs.ax_probe == .CoverSheetDetected {
+                "ax_coversheet"
+            } else {
+                "darwin_push"
+            }
+            LockStateResult { locked: .Some(true), source, warning: .None }
+        }
+        .AodLocked => LockStateResult {
+            locked: .Some(true),
+            source: "darwin_push_aod",
+            warning: .Some("Device display is in non-interactive AOD/blanked state; failing fast as Locked to avoid 14s AX_TIMEOUT."),
+        },
+        .Unknown => LockStateResult {
+            locked: .None,
+            source: "unavailable",
+            warning: .Some("Effective lock state is unknown (PasswordProtected is intentionally not used alone to infer locked)."),
+        },
+    }
+}
+
+/// Safe fallback when `getlockstate` returns an error (such as iOS 27.3 beta's
+/// `Unimplemented getlockstate action`).
+pub fn fallback_on_lockstate_error(error_message: str, ax_screen: Option<AxScreen>) -> LockStateResult {
+    if ax_screen is .Some(screen) {
+        if classify_lock_from_ax(screen) is .Some(ax_locked) {
+            return LockStateResult {
+                locked: .Some(ax_locked),
+                source: "ax_coversheet",
+                warning: .Some("CoreDevice getlockstate unavailable; inferred lock state from AX CoverSheet."),
+            }
+        }
+    }
+    let lower = std.text.ascii_lower_str(error_message)
+    let is_unimpl = lower.contains("unimplemented") || lower.contains("not implemented") || lower.contains("getlockstate")
+    let warning = if is_unimpl {
+        "CoreDevice getlockstate is unimplemented on this iOS build. Returning locked=None instead of mis-inferring from PasswordProtected."
+    } else {
+        "CoreDevice getlockstate failed. Returning locked=None (PasswordProtected is intentionally ignored)."
+    }
+    LockStateResult {
+        locked: .None,
+        source: "unavailable",
+        warning: .Some(warning),
+    }
+}
+
+priv fn make_test_screen(labels: [str]) -> AxScreen {
+    let els: Vec<AxElement> = []
+    let i: u64 = 0
+    while i < labels.len {
+        els.push(AxElement { id: labels[i].clone(), role: "button", label: labels[i].clone() })
+        i = i + 1
+    }
+    AxScreen { elements: move els }
+}
+
+test "proto_lockstate_ax_and_effective_classification" {
+    // Lit lock screen labels (Korean & English).
+    assert classify_lock_from_ax(make_test_screen(["손전등", "카메라", "알림 보기"])) == .Some(true)
+    assert classify_lock_from_ax(make_test_screen(["Flashlight", "Camera"])) == .Some(true)
+    assert classify_lock_from_ax(make_test_screen(["View Notifications"])) == .Some(true)
+
+    // Unlocked home screen (Camera app alone must not trigger locked).
+    assert classify_lock_from_ax(make_test_screen(["메시지", "카카오톡", "카메라"])) == .None
+    assert classify_lock_from_ax(make_test_screen(["손전등"])) == .None
+
+    // PasswordProtected alone -> Unknown (never falsely locked).
+    let pp_only = evaluate_effective_lock_state(EffectiveLockInputs { password_protected: .Some(true) })
+    assert pp_only.locked == .None
+
+    // AOD InactiveOn + EmptyTree -> fail-fast AodLocked.
+    let aod_locked = evaluate_effective_lock_state(EffectiveLockInputs {
+        password_protected: .Some(true),
+        aod_state: .InactiveOn,
+        ax_probe: .EmptyTree,
+    })
+    assert aod_locked.locked == .Some(true)
+    assert aod_locked.source == "darwin_push_aod"
+
+    // ActiveDimmed -> AodLocked.
+    assert classify_effective_lock_state(EffectiveLockInputs { aod_state: .ActiveDimmed }) == .AodLocked
+    assert EffectiveLockClassification.AodLocked.should_fail_fast_locked()
+
+    // Darwin push unlocked + Active -> Unlocked.
+    let push_unlocked = evaluate_effective_lock_state(EffectiveLockInputs {
+        password_protected: .Some(true),
+        darwin_push: .Some(DarwinPushSnapshot {
+            springboard_locked: .Some(false),
+            screen_blanked: .Some(false),
+            aod_state: .Active,
+        }),
+    })
+    assert push_unlocked.locked == .Some(false)
+    assert push_unlocked.source == "darwin_push"
+
+    // Fallback on unimplemented getlockstate never uses PasswordProtected.
+    let fb = fallback_on_lockstate_error("CoreDeviceError (Unimplemented getlockstate action)", .None)
+    assert fb.locked == .None
+    assert fb.source == "unavailable"
+}

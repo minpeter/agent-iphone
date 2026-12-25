@@ -1,0 +1,579 @@
+/// Multi-device `--canvas` layout engine, namespaced spec parser, coordinate projection,
+/// and composite PNG renderer (`pkg/image`) for `agent_iphone_core`.
+namespace agent_iphone_core
+
+pub const CANVAS_SCHEMA_VERSION: str = "agent-canvas/v1"
+pub const LUCY_VD_EVENT_SCHEMA: str = "lucy-vd-event/v1"
+pub const DEFAULT_CANVAS_TILE_MAX_DIM: u32 = 720
+pub const DEFAULT_CANVAS_PADDING_PX: u32 = 16
+pub const DEFAULT_CANVAS_HEADER_PX: u32 = 36
+
+/// Target device specification inside a multi-device canvas.
+@derive(Eq, Show, std.Json)
+pub struct CanvasDeviceSpec {
+    pub alias: str
+    pub platform: str
+    pub device_id: str
+}
+
+/// Auto-tiling layout modes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CanvasLayoutMode {
+    Auto
+    Horizontal
+    Vertical
+    Grid
+}
+
+pub fn CanvasLayoutMode.as_str(m: CanvasLayoutMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Horizontal => "horizontal",
+        .Vertical => "vertical",
+        .Grid => "grid",
+    }
+}
+
+pub fn CanvasLayoutMode.parse(raw: str) -> Option<CanvasLayoutMode> {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "auto" => .Some(.Auto),
+        "horizontal" | "row" | "strip" => .Some(.Horizontal),
+        "vertical" | "col" | "column" | "stack" => .Some(.Vertical),
+        "grid" => .Some(.Grid),
+        _ => .None,
+    }
+}
+
+/// Axis-aligned bounding rectangle in device or canvas coordinates.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CanvasRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// Pixel geometry of one device tile on the composite canvas.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CanvasTileRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub content_x: u32
+    pub content_y: u32
+    pub content_width: u32
+    pub content_height: u32
+    pub scale_x: f64
+    pub scale_y: f64
+}
+
+/// Overall canvas layout geometry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CanvasLayoutInfo {
+    pub mode: CanvasLayoutMode
+    pub columns: u32
+    pub rows: u32
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub padding: u32
+    pub header_height: u32
+}
+
+priv fn is_valid_alias_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn is_valid_device_id_byte(b: u8) -> bool {
+    is_valid_alias_byte(b) || b == 46u8 || b == 58u8
+}
+
+priv fn normalize_canvas_platform(raw: str) -> Option<str> {
+    let norm = ascii_lower(raw.trim()).replace("-", "_").replace(" ", "_")
+    match norm {
+        "ios" | "iphone" | "ipad" | "physical_ios" => .Some("ios"),
+        "ios_simulator" | "simulator" | "sim" | "ios_sim" => .Some("ios_simulator"),
+        "x86sim" | "x86_sim" => .Some("x86sim"),
+        "android" | "adb" | "android_adb" => .Some("android"),
+        "android_emulator" | "emulator" | "avd" => .Some("android_emulator"),
+        _ => .None,
+    }
+}
+
+priv fn default_alias_prefix(platform: str) -> str {
+    match platform {
+        "ios" => "iphone",
+        "ios_simulator" => "sim",
+        "x86sim" => "x86sim",
+        "android" | "android_emulator" => "android",
+        _ => "device",
+    }
+}
+
+priv fn validate_alias(raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 32u64 {
+        fail CoreError.coded("INVALID_CANVAS_ALIAS", "Invalid canvas alias '${raw}': expected 1..=32 chars")
+    }
+    let bs: [u8] = trimmed
+    for i in 0..bs.len() {
+        if !is_valid_alias_byte(bs[i]) {
+            fail CoreError.coded("INVALID_CANVAS_ALIAS", "Invalid canvas alias '${raw}': only [A-Za-z0-9_-] allowed")
+        }
+    }
+    trimmed
+}
+
+priv fn validate_device_id(raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.len() < 3u64 || trimmed.len() > 64u64 {
+        fail CoreError.coded("INVALID_UDID", "Invalid device_id '${raw}': expected 3..=64 chars")
+    }
+    let bs: [u8] = trimmed
+    for i in 0..bs.len() {
+        if !is_valid_device_id_byte(bs[i]) {
+            fail CoreError.coded("INVALID_UDID", "Invalid device_id '${raw}': disallowed character")
+        }
+    }
+    trimmed
+}
+
+/// Split `s` at the first occurrence of `sep`, returning `.Some((lhs, rhs))` or `.None`.
+priv fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let idx = try {
+        s.find(sep)?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let lhs_v: view str = s[0..idx]
+    let rhs_v: view str = s[idx + sep.len()..s.len()]
+    .Some((lhs_v.to_owned(), rhs_v.to_owned()))
+}
+
+/// Parse a comma-separated canvas device spec string:
+/// `[<alias>=][<platform>:]<device_id>` (e.g. `iphone=ios:00008140-AAAA,android:192.168.1.10:5555`).
+pub fn parse_canvas_device_specs(spec_str: str) -> Vec<CanvasDeviceSpec> fails { CoreError } {
+    let parts = spec_str.split(",")
+    let out = Vec.new<CanvasDeviceSpec>()
+    let used_aliases = Set.new<str>()
+    let seen_devices = Set.new<str>()
+    let prefix_counts = Map.new<str, u64>()
+
+    for i in 0..parts.len() {
+        let token = parts[i].trim()
+        if token.is_empty() {
+            continue
+        }
+        let explicit_alias: Option<str> = .None
+        let remainder = token.clone()
+        if split_once_str(token, "=") is .Some((lhs, rhs)) {
+            explicit_alias = .Some(validate_alias(lhs)?)
+            remainder = rhs.trim()
+        }
+
+        let platform = "ios"
+        let device_id_raw = remainder.clone()
+        if split_once_str(remainder, ":") is .Some((maybe_plat, rest)) {
+            if normalize_canvas_platform(maybe_plat) is .Some(norm_plat) {
+                platform = norm_plat
+                device_id_raw = rest.trim()
+            }
+        }
+
+        let device_id = validate_device_id(device_id_raw)?
+        let dedup_key = "${platform}:${ascii_lower(device_id)}"
+        if seen_devices.contains(dedup_key) {
+            fail CoreError.coded("DUPLICATE_CANVAS_DEVICE", "Duplicate device '${platform}:${device_id}' in canvas target list.")
+        }
+        let _ = seen_devices.insert(dedup_key)
+
+        let alias = match explicit_alias {
+            .Some(a) => {
+                let low = ascii_lower(a)
+                if used_aliases.contains(low) {
+                    fail CoreError.coded("DUPLICATE_CANVAS_ALIAS", "Duplicate canvas alias '${a}'.")
+                }
+                let _ = used_aliases.insert(low)
+                a
+            }
+            .None => {
+                let base = default_alias_prefix(platform)
+                let cur_count: u64 = match prefix_counts.get_view(base) {
+                    .Some(c) => c.to_owned(),
+                    .None => 0u64,
+                }
+                let chosen = ""
+                loop {
+                    cur_count = cur_count + 1u64
+                    let cand = if cur_count == 1u64 { base.clone() } else { "${base}-${cur_count}" }
+                    let low = ascii_lower(cand)
+                    if !used_aliases.contains(low) {
+                        let _ = used_aliases.insert(low)
+                        prefix_counts.insert(base.clone(), cur_count)
+                        chosen = move cand
+                        break
+                    }
+                }
+                chosen
+            }
+        }
+
+        out.push(CanvasDeviceSpec { alias, platform, device_id })
+    }
+    out
+}
+
+priv fn ceil_sqrt_u32(n: u32) -> u32 {
+    if n <= 1u32 {
+        return n
+    }
+    let r: u32 = 1u32
+    while r * r < n {
+        r = r + 1u32
+    }
+    r
+}
+
+priv fn round_f64_to_i32(v: f64) -> i32 {
+    if v >= 0.0 {
+        (v + 0.5).to_i32()
+    } else {
+        (v - 0.5).to_i32()
+    }
+}
+
+priv fn round_f64_to_u32(v: f64) -> u32 {
+    if v <= 0.0 {
+        0u32
+    } else {
+        (v + 0.5).to_u32()
+    }
+}
+
+/// Scale native `(w, h)` proportionally so `max(w, h) <= max_dim`.
+pub fn scale_tile_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    let w = if src_w == 0u32 { 1u32 } else { src_w }
+    let h = if src_h == 0u32 { 1u32 } else { src_h }
+    let cap = if max_dim < 64u32 { 64u32 } else { max_dim }
+    let longest = if w > h { w } else { h }
+    if longest <= cap {
+        return (w, h)
+    }
+    let ratio = cap.to_f64() / longest.to_f64()
+    let nw = round_f64_to_u32(w.to_f64() * ratio)
+    let nh = round_f64_to_u32(h.to_f64() * ratio)
+    (if nw == 0u32 { 1u32 } else { nw }, if nh == 0u32 { 1u32 } else { nh })
+}
+
+/// Compute deterministic auto-tiling layout and per-tile pixel rectangles.
+pub fn compute_canvas_layout(
+    tile_native_sizes: Vec<(u32, u32)>,
+    mode: CanvasLayoutMode,
+    columns_override: Option<u32>,
+    tile_max_dim: u32,
+    padding: u32,
+    header_height: u32,
+) -> (CanvasLayoutInfo, Vec<CanvasTileRect>) {
+    let n = tile_native_sizes.len()
+    if n == 0u64 {
+        return (
+            CanvasLayoutInfo {
+                mode,
+                columns: 0u32,
+                rows: 0u32,
+                canvas_width: padding * 2u32,
+                canvas_height: padding * 2u32,
+                padding,
+                header_height,
+            },
+            Vec.new<CanvasTileRect>(),
+        )
+    }
+
+    let n_u32 = n.to_u32()
+    let columns: u32 = match mode {
+        .Horizontal => n_u32,
+        .Vertical => 1u32,
+        .Auto => if n_u32 <= 3u32 { n_u32 } else { ceil_sqrt_u32(n_u32) },
+        .Grid => {
+            let raw_cols = match columns_override {
+                .Some(c) => c,
+                .None => ceil_sqrt_u32(n_u32),
+            }
+            if raw_cols < 1u32 {
+                1u32
+            } else if raw_cols > n_u32 {
+                n_u32
+            } else {
+                raw_cols
+            }
+        }
+    }
+    let rows = (n_u32 + columns - 1u32) / columns
+
+    let scaled = Vec.with_capacity<(u32, u32)>(n)
+    for i in 0..n {
+        let (nw, nh) = tile_native_sizes[i]
+        scaled.push(scale_tile_dimensions(nw, nh, tile_max_dim))
+    }
+
+    let col_widths = Vec.with_capacity<u32>(columns.to_u64())
+    for _ in 0..columns.to_u64() {
+        col_widths.push(0u32)
+    }
+    let row_heights = Vec.with_capacity<u32>(rows.to_u64())
+    for _ in 0..rows.to_u64() {
+        row_heights.push(0u32)
+    }
+
+    for idx in 0..n {
+        let (sw, sh) = scaled[idx]
+        let c = idx % columns.to_u64()
+        let r = idx / columns.to_u64()
+        if sw > col_widths[c] {
+            col_widths[c] = sw
+        }
+        let tile_h = sh + header_height
+        if tile_h > row_heights[r] {
+            row_heights[r] = tile_h
+        }
+    }
+
+    let col_x = Vec.with_capacity<u32>(columns.to_u64())
+    let cur_x = padding
+    for c in 0..columns.to_u64() {
+        col_x.push(cur_x)
+        cur_x = cur_x + col_widths[c] + padding
+    }
+    let canvas_width = cur_x
+
+    let row_y = Vec.with_capacity<u32>(rows.to_u64())
+    let cur_y = padding
+    for r in 0..rows.to_u64() {
+        row_y.push(cur_y)
+        cur_y = cur_y + row_heights[r] + padding
+    }
+    let canvas_height = cur_y
+
+    let rects = Vec.with_capacity<CanvasTileRect>(n)
+    for idx in 0..n {
+        let (nw, nh) = tile_native_sizes[idx]
+        let (sw, sh) = scaled[idx]
+        let c = idx % columns.to_u64()
+        let r = idx / columns.to_u64()
+        let x = col_x[c]
+        let y = row_y[r]
+        let content_x = x
+        let content_y = y + header_height
+        let denom_w = if nw == 0u32 { 1.0 } else { nw.to_f64() }
+        let denom_h = if nh == 0u32 { 1.0 } else { nh.to_f64() }
+        let sx = round_f64_to_u32((sw.to_f64() / denom_w) * 10000.0).to_f64() / 10000.0
+        let sy = round_f64_to_u32((sh.to_f64() / denom_h) * 10000.0).to_f64() / 10000.0
+        rects.push(CanvasTileRect {
+            x,
+            y,
+            width: sw,
+            height: sh + header_height,
+            content_x,
+            content_y,
+            content_width: sw,
+            content_height: sh,
+            scale_x: sx,
+            scale_y: sy,
+        })
+    }
+
+    (
+        CanvasLayoutInfo {
+            mode,
+            columns,
+            rows,
+            canvas_width,
+            canvas_height,
+            padding,
+            header_height,
+        },
+        rects,
+    )
+}
+
+/// Project a device-native element rectangle into composite canvas pixel space, clamped inside `tile`.
+pub fn project_bounds_to_canvas(
+    device_bounds: CanvasRect,
+    device_width: u32,
+    device_height: u32,
+    tile: CanvasTileRect,
+) -> CanvasRect {
+    let dw = if device_width == 0u32 { 1.0 } else { device_width.to_f64() }
+    let dh = if device_height == 0u32 { 1.0 } else { device_height.to_f64() }
+    let sx = tile.content_width.to_f64() / dw
+    let sy = tile.content_height.to_f64() / dh
+
+    let min_x = tile.content_x.to_i32()
+    let min_y = tile.content_y.to_i32()
+    let max_x = (tile.content_x + tile.content_width).to_i32()
+    let max_y = (tile.content_y + tile.content_height).to_i32()
+
+    let x0_raw = min_x + round_f64_to_i32(device_bounds.x.to_f64() * sx)
+    let y0_raw = min_y + round_f64_to_i32(device_bounds.y.to_f64() * sy)
+    let x0 = std.num.clamp<i32>(x0_raw, min_x, max_x)
+    let y0 = std.num.clamp<i32>(y0_raw, min_y, max_y)
+
+    let x1_raw = min_x + round_f64_to_i32((device_bounds.x + device_bounds.width).to_f64() * sx)
+    let y1_raw = min_y + round_f64_to_i32((device_bounds.y + device_bounds.height).to_f64() * sy)
+    let x1 = std.num.clamp<i32>(x1_raw, x0, max_x)
+    let y1 = std.num.clamp<i32>(y1_raw, y0, max_y)
+
+    CanvasRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// Fill a rectangle in an RGBA8 pixel buffer with `(r, g, b, a)`.
+priv fn fill_rgba_rect(
+    mut pixels: Vec<u8>,
+    img_w: u32,
+    img_h: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let x_end = std.num.min<u32>(rx + rw, img_w)
+    let y_end = std.num.min<u32>(ry + rh, img_h)
+    let y = ry
+    while y < y_end {
+        let x = rx
+        while x < x_end {
+            let off = ((y.to_u64() * img_w.to_u64()) + x.to_u64()) * 4u64
+            pixels[off] = r
+            pixels[off + 1u64] = g
+            pixels[off + 2u64] = b
+            pixels[off + 3u64] = a
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+/// Render a composite PNG of all canvas tiles using `pkg/image` (`image.resize` + `image.png_encode`).
+pub fn render_canvas_composite_png(
+    layout: CanvasLayoutInfo,
+    tiles: Vec<CanvasTileRect>,
+    tile_images: Vec<image.Image>,
+) -> Vec<u8> fails { CoreError } {
+    let cw = if layout.canvas_width == 0u32 { 64u32 } else { layout.canvas_width }
+    let ch = if layout.canvas_height == 0u32 { 64u32 } else { layout.canvas_height }
+    let total_bytes = cw.to_u64() * ch.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(total_bytes)
+    // Dark charcoal canvas backdrop (#12151C, opaque)
+    let i: u64 = 0
+    while i < total_bytes {
+        pixels.push(18u8)
+        pixels.push(21u8)
+        pixels.push(28u8)
+        pixels.push(255u8)
+        i = i + 4u64
+    }
+
+    for idx in 0..tiles.len() {
+        let tr = tiles[idx]
+        // Header bar (#1E2433)
+        if layout.header_height > 0u32 {
+            fill_rgba_rect(
+                mut pixels,
+                cw,
+                ch,
+                tr.x,
+                tr.y,
+                tr.width,
+                layout.header_height,
+                30u8,
+                36u8,
+                51u8,
+                255u8,
+            )
+            // Accent stripe at top of header (#3B82F6)
+            fill_rgba_rect(
+                mut pixels,
+                cw,
+                ch,
+                tr.x,
+                tr.y,
+                tr.width,
+                std.num.min<u32>(3u32, layout.header_height),
+                59u8,
+                130u8,
+                246u8,
+                255u8,
+            )
+        }
+
+        if idx < tile_images.len() && tr.content_width > 0u32 && tr.content_height > 0u32 {
+            let src = tile_images[idx]
+            let resized = if src.w == tr.content_width && src.h == tr.content_height {
+                image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() }
+            } else {
+                try {
+                    image.resize(src, tr.content_width, tr.content_height)?
+                } catch {
+                    image.Error.Malformed => fail CoreError.coded("VISION_ERROR", "Malformed tile image"),
+                    image.Error.Unsupported => fail CoreError.coded("VISION_ERROR", "Unsupported tile image"),
+                    image.Error.PixelLimit { .. } => fail CoreError.coded("VISION_ERROR", "Tile image exceeded pixel limit"),
+                }
+            }
+            let copy_w = std.num.min<u32>(resized.w, cw - std.num.min<u32>(tr.content_x, cw))
+            let copy_h = std.num.min<u32>(resized.h, ch - std.num.min<u32>(tr.content_y, ch))
+            let dy: u32 = 0u32
+            while dy < copy_h {
+                let dx: u32 = 0u32
+                while dx < copy_w {
+                    let src_off = ((dy.to_u64() * resized.w.to_u64()) + dx.to_u64()) * 4u64
+                    let dst_off = (((tr.content_y + dy).to_u64() * cw.to_u64()) + (tr.content_x + dx).to_u64()) * 4u64
+                    pixels[dst_off] = resized.pixels[src_off]
+                    pixels[dst_off + 1u64] = resized.pixels[src_off + 1u64]
+                    pixels[dst_off + 2u64] = resized.pixels[src_off + 2u64]
+                    pixels[dst_off + 3u64] = resized.pixels[src_off + 3u64]
+                    dx = dx + 1u32
+                }
+                dy = dy + 1u32
+            }
+        } else {
+            // Placeholder tile fill (#2A3142)
+            fill_rgba_rect(
+                mut pixels,
+                cw,
+                ch,
+                tr.content_x,
+                tr.content_y,
+                tr.content_width,
+                tr.content_height,
+                42u8,
+                49u8,
+                66u8,
+                255u8,
+            )
+        }
+    }
+
+    let composite = image.Image { w: cw, h: ch, pixels: move pixels }
+    try {
+        image.png_encode(composite)?
+    } catch {
+        image.Error.Malformed => fail CoreError.coded("VISION_ERROR", "Malformed composite image"),
+        image.Error.Unsupported => fail CoreError.coded("VISION_ERROR", "Unsupported composite image"),
+        image.Error.PixelLimit { .. } => fail CoreError.coded("VISION_ERROR", "Composite image exceeded pixel limit"),
+    }
+}

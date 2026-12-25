@@ -1,0 +1,1415 @@
+/// Cooperative multi-session control lock for `agent_iphone_core`.
+///
+/// Features:
+/// - `LockPolicy` (`Auto`, `Strict`, `Advisory`) with monotonic strictness clamping
+/// - `LeaseMode` (`Explicit`, `Auto`) and `LockOpClass` (`PassiveRead`, `InteractiveRead`,
+///   `Mutating`, `Secret`, `LockControl`)
+/// - `ProcessIdentity` with Linux `/proc/<pid>/stat` start-ticks reader & dead-PID detection
+/// - Atomic `<runtime_dir>/device-control/lease.json` with OpenSSL SHA-256 hashed `session_key`
+///   (raw `session_key` is NEVER stored on disk or exposed in status output)
+/// - Clean separation between lease release and screen keep-awake (`end_keep_awake: bool = false`)
+/// - `Secret` operations NEVER cold-auto-acquire a lock
+namespace agent_iphone_core
+
+pub const SESSION_ENV: str = "AGENT_IPHONE_SESSION"
+pub const RUNTIME_DIR_ENV: str = "AGENT_IPHONE_RUNTIME_DIR"
+pub const LOCK_POLICY_ENV: str = "AGENT_IPHONE_LOCK_POLICY"
+pub const DEFAULT_LOCK_TTL_SECS: u64 = 300
+pub const MAX_LOCK_TTL_SECS: u64 = 3600
+pub const DEFAULT_AUTO_READ_TTL_SECS: u64 = 25
+pub const DEFAULT_AUTO_CONTROL_TTL_SECS: u64 = 60
+pub const MAX_AUTO_LEASE_LIFETIME_SECS: u64 = 1800
+
+/// Admission policy when a session calls a device operation while no lock is held.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LockPolicy {
+    Auto
+    Strict
+    Advisory
+}
+
+pub fn LockPolicy.default() -> LockPolicy {
+    .Strict
+}
+
+pub fn LockPolicy.parse(raw: str) -> Option<LockPolicy> {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "auto" | "adaptive" | "sliding" => .Some(.Auto),
+        "strict" | "required" | "mandatory" => .Some(.Strict),
+        "advisory" | "cooperative" | "legacy" | "off" => .Some(.Advisory),
+        _ => .None,
+    }
+}
+
+pub fn LockPolicy.as_str(p: LockPolicy) -> str {
+    match p {
+        .Auto => "auto",
+        .Strict => "strict",
+        .Advisory => "advisory",
+    }
+}
+
+/// Strictness rank (`Advisory < Auto < Strict`) for monotonic clamping.
+pub fn LockPolicy.strictness_rank(p: LockPolicy) -> u8 {
+    match p {
+        .Advisory => 0u8,
+        .Auto => 1u8,
+        .Strict => 2u8,
+    }
+}
+
+/// Return the stricter of `a` and `b` so callers can never downgrade `Strict -> Auto/Advisory`.
+pub fn LockPolicy.max_strictness(a: LockPolicy, b: LockPolicy) -> LockPolicy {
+    if b.strictness_rank() > a.strictness_rank() {
+        b
+    } else {
+        a
+    }
+}
+
+/// How a control-lock lease was acquired.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LeaseMode {
+    Explicit
+    Auto
+}
+
+pub fn LeaseMode.as_str(m: LeaseMode) -> str {
+    match m {
+        .Explicit => "explicit",
+        .Auto => "auto",
+    }
+}
+
+/// Shared read-only observation lease vs. exclusive device mutation control lease (v0.5.0).
+@derive(Copy, Eq, Show, std.Json)
+pub enum LeaseKind {
+    Read
+    Control
+}
+
+pub fn LeaseKind.default() -> LeaseKind {
+    .Control
+}
+
+pub fn LeaseKind.parse(raw: str) -> Option<LeaseKind> {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "read" | "observer" | "shared" => .Some(.Read),
+        "control" | "write" | "exclusive" | "mutate" => .Some(.Control),
+        _ => .None,
+    }
+}
+
+pub fn LeaseKind.as_str(k: LeaseKind) -> str {
+    match k {
+        .Read => "read",
+        .Control => "control",
+    }
+}
+
+/// Default cooperative quiet window (ms) after detecting human physical interaction.
+pub const DEFAULT_HUMAN_YIELD_QUIET_MS: i64 = 1500i64
+
+/// Structured error code emitted during a bounded cooperative human-yield quiet window.
+pub const ERR_HUMAN_YIELDED: str = "HUMAN_YIELDED"
+
+/// Strictly non-latching cooperative human auto-yield state (v0.5.0).
+///
+/// Cooperative yield pauses agent control for a bounded quiet window and auto-expires once
+/// `now_ms >= yielded_at_ms + quiet_window_ms` (or on `reclaim_from_human`).
+/// Hard invariant: NEVER acts as a permanent kill-switch latch; `stop`/`resume` (`OPERATOR_ONLY`)
+/// remains the sole manual halt latch.
+@derive(Eq, Show, std.Json)
+pub struct HumanYieldState {
+    pub yielded: bool = false
+    pub reason: Option<str> = .None
+    pub yielded_at_ms: i64 = 0i64
+    pub quiet_window_ms: i64 = DEFAULT_HUMAN_YIELD_QUIET_MS
+    pub yield_count: u64 = 0u64
+    pub expected_foreground: Option<str> = .None
+    pub observed_foreground: Option<str> = .None
+    pub repl_wiped: bool = false
+}
+
+pub fn HumanYieldState.new(quiet_window_ms: i64) -> HumanYieldState {
+    let eff = if quiet_window_ms < 100i64 {
+        100i64
+    } else if quiet_window_ms > 30000i64 {
+        30000i64
+    } else {
+        quiet_window_ms
+    }
+    HumanYieldState {
+        yielded: false,
+        reason: .None,
+        yielded_at_ms: 0i64,
+        quiet_window_ms: eff,
+        yield_count: 0u64,
+        expected_foreground: .None,
+        observed_foreground: .None,
+        repl_wiped: false,
+    }
+}
+
+/// Cooperatively yield control to a human operator for a bounded quiet window (non-latching).
+pub fn yield_to_human(mut state: HumanYieldState, reason: str, now_ms: i64) -> HumanYieldState {
+    let trimmed = reason.trim()
+    let clean_reason = if trimmed.is_empty() {
+        "Human physical interaction detected; yielding cooperatively"
+    } else {
+        trimmed
+    }
+    if state.quiet_window_ms <= 0i64 {
+        state.quiet_window_ms = DEFAULT_HUMAN_YIELD_QUIET_MS
+    }
+    state.yielded = true
+    state.reason = .Some(clean_reason)
+    state.yielded_at_ms = now_ms
+    state.yield_count = state.yield_count + 1u64
+    state.clone()
+}
+
+/// Explicitly reclaim agent control from a cooperative human yield window (no `OPERATOR_ONLY` needed).
+pub fn reclaim_from_human(mut state: HumanYieldState) -> HumanYieldState {
+    state.yielded = false
+    state.reason = .None
+    state.yielded_at_ms = 0i64
+    state.clone()
+}
+
+/// Returns `true` iff a cooperative human-yield quiet window is still active at `now_ms`.
+/// Automatically evaluates to `false` once `now_ms >= yielded_at_ms + quiet_window_ms` (non-latching).
+pub fn is_human_yield_active(state: HumanYieldState, now_ms: i64) -> bool {
+    if !state.yielded {
+        return false
+    }
+    let window = if state.quiet_window_ms > 0i64 {
+        state.quiet_window_ms
+    } else {
+        DEFAULT_HUMAN_YIELD_QUIET_MS
+    }
+    now_ms < state.yielded_at_ms + window
+}
+
+/// Enforce the bounded cooperative yield window: auto-clears expired yields and fails with
+/// `ERR_HUMAN_YIELDED` only while inside the active quiet window.
+pub fn check_human_yield(mut state: HumanYieldState, now_ms: i64) fails { CoreError } {
+    if !state.yielded {
+        return
+    }
+    if !is_human_yield_active(state, now_ms) {
+        state.yielded = false
+        state.reason = .None
+        return
+    }
+    let msg = match state.reason {
+        .Some(r) => r.clone(),
+        .None => "Cooperatively yielded control to human operator.",
+    }
+    fail CoreError.with_hint(
+        ERR_HUMAN_YIELDED,
+        msg,
+        "Wait for the cooperative quiet window to expire or call reclaim_from_human after observing.",
+    )
+}
+
+/// Record the foreground bundle expected after an agent-initiated action or observation.
+pub fn record_agent_foreground(mut state: HumanYieldState, bundle_id: Option<str>) {
+    state.expected_foreground = match bundle_id {
+        .Some(b) => {
+            let t = b.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+/// Detect an unexpected external/human foreground switch during an active control lease.
+/// Yields cooperatively for `quiet_window_ms` and updates `expected_foreground` so the agent
+/// can safely resume once the quiet window expires.
+pub fn detect_external_foreground_yield(
+    mut state: HumanYieldState,
+    observed_foreground: str,
+    now_ms: i64,
+    repl_wiped: bool,
+) -> bool {
+    let obs = observed_foreground.trim()
+    if obs.is_empty() {
+        return false
+    }
+    let expected_owned = match state.expected_foreground {
+        .Some(e) => e.clone(),
+        .None => return false,
+    }
+    if ascii_lower(expected_owned) == ascii_lower(obs) {
+        return false
+    }
+    state.expected_foreground = .Some(obs.clone())
+    state.observed_foreground = .Some(obs.clone())
+    state.repl_wiped = repl_wiped
+    let _ = yield_to_human(
+        mut state,
+        "External/human foreground switch detected (${expected_owned} -> ${obs}); yielding cooperatively",
+        now_ms,
+    )
+    true
+}
+
+/// Operation class governing lock admission and sliding auto-lease TTL.
+@derive(Copy, Eq, Show)
+pub enum LockOpClass {
+    PassiveRead
+    InteractiveRead
+    Mutating
+    Secret
+    LockControl
+}
+
+/// Process identity for dead-process lease reclamation (Linux `/proc/<pid>/stat` start ticks).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProcessIdentity {
+    pub pid: u32
+    pub start_ticks: Option<u64> = .None
+}
+
+/// Parse field 22 (`starttime`) and field 3 (`state`) from a `/proc/<pid>/stat` line.
+/// Returns `(state_str, Option<start_ticks>)`.
+pub fn parse_proc_stat_state_and_ticks(raw: str) -> Option<(str, Option<u64>)> {
+    let close_paren = try {
+        std.text.rfind(raw, ")")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    if close_paren + 1 >= raw.len() {
+        return .None
+    }
+    let tail_view: view str = raw[close_paren + 1..raw.len()]
+    let rest = tail_view.trim()
+    if rest.is_empty() {
+        return .None
+    }
+    // Split on ASCII whitespace without keeping empty tokens.
+    let tokens = Vec.new<str>()
+    let bytes: [u8] = rest
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i = i + 1
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 && bytes[i] != 13u8 {
+            i = i + 1
+        }
+        if i > start {
+            let tok_view: view str = rest[start..i]
+            tokens.push(tok_view.to_owned())
+        }
+    }
+    if tokens.is_empty() {
+        return .None
+    }
+    let state = tokens[0].clone()
+    // After `)`, index 0 is field 3 (`state`), so index 19 is field 22 (`starttime`).
+    let ticks: Option<u64> = if tokens.len() > 19u64 {
+        try {
+            .Some(std.num.parse_u64(tokens[19])?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    .Some((state, ticks))
+}
+
+/// Read kernel start-time ticks (field 22 of `/proc/<pid>/stat`) on Linux.
+pub fn process_start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0u32 {
+        return .None
+    }
+    let path = "/proc/${pid}/stat"
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    match parse_proc_stat_state_and_ticks(raw) {
+        .Some((_, ticks)) => ticks,
+        .None => .None,
+    }
+}
+
+/// Capture the current process's PID and Linux `/proc/<pid>/stat` start ticks.
+pub fn current_process_identity() -> ProcessIdentity needs { std.sys.Process, std.sys.Fs } {
+    let pid = std.sys.Process.pid()
+    let ticks = process_start_ticks(pid)
+    ProcessIdentity { pid, start_ticks: ticks }
+}
+
+/// Returns `true` ONLY when `pid` is provably gone, zombie (`Z`/`X`/`x`), or its PID was reused
+/// (`actual_ticks != expected_start_ticks`). Fails safe (`false`) on permission errors.
+pub fn is_process_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool needs { std.sys.Fs } {
+    if pid == 0u32 {
+        return true
+    }
+    let path = "/proc/${pid}/stat"
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return true
+            }
+            return false
+        }
+        std.Malformed { .. } => return false,
+    }
+    match parse_proc_stat_state_and_ticks(raw) {
+        .Some((state, actual_ticks)) => {
+            if state == "Z" || state == "X" || state == "x" {
+                return true
+            }
+            if expected_start_ticks is .Some(expected) {
+                if actual_ticks is .Some(actual) {
+                    return actual != expected
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+/// Disk-persisted lease record stored atomically in `<runtime_dir>/device-control/lease.json`.
+/// Only the SHA-256 hex digest of `session_key` is stored (`owner_key_sha256`).
+@derive(Eq, Show, std.Json)
+pub struct LeaseRecord {
+    pub owner_key_sha256: str
+    pub owner: str
+    pub reason: str
+    pub mode: LeaseMode = .Explicit
+    pub kind: LeaseKind = .Control
+    pub expires_at_ms: u64 = 0
+    pub max_expires_at_ms: u64 = 0
+    pub control_epoch: u64 = 1
+    pub owner_pid: Option<u32> = .None
+    pub owner_pid_start_ticks: Option<u64> = .None
+}
+
+/// Disk-persisted shared `LeaseKind.Read` entry stored in `<dir>/read_leases.json`.
+@derive(Eq, Show, std.Json)
+pub struct ReadLeaseRecord {
+    pub owner_key_sha256: str
+    pub owner: str
+    pub reason: str
+    pub expires_at_ms: u64 = 0
+    pub owner_pid: Option<u32> = .None
+    pub owner_pid_start_ticks: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ClockReadLeasesFile {
+    leases: Vec<ReadLeaseRecord> = []
+}
+
+/// Public redacted status returned to callers (NEVER exposes raw `session_key` or `owner_key_sha256`).
+@derive(Eq, Show, std.Json)
+pub struct PublicLease {
+    pub owner: str
+    pub reason: str
+    pub mode: str
+    pub kind: str = "control"
+    pub expires_at_ms: u64
+    pub mine: bool
+    pub control_epoch: u64
+}
+
+/// Result of `ControlLock.release`, preserving explicit separation from keep-awake (`end_keep_awake: bool = false`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct LockReleaseResult {
+    pub released: bool
+    pub end_keep_awake: bool = false
+    pub control_epoch: u64 = 0
+}
+
+/// Result of `ControlLock.admit`.
+@derive(Eq, Show)
+pub enum AdmitOutcome {
+    AlreadyHeld { mode: LeaseMode, renewed: bool, owner: str }
+    AutoAcquired { owner: str, expires_at_ms: u64 }
+    UnheldAdmitted
+}
+
+/// Resolve the default runtime directory (`AGENT_IPHONE_RUNTIME_DIR` or `~/.cache/agent-iphone` or `/tmp/agent-iphone`).
+pub fn resolve_runtime_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(RUNTIME_DIR_ENV) is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(cache) {
+        let trimmed = cache.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, "agent-iphone")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(trimmed, ".cache"), "agent-iphone")
+        }
+    }
+    "/tmp/agent-iphone"
+}
+
+/// Service abstraction for SHA-256 session-key hashing.
+/// Production binaries (`agent_iphone_cli`, `agent_iphone_mcp`) wire `OpenSslSessionHasher`
+/// backed by verified OpenSSL (`agent_iphone_protocol.OpenSsl`). Sandboxed unit tests without
+/// `.Ffi` authority may wire `PureSha256Hasher` (bit-for-bit identical FIPS 180-4 SHA-256).
+pub shareable service SessionHasher {
+    fn sha256_hex(data: [u8]) -> str fails { CoreError }
+}
+
+/// Production `SessionHasher` layer backed by verified OpenSSL (`agent_iphone_protocol.OpenSslSha256`).
+pub layer OpenSslSessionHasher: SessionHasher needs { agent_iphone_protocol.Sha256Service } {
+    fn sha256_hex(data: [u8]) -> str fails { CoreError } {
+        try {
+            agent_iphone_protocol.Sha256Service.sha256_hex(data)?
+        } catch {
+            agent_iphone_protocol.CryptoError { message, .. } => {
+                fail CoreError.coded("CRYPTO_ERROR", "Failed to hash session_key: ${message}")
+            }
+        }
+    }
+}
+
+/// Pure-Blood FIPS 180-4 SHA-256 `SessionHasher` layer for FFI-sandboxed unit tests.
+pub layer PureSha256Hasher: SessionHasher {
+    fn sha256_hex(data: [u8]) -> str fails { CoreError } {
+        sha256_fips180_hex(data)
+    }
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+/// Deterministic FIPS 180-4 SHA-256 returning a 64-char lowercase hex digest.
+@overflow(wrap)
+pub fn sha256_fips180_hex(data: [u8]) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg_len = data.len()
+    let padded = Vec.with_capacity<u8>(msg_len + 72u64)
+    for i in 0..msg_len {
+        padded.push(data[i])
+    }
+    padded.push(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push(0u8)
+    }
+    let bit_len: u64 = msg_len * 8u64
+    padded.push(((bit_len >> 56u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 48u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 40u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 32u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 24u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 16u64) & 0xffu64).to_u8())
+    padded.push(((bit_len >> 8u64) & 0xffu64).to_u8())
+    padded.push((bit_len & 0xffu64).to_u8())
+
+    let w = Vec.filled<u32>(64u64, 0u32)
+    let off: u64 = 0u64
+    while off < padded.len() {
+        for i in 0u64..16u64 {
+            let b = off + i * 4u64
+            w[i] = (padded[b].to_u32() << 24u32)
+                | (padded[b + 1u64].to_u32() << 16u32)
+                | (padded[b + 2u64].to_u32() << 8u32)
+                | padded[b + 3u64].to_u32()
+        }
+        for i in 16u64..64u64 {
+            let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+            let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+            w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0u64..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = h + s1 + ch + k[i] + w[i]
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + h
+        off = off + 64u64
+    }
+
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let digest = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..8u64 {
+        let word = words[i]
+        digest.push(((word >> 24u32) & 0xffu32).to_u8())
+        digest.push(((word >> 16u32) & 0xffu32).to_u8())
+        digest.push(((word >> 8u32) & 0xffu32).to_u8())
+        digest.push((word & 0xffu32).to_u8())
+    }
+    agent_iphone_protocol.bytes_to_hex(digest.view_of())
+}
+
+/// Hash a private `session_key` through the active `SessionHasher` (OpenSSL in production).
+pub fn hash_session_key(session_key: str) -> str needs { SessionHasher } fails { CoreError } {
+    SessionHasher.sha256_hex(session_key)?
+}
+
+/// Direct OpenSSL SHA-256 session-key helper for callers that wire `agent_iphone_protocol.OpenSsl`.
+pub fn hash_session_key_ossl(session_key: str) -> str needs { agent_iphone_protocol.OpenSsl } fails { CoreError } {
+    try {
+        agent_iphone_protocol.ossl_sha256_hex(session_key)?
+    } catch {
+        agent_iphone_protocol.CryptoError { message, .. } => {
+            fail CoreError.coded("CRYPTO_ERROR", "Failed to hash session_key: ${message}")
+        }
+    }
+}
+
+/// Validate & sanitize a per-device identifier for isolated multi-device control locks.
+/// Rejects empty strings, path traversal (`..`, `/`, `\`), and unsupported characters.
+pub fn sanitize_device_lock_id(device_id: str) -> str fails { CoreError } {
+    let trimmed = device_id.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Device ID must contain 1-128 characters.")
+    }
+    if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+        fail CoreError.coded("INVALID_PARAMS", "Device ID contains forbidden path characters.")
+    }
+    let bytes: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+            || b == 58u8
+        if !ok {
+            fail CoreError.coded("INVALID_PARAMS", "Device ID contains unsupported character.")
+        }
+        if b == 58u8 {
+            // Normalize ':' (e.g. host:port) to '_' for cross-OS safe directory names
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? trimmed
+}
+
+/// Cooperative exclusive device control lock persisted atomically under `<runtime_dir>/device-control/lease.json`
+/// (or `<runtime_dir>/device-control/devices/<device_id>/lease.json` for per-device multi-lock isolation).
+@derive(Eq, Show)
+pub struct ControlLock {
+    pub runtime_dir: str
+    pub subdir: str = "device-control"
+}
+
+pub fn ControlLock.for_runtime_dir(runtime_dir: str) -> ControlLock {
+    ControlLock {
+        runtime_dir: runtime_dir.clone(),
+        subdir: "device-control",
+    }
+}
+
+/// Create a per-device isolated `ControlLock` under `<runtime_dir>/device-control/devices/<device_id>`.
+pub fn ControlLock.for_device(runtime_dir: str, device_id: str) -> ControlLock fails { CoreError } {
+    let safe_id = sanitize_device_lock_id(device_id)?
+    let sub = std.path.join(std.path.join("device-control", "devices"), safe_id)
+    ControlLock {
+        runtime_dir: runtime_dir.clone(),
+        subdir: sub,
+    }
+}
+
+/// Create a per-device isolated `ControlLock` inside the resolved default runtime directory.
+pub fn ControlLock.for_device_default(device_id: str) -> ControlLock needs { std.sys.Env } fails { CoreError } {
+    let rdir = resolve_runtime_dir()
+    ControlLock.for_device(rdir, device_id)?
+}
+
+pub fn ControlLock.dir_path(lock: ControlLock) -> str {
+    std.path.join(lock.runtime_dir, lock.subdir)
+}
+
+pub fn ControlLock.lease_path(lock: ControlLock) -> str {
+    std.path.join(lock.dir_path(), "lease.json")
+}
+
+pub fn ControlLock.read_leases_path(lock: ControlLock) -> str {
+    std.path.join(lock.dir_path(), "read_leases.json")
+}
+
+priv fn read_lease_record(lock: ControlLock) -> Option<LeaseRecord> needs { std.sys.Fs } fails { CoreError } {
+    let path = lock.lease_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed reading lease.json"),
+        std.Malformed { .. } => fail CoreError.coded("CONTROL_LOCK_CORRUPT", "Corrupted lease.json (invalid UTF-8)"),
+    }
+    let rec = try {
+        std.json.decode<LeaseRecord>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("CONTROL_LOCK_CORRUPT", "Corrupted lease.json (invalid JSON)"),
+    }
+    .Some(rec)
+}
+
+priv fn write_lease_record(lock: ControlLock, rec: LeaseRecord) needs { std.sys.Fs } fails { CoreError } {
+    try {
+        std.sys.Fs.make_dir_all(lock.dir_path())?
+        let encoded = std.json.encode(rec)
+        std.sys.Fs.write(lock.lease_path(), std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed writing lease.json"),
+    }
+}
+
+priv fn remove_lease_file(lock: ControlLock) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(lock.lease_path())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn is_lease_expired_or_dead(rec: LeaseRecord, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if now_ms >= rec.expires_at_ms {
+        return true
+    }
+    if rec.owner_pid is .Some(pid) {
+        if is_process_dead(pid, rec.owner_pid_start_ticks) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn to_public_lease(rec: LeaseRecord, caller_hash: Option<str>) -> PublicLease {
+    let mine = match caller_hash {
+        .Some(h) => h == rec.owner_key_sha256,
+        .None => false,
+    }
+    PublicLease {
+        owner: rec.owner.clone(),
+        reason: rec.reason.clone(),
+        mode: rec.mode.as_str(),
+        kind: rec.kind.as_str(),
+        expires_at_ms: rec.expires_at_ms,
+        mine,
+        control_epoch: rec.control_epoch,
+    }
+}
+
+priv fn clock_read_lease_expired_or_dead(rec: ReadLeaseRecord, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if now_ms >= rec.expires_at_ms {
+        return true
+    }
+    if rec.owner_pid is .Some(pid) {
+        if is_process_dead(pid, rec.owner_pid_start_ticks) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clock_load_active_read_leases(
+    lock: ControlLock,
+    now_ms: u64,
+) -> Vec<ReadLeaseRecord> needs { std.sys.Fs } fails { CoreError } {
+    let path = lock.read_leases_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Vec.new<ReadLeaseRecord>()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed reading read_leases.json"),
+        std.Malformed { .. } => return Vec.new<ReadLeaseRecord>(),
+    }
+    if raw.trim().is_empty() {
+        return Vec.new<ReadLeaseRecord>()
+    }
+    let parsed_res: Result<ClockReadLeasesFile, std.json.Bad> = try std.json.decode<ClockReadLeasesFile>(raw)
+    let file = match move parsed_res {
+        .Ok(f) => move f,
+        .Err(_) => return Vec.new<ReadLeaseRecord>(),
+    }
+    let active = Vec.with_capacity<ReadLeaseRecord>(file.leases.len())
+    let pruned = false
+    for i in 0u64..file.leases.len() {
+        let rec = file.leases[i]
+        if clock_read_lease_expired_or_dead(rec, now_ms) {
+            pruned = true
+        } else {
+            active.push(rec.clone())
+        }
+    }
+    if pruned {
+        clock_save_read_leases(lock, active.clone())?
+    }
+    active
+}
+
+priv fn clock_save_read_leases(
+    lock: ControlLock,
+    leases: Vec<ReadLeaseRecord>,
+) needs { std.sys.Fs } fails { CoreError } {
+    let path = lock.read_leases_path()
+    if leases.is_empty() {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(lock.dir_path())?
+        let encoded = std.json.encode(ClockReadLeasesFile { leases: leases.clone() })
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed writing read_leases.json"),
+    }
+}
+
+/// List all currently active (unexpired) shared `LeaseKind.Read` observation leases.
+pub fn ControlLock.read_leases(
+    lock: ControlLock,
+    session_key: Option<str>,
+) -> Vec<PublicLease> needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let now_ms = wall_epoch_ms()
+    let caller_hash: Option<str> = match session_key {
+        .Some(sk) => {
+            let trimmed = sk.trim()
+            if trimmed.is_empty() { .None } else { .Some(hash_session_key(trimmed)?) }
+        }
+        .None => .None,
+    }
+    let active = clock_load_active_read_leases(lock, now_ms)?
+    let out = Vec.with_capacity<PublicLease>(active.len())
+    for i in 0u64..active.len() {
+        let rec = active[i]
+        let mine = match caller_hash {
+            .Some(h) => h == rec.owner_key_sha256,
+            .None => false,
+        }
+        out.push(PublicLease {
+            owner: rec.owner.clone(),
+            reason: rec.reason.clone(),
+            mode: LeaseMode.Explicit.as_str(),
+            kind: LeaseKind.Read.as_str(),
+            expires_at_ms: rec.expires_at_ms,
+            mine,
+            control_epoch: 0u64,
+        })
+    }
+    out
+}
+
+/// Returns `true` when `session_key` currently holds an active shared `LeaseKind.Read` lease.
+pub fn ControlLock.has_active_read_lease(
+    lock: ControlLock,
+    session_key: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let .Some(sk) = session_key else { return false }
+    let trimmed = sk.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let caller_hash = hash_session_key(trimmed)?
+    let now_ms = wall_epoch_ms()
+    let active = clock_load_active_read_leases(lock, now_ms)?
+    for i in 0u64..active.len() {
+        if active[i].owner_key_sha256 == caller_hash {
+            return true
+        }
+    }
+    false
+}
+
+/// Acquire either a shared non-blocking `LeaseKind.Read` observation lease or an exclusive
+/// `LeaseKind.Control` mutation lease. Both kinds enforce the mandatory non-empty `reason` invariant.
+pub fn ControlLock.acquire_with_kind(
+    lock: ControlLock,
+    kind: LeaseKind,
+    session_key: str,
+    owner: str,
+    reason: str,
+    ttl_secs: u64,
+    owner_process: Option<ProcessIdentity>,
+) -> PublicLease needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    if kind is .Control {
+        let lease = lock.acquire(session_key, owner, reason, ttl_secs, owner_process)?
+        // Seamlessly promote by clearing any shared Read lease held by the same session
+        let caller_hash = hash_session_key(session_key.trim())?
+        let now_ms = wall_epoch_ms()
+        let active = clock_load_active_read_leases(lock, now_ms)?
+        let kept = Vec.with_capacity<ReadLeaseRecord>(active.len())
+        let removed = false
+        for i in 0u64..active.len() {
+            if active[i].owner_key_sha256 == caller_hash {
+                removed = true
+            } else {
+                kept.push(active[i].clone())
+            }
+        }
+        if removed {
+            clock_save_read_leases(lock, kept)?
+        }
+        return lease
+    }
+
+    // Shared `LeaseKind.Read` path: multiple concurrent readers never block each other.
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("SESSION_REQUIRED", "Provide session_key or set ${SESSION_ENV}.")
+    }
+    if sk.len() > 512u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Session key must contain 1-512 characters.")
+    }
+    let reason_trimmed = reason.trim()
+    if reason_trimmed.is_empty() || reason_trimmed.len() > 512u64 {
+        fail CoreError.with_hint(
+            "INVALID_PARAMS",
+            "Provide a non-empty lock reason (1-512 characters).",
+            "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP).",
+        )
+    }
+    let effective_ttl = if ttl_secs == 0u64 { DEFAULT_LOCK_TTL_SECS } else { ttl_secs }
+    if effective_ttl < 1u64 || effective_ttl > MAX_LOCK_TTL_SECS {
+        fail CoreError.coded("INVALID_PARAMS", "Lock TTL must be 1-${MAX_LOCK_TTL_SECS} seconds.")
+    }
+    let caller_hash = hash_session_key(sk)?
+    let owner_trimmed = owner.trim()
+    let owner_label = if owner_trimmed.is_empty() {
+        let prefix_view: view str = caller_hash[0..10]
+        "session-${prefix_view}"
+    } else {
+        owner_trimmed
+    }
+    if owner_label.len() > 128u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Owner label must be at most 128 characters.")
+    }
+
+    let now_ms = wall_epoch_ms()
+    let expires_at_ms = now_ms + (effective_ttl * 1000u64)
+    let pid_opt: Option<u32> = match owner_process {
+        .Some(p) => .Some(p.pid),
+        .None => .None,
+    }
+    let ticks_opt: Option<u64> = match owner_process {
+        .Some(p) => p.start_ticks,
+        .None => .None,
+    }
+    let new_rec = ReadLeaseRecord {
+        owner_key_sha256: caller_hash.clone(),
+        owner: owner_label.clone(),
+        reason: reason_trimmed.clone(),
+        expires_at_ms,
+        owner_pid: pid_opt,
+        owner_pid_start_ticks: ticks_opt,
+    }
+    let active = clock_load_active_read_leases(lock, now_ms)?
+    let updated = Vec.with_capacity<ReadLeaseRecord>(active.len() + 1u64)
+    let replaced = false
+    for i in 0u64..active.len() {
+        if active[i].owner_key_sha256 == caller_hash {
+            updated.push(new_rec.clone())
+            replaced = true
+        } else {
+            updated.push(active[i].clone())
+        }
+    }
+    if !replaced {
+        updated.push(new_rec)
+    }
+    clock_save_read_leases(lock, updated)?
+    PublicLease {
+        owner: owner_label,
+        reason: reason_trimmed,
+        mode: LeaseMode.Explicit.as_str(),
+        kind: LeaseKind.Read.as_str(),
+        expires_at_ms,
+        mine: true,
+        control_epoch: 0u64,
+    }
+}
+
+/// Release either a shared `LeaseKind.Read` lease or an exclusive `LeaseKind.Control` lease.
+pub fn ControlLock.release_with_kind(
+    lock: ControlLock,
+    kind: LeaseKind,
+    session_key: str,
+    end_keep_awake: bool,
+) -> LockReleaseResult needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    if kind is .Control {
+        return lock.release(session_key, end_keep_awake)?
+    }
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("SESSION_REQUIRED", "Provide session_key to release the read lease.")
+    }
+    let caller_hash = hash_session_key(sk)?
+    let now_ms = wall_epoch_ms()
+    let active = clock_load_active_read_leases(lock, now_ms)?
+    let kept = Vec.with_capacity<ReadLeaseRecord>(active.len())
+    let released = false
+    for i in 0u64..active.len() {
+        if active[i].owner_key_sha256 == caller_hash {
+            released = true
+        } else {
+            kept.push(active[i].clone())
+        }
+    }
+    if released {
+        clock_save_read_leases(lock, kept)?
+    }
+    LockReleaseResult {
+        released,
+        end_keep_awake,
+        control_epoch: 0u64,
+    }
+}
+
+priv fn active_lease_or_reclaim(lock: ControlLock, now_ms: u64) -> Option<LeaseRecord> needs { std.sys.Fs } fails { CoreError } {
+    match read_lease_record(lock)? {
+        .Some(rec) => {
+            if is_lease_expired_or_dead(rec, now_ms) {
+                remove_lease_file(lock)
+                .None
+            } else {
+                .Some(rec)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Inspect the current control lock status (never exposes raw `session_key`).
+pub fn ControlLock.status(
+    lock: ControlLock,
+    session_key: Option<str>,
+) -> Option<PublicLease> needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let now_ms = wall_epoch_ms()
+    let caller_hash: Option<str> = match session_key {
+        .Some(sk) => {
+            let trimmed = sk.trim()
+            if trimmed.is_empty() { .None } else { .Some(hash_session_key(trimmed)?) }
+        }
+        .None => .None,
+    }
+    match active_lease_or_reclaim(lock, now_ms)? {
+        .Some(rec) => .Some(to_public_lease(rec, caller_hash)),
+        .None => .None,
+    }
+}
+
+/// Explicitly acquire (or renew / upgrade in-place) the exclusive control lock.
+pub fn ControlLock.acquire(
+    lock: ControlLock,
+    session_key: str,
+    owner: str,
+    reason: str,
+    ttl_secs: u64,
+    owner_process: Option<ProcessIdentity>,
+) -> PublicLease needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("SESSION_REQUIRED", "Provide session_key or set ${SESSION_ENV}.")
+    }
+    if sk.len() > 512u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Session key must contain 1-512 characters.")
+    }
+    let reason_trimmed = reason.trim()
+    if reason_trimmed.is_empty() || reason_trimmed.len() > 512u64 {
+        fail CoreError.with_hint(
+            "INVALID_PARAMS",
+            "Provide a non-empty lock reason (1-512 characters).",
+            "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP), e.g. `agent-iphone --allow-control lock acquire --reason \"...\"`.",
+        )
+    }
+    let effective_ttl = if ttl_secs == 0u64 { DEFAULT_LOCK_TTL_SECS } else { ttl_secs }
+    if effective_ttl < 1u64 || effective_ttl > MAX_LOCK_TTL_SECS {
+        fail CoreError.coded("INVALID_PARAMS", "Lock TTL must be 1-${MAX_LOCK_TTL_SECS} seconds.")
+    }
+    let caller_hash = hash_session_key(sk)?
+    let owner_trimmed = owner.trim()
+    let owner_label = if owner_trimmed.is_empty() {
+        let prefix_view: view str = caller_hash[0..10]
+        "session-${prefix_view}"
+    } else {
+        owner_trimmed
+    }
+    if owner_label.len() > 128u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Owner label must be at most 128 characters.")
+    }
+
+    let now_ms = wall_epoch_ms()
+    let next_epoch: u64 = 1u64
+    if active_lease_or_reclaim(lock, now_ms)? is .Some(existing) {
+        if existing.owner_key_sha256 != caller_hash {
+            fail CoreError.with_hint(
+                "CONTROL_LOCKED",
+                "Control is held by ${existing.owner}: ${existing.reason}",
+                "Wait for ${existing.owner} to release the lock before acquiring.",
+            )
+        }
+        next_epoch = existing.control_epoch
+    }
+
+    let pid_opt: Option<u32> = match owner_process {
+        .Some(p) => .Some(p.pid),
+        .None => .None,
+    }
+    let ticks_opt: Option<u64> = match owner_process {
+        .Some(p) => p.start_ticks,
+        .None => .None,
+    }
+    let expires_at_ms = now_ms + (effective_ttl * 1000u64)
+    let rec = LeaseRecord {
+        owner_key_sha256: caller_hash.clone(),
+        owner: owner_label,
+        reason: reason_trimmed,
+        mode: .Explicit,
+        expires_at_ms,
+        max_expires_at_ms: 0u64,
+        control_epoch: next_epoch,
+        owner_pid: pid_opt,
+        owner_pid_start_ticks: ticks_opt,
+    }
+    write_lease_record(lock, rec.clone())?
+    to_public_lease(rec, .Some(caller_hash))
+}
+
+/// Release a held control lease owned by `session_key`.
+///
+/// Preserves clean separation between lock release and screen keep-awake:
+/// `end_keep_awake` defaults to `false` by caller convention and is echoed explicitly in `LockReleaseResult`.
+pub fn ControlLock.release(
+    lock: ControlLock,
+    session_key: str,
+    end_keep_awake: bool,
+) -> LockReleaseResult needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("SESSION_REQUIRED", "Provide session_key to release the control lock.")
+    }
+    let caller_hash = hash_session_key(sk)?
+    let now_ms = wall_epoch_ms()
+    match active_lease_or_reclaim(lock, now_ms)? {
+        .None => LockReleaseResult {
+            released: false,
+            end_keep_awake,
+            control_epoch: 0u64,
+        },
+        .Some(existing) => {
+            if existing.owner_key_sha256 != caller_hash {
+                fail CoreError.coded(
+                    "CONTROL_LOCKED",
+                    "Cannot release lock held by another owner (${existing.owner}).",
+                )
+            }
+            remove_lease_file(lock)
+            LockReleaseResult {
+                released: true,
+                end_keep_awake,
+                control_epoch: existing.control_epoch + 1u64,
+            }
+        }
+    }
+}
+
+/// Atomic admission & sliding-auto-lease gate enforcing `LockPolicy` and `LockOpClass`.
+///
+/// Invariants:
+/// - `LockOpClass.PassiveRead` and `LockOpClass.LockControl` are always admitted without holding a lock.
+/// - `LockOpClass.Secret` NEVER cold-auto-acquires: caller MUST already hold the active lease.
+/// - `LockPolicy.Strict` requires an already-held lease (`CONTROL_LOCK_NOT_HELD`).
+/// - `LockPolicy.Auto` acquires a short sliding `LeaseMode.Auto` lease when free and slides TTL forward
+///   on subsequent accesses up to `MAX_AUTO_LEASE_LIFETIME_SECS`.
+/// - `LockPolicy.Advisory` admits unheld operations and only blocks when another session holds the lease.
+pub fn ControlLock.admit(
+    lock: ControlLock,
+    policy: LockPolicy,
+    op_class: LockOpClass,
+    allow_auto_acquire: bool,
+    session_key: Option<str>,
+    owner_hint: str,
+    reason_hint: str,
+    owner_process: Option<ProcessIdentity>,
+    auto_ttl_secs: u64,
+) -> AdmitOutcome needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    if op_class is .PassiveRead | .LockControl {
+        return .UnheldAdmitted
+    }
+    // Shared `LeaseKind.Read` holders are admitted non-blockingly for `InteractiveRead`
+    // without contending on or acquiring the exclusive `LeaseKind.Control` lease.
+    if op_class is .InteractiveRead && lock.has_active_read_lease(session_key)? {
+        let owner_lbl = if owner_hint.trim().is_empty() { "reader" } else { owner_hint.trim() }
+        return .AlreadyHeld { mode: .Explicit, renewed: false, owner: owner_lbl }
+    }
+    let now_ms = wall_epoch_ms()
+    let caller_hash: Option<str> = match session_key {
+        .Some(sk) => {
+            let trimmed = sk.trim()
+            if trimmed.is_empty() { .None } else { .Some(hash_session_key(trimmed)?) }
+        }
+        .None => .None,
+    }
+
+    let ttl_s = if auto_ttl_secs > 0u64 {
+        auto_ttl_secs
+    } else if op_class is .InteractiveRead {
+        DEFAULT_AUTO_READ_TTL_SECS
+    } else {
+        DEFAULT_AUTO_CONTROL_TTL_SECS
+    }
+
+    match active_lease_or_reclaim(lock, now_ms)? {
+        .Some(existing) => {
+            let is_mine = match caller_hash {
+                .Some(h) => h == existing.owner_key_sha256,
+                .None => false,
+            }
+            if !is_mine {
+                fail CoreError.with_hint(
+                    "CONTROL_LOCKED",
+                    "Control is held by ${existing.owner}: ${existing.reason}",
+                    "Wait for ${existing.owner} to release the control lock, then acquire with reason=\"...\".",
+                )
+            }
+            if existing.mode is .Auto {
+                // Slide auto-lease TTL forward, capped by `max_expires_at_ms`.
+                let desired = now_ms + (ttl_s * 1000u64)
+                let capped = if existing.max_expires_at_ms > 0u64 && desired > existing.max_expires_at_ms {
+                    existing.max_expires_at_ms
+                } else {
+                    desired
+                }
+                if capped > existing.expires_at_ms {
+                    let updated = LeaseRecord {
+                        owner_key_sha256: existing.owner_key_sha256.clone(),
+                        owner: existing.owner.clone(),
+                        reason: existing.reason.clone(),
+                        mode: .Auto,
+                        expires_at_ms: capped,
+                        max_expires_at_ms: existing.max_expires_at_ms,
+                        control_epoch: existing.control_epoch,
+                        owner_pid: existing.owner_pid,
+                        owner_pid_start_ticks: existing.owner_pid_start_ticks,
+                    }
+                    write_lease_record(lock, updated)?
+                    return .AlreadyHeld { mode: .Auto, renewed: true, owner: existing.owner }
+                }
+            }
+            .AlreadyHeld { mode: existing.mode, renewed: false, owner: existing.owner }
+        }
+        .None => {
+            // Hard invariant: `Secret` operations NEVER cold-auto-acquire a lock!
+            if op_class is .Secret {
+                fail CoreError.with_hint(
+                    "CONTROL_LOCK_NOT_HELD",
+                    "Secret operations require an explicitly held control lock (never cold-auto-acquired).",
+                    "Acquire the control lock explicitly before invoking fill_secret.",
+                )
+            }
+            match policy {
+                .Strict => {
+                    fail CoreError.with_hint(
+                        "CONTROL_LOCK_NOT_HELD",
+                        "Active control lock required before executing operation (lock_policy=strict).",
+                        "Call control_lock(acquire) with reason=\"...\" first, then release when finished.",
+                    )
+                }
+                .Advisory => .UnheldAdmitted,
+                .Auto => {
+                    if !allow_auto_acquire {
+                        return .UnheldAdmitted
+                    }
+                    let .Some(ch) = caller_hash else {
+                        return .UnheldAdmitted
+                    }
+                    let owner_label = if owner_hint.trim().is_empty() {
+                        let prefix_view: view str = ch[0..10]
+                        "auto-${prefix_view}"
+                    } else {
+                        owner_hint.trim()
+                    }
+                    let reason_label = if reason_hint.trim().is_empty() {
+                        "auto-acquired sliding lease"
+                    } else {
+                        reason_hint.trim()
+                    }
+                    let expires_at_ms = now_ms + (ttl_s * 1000u64)
+                    let max_expires_at_ms = now_ms + (MAX_AUTO_LEASE_LIFETIME_SECS * 1000u64)
+                    let pid_opt: Option<u32> = match owner_process {
+                        .Some(p) => .Some(p.pid),
+                        .None => .None,
+                    }
+                    let ticks_opt: Option<u64> = match owner_process {
+                        .Some(p) => p.start_ticks,
+                        .None => .None,
+                    }
+                    let rec = LeaseRecord {
+                        owner_key_sha256: ch,
+                        owner: owner_label.clone(),
+                        reason: reason_label,
+                        mode: .Auto,
+                        kind: .Control,
+                        expires_at_ms,
+                        max_expires_at_ms,
+                        control_epoch: 1u64,
+                        owner_pid: pid_opt,
+                        owner_pid_start_ticks: ticks_opt,
+                    }
+                    write_lease_record(lock, rec)?
+                    .AutoAcquired { owner: owner_label, expires_at_ms }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests for v0.5.0 Wave 2/4 Updates (`LeaseKind`, `HumanYieldState`, Multi-Device Lock)
+// ============================================================================
+
+test "core_control_lock_v050_read_control_split_and_per_device" {
+    assert LockPolicy.default() == .Strict
+    assert LeaseKind.default() == .Control
+    assert LeaseKind.parse("read") == .Some(.Read)
+    assert LeaseKind.parse("CONTROL") == .Some(.Control)
+    assert LeaseKind.parse("bogus") == .None
+
+    assert sanitize_device_lock_id("00008140-00112233")? == "00008140-00112233"
+    assert sanitize_device_lock_id("192.168.1.10:5555")? == "192.168.1.10_5555"
+    assert (try sanitize_device_lock_id("../escape")) is .Err(CoreError { code: "INVALID_PARAMS", .. })
+    assert (try sanitize_device_lock_id("")) is .Err(CoreError { code: "INVALID_PARAMS", .. })
+
+    provide { std.sys.Host, PureSha256Hasher } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_v050_lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rdir = std.r#test.TempDir.path(tmp)
+
+        let lock_a = ControlLock.for_device(rdir, "00008140-DEV-A")?
+        let lock_b = ControlLock.for_device(rdir, "00008140-DEV-B")?
+
+        // Two concurrent Read leases on device A never block each other
+        let r1 = lock_a.acquire_with_kind(.Read, "reader-1", "observer-1", "watch screen", 60u64, .None)?
+        assert r1.kind == "read"
+        let r2 = lock_a.acquire_with_kind(.Read, "reader-2", "observer-2", "inspect AX", 60u64, .None)?
+        assert r2.kind == "read"
+        assert lock_a.read_leases(.Some("reader-1"))?.len() == 2u64
+
+        // Exclusive Control lease on device A coexists with Read leases; reader-1 admitted for InteractiveRead
+        let w1 = lock_a.acquire_with_kind(.Control, "writer-1", "agent-w1", "tap flow", 60u64, .None)?
+        assert w1.kind == "control"
+        let read_adm = lock_a.admit(.Strict, .InteractiveRead, false, .Some("reader-1"), "observer-1", "observe", .None, 0u64)?
+        assert read_adm is .AlreadyHeld { .. }
+
+        // Read lease NEVER authorizes Mutating or Secret operations
+        let mut_denied = try lock_a.admit(.Strict, .Mutating, true, .Some("reader-1"), "observer-1", "tap", .None, 0u64)
+        assert mut_denied is .Err(CoreError { code: "CONTROL_LOCKED", .. })
+
+        // Device B is completely isolated from Device A's exclusive control lease
+        let wb = lock_b.acquire_with_kind(.Control, "writer-2", "agent-w2", "device B work", 60u64, .None)?
+        assert wb.owner == "agent-w2"
+
+        // Releasing reader-1 leaves reader-2 active
+        let rel_r1 = lock_a.release_with_kind(.Read, "reader-1", false)?
+        assert rel_r1.released
+        assert lock_a.read_leases(.None)?.len() == 1u64
+    }
+}
+
+test "core_control_lock_v050_human_yield_non_latching" {
+    let ys = HumanYieldState.new(1500i64)
+    assert !ys.yielded
+    assert !is_human_yield_active(ys, 1000i64)
+
+    // Cooperative yield activates for [1000, 2500)
+    let _ = yield_to_human(mut ys, "user tapped screen", 1000i64)
+    assert ys.yielded
+    assert ys.yielded_at_ms == 1000i64
+    assert is_human_yield_active(ys, 2000i64)
+    let blocked = try check_human_yield(mut ys, 2000i64)
+    assert blocked is .Err(CoreError { code: "HUMAN_YIELDED", .. })
+
+    // Strictly non-latching: automatically expires after quiet_window_ms without OPERATOR_ONLY resume
+    assert !is_human_yield_active(ys, 2500i64)
+    check_human_yield(mut ys, 2500i64)?
+    assert !ys.yielded
+
+    // Foreground-switch cooperative yield + explicit reclaim
+    record_agent_foreground(mut ys, .Some("com.apple.Preferences"))
+    assert !detect_external_foreground_yield(mut ys, "com.apple.Preferences", 3000i64, false)
+    assert detect_external_foreground_yield(mut ys, "com.apple.MobileSMS", 3100i64, true)
+    assert ys.yielded
+    assert ys.repl_wiped
+    let _ = reclaim_from_human(mut ys)
+    assert !ys.yielded
+    check_human_yield(mut ys, 3200i64)?
+}

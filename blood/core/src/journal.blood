@@ -1,0 +1,205 @@
+/// 3-state action effect tracking (`Done` / `NotSent` / `Unknown`), bounded redacted
+/// `ExecutionJournal`, and `TaintTracker` (`agent_iphone_core`).
+///
+/// Hard invariant: When an in-flight mutating command ends ambiguously (`ActionEffect.Unknown`),
+/// `TaintTracker` immediately taints the session and blocks further mutating actions
+/// (`SESSION_TAINTED`) until a fresh `observe` clears the taint. Never auto-retry on `Unknown`.
+///
+/// Mirrors `crates/agent-iphone-core/src/journal.rs`.
+namespace agent_iphone_core
+
+pub const DEFAULT_JOURNAL_CAPACITY: u64 = 256u64
+pub const JOURNAL_FILENAME: str = "journal.jsonl"
+
+/// Tri-state outcome of a dispatched or attempted device action.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActionEffect {
+    Done,
+    NotSent,
+    Unknown,
+}
+
+pub fn ActionEffect.as_str(e: ActionEffect) -> str {
+    match e {
+        .Done => "done",
+        .NotSent => "not_sent",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn ActionEffect.may_auto_retry(e: ActionEffect) -> bool {
+    e == .NotSent
+}
+
+/// One redacted execution journal record.
+@derive(Eq, Show, std.Json)
+pub struct JournalEntry {
+    pub id: u64
+    pub timestamp_ms: u64
+    pub action: str
+    pub effect: str
+    pub summary: str
+    pub error_code: str = ""
+    pub observation_id: str = ""
+}
+
+/// Bounded ring-buffer journal recording recent actions and their tri-state effects.
+pub struct ExecutionJournal {
+    pub capacity: u64
+    pub next_id: u64 = 1u64
+    pub entries: Vec<JournalEntry> = []
+}
+
+pub fn ExecutionJournal.new(capacity: u64) -> ExecutionJournal {
+    let cap = if capacity == 0u64 { DEFAULT_JOURNAL_CAPACITY } else { capacity }
+    ExecutionJournal { capacity: cap, next_id: 1u64, entries: [] }
+}
+
+pub fn ExecutionJournal.record(
+    mut journal: ExecutionJournal,
+    action: str,
+    effect: ActionEffect,
+    summary: str,
+    error_code: str,
+    observation_id: str,
+) -> JournalEntry needs { std.sys.Clock } {
+    let id = journal.next_id
+    journal.next_id = journal.next_id + 1u64
+    let entry = JournalEntry {
+        id,
+        timestamp_ms: wall_epoch_ms(),
+        action: action.clone(),
+        effect: effect.as_str(),
+        summary: redact_for_logging(summary),
+        error_code: error_code.clone(),
+        observation_id: observation_id.clone(),
+    }
+    if journal.entries.len() >= journal.capacity {
+        let trimmed: Vec<JournalEntry> = []
+        for i in 1..journal.entries.len() {
+            trimmed.push(journal.entries[i].clone())
+        }
+        journal.entries = move trimmed
+    }
+    journal.entries.push(entry.clone())
+    entry
+}
+
+/// Return up to `limit` most recent entries (newest last).
+pub fn ExecutionJournal.recent(journal: ExecutionJournal, limit: u64) -> Vec<JournalEntry> {
+    let total = journal.entries.len()
+    let take = if limit == 0u64 || limit > total { total } else { limit }
+    let start = total - take
+    let out: Vec<JournalEntry> = []
+    for i in start..total {
+        out.push(journal.entries[i].clone())
+    }
+    out
+}
+
+/// Append one redacted JSONL entry into `<runtime_dir>/journal.jsonl`.
+pub fn append_journal_jsonl(runtime_dir: str, entry: JournalEntry) needs { std.sys.Fs } {
+    if runtime_dir.trim().is_empty() {
+        return
+    }
+    let path = std.path.join(runtime_dir, JOURNAL_FILENAME)
+    let _ = try { std.sys.Fs.make_dir_all(runtime_dir)? } catch { std.sys.IoError { .. } => () }
+    let existing = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.read_text(path)?
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let line = std.json.encode(entry)
+    let next_body = if existing.is_empty() {
+        "${line}\n"
+    } else {
+        "${existing}${line}\n"
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(next_body))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Session taint tracker blocking mutating actions after any `ActionEffect.Unknown` fault
+/// until a fresh observation reconciles device state.
+@derive(Eq, Show)
+pub struct TaintTracker {
+    pub tainted: bool = false
+    pub taint_reason: str = ""
+    pub tainted_action: str = ""
+    pub last_observation_id: str = ""
+}
+
+pub fn TaintTracker.new() -> TaintTracker {
+    TaintTracker {}
+}
+
+pub fn TaintTracker.mark_unknown(mut tracker: TaintTracker, action: str, reason: str) {
+    tracker.tainted = true
+    tracker.tainted_action = action.clone()
+    tracker.taint_reason = redact_for_logging(reason)
+}
+
+pub fn TaintTracker.record_observation(mut tracker: TaintTracker, observation_id: str) {
+    tracker.last_observation_id = observation_id.clone()
+    tracker.tainted = false
+    tracker.tainted_action = ""
+    tracker.taint_reason = ""
+}
+
+pub fn TaintTracker.check_mutating_allowed(tracker: TaintTracker, action: str) fails { CoreError } {
+    if tracker.tainted {
+        fail CoreError.with_hint(
+            "SESSION_TAINTED",
+            "Refusing mutating action '${action}': prior action '${tracker.tainted_action}' ended with outcome=unknown (${tracker.taint_reason}).",
+            "Run observe/status first to reconcile screen state and clear the session taint; never blindly retry unknown outcomes.",
+        )
+    }
+}
+
+test "core_journal_taint_tracker_and_redacted_jsonl_persistence" {
+    assert ActionEffect.NotSent.may_auto_retry()
+    assert !ActionEffect.Unknown.may_auto_retry()
+    assert !ActionEffect.Done.may_auto_retry()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let j = ExecutionJournal.new(3u64)
+        let fake_scheme = "Bearer"
+        let fake_bearer_tok = "supersecrettoken123"
+        let e1 = j.record("tap", .Done, "tapped General ${fake_scheme} ${fake_bearer_tok}", "", "obs-1")
+        assert !e1.summary.contains(fake_bearer_tok)
+        append_journal_jsonl(dir, e1)
+
+        let e2 = j.record("swipe", .Unknown, "HID timeout in flight", "HID_INTERRUPTED", "")
+        append_journal_jsonl(dir, e2)
+        let _ = j.record("observe", .Done, "reconciled", "", "obs-2")
+        let _ = j.record("tap", .Done, "tapped Wi-Fi", "", "obs-2")
+        // Ring capacity 3 evicted entry 1
+        assert j.entries.len() == 3u64
+        assert j.entries[0].id == 2u64
+        assert j.recent(2u64).len() == 2u64
+
+        let on_disk = std.sys.Fs.read_text(std.path.join(dir, JOURNAL_FILENAME))?
+        assert !on_disk.contains("supersecrettoken123")
+        assert on_disk.contains("\"effect\":\"unknown\"")
+
+        // TaintTracker blocks mutations after Unknown until fresh observe clears taint
+        let taint = TaintTracker.new()
+        taint.check_mutating_allowed("tap")?
+        taint.mark_unknown("swipe", "stream reset with password=hunter2")
+        assert !taint.taint_reason.contains("hunter2")
+        let blocked = try taint.check_mutating_allowed("tap")
+        assert blocked is .Err(CoreError { code: "SESSION_TAINTED", .. })
+
+        taint.record_observation("obs-2")
+        assert !taint.tainted
+        taint.check_mutating_allowed("tap")?
+    }
+}

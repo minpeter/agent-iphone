@@ -1,0 +1,1346 @@
+namespace agent_iphone_core
+
+// Consolidated Layer-3 orchestration modules for the Blood port of `agent-iphone`:
+// 1. Declarative `FlowRunner` (`FlowStep`, `FlowDef`, `parse_flow_json`, `validate_flow`, `flow_summary_json`)
+// 2. `MacroRecorder` / `MacroReplayer` (`MacroStep`, `MacroRecording`, `save_macro_json`, `load_macro_json`, `list_macros_json`)
+// 3. `ScreenExplorer` (`ExploreOptions`, `ExploreNode`, `ExploreGraph`, `compute_screen_fingerprint`, `next_unvisited_target`)
+// 4. `DeviceFleetRouter` / `FleetRegistry` (`FleetDevice`, `FleetRegistry`, `DeviceFleetRouter`)
+// 5. `SteeringController` / `SteeringQueue` (`SteeringDirective`, `SteeringEntry`, `SteeringQueue`, `SteeringController`)
+// 6. `UnlockRequest` & `PasskeyAssertion` (human-approval + `allow_control` + handle-only secret enforcement)
+
+const WFX_MAX_FLOW_STEPS: u64 = 256u64
+const WFX_MAX_FLOW_TIMEOUT_MS: u64 = 300000u64
+const WFX_MAX_FLOW_RETRY: u64 = 10u64
+
+priv fn wfx_ensure_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn wfx_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wfx_validate_safe_name(kind: str, raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > 128u64 {
+        fail CoreError.coded("INVALID_INPUT", "$kind name must be 1..128 characters")
+    }
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        fail CoreError.coded("INVALID_INPUT", "$kind name contains forbidden path characters: $trimmed")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok {
+            fail CoreError.coded("INVALID_INPUT", "$kind name contains unsupported character in '$trimmed'")
+        }
+    }
+    trimmed
+}
+
+// ---------------------------------------------------------------------------
+// 1. Declarative FlowRunner
+// ---------------------------------------------------------------------------
+
+/// Single declarative step inside a `FlowDef`.
+@derive(std.Json)
+pub struct FlowStep {
+    pub action: str
+    pub selector: str = ""
+    pub text: str = ""
+    pub expect_label: str = ""
+    pub timeout_ms: u64 = 5000u64
+    pub retry: u64 = 0u64
+}
+
+/// Declarative multi-step UI flow definition.
+@derive(std.Json)
+pub struct FlowDef {
+    pub name: str
+    pub app_id: str = ""
+    pub steps: Vec<FlowStep>
+}
+
+/// Per-step execution record produced by `FlowRunner`.
+@derive(std.Json)
+pub struct FlowStepOutcome {
+    pub index: u64
+    pub action: str
+    pub selector: str
+    pub attempts: u64
+    pub ok: bool
+    pub detail: str
+}
+
+/// Aggregate execution result produced by `FlowRunner`.
+@derive(std.Json)
+pub struct FlowRunResult {
+    pub name: str
+    pub app_id: str
+    pub ok: bool
+    pub steps_completed: u64
+    pub steps_total: u64
+    pub outcomes: Vec<FlowStepOutcome>
+}
+
+/// Runner for validated declarative `FlowDef` workflows.
+@derive(std.Json)
+pub struct FlowRunner {
+    pub dry_run: bool = false
+    pub max_steps: u64 = 256u64
+}
+
+pub fn FlowRunner.default() -> FlowRunner {
+    FlowRunner { dry_run: false, max_steps: WFX_MAX_FLOW_STEPS }
+}
+
+priv fn wfx_is_supported_flow_action(action: str) -> bool {
+    action == "tap"
+        || action == "double_tap"
+        || action == "long_press"
+        || action == "type"
+        || action == "fill"
+        || action == "swipe"
+        || action == "scroll"
+        || action == "key"
+        || action == "launch"
+        || action == "terminate"
+        || action == "wait"
+        || action == "sleep"
+        || action == "observe"
+        || action == "assert_visible"
+        || action == "assert_text"
+        || action == "home"
+        || action == "button"
+        || action == "back"
+}
+
+/// Parse a declarative `FlowDef` from a JSON string.
+pub fn parse_flow_json(raw: str) -> FlowDef fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        fail CoreError.coded("FLOW_PARSE_ERROR", "flow JSON input is empty")
+    }
+    let res: Result<FlowDef, std.json.Bad> = try std.json.decode<FlowDef>(trimmed)
+    match move res {
+        .Ok(flow) => {
+            validate_flow(flow)?
+            move flow
+        },
+        .Err(_) => fail CoreError.coded("FLOW_PARSE_ERROR", "invalid flow JSON"),
+    }
+}
+
+/// Validate a `FlowDef` for structural invariants and safe limits.
+pub fn validate_flow(flow: FlowDef) fails { CoreError } {
+    if flow.name.trim().len() == 0u64 {
+        fail CoreError.coded("FLOW_VALIDATION_ERROR", "flow.name must not be empty")
+    }
+    if flow.steps.len() == 0u64 {
+        fail CoreError.coded("FLOW_VALIDATION_ERROR", "flow must contain at least one step")
+    }
+    if flow.steps.len() > WFX_MAX_FLOW_STEPS {
+        fail CoreError.coded("FLOW_VALIDATION_ERROR", "flow exceeds max step limit ($WFX_MAX_FLOW_STEPS)")
+    }
+    for i in 0u64..flow.steps.len() {
+        let step = flow.steps[i]
+        let act = ascii_lower(step.action.trim())
+        if !wfx_is_supported_flow_action(act) {
+            fail CoreError.coded("FLOW_VALIDATION_ERROR", "step $i has unsupported action '${step.action}'")
+        }
+        if step.timeout_ms > WFX_MAX_FLOW_TIMEOUT_MS {
+            fail CoreError.coded("FLOW_VALIDATION_ERROR", "step $i timeout_ms exceeds $WFX_MAX_FLOW_TIMEOUT_MS")
+        }
+        if step.retry > WFX_MAX_FLOW_RETRY {
+            fail CoreError.coded("FLOW_VALIDATION_ERROR", "step $i retry exceeds $WFX_MAX_FLOW_RETRY")
+        }
+        if (act == "tap" || act == "double_tap" || act == "long_press" || act == "assert_visible")
+            && step.selector.trim().len() == 0u64
+        {
+            fail CoreError.coded("FLOW_VALIDATION_ERROR", "step $i ('$act') requires a non-empty selector")
+        }
+        if (act == "type" || act == "fill" || act == "assert_text")
+            && step.text.trim().len() == 0u64
+            && step.expect_label.trim().len() == 0u64
+        {
+            fail CoreError.coded("FLOW_VALIDATION_ERROR", "step $i ('$act') requires non-empty text or expect_label")
+        }
+    }
+}
+
+/// Produce a compact single-line JSON summary of a `FlowDef`.
+pub fn flow_summary_json(flow: FlowDef) -> str {
+    let mutating = 0u64
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("name", flow.name)
+    w.field_str("app_id", flow.app_id)
+    w.field_u64("step_count", flow.steps.len())
+    w.key("actions")
+    w.begin_array()
+    for i in 0u64..flow.steps.len() {
+        let act = ascii_lower(flow.steps[i].action.trim())
+        if is_mutating_action(act) {
+            mutating = mutating + 1u64
+        }
+        w.str(act)
+    }
+    w.end_array()
+    w.field_u64("mutating_steps", mutating)
+    w.end_object()
+    w.finish()
+}
+
+/// Execute a validated `FlowDef` step-by-step using `exec_step` (with bounded retry).
+pub fn FlowRunner.run(
+    runner: FlowRunner,
+    flow: FlowDef,
+    exec_step: (FlowStep) -> bool,
+) -> FlowRunResult fails { CoreError } {
+    validate_flow(flow)?
+    if flow.steps.len() > runner.max_steps {
+        fail CoreError.coded("FLOW_VALIDATION_ERROR", "flow step count exceeds runner.max_steps (${runner.max_steps})")
+    }
+    let outcomes: Vec<FlowStepOutcome> = Vec.with_capacity(flow.steps.len())
+    let completed = 0u64
+    let all_ok = true
+    for i in 0u64..flow.steps.len() {
+        let step = flow.steps[i]
+        if runner.dry_run {
+            outcomes.push(FlowStepOutcome {
+                index: i,
+                action: step.action.clone(),
+                selector: step.selector.clone(),
+                attempts: 0u64,
+                ok: true,
+                detail: "dry_run",
+            })
+            completed = completed + 1u64
+            continue
+        }
+        let max_attempts = step.retry + 1u64
+        let attempts = 0u64
+        let step_ok = false
+        while attempts < max_attempts {
+            attempts = attempts + 1u64
+            if exec_step(step) {
+                step_ok = true
+                break
+            }
+        }
+        let detail: str = if step_ok { "ok" } else { "step_failed" }
+        outcomes.push(FlowStepOutcome {
+            index: i,
+            action: step.action.clone(),
+            selector: step.selector.clone(),
+            attempts,
+            ok: step_ok,
+            detail,
+        })
+        if step_ok {
+            completed = completed + 1u64
+        } else {
+            all_ok = false
+            break
+        }
+    }
+    FlowRunResult {
+        name: flow.name.clone(),
+        app_id: flow.app_id.clone(),
+        ok: all_ok,
+        steps_completed: completed,
+        steps_total: flow.steps.len(),
+        outcomes: move outcomes,
+    }
+}
+
+/// Produce a non-mutating dry-run execution plan for a `FlowDef`.
+pub fn FlowRunner.dry_run_plan(runner: FlowRunner, flow: FlowDef) -> FlowRunResult fails { CoreError } {
+    let dr = FlowRunner { dry_run: true, max_steps: runner.max_steps }
+    dr.run(flow, { _step => true })?
+}
+
+// ---------------------------------------------------------------------------
+// 2. MacroRecorder & MacroReplayer
+// ---------------------------------------------------------------------------
+
+/// Single recorded UI step inside a `MacroRecording`.
+@derive(std.Json)
+pub struct MacroStep {
+    pub seq: u64
+    pub action: str
+    pub selector: str = ""
+    pub text: str = ""
+    pub delay_ms: u64 = 0u64
+    pub timestamp_ms: u64 = 0u64
+}
+
+/// Persisted macro recording of sequential UI actions.
+@derive(std.Json)
+pub struct MacroRecording {
+    pub name: str
+    pub app_id: str = ""
+    pub created_ms: u64 = 0u64
+    pub steps: Vec<MacroStep>
+}
+
+/// Stateful recorder accumulating redacted `MacroStep` items.
+pub struct MacroRecorder {
+    pub recording: MacroRecording
+    pub active: bool
+}
+
+pub fn MacroRecorder.start(name: str, app_id: str) -> MacroRecorder needs { std.sys.Clock } fails { CoreError } {
+    let safe_name = wfx_validate_safe_name("macro", name)?
+    let now_ms = wall_epoch_ms()
+    MacroRecorder {
+        recording: MacroRecording {
+            name: safe_name,
+            app_id: app_id.clone(),
+            created_ms: now_ms,
+            steps: Vec.new(),
+        },
+        active: true,
+    }
+}
+
+pub fn MacroRecorder.record_step(
+    mut rec: MacroRecorder,
+    action: str,
+    selector: str,
+    text: str,
+    delay_ms: u64,
+) needs { std.sys.Clock } fails { CoreError } {
+    if !rec.active {
+        fail CoreError.coded("MACRO_NOT_ACTIVE", "macro recorder is not active")
+    }
+    let act = ascii_lower(action.trim())
+    if act.len() == 0u64 {
+        fail CoreError.coded("INVALID_INPUT", "macro step action must not be empty")
+    }
+    let seq = rec.recording.steps.len() + 1u64
+    let redacted_text = redact_for_logging(text)
+    rec.recording.steps.push(MacroStep {
+        seq,
+        action: act,
+        selector: selector.clone(),
+        text: redacted_text,
+        delay_ms,
+        timestamp_ms: wall_epoch_ms(),
+    })
+}
+
+pub fn MacroRecorder.stop(move rec: MacroRecorder) -> MacroRecording {
+    rec.recording.clone()
+}
+
+/// Cursor-based replayer for a `MacroRecording`.
+pub struct MacroReplayer {
+    pub recording: MacroRecording
+    pub cursor: u64
+}
+
+pub fn MacroReplayer.new(move recording: MacroRecording) -> MacroReplayer {
+    MacroReplayer { recording: move recording, cursor: 0u64 }
+}
+
+pub fn MacroReplayer.next_step(mut rep: MacroReplayer) -> Option<MacroStep> {
+    if rep.cursor >= rep.recording.steps.len() {
+        return .None
+    }
+    let step = rep.recording.steps[rep.cursor].clone()
+    rep.cursor = rep.cursor + 1u64
+    .Some(move step)
+}
+
+pub fn MacroReplayer.reset(mut rep: MacroReplayer) {
+    rep.cursor = 0u64
+}
+
+pub fn MacroReplayer.remaining(rep: MacroReplayer) -> u64 {
+    if rep.cursor >= rep.recording.steps.len() {
+        0u64
+    } else {
+        rep.recording.steps.len() - rep.cursor
+    }
+}
+
+pub fn MacroReplayer.to_flow_def(rep: MacroReplayer) -> FlowDef {
+    let steps: Vec<FlowStep> = Vec.with_capacity(rep.recording.steps.len())
+    for i in 0u64..rep.recording.steps.len() {
+        let s = rep.recording.steps[i]
+        steps.push(FlowStep {
+            action: s.action.clone(),
+            selector: s.selector.clone(),
+            text: s.text.clone(),
+            expect_label: "",
+            timeout_ms: 5000u64,
+            retry: 0u64,
+        })
+    }
+    FlowDef {
+        name: rep.recording.name.clone(),
+        app_id: rep.recording.app_id.clone(),
+        steps: move steps,
+    }
+}
+
+priv fn wfx_macro_file_path(dir: str, name: str) -> str fails { CoreError } {
+    let safe = wfx_validate_safe_name("macro", name)?
+    "$dir/$safe.json"
+}
+
+/// Save a `MacroRecording` to `<dir>/<name>.json` and return the saved file path.
+pub fn save_macro_json(dir: str, rec: MacroRecording) -> str needs { std.sys.Fs } fails { CoreError } {
+    let path = wfx_macro_file_path(dir, rec.name)?
+    wfx_ensure_dir(dir)
+    let encoded = std.json.encode(rec)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "failed to write macro $path"),
+    }
+    path
+}
+
+/// Load a `MacroRecording` from `<dir>/<name>.json`.
+pub fn load_macro_json(dir: str, name: str) -> MacroRecording needs { std.sys.Fs } fails { CoreError } {
+    let path = wfx_macro_file_path(dir, name)?
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("MACRO_NOT_FOUND", "macro '$name' not found at $path"),
+        std.Malformed { .. } => fail CoreError.coded("MACRO_PARSE_ERROR", "macro '$name' at $path is not valid UTF-8"),
+    }
+    let res: Result<MacroRecording, std.json.Bad> = try std.json.decode<MacroRecording>(raw)
+    match move res {
+        .Ok(rec) => move rec,
+        .Err(_) => fail CoreError.coded("MACRO_PARSE_ERROR", "corrupt macro JSON at $path"),
+    }
+}
+
+/// List persisted macro names in `dir` as compact single-line JSON.
+pub fn list_macros_json(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    if wfx_exists(dir) {
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+        match move entries_res {
+            .Ok(entries) => {
+                for i in 0u64..entries.len() {
+                    let ename = entries[i].name
+                    if ename.ends_with(".json") && ename.len() > 5u64 {
+                        let base_len = ename.len() - 5u64
+                        let stem: view str = ename[0u64..base_len]
+                        names.push(stem.to_owned())
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    // Insertion sort for deterministic output
+    for i in 1u64..names.len() {
+        let j = i
+        while j > 0u64 && (std.text.cmp(names[j - 1u64], names[j]) is .Greater) {
+            let tmp = names[j].clone()
+            let prev = names[j - 1u64].clone()
+            let _ = std.mem.replace(mut names[j], move prev)
+            let _ = std.mem.replace(mut names[j - 1u64], move tmp)
+            j = j - 1u64
+        }
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("dir", dir)
+    w.field_u64("count", names.len())
+    w.key("macros")
+    w.begin_array()
+    for i in 0u64..names.len() {
+        w.str(names[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 3. ScreenExplorer
+// ---------------------------------------------------------------------------
+
+/// Exploration limits and safety flags for `ScreenExplorer`.
+@derive(std.Json)
+pub struct ExploreOptions {
+    pub max_depth: u64 = 4u64
+    pub max_steps: u64 = 50u64
+    pub avoid_risky: bool = true
+}
+
+pub fn ExploreOptions.default() -> ExploreOptions {
+    ExploreOptions { max_depth: 4u64, max_steps: 50u64, avoid_risky: true }
+}
+
+/// Directed screen-to-screen transition edge in `ExploreGraph`.
+@derive(std.Json)
+pub struct ExploreEdge {
+    pub target_id: str
+    pub target_label: str
+    pub to_screen_hash: str
+}
+
+/// Single visited UI screen node in `ExploreGraph`.
+@derive(std.Json)
+pub struct ExploreNode {
+    pub screen_hash: str
+    pub bundle_id: str
+    pub depth: u64
+    pub visited_labels: Vec<str>
+    pub edges: Vec<ExploreEdge>
+}
+
+/// Discovered UI state graph maintained during automated exploration.
+@derive(std.Json)
+pub struct ExploreGraph {
+    pub nodes: Vec<ExploreNode>
+    pub visited_element_ids: Vec<str>
+    pub steps_taken: u64
+}
+
+pub fn ExploreGraph.new() -> ExploreGraph {
+    ExploreGraph {
+        nodes: Vec.new(),
+        visited_element_ids: Vec.new(),
+        steps_taken: 0u64,
+    }
+}
+
+/// Stateful automated UI explorer enforcing depth/step budgets and risky-label avoidance.
+pub struct ScreenExplorer {
+    pub options: ExploreOptions
+    pub graph: ExploreGraph
+}
+
+pub fn ScreenExplorer.new(options: ExploreOptions) -> ScreenExplorer {
+    ScreenExplorer { options: options.clone(), graph: ExploreGraph.new() }
+}
+
+pub fn ScreenExplorer.can_continue(ex: ScreenExplorer, depth: u64) -> bool {
+    depth <= ex.options.max_depth && ex.graph.steps_taken < ex.options.max_steps
+}
+
+/// Compute a deterministic SHA-256 fingerprint for an accessibility `AxScreen`.
+pub fn compute_screen_fingerprint(screen: agent_iphone_protocol.AxScreen) -> str {
+    let canonical = std.text.with_capacity(512u64)
+    canonical.push("bundle=")
+    canonical.push(screen.app.bundle_id)
+    canonical.push("\n")
+    for i in 0u64..screen.elements.len() {
+        let el = screen.elements[i]
+        if !el.visible {
+            continue
+        }
+        canonical.push(el.role)
+        canonical.push("|")
+        canonical.push(el.label)
+        canonical.push("|")
+        canonical.push(el.identifier)
+        canonical.push("|")
+        if el.enabled {
+            canonical.push("1\n")
+        } else {
+            canonical.push("0\n")
+        }
+    }
+    let bytes = std.bytes.of_str(canonical)
+    sha256_fips180_hex(bytes.view_of())
+}
+
+priv fn wfx_vec_contains_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wfx_is_interactive_role(role: str) -> bool {
+    let r = ascii_lower(role)
+    r == "button"
+        || r == "cell"
+        || r == "link"
+        || r == "switch"
+        || r == "tab"
+        || r == "checkbox"
+        || r == "menuitem"
+        || r == "row"
+        || r == "textfield"
+        || r == "searchfield"
+}
+
+priv fn wfx_element_is_risky(el: agent_iphone_protocol.AxElement) -> bool {
+    check_risky_label(el.label)
+        || check_risky_label(el.identifier)
+        || check_risky_label(el.hint)
+}
+
+/// Select the next unvisited interactive element on `screen`, optionally skipping risky labels.
+pub fn next_unvisited_target_with_opts(
+    screen: agent_iphone_protocol.AxScreen,
+    visited_ids: Vec<str>,
+    avoid_risky: bool,
+) -> Option<agent_iphone_protocol.AxElement> {
+    // First pass: prefer interactive elements (button/cell/link/switch/tab/etc.)
+    for i in 0u64..screen.elements.len() {
+        let el = screen.elements[i]
+        if !el.visible || !el.enabled {
+            continue
+        }
+        if el.id.len() == 0u64 || wfx_vec_contains_str(visited_ids, el.id) {
+            continue
+        }
+        if avoid_risky && wfx_element_is_risky(el) {
+            continue
+        }
+        if wfx_is_interactive_role(el.role) {
+            return .Some(el.clone())
+        }
+    }
+    // Fallback pass: any visible enabled labeled element not yet visited
+    for i in 0u64..screen.elements.len() {
+        let el = screen.elements[i]
+        if !el.visible || !el.enabled {
+            continue
+        }
+        if el.id.len() == 0u64 || el.label.trim().len() == 0u64 {
+            continue
+        }
+        if wfx_vec_contains_str(visited_ids, el.id) {
+            continue
+        }
+        if avoid_risky && wfx_element_is_risky(el) {
+            continue
+        }
+        return .Some(el.clone())
+    }
+    .None
+}
+
+/// Select the next unvisited target on `screen` with `avoid_risky = true` (safe default).
+pub fn next_unvisited_target(
+    screen: agent_iphone_protocol.AxScreen,
+    visited_ids: Vec<str>,
+) -> Option<agent_iphone_protocol.AxElement> {
+    next_unvisited_target_with_opts(screen, visited_ids, true)
+}
+
+pub fn ScreenExplorer.next_target(
+    ex: ScreenExplorer,
+    screen: agent_iphone_protocol.AxScreen,
+) -> Option<agent_iphone_protocol.AxElement> {
+    next_unvisited_target_with_opts(screen, ex.graph.visited_element_ids, ex.options.avoid_risky)
+}
+
+pub fn ExploreGraph.record_visit(
+    mut g: ExploreGraph,
+    screen: agent_iphone_protocol.AxScreen,
+    depth: u64,
+) -> str {
+    let hash = compute_screen_fingerprint(screen)
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].screen_hash == hash {
+            return hash
+        }
+    }
+    let labels: Vec<str> = Vec.new()
+    for i in 0u64..screen.elements.len() {
+        if screen.elements[i].visible && screen.elements[i].label.trim().len() > 0u64 {
+            labels.push(screen.elements[i].label.clone())
+        }
+    }
+    g.nodes.push(ExploreNode {
+        screen_hash: hash.clone(),
+        bundle_id: screen.app.bundle_id.clone(),
+        depth,
+        visited_labels: move labels,
+        edges: Vec.new(),
+    })
+    hash
+}
+
+pub fn ExploreGraph.record_transition(
+    mut g: ExploreGraph,
+    from_hash: str,
+    target_id: str,
+    target_label: str,
+    to_hash: str,
+) {
+    if !wfx_vec_contains_str(g.visited_element_ids, target_id) {
+        g.visited_element_ids.push(target_id.clone())
+    }
+    g.steps_taken = g.steps_taken + 1u64
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].screen_hash == from_hash {
+            g.nodes[i].edges.push(ExploreEdge {
+                target_id: target_id.clone(),
+                target_label: target_label.clone(),
+                to_screen_hash: to_hash.clone(),
+            })
+            return ()
+        }
+    }
+}
+
+pub fn ExploreGraph.summary_json(g: ExploreGraph) -> str {
+    let edge_count = 0u64
+    for i in 0u64..g.nodes.len() {
+        edge_count = edge_count + g.nodes[i].edges.len()
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("nodes", g.nodes.len())
+    w.field_u64("edges", edge_count)
+    w.field_u64("visited_elements", g.visited_element_ids.len())
+    w.field_u64("steps_taken", g.steps_taken)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 4. DeviceFleetRouter & FleetRegistry
+// ---------------------------------------------------------------------------
+
+/// Managed device entry in a multi-device fleet.
+@derive(std.Json)
+pub struct FleetDevice {
+    pub alias: str
+    pub udid: str
+    pub platform: str
+    pub transport: str
+    pub healthy: bool
+}
+
+/// Registry mapping human-friendly aliases to physical/simulator devices.
+@derive(std.Json)
+pub struct FleetRegistry {
+    pub devices: Vec<FleetDevice>
+}
+
+pub fn FleetRegistry.new() -> FleetRegistry {
+    FleetRegistry { devices: Vec.new() }
+}
+
+priv fn wfx_validate_udid(udid: str) -> str fails { CoreError } {
+    let trimmed = udid.trim()
+    if trimmed.len() < 4u64 || trimmed.len() > 128u64 {
+        fail CoreError.coded("INVALID_INPUT", "device udid must be 4..128 characters")
+    }
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        fail CoreError.coded("INVALID_INPUT", "device udid contains forbidden path characters")
+    }
+    trimmed
+}
+
+/// Register or update a device alias in `FleetRegistry`.
+pub fn FleetRegistry.register(mut reg: FleetRegistry, move dev: FleetDevice) fails { CoreError } {
+    let alias = wfx_validate_safe_name("fleet alias", dev.alias)?
+    let udid = wfx_validate_udid(dev.udid)?
+    let normalized = FleetDevice {
+        alias: alias.clone(),
+        udid,
+        platform: dev.platform.clone(),
+        transport: dev.transport.clone(),
+        healthy: dev.healthy,
+    }
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].alias == alias {
+            let _ = std.mem.replace(mut reg.devices[i], move normalized)
+            return ()
+        }
+    }
+    reg.devices.push(move normalized)
+}
+
+/// Resolve a fleet device by alias (or exact UDID fallback).
+pub fn FleetRegistry.resolve_alias(reg: FleetRegistry, alias: str) -> Option<FleetDevice> {
+    let needle = alias.trim()
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].alias == needle || reg.devices[i].udid == needle {
+            return .Some(reg.devices[i].clone())
+        }
+    }
+    .None
+}
+
+/// Serialize registered fleet devices to compact single-line JSON.
+pub fn FleetRegistry.list_json(reg: FleetRegistry) -> str {
+    let healthy_count = 0u64
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].healthy {
+            healthy_count = healthy_count + 1u64
+        }
+    }
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("count", reg.devices.len())
+    w.field_u64("healthy", healthy_count)
+    w.key("devices")
+    w.begin_array()
+    for i in 0u64..reg.devices.len() {
+        let d = reg.devices[i]
+        w.begin_object()
+        w.field_str("alias", d.alias)
+        w.field_str("udid", d.udid)
+        w.field_str("platform", d.platform)
+        w.field_str("transport", d.transport)
+        w.field_bool("healthy", d.healthy)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Multi-device router combining a `FleetRegistry` with per-device isolated runtime directories.
+pub struct DeviceFleetRouter {
+    pub registry: FleetRegistry
+    pub base_runtime_dir: str
+}
+
+pub fn DeviceFleetRouter.new(base_runtime_dir: str) -> DeviceFleetRouter {
+    DeviceFleetRouter {
+        registry: FleetRegistry.new(),
+        base_runtime_dir: base_runtime_dir.clone(),
+    }
+}
+
+pub fn DeviceFleetRouter.register(mut router: DeviceFleetRouter, move dev: FleetDevice) fails { CoreError } {
+    router.registry.register(move dev)?
+}
+
+pub fn DeviceFleetRouter.resolve_alias(router: DeviceFleetRouter, alias: str) -> Option<FleetDevice> {
+    router.registry.resolve_alias(alias)
+}
+
+pub fn DeviceFleetRouter.runtime_dir_for(router: DeviceFleetRouter, alias: str) -> str fails { CoreError } {
+    match router.registry.resolve_alias(alias) {
+        .Some(dev) => "${router.base_runtime_dir}/fleet/${dev.udid}",
+        .None => fail CoreError.coded("FLEET_DEVICE_NOT_FOUND", "no fleet device registered for '$alias'"),
+    }
+}
+
+pub fn DeviceFleetRouter.list_json(router: DeviceFleetRouter) -> str {
+    router.registry.list_json()
+}
+
+// ---------------------------------------------------------------------------
+// 5. SteeringController & SteeringQueue
+// ---------------------------------------------------------------------------
+
+/// High-priority human operator directive injected into a running agent loop.
+@derive(Copy, Eq, std.Json)
+pub enum SteeringDirective {
+    None
+    Redirect
+    Abort
+    Pause
+}
+
+pub fn SteeringDirective.as_str(d: SteeringDirective) -> str {
+    match d {
+        .None => "none",
+        .Redirect => "redirect",
+        .Abort => "abort",
+        .Pause => "pause",
+    }
+}
+
+pub fn SteeringDirective.parse(raw: str) -> SteeringDirective fails { CoreError } {
+    let norm = ascii_lower(raw.trim())
+    if norm == "none" {
+        .None
+    } else if norm == "redirect" {
+        .Redirect
+    } else if norm == "abort" {
+        .Abort
+    } else if norm == "pause" {
+        .Pause
+    } else {
+        fail CoreError.coded("INVALID_INPUT", "unknown steering directive: $raw")
+    }
+}
+
+/// Persisted steering message entry stored in `<runtime_dir>/steering.json`.
+@derive(std.Json)
+pub struct SteeringEntry {
+    pub id: str
+    pub directive: SteeringDirective
+    pub message: str
+    pub target: str = ""
+    pub created_ms: u64
+    pub epoch: u64
+}
+
+@derive(std.Json)
+priv struct WfxSteeringStore {
+    epoch: u64
+    seq: u64
+    entries: Vec<SteeringEntry>
+}
+
+/// File-backed FIFO steering queue persisted at `<runtime_dir>/steering.json`.
+pub struct SteeringQueue {
+    pub runtime_dir: str
+}
+
+pub fn SteeringQueue.for_runtime_dir(runtime_dir: str) -> SteeringQueue {
+    SteeringQueue { runtime_dir: runtime_dir.clone() }
+}
+
+pub fn SteeringQueue.path(q: SteeringQueue) -> str {
+    "${q.runtime_dir}/steering.json"
+}
+
+priv fn wfx_load_steering_store(q: SteeringQueue) -> WfxSteeringStore needs { std.sys.Fs } {
+    let p = q.path()
+    if !wfx_exists(p) {
+        return WfxSteeringStore { epoch: 1u64, seq: 0u64, entries: Vec.new() }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return WfxSteeringStore { epoch: 1u64, seq: 0u64, entries: Vec.new() },
+        std.Malformed { .. } => return WfxSteeringStore { epoch: 1u64, seq: 0u64, entries: Vec.new() },
+    }
+    let dec: Result<WfxSteeringStore, std.json.Bad> = try std.json.decode<WfxSteeringStore>(raw)
+    match move dec {
+        .Ok(s) => move s,
+        .Err(_) => WfxSteeringStore { epoch: 1u64, seq: 0u64, entries: Vec.new() },
+    }
+}
+
+priv fn wfx_save_steering_store(q: SteeringQueue, store: WfxSteeringStore) needs { std.sys.Fs } fails { CoreError } {
+    wfx_ensure_dir(q.runtime_dir)
+    let encoded = std.json.encode(store)
+    try {
+        std.sys.Fs.write(q.path(), std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "failed to persist steering.json"),
+    }
+}
+
+/// Enqueue a new steering directive (redacting any secrets in `message`).
+pub fn SteeringQueue.push(
+    q: SteeringQueue,
+    directive: SteeringDirective,
+    message: str,
+    target: str,
+) -> SteeringEntry needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let store = wfx_load_steering_store(q)
+    store.seq = store.seq + 1u64
+    let now_ms = wall_epoch_ms()
+    let entry = SteeringEntry {
+        id: "steer-${store.seq}",
+        directive,
+        message: redact_for_logging(message),
+        target: redact_for_logging(target),
+        created_ms: now_ms,
+        epoch: store.epoch,
+    }
+    store.entries.push(entry.clone())
+    wfx_save_steering_store(q, store)?
+    entry
+}
+
+/// Pop and return the oldest queued steering directive (FIFO), or `.None` if empty.
+pub fn SteeringQueue.poll(q: SteeringQueue) -> Option<SteeringEntry> needs { std.sys.Fs } fails { CoreError } {
+    let store = wfx_load_steering_store(q)
+    if store.entries.len() == 0u64 {
+        return .None
+    }
+    let head = store.entries[0u64].clone()
+    let rest: Vec<SteeringEntry> = Vec.with_capacity(store.entries.len() - 1u64)
+    for i in 1u64..store.entries.len() {
+        rest.push(store.entries[i].clone())
+    }
+    store.entries = move rest
+    wfx_save_steering_store(q, store)?
+    .Some(move head)
+}
+
+/// Clear all pending steering entries and advance the queue epoch.
+pub fn SteeringQueue.clear(q: SteeringQueue) needs { std.sys.Fs } fails { CoreError } {
+    let store = wfx_load_steering_store(q)
+    let next = WfxSteeringStore {
+        epoch: store.epoch + 1u64,
+        seq: store.seq,
+        entries: Vec.new(),
+    }
+    wfx_save_steering_store(q, next)?
+}
+
+/// Render pending steering queue entries as compact single-line JSON.
+pub fn SteeringQueue.list_json(q: SteeringQueue) -> str needs { std.sys.Fs } {
+    let store = wfx_load_steering_store(q)
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("epoch", store.epoch)
+    w.field_u64("pending", store.entries.len())
+    w.key("entries")
+    w.begin_array()
+    for i in 0u64..store.entries.len() {
+        let e = store.entries[i]
+        w.begin_object()
+        w.field_str("id", e.id)
+        w.field_str("directive", e.directive.as_str())
+        w.field_str("message", e.message)
+        w.field_str("target", e.target)
+        w.field_u64("created_ms", e.created_ms)
+        w.field_u64("epoch", e.epoch)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Operator-facing controller wrapping `SteeringQueue` with epoch tracking.
+pub struct SteeringController {
+    pub queue: SteeringQueue
+    pub epoch: u64
+}
+
+pub fn SteeringController.for_runtime_dir(runtime_dir: str) -> SteeringController {
+    SteeringController {
+        queue: SteeringQueue.for_runtime_dir(runtime_dir),
+        epoch: 1u64,
+    }
+}
+
+pub fn SteeringController.push(
+    ctrl: SteeringController,
+    directive: SteeringDirective,
+    message: str,
+    target: str,
+) -> SteeringEntry needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    ctrl.queue.push(directive, message, target)?
+}
+
+pub fn SteeringController.poll(
+    ctrl: SteeringController,
+) -> Option<SteeringEntry> needs { std.sys.Fs } fails { CoreError } {
+    ctrl.queue.poll()?
+}
+
+pub fn SteeringController.clear(mut ctrl: SteeringController) needs { std.sys.Fs } fails { CoreError } {
+    ctrl.queue.clear()?
+    ctrl.epoch = ctrl.epoch + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. UnlockRequest & PasskeyAssertion
+// ---------------------------------------------------------------------------
+
+/// Structured device unlock request. Passcodes MUST be referenced via `SecretHandle` URI
+/// (`env://`, `keychain://`, `op://`, `file://`), never supplied or logged in plaintext.
+@derive(std.Json)
+pub struct UnlockRequest {
+    pub device_udid: str
+    pub passcode_handle: str
+    pub reason: str
+    pub human_approved: bool
+    pub allow_control: bool
+    pub approval_request_id: str = ""
+}
+
+priv fn wfx_looks_like_raw_passcode(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.len() == 0u64 || trimmed.contains("://") {
+        return false
+    }
+    // Reject bare 4..12 digit strings or any non-URI raw credential
+    true
+}
+
+/// Validate `UnlockRequest`: enforces `allow_control`, `human_approved`, non-empty `reason`,
+/// rejects raw passcodes, and parses `passcode_handle` into a validated `SecretHandle`.
+pub fn validate_unlock_request(req: UnlockRequest) -> SecretHandle fails { CoreError } {
+    if !req.allow_control {
+        fail CoreError.with_hint(
+            "CONTROL_DENIED",
+            "device unlock requires --allow-control / allow_control=true",
+            "Re-run with explicit control authorization enabled.",
+        )
+    }
+    if !req.human_approved {
+        fail CoreError.with_hint(
+            "HUMAN_APPROVAL_REQUIRED",
+            "device unlock requires explicit human approval",
+            "Request operator approval before attempting unlock.",
+        )
+    }
+    if req.reason.trim().len() == 0u64 {
+        fail CoreError.coded("INVALID_INPUT", "unlock request requires a non-empty reason")
+    }
+    let _ = wfx_validate_udid(req.device_udid)?
+    if wfx_looks_like_raw_passcode(req.passcode_handle) {
+        fail CoreError.with_hint(
+            "RAW_PASSCODE_FORBIDDEN",
+            "raw passcodes are forbidden; supply a SecretHandle URI (e.g. env://IPHONE_PASSCODE or keychain://...)",
+            "Store the passcode in a secret backend and pass its URI handle.",
+        )
+    }
+    SecretHandle.parse_uri(req.passcode_handle)?
+}
+
+/// Render an audit-safe compact single-line JSON representation of `UnlockRequest`.
+/// Never emits raw passcode values or secret handle URIs verbatim.
+pub fn unlock_request_audit_json(req: UnlockRequest) -> str {
+    let handle_tag: str = match try SecretHandle.parse_uri(req.passcode_handle) {
+        .Ok(h) => h.redacted_tag(),
+        .Err(_) => "<redacted-invalid-passcode-ref>",
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("device_udid", req.device_udid)
+    w.field_str("passcode_ref", handle_tag)
+    w.field_str("reason", redact_for_logging(req.reason))
+    w.field_bool("human_approved", req.human_approved)
+    w.field_bool("allow_control", req.allow_control)
+    w.field_str("approval_request_id", req.approval_request_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Structured WebAuthn / Passkey assertion request & verification record.
+@derive(std.Json)
+pub struct PasskeyAssertion {
+    pub rp_id: str
+    pub origin: str
+    pub challenge: str
+    pub credential_id: str
+    pub user_present: bool
+    pub user_verified: bool
+    pub sign_count: u64
+    pub prev_sign_count: u64 = 0u64
+    pub human_approved: bool
+    pub allow_control: bool
+}
+
+/// Validate a `PasskeyAssertion` enforcing `allow_control`, `human_approved`,
+/// UP+UV flags, HTTPS origin, and monotonic authenticator `sign_count`.
+pub fn validate_passkey_assertion(a: PasskeyAssertion) fails { CoreError } {
+    if !a.allow_control {
+        fail CoreError.coded("CONTROL_DENIED", "passkey assertion requires allow_control=true")
+    }
+    if !a.human_approved {
+        fail CoreError.with_hint(
+            "HUMAN_APPROVAL_REQUIRED",
+            "passkey assertion requires explicit human approval",
+            "Confirm biometric / Face ID approval directly on device.",
+        )
+    }
+    if a.rp_id.trim().len() == 0u64 || a.rp_id.contains("/") || a.rp_id.contains(" ") {
+        fail CoreError.coded("PASSKEY_INVALID", "invalid relying party rp_id")
+    }
+    if !a.origin.starts_with("https://") {
+        fail CoreError.coded("PASSKEY_INVALID", "passkey origin must use https://")
+    }
+    if a.challenge.trim().len() < 8u64 {
+        fail CoreError.coded("PASSKEY_INVALID", "passkey challenge is missing or too short")
+    }
+    if a.credential_id.trim().len() == 0u64 {
+        fail CoreError.coded("PASSKEY_INVALID", "passkey credential_id is required")
+    }
+    if !a.user_present || !a.user_verified {
+        fail CoreError.coded("PASSKEY_USER_VERIFICATION_REQUIRED", "passkey requires both user_present and user_verified flags")
+    }
+    if a.prev_sign_count > 0u64 && a.sign_count <= a.prev_sign_count {
+        fail CoreError.coded(
+            "PASSKEY_CLONE_DETECTED",
+            "authenticator sign_count (${a.sign_count}) did not advance past prev_sign_count (${a.prev_sign_count})",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "core_workflows_extra_flows_macros_explorer_fleet_steering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-iphone-wfx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Declarative FlowRunner: parse, validate, summary, dry-run, and live run
+        let flow_json = "{\"name\":\"open-settings\",\"app_id\":\"com.apple.Preferences\",\"steps\":[{\"action\":\"tap\",\"selector\":\"General\",\"retry\":1},{\"action\":\"assert_visible\",\"selector\":\"About\"}]}"
+        let flow = parse_flow_json(flow_json)?
+        let summary = flow_summary_json(flow)
+        assert summary.contains("\"step_count\":2")
+        assert summary.contains("\"mutating_steps\":1")
+        assert !summary.contains("\n")
+
+        let runner = FlowRunner.default()
+        let plan = runner.dry_run_plan(flow)?
+        assert plan.ok
+        assert plan.steps_completed == 2u64
+        let run_res = runner.run(flow, { _step => true })?
+        assert run_res.ok
+        assert run_res.steps_completed == 2u64
+
+        // 2. MacroRecorder & MacroReplayer + persistence
+        let rec = MacroRecorder.start("login-nav", "com.example.app")?
+        rec.record_step("tap", "Sign In", "", 100u64)?
+        rec.record_step("type", "Email", "user@example.com", 50u64)?
+        let recording = rec.stop()
+        let macro_dir = "$base_dir/macros"
+        let saved_path = save_macro_json(macro_dir, recording)?
+        assert wfx_exists(saved_path)
+        let loaded = load_macro_json(macro_dir, "login-nav")?
+        assert loaded.steps.len() == 2u64
+        let list_json = list_macros_json(macro_dir)
+        assert list_json.contains("\"login-nav\"")
+        assert !list_json.contains("\n")
+        let replayer = MacroReplayer.new(move loaded)
+        assert replayer.remaining() == 2u64
+        let first_step = replayer.next_step()
+        assert first_step is .Some(_)
+        assert replayer.remaining() == 1u64
+
+        // 3. ScreenExplorer: deterministic fingerprint + skipping risky labels
+        let elements: Vec<agent_iphone_protocol.AxElement> = Vec.new()
+        elements.push(agent_iphone_protocol.AxElement {
+            id: "el-danger",
+            role: "button",
+            label: "Delete Account",
+            enabled: true,
+            visible: true,
+        })
+        elements.push(agent_iphone_protocol.AxElement {
+            id: "el-safe",
+            role: "button",
+            label: "Profile Details",
+            enabled: true,
+            visible: true,
+        })
+        let screen = agent_iphone_protocol.AxScreen {
+            app: agent_iphone_protocol.AxAppInfo { name: "Demo", bundle_id: "com.example.demo", pid: 1i64 },
+            elements: move elements,
+            total_raw_nodes: 2u64,
+        }
+        let fp1 = compute_screen_fingerprint(screen)
+        let fp2 = compute_screen_fingerprint(screen)
+        assert fp1 == fp2
+        assert fp1.len() == 64u64
+        let visited: Vec<str> = Vec.new()
+        let picked = next_unvisited_target(screen, visited)
+        match picked {
+            .Some(el) => assert el.id == "el-safe",
+            .None => fail CoreError.coded("TEST_ASSERT", "expected safe target element"),
+        }
+        let ex = ScreenExplorer.new(ExploreOptions.default())
+        let h = ex.graph.record_visit(screen, 0u64)
+        ex.graph.record_transition(h, "el-safe", "Profile Details", h)
+        assert ex.graph.summary_json().contains("\"nodes\":1")
+
+        // 4. DeviceFleetRouter & FleetRegistry
+        let router = DeviceFleetRouter.new(base_dir)
+        router.register(FleetDevice {
+            alias: "iphone-16",
+            udid: "00008140-0011223344556677",
+            platform: "ios",
+            transport: "usb",
+            healthy: true,
+        })?
+        let resolved = router.resolve_alias("iphone-16")
+        assert resolved is .Some(_)
+        let rdir = router.runtime_dir_for("iphone-16")?
+        assert rdir.contains("00008140-0011223344556677")
+        let fleet_json = router.list_json()
+        assert fleet_json.contains("\"iphone-16\"")
+        assert !fleet_json.contains("\n")
+
+        // 5. SteeringController & SteeringQueue persisted at <runtime_dir>/steering.json
+        let steer = SteeringController.for_runtime_dir(base_dir)
+        let pushed = steer.push(.Redirect, "switch to Settings", "com.apple.Preferences")?
+        assert pushed.directive == .Redirect
+        assert wfx_exists(steer.queue.path())
+        let polled = steer.poll()?
+        match polled {
+            .Some(item) => {
+                assert item.directive == .Redirect
+                assert item.target == "com.apple.Preferences"
+            },
+            .None => fail CoreError.coded("TEST_ASSERT", "expected polled steering entry"),
+        }
+        let empty_poll = steer.poll()?
+        assert empty_poll is .None
+        let _ = steer.push(.Pause, "hold on", "")?
+        steer.clear()?
+        let after_clear = steer.poll()?
+        assert after_clear is .None
+
+        // 6. UnlockRequest & PasskeyAssertion security enforcement
+        let bad_raw = UnlockRequest {
+            device_udid: "00008140-0011223344556677",
+            passcode_handle: "123456",
+            reason: "unlock for QA",
+            human_approved: true,
+            allow_control: true,
+        }
+        let raw_res: Result<SecretHandle, CoreError> = try validate_unlock_request(bad_raw)
+        match raw_res {
+            .Ok(_) => fail CoreError.coded("TEST_ASSERT", "raw passcode must be rejected"),
+            .Err(e) => assert e.code == "RAW_PASSCODE_FORBIDDEN",
+        }
+        let good_unlock = UnlockRequest {
+            device_udid: "00008140-0011223344556677",
+            passcode_handle: "env://IPHONE_QA_PIN",
+            reason: "unlock for QA",
+            human_approved: true,
+            allow_control: true,
+        }
+        let handle = validate_unlock_request(good_unlock)?
+        assert handle.redacted_tag().contains("env://")
+        let audit_json = unlock_request_audit_json(good_unlock)
+        assert !audit_json.contains("123456")
+        assert !audit_json.contains("\n")
+
+        let good_pk = PasskeyAssertion {
+            rp_id: "example.com",
+            origin: "https://example.com",
+            challenge: "challenge-12345678",
+            credential_id: "cred-abc",
+            user_present: true,
+            user_verified: true,
+            sign_count: 5u64,
+            prev_sign_count: 4u64,
+            human_approved: true,
+            allow_control: true,
+        }
+        validate_passkey_assertion(good_pk)?
+        let cloned_pk = PasskeyAssertion {
+            rp_id: "example.com",
+            origin: "https://example.com",
+            challenge: "challenge-12345678",
+            credential_id: "cred-abc",
+            user_present: true,
+            user_verified: true,
+            sign_count: 4u64,
+            prev_sign_count: 4u64,
+            human_approved: true,
+            allow_control: true,
+        }
+        let clone_res: Result<(), CoreError> = try validate_passkey_assertion(cloned_pk)
+        match clone_res {
+            .Ok(_) => fail CoreError.coded("TEST_ASSERT", "stale sign_count must fail"),
+            .Err(e) => assert e.code == "PASSKEY_CLONE_DETECTED",
+        }
+    }
+}

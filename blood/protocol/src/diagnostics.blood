@@ -1,0 +1,376 @@
+/// iOS `.ips`/`.crash` crash report parser and sequence-indexed `syslog_relay` ring buffer
+/// (`agent_iphone_protocol`).
+///
+/// Mirrors `crates/agent-iphone-protocol/src/crashes.rs` and `syslog.rs`.
+namespace agent_iphone_protocol
+
+pub const AFC_CRASH_REPORTS_DIR: str = "/CrashReports"
+pub const DIAGNOSTICS_RELAY_SERVICE: str = "com.apple.mobile.diagnostics_relay"
+pub const SYSLOG_RELAY_SERVICE: str = "com.apple.syslog_relay"
+pub const DEFAULT_SYSLOG_RING_CAPACITY: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct CrashReportEntry {
+    pub name: str
+    pub path: str
+    pub size_bytes: u64 = 0u64
+    pub process_name: str = ""
+    pub is_ips: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CrashReportSummary {
+    pub app_name: str = ""
+    pub bundle_id: str = ""
+    pub os_version: str = ""
+    pub bug_type: str = ""
+    pub exception_type: str = ""
+    pub termination_reason: str = ""
+    pub timestamp: str = ""
+}
+
+priv fn diag_ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn diag_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// True when `filename` looks like an iOS crash/panic report (`.ips`, `.ips.synced`, `.crash`, `.panic`).
+pub fn is_crash_report_filename(filename: str) -> bool {
+    let low = diag_ascii_lower(filename.trim())
+    low.ends_with(".ips")
+        || low.ends_with(".ips.synced")
+        || low.ends_with(".crash")
+        || low.ends_with(".panic")
+}
+
+/// Infer the crashing process name from a standard iOS crash filename
+/// (e.g. `MyApp-2026-04-01-120000.ips` -> `MyApp`).
+pub fn infer_process_name(filename: str) -> str {
+    let raw: [u8] = filename.trim()
+    let slash_pos: u64 = 0u64
+    let found_slash = false
+    for i in 0..raw.len {
+        if raw[i] == 47u8 {
+            slash_pos = i
+            found_slash = true
+        }
+    }
+    let base = if found_slash {
+        std.text.from_utf8_slice(raw[slash_pos + 1u64..raw.len]) ?? filename.trim()
+    } else {
+        filename.trim()
+    }
+    let stem = if base.ends_with(".ips.synced") && base.len() > 11u64 {
+        let b: [u8] = base
+        std.text.from_utf8_slice(b[0..b.len - 11u64]) ?? base
+    } else if base.ends_with(".ips") && base.len() > 4u64 {
+        let b: [u8] = base
+        std.text.from_utf8_slice(b[0..b.len - 4u64]) ?? base
+    } else if base.ends_with(".crash") && base.len() > 6u64 {
+        let b: [u8] = base
+        std.text.from_utf8_slice(b[0..b.len - 6u64]) ?? base
+    } else if base.ends_with(".synced") && base.len() > 7u64 {
+        let b: [u8] = base
+        std.text.from_utf8_slice(b[0..b.len - 7u64]) ?? base
+    } else {
+        base
+    }
+    let sb: [u8] = stem
+    if sb.len >= 11u64 {
+        let idx: u64 = 0u64
+        while idx + 10u64 < sb.len {
+            if sb[idx] == 45u8
+                && diag_is_ascii_digit(sb[idx + 1u64])
+                && diag_is_ascii_digit(sb[idx + 2u64])
+                && diag_is_ascii_digit(sb[idx + 3u64])
+                && diag_is_ascii_digit(sb[idx + 4u64])
+                && sb[idx + 5u64] == 45u8
+                && diag_is_ascii_digit(sb[idx + 6u64])
+                && diag_is_ascii_digit(sb[idx + 7u64])
+            {
+                if idx > 0u64 {
+                    return std.text.from_utf8_slice(sb[0..idx]) ?? stem
+                }
+            }
+            idx = idx + 1u64
+        }
+    }
+    stem.clone()
+}
+
+priv fn json_get_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Parse a structured `CrashReportSummary` from a modern two-JSON-document `.ips` report
+/// (line 1 = JSON metadata header, remaining bytes = JSON payload) or legacy `.crash` text.
+pub fn parse_crash_summary(filename: str, raw_text: str) -> CrashReportSummary {
+    let summary = CrashReportSummary {
+        app_name: infer_process_name(filename),
+    }
+    let bytes: [u8] = raw_text
+    let nl_pos: u64 = bytes.len
+    for i in 0..bytes.len {
+        if bytes[i] == 10u8 {
+            nl_pos = i
+            break
+        }
+    }
+    let first_line = (std.text.from_utf8_slice(bytes[0..nl_pos]) ?? "").trim()
+    let rest = if nl_pos + 1u64 < bytes.len {
+        (std.text.from_utf8_slice(bytes[nl_pos + 1u64..bytes.len]) ?? "").trim()
+    } else {
+        ""
+    }
+
+    // 1. Modern `.ips` JSON header on line 1
+    let hdr_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(first_line)
+    if hdr_res is .Ok(hv) {
+        let an = json_get_str(hv, "app_name")
+        if !an.is_empty() { summary.app_name = an }
+        let bid = json_get_str(hv, "bundleID")
+        if !bid.is_empty() { summary.bundle_id = bid }
+        let osv = json_get_str(hv, "os_version")
+        if !osv.is_empty() { summary.os_version = osv }
+        let bt = json_get_str(hv, "bug_type")
+        if !bt.is_empty() { summary.bug_type = bt }
+        let ts = json_get_str(hv, "timestamp")
+        if !ts.is_empty() { summary.timestamp = ts }
+    }
+
+    // 2. Modern `.ips` JSON body on line 2+
+    if !rest.is_empty() && rest.starts_with("{") {
+        let body_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(rest)
+        if body_res is .Ok(bv) {
+            if summary.app_name.is_empty() {
+                summary.app_name = json_get_str(bv, "procName")
+            }
+            if bv.get_view("exception") is .Some(ex) {
+                let et = json_get_str(ex, "type")
+                let sig = json_get_str(ex, "signal")
+                if !et.is_empty() && !sig.is_empty() {
+                    summary.exception_type = "${et} (${sig})"
+                } else if !et.is_empty() {
+                    summary.exception_type = et
+                }
+            }
+            if bv.get_view("termination") is .Some(tm) {
+                let ind = json_get_str(tm, "indicator")
+                let ns = json_get_str(tm, "namespace")
+                if !ind.is_empty() {
+                    summary.termination_reason = ind
+                } else if !ns.is_empty() {
+                    summary.termination_reason = ns
+                }
+            }
+            return summary
+        }
+    }
+
+    // 3. Legacy `.crash` key: value text fallback
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == 10u8 {
+            let line = (std.text.from_utf8_slice(bytes[start..i]) ?? "").trim()
+            if line.starts_with("Identifier:") && summary.bundle_id.is_empty() {
+                let lb: [u8] = line
+                summary.bundle_id = (std.text.from_utf8_slice(lb[11..lb.len]) ?? "").trim()
+            } else if line.starts_with("OS Version:") && summary.os_version.is_empty() {
+                let lb: [u8] = line
+                summary.os_version = (std.text.from_utf8_slice(lb[11..lb.len]) ?? "").trim()
+            } else if line.starts_with("Exception Type:") && summary.exception_type.is_empty() {
+                let lb: [u8] = line
+                summary.exception_type = (std.text.from_utf8_slice(lb[15..lb.len]) ?? "").trim()
+            } else if line.starts_with("Termination Reason:") && summary.termination_reason.is_empty() {
+                let lb: [u8] = line
+                summary.termination_reason = (std.text.from_utf8_slice(lb[19..lb.len]) ?? "").trim()
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    summary
+}
+
+/// One parsed entry from `com.apple.syslog_relay`.
+@derive(Eq, Show)
+pub struct SyslogEntry {
+    pub seq: u64
+    pub timestamp: str
+    pub process: str
+    pub pid: u32
+    pub level: str
+    pub message: str
+}
+
+/// Parse one iOS syslog line (`Dec 25 14:22:01 iPhone SpringBoard[63] <Notice>: message`).
+pub fn parse_syslog_line(seq: u64, raw_line: str) -> SyslogEntry {
+    let trimmed = raw_line.trim()
+    let b: [u8] = trimmed
+    let ts = ""
+    let proc = "unknown"
+    let pid: u32 = 0u32
+    let level = "Notice"
+    let msg = trimmed.clone()
+
+    // Locate `<Level>:` marker if present
+    let lt_pos: u64 = 0u64
+    let gt_pos: u64 = 0u64
+    let found_lvl = false
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 60u8 { // '<'
+            let j = i + 1u64
+            while j < b.len && j < i + 16u64 {
+                if b[j] == 62u8 && j + 1u64 < b.len && b[j + 1u64] == 58u8 {
+                    lt_pos = i
+                    gt_pos = j
+                    found_lvl = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if found_lvl { break }
+        }
+        i = i + 1u64
+    }
+
+    if found_lvl {
+        level = (std.text.from_utf8_slice(b[lt_pos + 1u64..gt_pos]) ?? "Notice").trim()
+        msg = (std.text.from_utf8_slice(b[gt_pos + 2u64..b.len]) ?? "").trim()
+        let prefix = (std.text.from_utf8_slice(b[0..lt_pos]) ?? "").trim()
+        let pb: [u8] = prefix
+        // Extract trailing `ProcessName[PID]` token
+        let lb: u64 = 0u64
+        let rb: u64 = 0u64
+        let has_pid = false
+        for k in 0..pb.len {
+            if pb[k] == 91u8 { lb = k }
+            if pb[k] == 93u8 && lb > 0u64 { rb = k; has_pid = true }
+        }
+        if has_pid && rb > lb + 1u64 {
+            let pid_s = std.text.from_utf8_slice(pb[lb + 1u64..rb]) ?? "0"
+            let p_opt: Option<i64> = try std.num.parse_i64(pid_s)
+            if p_opt is .Some(pv) {
+                if pv >= 0 { pid = pv.to_u32() }
+            }
+            // Scan backwards from lb to previous space for process name
+            let sp = lb
+            while sp > 0u64 && pb[sp - 1u64] != 32u8 {
+                sp = sp - 1u64
+            }
+            proc = std.text.from_utf8_slice(pb[sp..lb]) ?? "unknown"
+            if sp > 0u64 {
+                ts = (std.text.from_utf8_slice(pb[0..sp]) ?? "").trim()
+            }
+        }
+    }
+
+    SyslogEntry { seq, timestamp: ts, process: proc, pid, level, message: msg }
+}
+
+/// Bounded sequence-indexed syslog ring buffer supporting `since_seq` incremental polling.
+pub struct SyslogRing {
+    pub capacity: u64
+    pub next_seq: u64 = 1u64
+    pub entries: Vec<SyslogEntry> = []
+}
+
+pub fn SyslogRing.new(capacity: u64) -> SyslogRing {
+    let cap = if capacity == 0u64 { DEFAULT_SYSLOG_RING_CAPACITY } else { capacity }
+    SyslogRing { capacity: cap, next_seq: 1u64, entries: [] }
+}
+
+pub fn SyslogRing.push_raw(mut ring: SyslogRing, raw_line: str) -> SyslogEntry {
+    let seq = ring.next_seq
+    ring.next_seq = ring.next_seq + 1u64
+    let entry = parse_syslog_line(seq, raw_line)
+    if ring.entries.len() >= ring.capacity {
+        let trimmed: Vec<SyslogEntry> = []
+        for i in 1..ring.entries.len() {
+            trimmed.push(ring.entries[i].clone())
+        }
+        ring.entries = move trimmed
+    }
+    ring.entries.push(entry.clone())
+    entry
+}
+
+pub fn SyslogRing.query(
+    ring: SyslogRing,
+    since_seq: u64,
+    process_filter: str,
+    level_filter: str,
+    query_filter: str,
+    limit: u64,
+) -> Vec<SyslogEntry> {
+    let pf = diag_ascii_lower(process_filter.trim())
+    let lf = diag_ascii_lower(level_filter.trim())
+    let qf = diag_ascii_lower(query_filter.trim())
+    let max_out = if limit == 0u64 { 200u64 } else { limit }
+    let out: Vec<SyslogEntry> = []
+    for i in 0..ring.entries.len() {
+        let e = ring.entries[i]
+        if e.seq <= since_seq { continue }
+        if !pf.is_empty() && !diag_ascii_lower(e.process).contains(pf) { continue }
+        if !lf.is_empty() && diag_ascii_lower(e.level) != lf { continue }
+        if !qf.is_empty() && !diag_ascii_lower(e.message).contains(qf) { continue }
+        out.push(e.clone())
+        if out.len() >= max_out { break }
+    }
+    out
+}
+
+test "proto_diagnostics_ips_crash_parser_and_syslog_ring" {
+    assert is_crash_report_filename("SpringBoard-2026-12-25-120000.ips")
+    assert is_crash_report_filename("Kernel-2026-12-25.ips.synced")
+    assert !is_crash_report_filename("notes.txt")
+    assert infer_process_name("/CrashReports/Calculator-2026-12-25-221500.ips") == "Calculator"
+
+    let ips_raw = "{\"app_name\":\"Calculator\",\"bundleID\":\"com.apple.calculator\",\"os_version\":\"iPhone OS 27.3 (24E5194c)\",\"bug_type\":\"309\",\"timestamp\":\"2026-12-25 22:15:00 +0900\"}\n{\"procName\":\"Calculator\",\"exception\":{\"type\":\"EXC_BAD_ACCESS\",\"signal\":\"SIGSEGV\"},\"termination\":{\"indicator\":\"Namespace SIGNAL, Code 11\"}}"
+    let sum = parse_crash_summary("Calculator-2026-12-25-221500.ips", ips_raw)
+    assert sum.app_name == "Calculator"
+    assert sum.bundle_id == "com.apple.calculator"
+    assert sum.bug_type == "309"
+    assert sum.exception_type == "EXC_BAD_ACCESS (SIGSEGV)"
+    assert sum.termination_reason.contains("Code 11")
+
+    let ring = SyslogRing.new(3u64)
+    let e1 = ring.push_raw("Dec 25 22:01:01 iPhone SpringBoard[63] <Notice>: Unlocked device")
+    let _ = ring.push_raw("Dec 25 22:01:02 iPhone Calculator[412] <Error>: Division overflow")
+    let _ = ring.push_raw("Dec 25 22:01:03 iPhone SpringBoard[63] <Warning>: Low memory")
+    let e4 = ring.push_raw("Dec 25 22:01:04 iPhone Calculator[412] <Notice>: Ready")
+    assert e1.process == "SpringBoard"
+    assert e1.pid == 63u32
+    assert e1.level == "Notice"
+    assert e4.seq == 4u64
+    // Capacity 3 evicted seq 1
+    assert ring.entries.len() == 3u64
+    assert ring.entries[0].seq == 2u64
+
+    let calc_errs = ring.query(0u64, "calculator", "error", "overflow", 10u64)
+    assert calc_errs.len() == 1u64
+    assert calc_errs[0].seq == 2u64
+
+    let tail = ring.query(2u64, "", "", "", 10u64)
+    assert tail.len() == 2u64
+    assert tail[0].seq == 3u64
+    assert tail[1].seq == 4u64
+}

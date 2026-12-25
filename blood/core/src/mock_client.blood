@@ -1,0 +1,1653 @@
+/// Deterministic `MockPhoneClient` + shared zero-duplication JSON-RPC 2.0 dispatcher
+/// (`dispatch_rpc_json`) used identically by both the UDS daemon and MCP server.
+///
+/// All JSON outputs are compact single-line JSON (zero newlines) matching the MCP contract.
+namespace agent_iphone_core
+
+pub struct MockPhoneClient {
+    pub policy: ControlPolicy
+    pub lock_policy: LockPolicy = .Strict
+    pub runtime_dir: str
+    pub screen: agent_iphone_protocol.AxScreen
+    pub device: agent_iphone_protocol.PhysicalDeviceInfo
+    pub installed_apps: Vec<agent_iphone_protocol.AppInfoEntry>
+    pub actions_log: Vec<str> = []
+    pub observation_seq: u64 = 0
+    pub rate_limiter: ActionRateLimiter
+    pub idempotency: IdempotencyCache
+    pub keep_awake_active: bool = false
+    pub paused: bool = false
+    pub pause_reason: str = ""
+    pub hid_gate: agent_iphone_protocol.HidAuthGate = agent_iphone_protocol.default_hid_gate()
+    pub journal: ExecutionJournal
+    pub taint: TaintTracker
+    pub secrets: SecretStore
+    pub syslog: agent_iphone_protocol.SyslogRing
+    pub recording: bool = false
+    pub recording_path: str = ""
+    pub recording_codec: str = "hevc"
+    pub recording_started_ms: u64 = 0u64
+}
+
+/// Build the default deterministic iOS Settings AX screen matching Rust `MockPhoneBackend`.
+pub fn default_mock_ax_screen() -> agent_iphone_protocol.AxScreen {
+    let elements = Vec.new<agent_iphone_protocol.AxElement>()
+    elements.push(agent_iphone_protocol.AxElement {
+        id: "app00001",
+        role: "application",
+        label: "Settings",
+        value: "",
+        hint: "",
+        identifier: "com.apple.Preferences",
+        traits: [],
+        frame: agent_iphone_protocol.AxRect { x: 0.0, y: 0.0, width: 393.0, height: 852.0 },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth: 0u64,
+        parent_index: -1i64,
+        sibling_hash: "app-settings",
+    })
+    elements.push(agent_iphone_protocol.AxElement {
+        id: "btn00002",
+        role: "button",
+        label: "Wi-Fi, HomeNet",
+        value: "HomeNet",
+        hint: "Opens Wi-Fi settings",
+        identifier: "WIFI_ROW",
+        traits: ["button"],
+        frame: agent_iphone_protocol.AxRect { x: 16.0, y: 150.0, width: 361.0, height: 44.0 },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth: 1u64,
+        parent_index: 0i64,
+        sibling_hash: "wifi-row",
+    })
+    elements.push(agent_iphone_protocol.AxElement {
+        id: "btn00001",
+        role: "button",
+        label: "General",
+        value: "",
+        hint: "Opens general settings",
+        identifier: "GENERAL_ROW",
+        traits: ["button"],
+        frame: agent_iphone_protocol.AxRect { x: 16.0, y: 200.0, width: 361.0, height: 44.0 },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth: 1u64,
+        parent_index: 0i64,
+        sibling_hash: "general-row",
+    })
+    elements.push(agent_iphone_protocol.AxElement {
+        id: "btn00003",
+        role: "button",
+        label: "즉시결제",
+        value: "",
+        hint: "High-risk payment confirmation",
+        identifier: "PAY_NOW_BTN",
+        traits: ["button"],
+        frame: agent_iphone_protocol.AxRect { x: 16.0, y: 300.0, width: 361.0, height: 48.0 },
+        enabled: true,
+        focused: false,
+        selected: false,
+        visible: true,
+        depth: 1u64,
+        parent_index: 0i64,
+        sibling_hash: "pay-now",
+    })
+    agent_iphone_protocol.AxScreen {
+        app: agent_iphone_protocol.AxAppInfo {
+            name: "Settings",
+            bundle_id: "com.apple.Preferences",
+            pid: 1001i64,
+        },
+        elements: move elements,
+        total_raw_nodes: 4u64,
+        screen_width: 393.0,
+        screen_height: 852.0,
+    }
+}
+
+pub fn default_mock_apps() -> Vec<agent_iphone_protocol.AppInfoEntry> {
+    let apps = Vec.new<agent_iphone_protocol.AppInfoEntry>()
+    apps.push(agent_iphone_protocol.AppInfoEntry {
+        bundle_id: "com.apple.Preferences",
+        name: "Settings",
+        version: "27.3",
+        app_type: "System",
+        hidden: false,
+    })
+    apps.push(agent_iphone_protocol.AppInfoEntry {
+        bundle_id: "com.apple.mobilesafari",
+        name: "Safari",
+        version: "27.3",
+        app_type: "System",
+        hidden: false,
+    })
+    apps.push(agent_iphone_protocol.AppInfoEntry {
+        bundle_id: "com.iwilab.KakaoTalk",
+        name: "KakaoTalk",
+        version: "11.2.0",
+        app_type: "User",
+        hidden: false,
+    })
+    apps.push(agent_iphone_protocol.AppInfoEntry {
+        bundle_id: "com.apple.internal.diagnostics",
+        name: "InternalDiagnostics",
+        version: "1.0",
+        app_type: "Internal",
+        hidden: true,
+    })
+    apps
+}
+
+priv fn default_mock_syslog_ring() -> agent_iphone_protocol.SyslogRing {
+    let ring = agent_iphone_protocol.SyslogRing.new(agent_iphone_protocol.DEFAULT_SYSLOG_RING_CAPACITY)
+    let _ = ring.push_raw("Dec 25 14:00:01 iPhone SpringBoard[63] <Notice>: CoreDevice session ready")
+    let _ = ring.push_raw("Dec 25 14:00:02 iPhone Preferences[1001] <Notice>: Settings foreground")
+    ring
+}
+
+pub fn MockPhoneClient.new(
+    allow_control: bool,
+    dry_run: bool,
+    runtime_dir: str,
+) -> MockPhoneClient {
+    MockPhoneClient {
+        policy: ControlPolicy {
+            allow_control,
+            require_human_approval: false,
+            dry_run,
+            min_action_interval_ms: 0u64,
+            allowlist_patterns: [],
+            denylist_patterns: [],
+        },
+        lock_policy: .Strict,
+        runtime_dir: runtime_dir.clone(),
+        screen: default_mock_ax_screen(),
+        device: agent_iphone_protocol.PhysicalDeviceInfo {
+            udid: "MOCK-00008140-0000000000000001",
+            device_name: "Mock iPhone 16 Pro",
+            product_type: "iPhone17,1",
+            ios_version: "27.3",
+            build_version: "24E5194c",
+            tunnel_mode: "mock",
+        },
+        installed_apps: default_mock_apps(),
+        actions_log: Vec.new<str>(),
+        observation_seq: 0u64,
+        rate_limiter: ActionRateLimiter.new(0u64),
+        idempotency: IdempotencyCache.new(),
+        keep_awake_active: false,
+        paused: false,
+        pause_reason: "",
+        hid_gate: agent_iphone_protocol.default_hid_gate(),
+        journal: ExecutionJournal.new(DEFAULT_JOURNAL_CAPACITY),
+        taint: TaintTracker.new(),
+        secrets: SecretStore.new(),
+        syslog: default_mock_syslog_ring(),
+    }
+}
+
+/// Build a synthetic RGBA8 mock screenshot image (`w x h`) with clean UI tile bands.
+pub fn build_mock_screen_image(w: u32, h: u32, seed: u8) -> image.Image {
+    let cw = if w < 8u32 { 8u32 } else { w }
+    let ch = if h < 8u32 { 8u32 } else { h }
+    let nbytes = cw.to_u64() * ch.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(nbytes)
+    let y: u32 = 0u32
+    while y < ch {
+        let is_header = y < (ch / 8u32)
+        let r: u8 = if is_header { 34u8 } else { 235u8 }
+        let g: u8 = if is_header { 42u8 } else { 238u8 }
+        let b: u8 = if is_header { 60u8 } else { (240u8 + (seed % 15u8)) }
+        let x: u32 = 0u32
+        while x < cw {
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    image.Image { w: cw, h: ch, pixels: move pixels }
+}
+
+priv fn hid_gate_str(g: agent_iphone_protocol.HidAuthGate) -> str {
+    match g {
+        .AudioOnly => "audio_only",
+        .VideoCapture => "video_capture",
+    }
+}
+
+/// `status()` — device, policy, pause, and HID gate summary.
+pub fn MockPhoneClient.status(client: MockPhoneClient) -> str needs { std.sys.Fs } {
+    let disk_pause = if !client.runtime_dir.is_empty() {
+        load_pause_state(client.runtime_dir)
+    } else {
+        PauseState {}
+    }
+    let eff_paused = client.paused || disk_pause.paused
+    let eff_reason = if client.paused && !client.pause_reason.is_empty() {
+        client.pause_reason.clone()
+    } else {
+        disk_pause.reason.clone()
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("connected", true)
+    w.field_str("platform", "mock")
+    w.field_str("udid", client.device.udid)
+    w.field_str("device_name", client.device.device_name)
+    w.field_str("product_type", client.device.product_type)
+    w.field_str("ios_version", client.device.ios_version)
+    w.field_str("build_version", client.device.build_version)
+    w.field_str("transport", client.device.tunnel_mode)
+    w.field_bool("allow_control", client.policy.allow_control)
+    w.field_bool("dry_run", client.policy.dry_run)
+    w.field_str("lock_policy", client.lock_policy.as_str())
+    w.field_str("hid_gate", hid_gate_str(client.hid_gate))
+    w.field_bool("paused", eff_paused)
+    if !eff_reason.is_empty() {
+        w.field_str("pause_reason", eff_reason)
+    }
+    w.field_bool("keep_awake_active", client.keep_awake_active)
+    w.field_bool("tainted", client.taint.tainted)
+    w.field_u64("journal_count", client.journal.entries.len())
+    w.field_str("foreground_app", client.screen.app.name)
+    w.field_str("foreground_bundle_id", client.screen.app.bundle_id)
+    w.end_object()
+    w.finish()
+}
+
+/// `devices()` — discovered device list.
+pub fn MockPhoneClient.devices(client: MockPhoneClient) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("devices")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("udid", client.device.udid)
+    w.field_str("name", client.device.device_name)
+    w.field_str("product_type", client.device.product_type)
+    w.field_str("ios_version", client.device.ios_version)
+    w.field_str("transport", "mock")
+    w.field_bool("paired", true)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `capabilities()` — supported capabilities and invariants.
+pub fn MockPhoneClient.capabilities(client: MockPhoneClient) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("platform", "mock")
+    w.field_str("version", VERSION)
+    w.field_str("hid_gate", hid_gate_str(client.hid_gate))
+    w.field_bool("allow_control", client.policy.allow_control)
+    w.field_str("lock_policy", client.lock_policy.as_str())
+    w.field_str("canvas_schema", CANVAS_SCHEMA_VERSION)
+    w.field_str("lucy_vd_event_schema", LUCY_VD_EVENT_SCHEMA)
+    w.key("features")
+    w.begin_array()
+    w.str("observe")
+    w.str("read_ax")
+    w.str("find_ax")
+    w.str("act")
+    w.str("batch")
+    w.str("canvas")
+    w.str("control_lock")
+    w.str("uds_ipc")
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `apps(query, include_hidden, include_internal)` — filtered installed apps.
+pub fn MockPhoneClient.apps(
+    client: MockPhoneClient,
+    query: str,
+    include_hidden: bool,
+    include_internal: bool,
+) -> str {
+    let q_low = ascii_lower(query.trim())
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("apps")
+    w.begin_array()
+    let count: u64 = 0
+    for i in 0..client.installed_apps.len() {
+        let app = client.installed_apps[i]
+        if app.hidden && !include_hidden {
+            continue
+        }
+        if ascii_lower(app.app_type) == "internal" && !include_internal {
+            continue
+        }
+        if !q_low.is_empty() {
+            if !ascii_lower(app.name).contains(q_low) && !ascii_lower(app.bundle_id).contains(q_low) {
+                continue
+            }
+        }
+        w.value(app)
+        count = count + 1
+    }
+    w.end_array()
+    w.field_u64("count", count)
+    w.end_object()
+    w.finish()
+}
+
+/// `icons()` — home screen icon layout.
+pub fn MockPhoneClient.icons(client: MockPhoneClient) -> str {
+    let _ = client.observation_seq
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("icons")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("bundle_id", "com.apple.Preferences")
+    w.field_str("name", "Settings")
+    w.field_u64("page", 0u64)
+    w.field_u64("row", 0u64)
+    w.field_u64("col", 0u64)
+    w.end_object()
+    w.begin_object()
+    w.field_str("bundle_id", "com.apple.mobilesafari")
+    w.field_str("name", "Safari")
+    w.field_u64("page", 0u64)
+    w.field_u64("row", 0u64)
+    w.field_u64("col", 1u64)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `read_ax(app_only, include_offscreen)` — accessibility tree snapshot.
+pub fn MockPhoneClient.read_ax(
+    client: MockPhoneClient,
+    app_only: bool,
+    include_offscreen: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("app", client.screen.app)
+    w.field_f64("screen_width", client.screen.screen_width)
+    w.field_f64("screen_height", client.screen.screen_height)
+    w.key("elements")
+    w.begin_array()
+    let count: u64 = 0
+    for i in 0..client.screen.elements.len() {
+        let el = client.screen.elements[i]
+        if !include_offscreen && !el.visible {
+            continue
+        }
+        if app_only && ascii_lower(el.role) == "application" {
+            continue
+        }
+        w.value(el)
+        count = count + 1
+    }
+    w.end_array()
+    w.field_u64("count", count)
+    w.end_object()
+    w.finish()
+}
+
+/// `find_ax(selector_str, limit)` — find elements matching a text or JSON selector.
+pub fn MockPhoneClient.find_ax(
+    client: MockPhoneClient,
+    selector_str: str,
+    limit: u64,
+) -> str fails { CoreError } {
+    let trimmed = selector_str.trim()
+    let sel = if trimmed.starts_with("{") {
+        parse_selector_json(trimmed)?
+    } else {
+        parse_selector_text(trimmed)?
+    }
+    let matches = match_selector(client.screen, sel)?
+    let cap = if limit == 0u64 { matches.len() } else { std.num.min<u64>(limit, matches.len()) }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("total_matches", matches.len())
+    w.key("elements")
+    w.begin_array()
+    for i in 0..cap {
+        w.value(matches[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `observe(...)` — observe screen elements and optionally encode a real PNG/JPEG + Base64 via `pkg/image`.
+pub fn MockPhoneClient.observe(
+    mut client: MockPhoneClient,
+    include_image: bool,
+    som: bool,
+    grid: bool,
+    max_dim: u32,
+    image_format: str,
+    image_quality: u32,
+) -> str fails { CoreError } {
+    client.observation_seq = client.observation_seq + 1u64
+    let obs_id = "obs-${client.observation_seq}"
+    client.taint.record_observation(obs_id)
+    let target_max = if max_dim == 0u32 { 852u32 } else { max_dim }
+    let (img_w, img_h) = scale_tile_dimensions(
+        client.screen.screen_width.to_u32(),
+        client.screen.screen_height.to_u32(),
+        target_max,
+    )
+    let fmt = ascii_lower(image_format.trim())
+    let use_jpeg = fmt == "jpeg" || fmt == "jpg"
+    let mime = if use_jpeg { "image/jpeg" } else { "image/png" }
+
+    let encoded_b64 = ""
+    let image_bytes_len: u64 = 0u64
+    if include_image {
+        let img = build_mock_screen_image(img_w, img_h, (client.observation_seq % 255u64).to_u8())
+        if grid {
+            let step = std.num.max<u32>(24u32, std.num.min<u32>(img_w, img_h) / 4u32)
+            let gridded: Result<image.Image, agent_iphone_vision.VisionError> = try {
+                agent_iphone_vision.draw_coordinate_grid(img, step)?
+            }
+            if gridded is .Ok(gimg) {
+                img = move gimg
+            }
+        }
+        if som {
+            let sx = if client.screen.screen_width > 0.0 { img_w.to_f64() / client.screen.screen_width } else { 1.0 }
+            let sy = if client.screen.screen_height > 0.0 { img_h.to_f64() / client.screen.screen_height } else { 1.0 }
+            let ui_els = Vec.new<agent_iphone_vision.UiElement>()
+            let ref_idx: u64 = 1u64
+            for i in 0..client.screen.elements.len() {
+                let el = client.screen.elements[i]
+                if ascii_lower(el.role) == "application" {
+                    continue
+                }
+                let ui = agent_iphone_vision.ax_element_to_ui_element(el, "e${ref_idx}")
+                ui.bounds = agent_iphone_vision.Bounds {
+                    x: std.f64.round(el.frame.x * sx).to_i32(),
+                    y: std.f64.round(el.frame.y * sy).to_i32(),
+                    width: std.num.max<i32>(8, std.f64.round(el.frame.width * sx).to_i32()),
+                    height: std.num.max<i32>(8, std.f64.round(el.frame.height * sy).to_i32()),
+                }
+                ui_els.push(move ui)
+                ref_idx = ref_idx + 1u64
+            }
+            img = agent_iphone_vision.draw_som_markup(img, ui_els.view_of())
+        }
+        let bytes: Vec<u8> = if use_jpeg {
+            let q = if image_quality < 1u32 || image_quality > 100u32 { 80u32 } else { image_quality }
+            try {
+                image.jpeg_encode(img, q)?
+            } catch {
+                image.Error.Malformed => fail CoreError.coded("VISION_ERROR", "JPEG encode malformed"),
+                image.Error.Unsupported => fail CoreError.coded("VISION_ERROR", "JPEG encode unsupported"),
+                image.Error.PixelLimit { .. } => fail CoreError.coded("VISION_ERROR", "JPEG encode pixel limit"),
+            }
+        } else {
+            try {
+                image.png_encode(img)?
+            } catch {
+                image.Error.Malformed => fail CoreError.coded("VISION_ERROR", "PNG encode malformed"),
+                image.Error.Unsupported => fail CoreError.coded("VISION_ERROR", "PNG encode unsupported"),
+                image.Error.PixelLimit { .. } => fail CoreError.coded("VISION_ERROR", "PNG encode pixel limit"),
+            }
+        }
+        image_bytes_len = bytes.len()
+        encoded_b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+    }
+
+    let labeled_ax_count: u64 = 0u64
+    for i in 0..client.screen.elements.len() {
+        if ascii_lower(client.screen.elements[i].role) != "application" && !client.screen.elements[i].label.trim().is_empty() {
+            labeled_ax_count = labeled_ax_count + 1u64
+        }
+    }
+    let skip_ocr = agent_iphone_vision.should_skip_ocr(.Hybrid, false, labeled_ax_count)
+
+    let w = std.json.Writer.with_capacity(1024 + encoded_b64.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("observation_id", obs_id)
+    w.field_str("platform", "mock")
+    w.field_str("elements_mode", "hybrid")
+    w.field_bool("skip_ocr", skip_ocr)
+    w.field_bool("som", som)
+    w.field_bool("grid", grid)
+    w.field("app", client.screen.app)
+    w.field_u64("image_width", img_w.to_u64())
+    w.field_u64("image_height", img_h.to_u64())
+    if include_image {
+        w.field_str("image_mime", mime)
+        w.field_u64("image_bytes", image_bytes_len)
+        w.field_str("image_base64", encoded_b64)
+    }
+    w.key("elements")
+    w.begin_array()
+    for i in 0..client.screen.elements.len() {
+        let el = client.screen.elements[i]
+        if ascii_lower(el.role) == "application" {
+            continue
+        }
+        w.begin_object()
+        w.field_str("ref", "@e${i}")
+        w.field_str("id", el.id)
+        w.field_str("role", el.role)
+        w.field_str("label", el.label)
+        w.field("frame", el.frame)
+        w.field_bool("enabled", el.enabled)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_field_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? default_val,
+        .None => default_val,
+    }
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str, default_val: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? default_val,
+        .None => default_val,
+    }
+}
+
+priv fn json_field_f64(obj: std.json.Value, key: str, default_val: f64) -> f64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_f64() ?? default_val,
+        .None => default_val,
+    }
+}
+
+/// `act(action, args_json)` — enforces pause latch, `allow_control`, taint guard, allowlist/denylist rules,
+/// risky label gate, messenger Enter guard, `ControlLock` policy, rate limiter, zero-touch `fill_secret`,
+/// redacted execution journaling, and idempotency.
+pub fn MockPhoneClient.act(
+    mut client: MockPhoneClient,
+    action: str,
+    args_json: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let norm = normalize_action_name(action)
+    if !is_mutating_action(norm) && !is_read_only_action(norm) {
+        fail CoreError.coded("UNKNOWN_ACTION", "Unsupported action: '${norm}'")
+    }
+
+    let args: std.json.Value = if args_json.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        try {
+            std.json.Value.parse(args_json)?
+        } catch {
+            std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid args_json payload"),
+        }
+    }
+
+    let command_id = json_field_str(args, "command_id")
+    if !command_id.is_empty() {
+        if client.idempotency.get(command_id) is .Some(cached) {
+            return cached
+        }
+    }
+
+    // 1. Single human halt latch (`OPERATOR_ONLY`)
+    let disk_pause = if !client.runtime_dir.is_empty() {
+        load_pause_state(client.runtime_dir)
+    } else {
+        PauseState {}
+    }
+    if client.paused || disk_pause.paused {
+        let why = if !client.pause_reason.is_empty() {
+            client.pause_reason.clone()
+        } else {
+            disk_pause.reason.clone()
+        }
+        fail CoreError.with_hint(
+            "PAUSED_BY_HUMAN",
+            "Agent control is paused for human takeover (${why}).",
+            "Run `agent-iphone resume` from a local terminal to resume.",
+        )
+    }
+
+    // 2. Read-only by default (`CONTROL_DISABLED`)
+    if is_mutating_action(norm) && !client.policy.allow_control {
+        fail CoreError.with_hint(
+            "CONTROL_DISABLED",
+            "Action '${norm}' blocked: running in read-only mode.",
+            "Pass --allow-control or set ${CONTROL_ENV_VAR}=1.",
+        )
+    }
+
+    // 2b. Session taint guard (`SESSION_TAINTED` after any prior `Unknown` outcome until fresh `observe`)
+    if is_mutating_action(norm) {
+        client.taint.check_mutating_allowed(norm)?
+    }
+
+    // 3. Composable Allowlist / Denylist regex rules
+    let fg_bundle = client.screen.app.bundle_id.clone()
+    let subject = if !fg_bundle.is_empty() { "${norm}:${fg_bundle}" } else { norm.clone() }
+    check_policy_rules(client.policy, subject)?
+
+    // 4. Risky target label gate (`APPROVAL_REQUIRED`)
+    let confirm_risky = json_field_bool(args, "confirm_risky", false)
+    let target_label = json_field_str(args, "label")
+    if check_risky_label(target_label) {
+        if client.policy.require_human_approval || !confirm_risky {
+            fail CoreError.with_hint(
+                "APPROVAL_REQUIRED",
+                "Target label '${target_label}' matched a high-risk keyword.",
+                "Re-invoke with confirm_risky=true after explicit owner approval.",
+            )
+        }
+    }
+
+    // 5. Messenger Enter-to-send guard (`APPROVAL_REQUIRED`)
+    let key_arg = json_field_str(args, "key")
+    let submit_arg = json_field_bool(args, "submit", false)
+    let text_arg = json_field_str(args, "text")
+    let fg_name = client.screen.app.name.clone()
+    let app_name_arg = json_field_str(args, "app_name")
+    let eff_app_name = if !app_name_arg.is_empty() { app_name_arg } else { fg_name }
+    if !confirm_risky {
+        let blocked_key = norm == "press_key" && is_messenger_enter_blocked(fg_bundle, eff_app_name, key_arg)
+        let blocked_submit = (norm == "type_text" || norm == "fill" || norm == "fill_secret")
+            && is_messenger_app(fg_bundle, eff_app_name)
+            && (submit_arg || text_arg.contains("\n") || text_arg.contains("\r"))
+        if blocked_key || blocked_submit {
+            fail CoreError.with_hint(
+                "APPROVAL_REQUIRED",
+                "Messenger Enter-to-send guard blocked '${norm}' in '${eff_app_name}'.",
+                "Pass confirm_risky=true after explicit owner approval.",
+            )
+        }
+    }
+
+    // 6. ControlLock policy enforcement (`Auto`, `Strict`, `Advisory`, `Secret`)
+    if is_mutating_action(norm) && !client.runtime_dir.is_empty() {
+        let lock = ControlLock.for_runtime_dir(client.runtime_dir)
+        let sk_raw = json_field_str(args, "session_key")
+        let sk_opt: Option<str> = if sk_raw.is_empty() { .None } else { .Some(sk_raw) }
+        let op_class: LockOpClass = if norm == "fill_secret" { .Secret } else { .Mutating }
+        let _ = lock.admit(
+            client.lock_policy,
+            op_class,
+            client.policy.allow_control,
+            sk_opt,
+            "mock-client",
+            norm,
+            .None,
+            0u64,
+        )?
+    }
+
+    // 7. Minimum-interval rate limiter
+    if client.policy.min_action_interval_ms > 0u64 {
+        client.rate_limiter.min_interval_ms = client.policy.min_action_interval_ms
+        client.rate_limiter.check_and_record(wall_epoch_ms())?
+    }
+
+    // 7b. Simulated ambiguous in-flight fault (`outcome: "unknown"`) -> taint session & never auto-retry
+    if json_field_bool(args, "simulate_unknown", false) {
+        let unk_entry = client.journal.record(
+            norm,
+            .Unknown,
+            "simulated in-flight ambiguity",
+            "ACTION_OUTCOME_UNKNOWN",
+            client.taint.last_observation_id,
+        )
+        append_journal_jsonl(client.runtime_dir, unk_entry)
+        client.taint.mark_unknown(norm, "simulated in-flight ambiguity")
+        fail CoreError.unknown_outcome(
+            "ACTION_OUTCOME_UNKNOWN",
+            "Action '${norm}' ended with outcome=unknown.",
+            "Run observe to reconcile device state before retrying; never auto-retry unknown outcomes.",
+        )
+    }
+
+    // 8. Zero-touch `fill_secret`: resolve handle -> scrub immediately -> NEVER echo plaintext
+    let secret_tag = ""
+    if norm == "fill_secret" {
+        let handle_uri = json_field_str(args, "handle")
+        let handle = SecretHandle.parse_uri(handle_uri)?
+        secret_tag = handle.redacted_tag()
+        if !client.policy.dry_run {
+            let sec = client.secrets.resolve_mem_only(handle)?
+            let _typed_len = sec.len()
+            sec.scrub()
+        }
+    }
+
+    // Apply simple mock state transitions (e.g., launch_app changes foreground bundle).
+    if norm == "launch_app" && !client.policy.dry_run {
+        let bid = json_field_str(args, "bundle_id")
+        if !bid.is_empty() {
+            client.screen.app.bundle_id = bid.clone()
+            for i in 0..client.installed_apps.len() {
+                if client.installed_apps[i].bundle_id == bid {
+                    client.screen.app.name = client.installed_apps[i].name.clone()
+                    break
+                }
+            }
+        }
+    }
+
+    client.actions_log.push(norm.clone())
+    let summary_text = if !secret_tag.is_empty() {
+        "fill_secret ${secret_tag}"
+    } else if !target_label.is_empty() {
+        "${norm} label=${target_label}"
+    } else {
+        norm.clone()
+    }
+    let j_entry = client.journal.record(
+        norm,
+        .Done,
+        summary_text,
+        "",
+        client.taint.last_observation_id,
+    )
+    append_journal_jsonl(client.runtime_dir, j_entry)
+    let _ = client.syslog.push_raw("Dec 25 14:05:00 iPhone agent-iphone[1001] <Notice>: ${j_entry.summary}")
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("action", norm)
+    w.field_str("outcome", "done")
+    w.field_bool("dry_run", client.policy.dry_run)
+    w.field_u64("action_count", client.actions_log.len())
+    w.field_u64("journal_id", j_entry.id)
+    if !secret_tag.is_empty() {
+        w.field_str("handle", secret_tag)
+        w.field_bool("redacted", true)
+    }
+    w.end_object()
+    let resp = w.finish()
+    if !command_id.is_empty() {
+        client.idempotency.insert(command_id, resp.clone())
+    }
+    resp
+}
+
+/// `batch(steps_json)` — execute an array of `{ "action": "...", ... }` steps sequentially.
+pub fn MockPhoneClient.batch(
+    mut client: MockPhoneClient,
+    steps_json: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let parsed = try {
+        std.json.Value.parse(steps_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "steps_json must be valid JSON array"),
+    }
+    let .List { items } = parsed else {
+        fail CoreError.coded("INVALID_PARAMS", "steps_json must be a JSON array")
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("results")
+    w.begin_array()
+    for i in 0..items.len() {
+        let step = items.get(i)
+        let action_name = json_field_str(step, "action")
+        if action_name.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "batch step ${i} missing 'action'")
+        }
+        let step_json = step.encode()
+        let out_str = client.act(action_name, step_json)?
+        let _ = try { w.raw(out_str)? } catch { std.json.Bad { .. } => w.str(out_str) }
+    }
+    w.end_array()
+    w.field_u64("executed", items.len())
+    w.end_object()
+    w.finish()
+}
+
+/// `canvas_observe(devices_spec, include_image)` — multi-device canvas observation + composite PNG.
+pub fn MockPhoneClient.canvas_observe(
+    mut client: MockPhoneClient,
+    devices_spec: str,
+    include_image: bool,
+) -> str fails { CoreError } {
+    let specs = if devices_spec.trim().is_empty() {
+        parse_canvas_device_specs("iphone=ios:${client.device.udid}")?
+    } else {
+        parse_canvas_device_specs(devices_spec)?
+    }
+    let sizes = Vec.with_capacity<(u32, u32)>(specs.len())
+    let imgs = Vec.with_capacity<image.Image>(specs.len())
+    for i in 0..specs.len() {
+        sizes.push((120u32, 240u32))
+        if include_image {
+            imgs.push(build_mock_screen_image(120u32, 240u32, (i % 255u64).to_u8()))
+        }
+    }
+    let (layout, tiles) = compute_canvas_layout(
+        sizes,
+        .Auto,
+        .None,
+        240u32,
+        DEFAULT_CANVAS_PADDING_PX,
+        DEFAULT_CANVAS_HEADER_PX,
+    )
+    let composite_b64 = ""
+    if include_image {
+        let png_bytes = render_canvas_composite_png(layout, tiles, imgs)?
+        composite_b64 = std.enc.base64_str(png_bytes.view_of(), .Standard)
+    }
+
+    client.observation_seq = client.observation_seq + 1u64
+    let w = std.json.Writer.with_capacity(1024 + composite_b64.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", CANVAS_SCHEMA_VERSION)
+    w.field_str("observation_id", "canvas-${client.observation_seq}")
+    w.field("layout", layout)
+    w.key("tiles")
+    w.begin_array()
+    for i in 0..specs.len() {
+        w.begin_object()
+        w.field_u64("index", i)
+        w.field_str("alias", specs[i].alias)
+        w.field_str("platform", specs[i].platform)
+        w.field_str("device_id", specs[i].device_id)
+        w.field_str("status", "ok")
+        w.field("tile_rect", tiles[i])
+        w.end_object()
+    }
+    w.end_array()
+    if include_image {
+        w.field_str("image_mime", "image/png")
+        w.field_str("image_base64", composite_b64)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// `canvas_act(devices_spec, actions_json, emit_events)` — failure-isolated multi-device batch act.
+pub fn MockPhoneClient.canvas_act(
+    mut client: MockPhoneClient,
+    devices_spec: str,
+    actions_json: str,
+    emit_events: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let specs = if devices_spec.trim().is_empty() {
+        parse_canvas_device_specs("iphone=ios:${client.device.udid}")?
+    } else {
+        parse_canvas_device_specs(devices_spec)?
+    }
+    let parsed = try {
+        std.json.Value.parse(actions_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "actions_json must be valid JSON array"),
+    }
+    let .List { items } = parsed else {
+        fail CoreError.coded("INVALID_PARAMS", "actions_json must be a JSON array")
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("schema_version", CANVAS_SCHEMA_VERSION)
+    w.field_u64("device_count", specs.len())
+    w.key("results")
+    w.begin_array()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let target = json_field_str(item, "target")
+        let action_name = json_field_str(item, "action")
+        let item_json = item.encode()
+        let act_res: Result<str, CoreError> = try client.act(action_name, item_json)
+        w.begin_object()
+        w.field_u64("index", i)
+        w.field_str("target", if target.is_empty() && !specs.is_empty() { specs[0].alias } else { target })
+        match act_res {
+            .Ok(ok_json) => {
+                w.field_bool("ok", true)
+                w.key("result")
+                let _ = try { w.raw(ok_json)? } catch { std.json.Bad { .. } => w.str(ok_json) }
+            }
+            .Err(err) => {
+                w.field_bool("ok", false)
+                w.field_str("error", err.code)
+                w.field_str("message", err.message)
+                w.field_str("outcome", err.outcome.as_str())
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if emit_events {
+        w.key("events")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("schema", LUCY_VD_EVENT_SCHEMA)
+        w.field_str("kind", "canvas_act_complete")
+        w.field_u64("count", items.len())
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// `control_lock(op, owner, reason, ttl, session_key)` — status / acquire / release.
+pub fn MockPhoneClient.control_lock(
+    mut client: MockPhoneClient,
+    op: str,
+    owner: str,
+    reason: str,
+    ttl: u64,
+    session_key: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } fails { CoreError } {
+    let lock = ControlLock.for_runtime_dir(client.runtime_dir)
+    let norm = ascii_lower(op.trim())
+    let sk_opt: Option<str> = if session_key.trim().is_empty() { .None } else { .Some(session_key.clone()) }
+    if norm.is_empty() || norm == "status" {
+        let st = lock.status(sk_opt)?
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_opt("control_lock", st)
+        w.field_bool("keep_awake_active", client.keep_awake_active)
+        w.end_object()
+        return w.finish()
+    }
+    if norm == "acquire" {
+        let lease = lock.acquire(session_key, owner, reason, ttl, .None)?
+        client.keep_awake_active = true
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("control_lock", lease)
+        w.field_bool("keep_awake_active", client.keep_awake_active)
+        w.end_object()
+        return w.finish()
+    }
+    if norm == "release" {
+        let res = lock.release(session_key, false)?
+        if res.end_keep_awake {
+            client.keep_awake_active = false
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("released", res.released)
+        w.field_bool("end_keep_awake", res.end_keep_awake)
+        w.field_bool("keep_awake_active", client.keep_awake_active)
+        w.end_object()
+        return w.finish()
+    }
+    fail CoreError.coded("INVALID_PARAMS", "Expected control_lock op: status, acquire, or release")
+}
+
+/// `pause(reason)` — activate single human halt latch (`OPERATOR_ONLY`).
+pub fn MockPhoneClient.pause(
+    mut client: MockPhoneClient,
+    reason: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let why = if reason.trim().is_empty() { "human takeover" } else { reason.trim() }
+    client.paused = true
+    client.pause_reason = why.clone()
+    let st = if !client.runtime_dir.is_empty() {
+        set_human_pause(client.runtime_dir, why)?
+    } else {
+        PauseState { paused: true, reason: why, paused_at_ms: wall_epoch_ms(), operator_only: true }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("paused", st.paused)
+    w.field_str("reason", st.reason)
+    w.field_bool("operator_only", st.operator_only)
+    w.end_object()
+    w.finish()
+}
+
+/// `resume()` — clear single human halt latch (`OPERATOR_ONLY`).
+pub fn MockPhoneClient.resume(
+    mut client: MockPhoneClient,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    client.paused = false
+    client.pause_reason = ""
+    let st = if !client.runtime_dir.is_empty() {
+        clear_human_pause(client.runtime_dir)?
+    } else {
+        PauseState { paused: false, reason: "", paused_at_ms: wall_epoch_ms(), operator_only: true }
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("paused", st.paused)
+    w.field_bool("operator_only", st.operator_only)
+    w.end_object()
+    w.finish()
+}
+
+/// `doctor()` — local environment & invariant health report.
+pub fn MockPhoneClient.doctor(client: MockPhoneClient) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("platform", "mock")
+    w.field_str("version", VERSION)
+    w.field_str("hid_gate", hid_gate_str(client.hid_gate))
+    w.field_bool("single_human_halt_latch", true)
+    w.field_bool("default_financial_blocklist", false)
+    w.field_bool("allow_control", client.policy.allow_control)
+    w.end_object()
+    w.finish()
+}
+
+/// `journal(limit)` — recent redacted execution journal entries and taint status.
+pub fn MockPhoneClient.journal_json(client: MockPhoneClient, limit: u64) -> str {
+    let entries = client.journal.recent(limit)
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("tainted", client.taint.tainted)
+    if !client.taint.taint_reason.is_empty() {
+        w.field_str("taint_reason", client.taint.taint_reason)
+    }
+    w.field_str("last_observation_id", client.taint.last_observation_id)
+    w.field_u64("count", entries.len())
+    w.key("entries")
+    w.begin_array()
+    for i in 0..entries.len() {
+        w.value(entries[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `syslog(...)` — sequence-indexed `syslog_relay` query over the bounded ring buffer.
+pub fn MockPhoneClient.syslog_json(
+    client: MockPhoneClient,
+    since_seq: u64,
+    process: str,
+    level: str,
+    query: str,
+    limit: u64,
+) -> str {
+    let items = client.syslog.query(since_seq, process, level, query, limit)
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("count", items.len())
+    w.field_u64("next_seq", client.syslog.next_seq)
+    w.key("entries")
+    w.begin_array()
+    for i in 0..items.len() {
+        let e = items[i]
+        w.begin_object()
+        w.field_u64("seq", e.seq)
+        w.field_str("timestamp", e.timestamp)
+        w.field_str("process", e.process)
+        w.field_u64("pid", e.pid.to_u64())
+        w.field_str("level", e.level)
+        w.field_str("message", e.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// `crashes(filename, raw_text)` — parse `.ips`/`.crash` crash reports via Layer 1 `diagnostics`.
+pub fn MockPhoneClient.crashes_json(
+    client: MockPhoneClient,
+    filename: str,
+    raw_text: str,
+) -> str {
+    let _ = client.observation_seq
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("crashes")
+    w.begin_array()
+    let count: u64 = 0u64
+    if !raw_text.trim().is_empty() {
+        let eff_name = if filename.trim().is_empty() { "report-2026-12-25.ips" } else { filename.trim() }
+        let s = agent_iphone_protocol.parse_crash_summary(eff_name, raw_text)
+        w.begin_object()
+        w.field_str("filename", eff_name)
+        w.field_str("app_name", s.app_name)
+        w.field_str("bundle_id", s.bundle_id)
+        w.field_str("os_version", s.os_version)
+        w.field_str("bug_type", s.bug_type)
+        w.field_str("exception_type", s.exception_type)
+        w.field_str("termination_reason", s.termination_reason)
+        w.field_str("timestamp", s.timestamp)
+        w.end_object()
+        count = 1u64
+    }
+    w.end_array()
+    w.field_u64("count", count)
+    w.end_object()
+    w.finish()
+}
+
+/// `audio(silence_gate_dbfs, sample_rate, tone_amplitude)` — analyze PCM16 RMS dBFS,
+/// `-50 dBFS` silence gate, and RIFF/WAVE header via Layer 1 `audio_codec`.
+pub fn MockPhoneClient.audio_json(
+    client: MockPhoneClient,
+    silence_gate_dbfs: f64,
+    sample_rate: u32,
+    tone_amplitude: u64,
+) -> str {
+    let _ = client.observation_seq
+    let sr = if sample_rate == 0u32 { 16000u32 } else { sample_rate }
+    let amp: i16 = if tone_amplitude > 32767u64 { 32767i16 } else { tone_amplitude.to_i16() }
+    let samples = Vec.with_capacity<i16>(64u64)
+    for i in 0..64u64 {
+        samples.push(if (i % 2u64) == 0u64 { amp } else { -amp })
+    }
+    let analysis = agent_iphone_protocol.analyze_pcm16_level(
+        samples.view_of(),
+        sr,
+        1u16,
+        silence_gate_dbfs,
+    )
+    let wav = agent_iphone_protocol.encode_wav_pcm16(sr, 1u16, samples.view_of())
+    let w = std.json.Writer.with_capacity(320)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_f64("silence_gate_dbfs", analysis.silence_gate_dbfs)
+    w.field_f64("rms_dbfs", analysis.rms_dbfs)
+    w.field_u64("peak_abs", analysis.peak_abs.to_u64())
+    w.field_bool("is_silent", analysis.is_silent)
+    w.field_u64("sample_rate", analysis.sample_rate.to_u64())
+    w.field_u64("channels", analysis.channels.to_u64())
+    w.field_u64("duration_ms", analysis.duration_ms)
+    w.field_u64("wav_bytes", wav.len())
+    w.end_object()
+    w.finish()
+}
+
+/// `shadow_diff()` — compare current AX screen against reference baseline.
+pub fn MockPhoneClient.shadow_diff_json(client: MockPhoneClient) -> str {
+    shadow_diff_ax_screens(default_mock_ax_screen(), client.screen).to_json()
+}
+
+/// `wait(selector, expected_text, timeout_ms)` — evaluate selector / text predicate against live AX tree.
+pub fn MockPhoneClient.wait_json(
+    client: MockPhoneClient,
+    selector_str: str,
+    expected_text: str,
+    timeout_ms: u64,
+) -> str fails { CoreError } {
+    let matched = false
+    let match_count: u64 = 0u64
+    if !selector_str.trim().is_empty() {
+        let trimmed_sel = selector_str.trim()
+        let sel = if trimmed_sel.starts_with("{") {
+            parse_selector_json(trimmed_sel)?
+        } else {
+            parse_selector_text(trimmed_sel)?
+        }
+        let hits = match_selector(client.screen, sel)?
+        match_count = hits.len()
+        matched = match_count > 0u64
+    } else if !expected_text.trim().is_empty() {
+        let needle = ascii_lower(expected_text.trim())
+        for i in 0..client.screen.elements.len() {
+            let lbl = ascii_lower(client.screen.elements[i].label)
+            let val = ascii_lower(client.screen.elements[i].value)
+            if lbl.contains(needle) || val.contains(needle) {
+                match_count = match_count + 1u64
+            }
+        }
+        matched = match_count > 0u64
+    } else {
+        match_count = client.screen.elements.len()
+        matched = match_count > 0u64
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", matched)
+    w.field_bool("matched", matched)
+    w.field_u64("match_count", match_count)
+    w.field_u64("timeout_ms", if timeout_ms == 0u64 { 5000u64 } else { timeout_ms })
+    w.field_u64("elapsed_ms", 0u64)
+    w.field_str("app", client.screen.app.bundle_id)
+    w.end_object()
+    w.finish()
+}
+
+/// `wait_auth()` — detect Face ID / Passcode / OTP / biometric authentication prompts on screen.
+pub fn MockPhoneClient.wait_auth_json(client: MockPhoneClient, timeout_ms: u64) -> str {
+    let auth_detected = false
+    let matched_label = ""
+    for i in 0..client.screen.elements.len() {
+        let low = ascii_lower(client.screen.elements[i].label)
+        if low.contains("face id") || low.contains("touch id") || low.contains("passcode") || low.contains("otp") || low.contains("인증") || low.contains("비밀번호") {
+            auth_detected = true
+            matched_label = client.screen.elements[i].label.clone()
+            break
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("auth_detected", auth_detected)
+    w.field_bool("matched", !auth_detected)
+    w.field_str("matched_label", matched_label)
+    w.field_u64("timeout_ms", if timeout_ms == 0u64 { 30000u64 } else { timeout_ms })
+    w.field_u64("elapsed_ms", 0u64)
+    w.field_str("app", client.screen.app.bundle_id)
+    w.end_object()
+    w.finish()
+}
+
+/// `wait_ready()` — verify foreground app responsiveness and stable AX tree.
+pub fn MockPhoneClient.wait_ready_json(client: MockPhoneClient, expected_bundle: str, timeout_ms: u64) -> str {
+    let bundle_ok = expected_bundle.trim().is_empty() || client.screen.app.bundle_id == expected_bundle.trim()
+    let ready = bundle_ok && client.screen.elements.len() > 0u64
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", ready)
+    w.field_bool("ready", ready)
+    w.field_str("foreground_bundle", client.screen.app.bundle_id)
+    w.field_u64("element_count", client.screen.elements.len())
+    w.field_u64("timeout_ms", if timeout_ms == 0u64 { 10000u64 } else { timeout_ms })
+    w.field_u64("elapsed_ms", 0u64)
+    w.end_object()
+    w.finish()
+}
+
+/// `record(op, output_path, codec)` — stateful screen recording session controller (`start|stop|status`).
+pub fn MockPhoneClient.record_json(
+    mut client: MockPhoneClient,
+    op: str,
+    output_path: str,
+    codec: str,
+) -> str needs { std.sys.Clock } fails { CoreError } {
+    let norm = ascii_lower(op.trim())
+    let eff_codec = if codec.trim().is_empty() { "hevc" } else { ascii_lower(codec.trim()) }
+    let now_ms = wall_epoch_ms()
+    if norm == "start" {
+        if !client.policy.allow_control {
+            fail CoreError.coded("CONTROL_DISABLED", "Starting screen recording requires --allow-control.")
+        }
+        client.recording = true
+        client.recording_codec = eff_codec.clone()
+        client.recording_started_ms = now_ms
+        client.recording_path = if output_path.trim().is_empty() {
+            std.path.join(client.runtime_dir, "recording-${now_ms}.mp4")
+        } else {
+            output_path.trim()
+        }
+    } else if norm == "stop" {
+        client.recording = false
+    }
+    let elapsed = if client.recording && now_ms >= client.recording_started_ms {
+        now_ms - client.recording_started_ms
+    } else {
+        0u64
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("operation", if norm.is_empty() { "status" } else { norm })
+    w.field_bool("recording", client.recording)
+    w.field_str("codec", client.recording_codec)
+    w.field_str("output_path", client.recording_path)
+    w.field_u64("elapsed_ms", elapsed)
+    w.end_object()
+    w.finish()
+}
+
+/// `push(source, destination)` — validate `allow_control` + local file readability & SHA-256.
+pub fn MockPhoneClient.push_json(
+    client: MockPhoneClient,
+    source: str,
+    destination: str,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    if !client.policy.allow_control {
+        fail CoreError.coded("CONTROL_DISABLED", "phone_push requires --allow-control.")
+    }
+    let src = source.trim()
+    let dst = destination.trim()
+    if src.is_empty() || dst.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "push requires non-empty 'source' and 'destination' paths.")
+    }
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("FILE_NOT_FOUND", "Unable to read local source file '${src}'."),
+    }
+    let digest = sha256_fips180_hex(bytes.view_of())
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("source", src)
+    w.field_str("destination", dst)
+    w.field_u64("transferred_bytes", bytes.len())
+    w.field_str("sha256", digest)
+    w.end_object()
+    w.finish()
+}
+
+/// `pull(source, destination)` — transfer file metadata / bytes to local destination.
+pub fn MockPhoneClient.pull_json(
+    client: MockPhoneClient,
+    source: str,
+    destination: str,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    let _ = client.observation_seq
+    let src = source.trim()
+    let dst = destination.trim()
+    if src.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "pull requires non-empty 'source' path.")
+    }
+    let bytes_len: u64 = 0u64
+    let exists = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let data = try {
+            std.sys.Fs.read(src)?
+        } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed reading '${src}'."),
+        }
+        bytes_len = data.len()
+        if !dst.is_empty() {
+            try {
+                std.sys.Fs.write(dst, data.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed writing '${dst}'."),
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("source", src)
+    w.field_str("destination", dst)
+    w.field_u64("transferred_bytes", bytes_len)
+    w.end_object()
+    w.finish()
+}
+
+/// `script(source, max_steps)` — run a script in the pure-Blood sandboxed JS/DSL engine.
+pub fn MockPhoneClient.script_json(
+    client: MockPhoneClient,
+    source: str,
+    max_steps: u64,
+) -> str needs { std.sys.Clock } fails { CoreError } {
+    let _ = client.observation_seq
+    let budget = ScriptBudget.default()
+    if max_steps > 0u64 {
+        budget.max_steps = max_steps
+    }
+    let res = eval_script_with_log(source, budget)?
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", res.ok)
+    w.field_str("engine", res.engine)
+    w.field_u64("steps_executed", res.steps_executed)
+    w.field_u64("elapsed_ms", res.elapsed_ms)
+    w.key("logs")
+    w.begin_array()
+    for i in 0..res.logs.len() {
+        w.str(res.logs[i])
+    }
+    w.end_array()
+    w.key("actions_invoked")
+    w.begin_array()
+    for i in 0..res.actions_invoked.len() {
+        w.str(res.actions_invoked[i])
+    }
+    w.end_array()
+    w.key("result")
+    let _ = try { w.raw(res.return_value_json)? } catch { std.json.Bad { .. } => w.str(res.return_value_json) }
+    w.end_object()
+    w.finish()
+}
+
+/// `eval(expression, max_steps)` — evaluate a single sandboxed expression (`phone_eval`).
+pub fn MockPhoneClient.eval_json(
+    client: MockPhoneClient,
+    expression: str,
+    max_steps: u64,
+) -> str fails { CoreError } {
+    let _ = client.observation_seq
+    let budget = ScriptBudget.default()
+    if max_steps > 0u64 {
+        budget.max_steps = max_steps
+    }
+    let val_json = eval_expression(expression, budget)?
+    let w = std.json.Writer.with_capacity(256 + val_json.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("engine", "blood-sandbox-js")
+    w.key("result")
+    let _ = try { w.raw(val_json)? } catch { std.json.Bad { .. } => w.str(val_json) }
+    w.end_object()
+    w.finish()
+}
+
+/// Shared zero-duplication JSON-RPC dispatcher used by both the UDS daemon and MCP server.
+/// Always returns a compact single-line JSON string (never throws).
+pub fn dispatch_rpc_json(
+    mut client: MockPhoneClient,
+    method: str,
+    params_json: str,
+    peer: PeerCredentials,
+) -> str needs { std.sys.Fs, std.sys.Clock, SessionHasher } {
+    let params: std.json.Value = if params_json.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        try {
+            std.json.Value.parse(params_json)?
+        } catch {
+            std.json.Bad { .. } => {
+                return CoreError.coded("INVALID_PARAMS", "params_json is not valid JSON").to_json_envelope()
+            }
+        }
+    }
+
+    let m = ascii_lower(method.trim())
+    let res: Result<str, CoreError> = try {
+        match m {
+            "ping" => "{\"ok\":true,\"pong\":true}",
+            "daemon_shutdown" => "{\"ok\":true,\"shutting_down\":true}",
+            "daemon_status" => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("daemon", "agent_iphone_core")
+                w.field_str("version", VERSION)
+                w.field("peer", peer)
+                w.end_object()
+                w.finish()
+            }
+            "status" | "phone_status" => client.status(),
+            "devices" | "phone_devices" => client.devices(),
+            "capabilities" | "phone_capabilities" => client.capabilities(),
+            "apps" | "phone_apps" => {
+                let query = json_field_str(params, "query")
+                let include_hidden = json_field_bool(params, "include_hidden", false)
+                let include_internal = json_field_bool(params, "include_internal", false)
+                client.apps(query, include_hidden, include_internal)
+            }
+            "icons" | "phone_icons" => client.icons(),
+            "read" | "read_ax" | "phone_read" => {
+                let app_only = json_field_bool(params, "app_only", false)
+                let include_offscreen = json_field_bool(params, "include_offscreen", false)
+                client.read_ax(app_only, include_offscreen)
+            }
+            "find" | "find_ax" | "phone_find" => {
+                let sel = match params.get_view("selector") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s,
+                        .None => v.encode(),
+                    },
+                    .None => "",
+                }
+                let limit = json_field_u64(params, "limit", 0u64)
+                client.find_ax(sel, limit)?
+            }
+            "observe" | "phone_observe" => {
+                let include_image = json_field_bool(params, "include_image", true)
+                let som = json_field_bool(params, "som", false)
+                let grid = json_field_bool(params, "grid", false)
+                let max_dim = json_field_u64(params, "max_dim", 852u64).to_u32()
+                let img_fmt = json_field_str(params, "image_format")
+                let img_q = json_field_u64(params, "image_quality", 80u64).to_u32()
+                client.observe(include_image, som, grid, max_dim, img_fmt, img_q)?
+            }
+            "act" | "phone_act" => {
+                let action = json_field_str(params, "action")
+                client.act(action, params_json)?
+            }
+            "batch" | "phone_batch" => {
+                let steps_str = match params.get_view("steps") {
+                    .Some(v) => v.encode(),
+                    .None => "[]",
+                }
+                client.batch(steps_str)?
+            }
+            "canvas_observe" | "phone_canvas" => {
+                let devices_spec = json_field_str(params, "devices")
+                let include_image = json_field_bool(params, "include_image", true)
+                client.canvas_observe(devices_spec, include_image)?
+            }
+            "canvas_act" => {
+                let devices_spec = json_field_str(params, "devices")
+                let actions_str = match params.get_view("actions") {
+                    .Some(v) => v.encode(),
+                    .None => "[]",
+                }
+                let emit_events = json_field_bool(params, "emit_events", false)
+                client.canvas_act(devices_spec, actions_str, emit_events)?
+            }
+            "control_lock" | "phone_control_lock" => {
+                let op_raw = json_field_str(params, "operation")
+                let op = if !op_raw.is_empty() {
+                    op_raw
+                } else {
+                    let act_raw = json_field_str(params, "action")
+                    if !act_raw.is_empty() { act_raw } else { json_field_str(params, "op") }
+                }
+                let owner = json_field_str(params, "owner")
+                let reason = json_field_str(params, "reason")
+                let ttl = json_field_u64(params, "ttl", DEFAULT_LOCK_TTL_SECS)
+                let session_key = json_field_str(params, "session_key")
+                client.control_lock(op, owner, reason, ttl, session_key)?
+            }
+            "pause" | "phone_pause" => {
+                let reason = json_field_str(params, "reason")
+                client.pause(reason)?
+            }
+            "resume" | "phone_resume" => client.resume()?,
+            "doctor" | "phone_doctor" => client.doctor(),
+            "journal" | "phone_journal" => {
+                let limit = json_field_u64(params, "limit", 50u64)
+                client.journal_json(limit)
+            }
+            "syslog" | "phone_syslog" => {
+                let since_seq = json_field_u64(params, "since_seq", 0u64)
+                let process = json_field_str(params, "process")
+                let level = json_field_str(params, "level")
+                let query = json_field_str(params, "query")
+                let limit = json_field_u64(params, "limit", 50u64)
+                client.syslog_json(since_seq, process, level, query, limit)
+            }
+            "crashes" | "phone_crashes" => {
+                let filename = json_field_str(params, "filename")
+                let raw_text = json_field_str(params, "raw_text")
+                client.crashes_json(filename, raw_text)
+            }
+            "audio" | "phone_audio" => {
+                let gate = json_field_f64(params, "silence_gate_dbfs", agent_iphone_protocol.DEFAULT_SILENCE_GATE_DBFS)
+                let sr = json_field_u64(params, "sample_rate", 16000u64).to_u32()
+                let amp = json_field_u64(params, "tone_amplitude", 0u64)
+                client.audio_json(gate, sr, amp)
+            }
+            "shadow_diff" | "phone_shadow_diff" => client.shadow_diff_json(),
+            "wait" | "phone_wait" => {
+                let sel = json_field_str(params, "selector")
+                let text = json_field_str(params, "text")
+                let timeout_ms = json_field_u64(params, "timeout_ms", 5000u64)
+                client.wait_json(sel, text, timeout_ms)?
+            }
+            "wait_auth" | "phone_wait_auth" => {
+                let timeout_ms = json_field_u64(params, "timeout_ms", 30000u64)
+                client.wait_auth_json(timeout_ms)
+            }
+            "wait_ready" | "phone_wait_ready" => {
+                let bundle = json_field_str(params, "bundle_id")
+                let timeout_ms = json_field_u64(params, "timeout_ms", 10000u64)
+                client.wait_ready_json(bundle, timeout_ms)
+            }
+            "record" | "phone_record" => {
+                let op = json_field_str(params, "action")
+                let eff_op = if op.is_empty() { json_field_str(params, "op") } else { op }
+                let out_path = json_field_str(params, "output")
+                let codec = json_field_str(params, "codec")
+                client.record_json(eff_op, out_path, codec)?
+            }
+            "push" | "phone_push" => {
+                let src = json_field_str(params, "source")
+                let dst = json_field_str(params, "destination")
+                client.push_json(src, dst)?
+            }
+            "pull" | "phone_pull" => {
+                let src = json_field_str(params, "source")
+                let dst = json_field_str(params, "destination")
+                client.pull_json(src, dst)?
+            }
+            "script" | "phone_script" => {
+                let src = json_field_str(params, "code")
+                let eff_src = if src.is_empty() { json_field_str(params, "script") } else { src }
+                let max_steps = json_field_u64(params, "max_steps", 1000u64)
+                client.script_json(eff_src, max_steps)?
+            }
+            "eval" | "phone_eval" => {
+                let expr = json_field_str(params, "code")
+                let eff_expr = if expr.is_empty() { json_field_str(params, "expression") } else { expr }
+                let max_steps = json_field_u64(params, "max_steps", 1000u64)
+                client.eval_json(eff_expr, max_steps)?
+            }
+            "clear_taint" => {
+                client.taint.record_observation("manual-clear-taint")
+                "{\"ok\":true,\"tainted\":false}"
+            }
+            _ => fail CoreError.coded("UNKNOWN_METHOD", "Unknown RPC method '${method}'"),
+        }
+    }
+    match res {
+        .Ok(out) => out,
+        .Err(err) => err.to_json_envelope(),
+    }
+}

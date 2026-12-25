@@ -1,0 +1,2225 @@
+namespace agent_iphone_core
+
+// Pure-Blood sandboxed JS/DSL script and expression engine powering `phone_script`,
+// `phone_eval`, `agent-iphone script`, and `agent-iphone scripts` without libquickjs.
+// Compiles a safe subset of JS/DSL to a flat stack-machine bytecode so evaluation
+// enforces deterministic step/output budgets with zero host I/O escape hatches.
+
+const SCR_ENGINE_NAME: str = "blood-sandbox-js"
+const SCR_MAX_SOURCE_BYTES: u64 = 262144u64
+const SCR_MAX_PARSE_DEPTH: u64 = 64u64
+const SCR_MAX_REPEAT_COUNT: u64 = 100000u64
+
+pub const DEFAULT_REPL_MEMORY_BYTES: u64 = 16777216u64
+pub const DEFAULT_REPL_IDLE_TTL_SECS: u64 = 600u64
+pub const MAX_REPL_SESSIONS: u64 = 16u64
+pub const ERR_SCRIPT_ASYNC_UNSUPPORTED: str = "SCRIPT_ASYNC_UNSUPPORTED"
+
+/// Resource ceilings for sandboxed script evaluation.
+@derive(std.Json)
+pub struct ScriptBudget {
+    pub max_steps: u64 = 1000u64
+    pub max_output_bytes: u64 = 65536u64
+    pub timeout_ms: u64 = 30000u64
+}
+
+pub fn ScriptBudget.default() -> ScriptBudget {
+    ScriptBudget {
+        max_steps: 1000u64,
+        max_output_bytes: 65536u64,
+        timeout_ms: 30000u64,
+    }
+}
+
+/// Outcome returned by `eval_script`, `eval_script_timed`, and `eval_script_with_log`.
+@derive(std.Json)
+pub struct ScriptResult {
+    pub ok: bool
+    pub engine: str
+    pub steps_executed: u64
+    pub logs: Vec<str>
+    pub actions_invoked: Vec<str>
+    pub return_value_json: str
+    pub elapsed_ms: u64
+}
+
+/// Built-in reusable automation script entry for `agent-iphone scripts`.
+@derive(std.Json)
+pub struct BuiltinScript {
+    pub name: str
+    pub description: str
+    pub category: str
+    pub read_only: bool
+    pub source: str
+}
+
+/// Return the catalog of built-in sandboxed scripts.
+pub fn builtin_scripts() -> Vec<BuiltinScript> {
+    let out: Vec<BuiltinScript> = Vec.new()
+    out.push(BuiltinScript {
+        name: "health-check",
+        description: "Verify device status and capture a quick observation summary.",
+        category: "diagnostics",
+        read_only: true,
+        source: "let st = phone.status(); assert(st != null, \"status unavailable\"); let obs = phone.observe(); log(\"health-check ok\"); return { status: st, observed: obs != null };",
+    })
+    out.push(BuiltinScript {
+        name: "screen-snapshot",
+        description: "Observe the current accessibility screen and log element count.",
+        category: "inspection",
+        read_only: true,
+        source: "let obs = phone.observe(); log(\"captured screen\"); return obs;",
+    })
+    out.push(BuiltinScript {
+        name: "dismiss-alerts",
+        description: "Scan for common system alert buttons (OK/Allow/Dismiss) and tap if present.",
+        category: "navigation",
+        read_only: false,
+        source: "let hit = phone.find(\"OK\"); if (hit != null) { phone.tap(\"OK\"); log(\"dismissed alert\"); } return hit != null;",
+    })
+    out.push(BuiltinScript {
+        name: "scroll-and-collect",
+        description: "Perform bounded downward scrolls and observe each screen.",
+        category: "inspection",
+        read_only: false,
+        source: "let count = 0; repeat(3) { phone.observe(); phone.scroll(\"down\"); count = count + 1; } log(\"scrolled\"); return count;",
+    })
+    out.push(BuiltinScript {
+        name: "app-launch-verify",
+        description: "Launch Settings, wait briefly, and verify device observation succeeds.",
+        category: "navigation",
+        read_only: false,
+        source: "phone.launch(\"com.apple.Preferences\"); phone.wait(500); let obs = phone.observe(); assert(obs != null, \"observe failed\"); return true;",
+    })
+    out
+}
+
+/// Look up a built-in script by exact name.
+pub fn find_builtin_script(name: str) -> Option<BuiltinScript> {
+    let list = builtin_scripts()
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+/// Return compact single-line JSON listing all built-in scripts.
+pub fn list_builtin_scripts_json() -> str {
+    let list = builtin_scripts()
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("engine", SCR_ENGINE_NAME)
+    w.field_u64("count", list.len())
+    w.key("scripts")
+    w.begin_array()
+    for i in 0u64..list.len() {
+        w.begin_object()
+        w.field_str("name", list[i].name)
+        w.field_str("description", list[i].description)
+        w.field_str("category", list[i].category)
+        w.field_bool("read_only", list[i].read_only)
+        w.field_str("source", list[i].source)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Sandbox Value Model
+// ---------------------------------------------------------------------------
+
+priv struct ScrEntry {
+    key: str
+    val: ScrVal
+}
+
+priv enum ScrVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<ScrVal>)
+    Obj(Vec<ScrEntry>)
+}
+
+priv fn scr_val_truthy(v: ScrVal) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => !std.f64.is_nan(n) && n != 0.0,
+        .Str(s) => s.len() > 0u64,
+        .Arr(_) => true,
+        .Obj(_) => true,
+    }
+}
+
+priv fn scr_val_write_json(mut w: std.json.Writer, v: ScrVal) {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Num(n) => {
+            if !std.f64.is_finite(n) {
+                w.null()
+            } else if std.f64.trunc(n) == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+                w.i64(n.to_i64())
+            } else {
+                w.f64(n)
+            }
+        },
+        .Str(s) => w.str(s),
+        .Arr(items) => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                scr_val_write_json(mut w, items[i])
+            }
+            w.end_array()
+        },
+        .Obj(entries) => {
+            w.begin_object()
+            for i in 0u64..entries.len() {
+                w.key(entries[i].key)
+                scr_val_write_json(mut w, entries[i].val)
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn scr_val_to_json(v: ScrVal) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    scr_val_write_json(mut w, v)
+    w.finish()
+}
+
+priv fn scr_val_to_display(v: ScrVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        other => scr_val_to_json(other),
+    }
+}
+
+priv fn scr_val_eq(a: ScrVal, b: ScrVal) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
+        .Arr(xs) => match b {
+            .Arr(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0u64..xs.len() {
+                    if !scr_val_eq(xs[i], ys[i]) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Obj(xs) => match b {
+            .Obj(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0u64..xs.len() {
+                    if xs[i].key != ys[i].key || !scr_val_eq(xs[i].val, ys[i].val) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn scr_val_from_json_value(jv: std.json.Value, depth: u64) -> ScrVal {
+    if depth > 64u64 {
+        return .Null
+    }
+    match jv {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let parsed = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 }
+            .Num(parsed)
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let arr: Vec<ScrVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                arr.push(scr_val_from_json_value(items.get(i), depth + 1u64))
+            }
+            .Arr(move arr)
+        },
+        .Object { keys, values } => {
+            let count = keys.len()
+            let entries: Vec<ScrEntry> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                if i < values.len() {
+                    entries.push(ScrEntry {
+                        key: keys.get(i).clone(),
+                        val: scr_val_from_json_value(values.get(i), depth + 1u64),
+                    })
+                }
+            }
+            .Obj(move entries)
+        },
+    }
+}
+
+priv fn scr_parse_json_to_val(raw: str) -> ScrVal {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        return .Null
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(bytes.view_of(), 64u64)
+    match move res {
+        .Ok(jv) => scr_val_from_json_value(jv, 0u64),
+        .Err(_) => .Str(raw.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+priv enum ScrTokKind {
+    Ident(str)
+    Num(f64)
+    Str(str)
+    Bool(bool)
+    Null
+    KwLet
+    KwConst
+    KwIf
+    KwElse
+    KwRepeat
+    KwWhile
+    KwReturn
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Dot
+    Colon
+    Assign
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    AndAnd
+    OrOr
+    Eof
+}
+
+priv struct ScrTok {
+    kind: ScrTokKind
+    pos: u64
+}
+
+priv fn scr_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn scr_is_ident_cont(b: u8) -> bool {
+    scr_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn scr_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn scr_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn scr_tokenize(source: str) -> Vec<ScrTok> fails { CoreError } {
+    if source.len() > SCR_MAX_SOURCE_BYTES {
+        fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "script source exceeds 256 KiB limit")
+    }
+    let bytes = std.bytes.of_str(source)
+    let n = bytes.len()
+    let toks: Vec<ScrTok> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        if scr_is_ws(b) {
+            i = i + 1u64
+            continue
+        }
+        // Line comment: // ...
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < n && bytes[i] != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        // JS block comment inside script text (slash-star ... star-slash)
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            i = i + 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if bytes[i] == 42u8 && bytes[i + 1u64] == 47u8 {
+                    i = i + 2u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed {
+                fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unterminated block comment in script")
+            }
+            continue
+        }
+        let start = i
+        // String literal: "..." or '...'
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i = i + 1u64
+            let out: Vec<u8> = Vec.new()
+            let closed = false
+            while i < n {
+                let c = bytes[i]
+                if c == quote {
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                if c == 92u8 {
+                    if i + 1u64 >= n {
+                        fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unterminated escape in string literal")
+                    }
+                    let esc = bytes[i + 1u64]
+                    if esc == 110u8 {
+                        out.push(10u8)
+                    } else if esc == 114u8 {
+                        out.push(13u8)
+                    } else if esc == 116u8 {
+                        out.push(9u8)
+                    } else if esc == 92u8 {
+                        out.push(92u8)
+                    } else if esc == 34u8 {
+                        out.push(34u8)
+                    } else if esc == 39u8 {
+                        out.push(39u8)
+                    } else {
+                        out.push(esc)
+                    }
+                    i = i + 2u64
+                } else {
+                    out.push(c)
+                    i = i + 1u64
+                }
+            }
+            if !closed {
+                fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unterminated string literal")
+            }
+            let text = std.text.from_utf8_lossy(out.view_of())
+            toks.push(ScrTok { kind: .Str(move text), pos: start })
+            continue
+        }
+        // Number literal
+        if scr_is_digit(b) {
+            let has_dot = false
+            while i < n {
+                let c = bytes[i]
+                if scr_is_digit(c) {
+                    i = i + 1u64
+                } else if c == 46u8 && !has_dot && i + 1u64 < n && scr_is_digit(bytes[i + 1u64]) {
+                    has_dot = true
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            let num_str: view str = source[start..i]
+            let parsed = try { std.num.parse_f64(num_str)? } catch {
+                std.Malformed { .. } => fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "invalid number literal: $num_str"),
+            }
+            toks.push(ScrTok { kind: .Num(parsed), pos: start })
+            continue
+        }
+        // Identifier or keyword
+        if scr_is_ident_start(b) {
+            while i < n && scr_is_ident_cont(bytes[i]) {
+                i = i + 1u64
+            }
+            let word: view str = source[start..i]
+            if word == "async" || word == "await" || word == "Promise" {
+                fail CoreError.with_hint(
+                    ERR_SCRIPT_ASYNC_UNSUPPORTED,
+                    "async/await/Promise syntax ('$word') is unsupported in synchronous sandbox scripts",
+                    "Remove async/await/Promise and invoke phone.<cmd>() synchronously.",
+                )
+            }
+            let kind: ScrTokKind = if word == "let" || word == "var" {
+                .KwLet
+            } else if word == "const" {
+                .KwConst
+            } else if word == "if" {
+                .KwIf
+            } else if word == "else" {
+                .KwElse
+            } else if word == "repeat" {
+                .KwRepeat
+            } else if word == "while" {
+                .KwWhile
+            } else if word == "return" {
+                .KwReturn
+            } else if word == "true" {
+                .Bool(true)
+            } else if word == "false" {
+                .Bool(false)
+            } else if word == "null" || word == "undefined" {
+                .Null
+            } else {
+                .Ident(word.to_owned())
+            }
+            toks.push(ScrTok { kind: move kind, pos: start })
+            continue
+        }
+        // Multi-character operators
+        if b == 61u8 {
+            if i + 2u64 < n && bytes[i + 1u64] == 61u8 && bytes[i + 2u64] == 61u8 {
+                toks.push(ScrTok { kind: .EqEq, pos: start })
+                i = i + 3u64
+            } else if i + 1u64 < n && bytes[i + 1u64] == 61u8 {
+                toks.push(ScrTok { kind: .EqEq, pos: start })
+                i = i + 2u64
+            } else {
+                toks.push(ScrTok { kind: .Assign, pos: start })
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 33u8 {
+            if i + 2u64 < n && bytes[i + 1u64] == 61u8 && bytes[i + 2u64] == 61u8 {
+                toks.push(ScrTok { kind: .NotEq, pos: start })
+                i = i + 3u64
+            } else if i + 1u64 < n && bytes[i + 1u64] == 61u8 {
+                toks.push(ScrTok { kind: .NotEq, pos: start })
+                i = i + 2u64
+            } else {
+                toks.push(ScrTok { kind: .Bang, pos: start })
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 60u8 {
+            if i + 1u64 < n && bytes[i + 1u64] == 61u8 {
+                toks.push(ScrTok { kind: .LtEq, pos: start })
+                i = i + 2u64
+            } else {
+                toks.push(ScrTok { kind: .Lt, pos: start })
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 62u8 {
+            if i + 1u64 < n && bytes[i + 1u64] == 61u8 {
+                toks.push(ScrTok { kind: .GtEq, pos: start })
+                i = i + 2u64
+            } else {
+                toks.push(ScrTok { kind: .Gt, pos: start })
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 38u8 && i + 1u64 < n && bytes[i + 1u64] == 38u8 {
+            toks.push(ScrTok { kind: .AndAnd, pos: start })
+            i = i + 2u64
+            continue
+        }
+        if b == 124u8 && i + 1u64 < n && bytes[i + 1u64] == 124u8 {
+            toks.push(ScrTok { kind: .OrOr, pos: start })
+            i = i + 2u64
+            continue
+        }
+        // Single-character punctuation & operators
+        if b == 40u8 {
+            toks.push(ScrTok { kind: .LParen, pos: start })
+        } else if b == 41u8 {
+            toks.push(ScrTok { kind: .RParen, pos: start })
+        } else if b == 123u8 {
+            toks.push(ScrTok { kind: .LBrace, pos: start })
+        } else if b == 125u8 {
+            toks.push(ScrTok { kind: .RBrace, pos: start })
+        } else if b == 91u8 {
+            toks.push(ScrTok { kind: .LBracket, pos: start })
+        } else if b == 93u8 {
+            toks.push(ScrTok { kind: .RBracket, pos: start })
+        } else if b == 44u8 {
+            toks.push(ScrTok { kind: .Comma, pos: start })
+        } else if b == 59u8 {
+            toks.push(ScrTok { kind: .Semi, pos: start })
+        } else if b == 46u8 {
+            toks.push(ScrTok { kind: .Dot, pos: start })
+        } else if b == 58u8 {
+            toks.push(ScrTok { kind: .Colon, pos: start })
+        } else if b == 43u8 {
+            toks.push(ScrTok { kind: .Plus, pos: start })
+        } else if b == 45u8 {
+            toks.push(ScrTok { kind: .Minus, pos: start })
+        } else if b == 42u8 {
+            toks.push(ScrTok { kind: .Star, pos: start })
+        } else if b == 47u8 {
+            toks.push(ScrTok { kind: .Slash, pos: start })
+        } else if b == 37u8 {
+            toks.push(ScrTok { kind: .Percent, pos: start })
+        } else {
+            fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unexpected character byte $b at offset $start")
+        }
+        i = i + 1u64
+    }
+    toks.push(ScrTok { kind: .Eof, pos: n })
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Machine Bytecode Compiler
+// ---------------------------------------------------------------------------
+
+priv enum ScrOp {
+    PushNull
+    PushBool { value: bool }
+    PushNum { value: f64 }
+    PushStr { value: str }
+    MakeArray { count: u64 }
+    MakeObject { count: u64 }
+    LoadVar { name: str }
+    DeclareVar { name: str }
+    StoreVar { name: str }
+    GetProp { field: str }
+    GetIndex
+    UnaryNeg
+    UnaryNot
+    BinAdd
+    BinSub
+    BinMul
+    BinDiv
+    BinMod
+    BinEq
+    BinNe
+    BinLt
+    BinLe
+    BinGt
+    BinGe
+    Jump { target: u64 }
+    JumpIfFalse { target: u64 }
+    JumpIfFalsePeek { target: u64 }
+    JumpIfTruePeek { target: u64 }
+    Pop
+    PopToLast
+    ReturnVal
+    CallLog { argc: u64 }
+    CallAssert { argc: u64 }
+    CallPhone { cmd: str, argc: u64 }
+    RepeatInit { slot: u64 }
+    RepeatCheck { slot: u64, exit_target: u64 }
+}
+
+priv struct ScrProgram {
+    ops: Vec<ScrOp>
+    loop_slots: u64
+}
+
+priv struct ScrCompiler {
+    toks: Vec<ScrTok>
+    idx: u64
+    ops: Vec<ScrOp>
+    loop_slots: u64
+    depth: u64
+}
+
+priv fn scr_is_allowed_phone_cmd(cmd: str) -> bool {
+    cmd == "observe"
+        || cmd == "status"
+        || cmd == "read"
+        || cmd == "readTree"
+        || cmd == "find"
+        || cmd == "tap"
+        || cmd == "doubleTap"
+        || cmd == "longPress"
+        || cmd == "swipe"
+        || cmd == "scroll"
+        || cmd == "scrollUntil"
+        || cmd == "type"
+        || cmd == "key"
+        || cmd == "launch"
+        || cmd == "open"
+        || cmd == "openUrl"
+        || cmd == "terminate"
+        || cmd == "wait"
+        || cmd == "sleep"
+        || cmd == "apps"
+        || cmd == "double_tap"
+        || cmd == "long_press"
+        || cmd == "fill"
+        || cmd == "home"
+        || cmd == "button"
+        || cmd == "log"
+        || cmd == "help"
+        || cmd == "appGuide"
+        || cmd == "axAction"
+        || cmd == "clipboardGet"
+        || cmd == "clipboardSet"
+        || cmd == "replStatus"
+        || cmd == "replReset"
+        || cmd == "taintStatus"
+        || cmd == "yieldStatus"
+}
+
+priv fn scr_peek_is_eof(c: ScrCompiler) -> bool {
+    if c.idx >= c.toks.len() {
+        return true
+    }
+    c.toks[c.idx].kind is .Eof
+}
+
+priv fn scr_consume_semi_opt(mut c: ScrCompiler) {
+    while !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Semi) {
+        c.idx = c.idx + 1u64
+    }
+}
+
+priv fn scr_expect_lparen(mut c: ScrCompiler) fails { CoreError } {
+    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .LParen) {
+        c.idx = c.idx + 1u64
+        return ()
+    }
+    fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected '('")
+}
+
+priv fn scr_expect_rparen(mut c: ScrCompiler) fails { CoreError } {
+    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RParen) {
+        c.idx = c.idx + 1u64
+        return ()
+    }
+    fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected ')'")
+}
+
+priv fn scr_expect_lbrace(mut c: ScrCompiler) fails { CoreError } {
+    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .LBrace) {
+        c.idx = c.idx + 1u64
+        return ()
+    }
+    fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected '{'")
+}
+
+priv fn scr_expect_rbrace(mut c: ScrCompiler) fails { CoreError } {
+    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RBrace) {
+        c.idx = c.idx + 1u64
+        return ()
+    }
+    fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected '}'")
+}
+
+priv fn scr_expect_ident(mut c: ScrCompiler) -> str fails { CoreError } {
+    if c.idx < c.toks.len() {
+        match c.toks[c.idx].kind {
+            .Ident(name) => {
+                let owned = name.clone()
+                c.idx = c.idx + 1u64
+                return owned
+            },
+            _ => (),
+        }
+    }
+    fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected identifier")
+}
+
+priv fn scr_enter_depth(mut c: ScrCompiler) fails { CoreError } {
+    c.depth = c.depth + 1u64
+    if c.depth > SCR_MAX_PARSE_DEPTH {
+        fail CoreError.coded("SCRIPT_DEPTH_EXCEEDED", "script nesting exceeds maximum depth (64)")
+    }
+}
+
+priv fn scr_leave_depth(mut c: ScrCompiler) {
+    if c.depth > 0u64 {
+        c.depth = c.depth - 1u64
+    }
+}
+
+priv fn scr_patch_jump(mut c: ScrCompiler, op_idx: u64, target: u64) {
+    let old = c.ops[op_idx].clone()
+    let patched: ScrOp = match old {
+        .Jump { .. } => .Jump { target },
+        .JumpIfFalse { .. } => .JumpIfFalse { target },
+        .JumpIfFalsePeek { .. } => .JumpIfFalsePeek { target },
+        .JumpIfTruePeek { .. } => .JumpIfTruePeek { target },
+        .RepeatCheck { slot, .. } => .RepeatCheck { slot, exit_target: target },
+        other => other,
+    }
+    let _ = std.mem.replace(mut c.ops[op_idx], move patched)
+}
+
+priv fn scr_parse_block(mut c: ScrCompiler) fails { CoreError } {
+    scr_enter_depth(mut c)?
+    scr_expect_lbrace(mut c)?
+    while !scr_peek_is_eof(c) && !(c.toks[c.idx].kind is .RBrace) {
+        scr_parse_stmt(mut c)?
+    }
+    scr_expect_rbrace(mut c)?
+    scr_leave_depth(mut c)
+}
+
+priv fn scr_parse_stmt(mut c: ScrCompiler) fails { CoreError } {
+    scr_enter_depth(mut c)?
+    scr_consume_semi_opt(mut c)
+    if scr_peek_is_eof(c) {
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // let / const declaration
+    if (c.toks[c.idx].kind is .KwLet) || (c.toks[c.idx].kind is .KwConst) {
+        c.idx = c.idx + 1u64
+        let name = scr_expect_ident(mut c)?
+        if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Assign) {
+            c.idx = c.idx + 1u64
+            scr_parse_expr(mut c)?
+        } else {
+            c.ops.push(.PushNull)
+        }
+        c.ops.push(.DeclareVar { name })
+        scr_consume_semi_opt(mut c)
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // if (cond) { ... } [else ...]
+    if c.toks[c.idx].kind is .KwIf {
+        c.idx = c.idx + 1u64
+        scr_expect_lparen(mut c)?
+        scr_parse_expr(mut c)?
+        scr_expect_rparen(mut c)?
+        let jf_idx = c.ops.len()
+        c.ops.push(.JumpIfFalse { target: 0u64 })
+        scr_parse_block(mut c)?
+        if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .KwElse) {
+            c.idx = c.idx + 1u64
+            let jend_idx = c.ops.len()
+            c.ops.push(.Jump { target: 0u64 })
+            scr_patch_jump(mut c, jf_idx, c.ops.len())
+            if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .KwIf) {
+                scr_parse_stmt(mut c)?
+            } else {
+                scr_parse_block(mut c)?
+            }
+            scr_patch_jump(mut c, jend_idx, c.ops.len())
+        } else {
+            scr_patch_jump(mut c, jf_idx, c.ops.len())
+        }
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // repeat(N) { ... }
+    if c.toks[c.idx].kind is .KwRepeat {
+        c.idx = c.idx + 1u64
+        scr_expect_lparen(mut c)?
+        scr_parse_expr(mut c)?
+        scr_expect_rparen(mut c)?
+        let slot = c.loop_slots
+        c.loop_slots = c.loop_slots + 1u64
+        c.ops.push(.RepeatInit { slot })
+        let loop_head = c.ops.len()
+        c.ops.push(.RepeatCheck { slot, exit_target: 0u64 })
+        scr_parse_block(mut c)?
+        c.ops.push(.Jump { target: loop_head })
+        scr_patch_jump(mut c, loop_head, c.ops.len())
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // while (cond) { ... }
+    if c.toks[c.idx].kind is .KwWhile {
+        c.idx = c.idx + 1u64
+        let loop_head = c.ops.len()
+        scr_expect_lparen(mut c)?
+        scr_parse_expr(mut c)?
+        scr_expect_rparen(mut c)?
+        let jf_idx = c.ops.len()
+        c.ops.push(.JumpIfFalse { target: 0u64 })
+        scr_parse_block(mut c)?
+        c.ops.push(.Jump { target: loop_head })
+        scr_patch_jump(mut c, jf_idx, c.ops.len())
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // return [expr]
+    if c.toks[c.idx].kind is .KwReturn {
+        c.idx = c.idx + 1u64
+        if scr_peek_is_eof(c) || (c.toks[c.idx].kind is .Semi) || (c.toks[c.idx].kind is .RBrace) {
+            c.ops.push(.PushNull)
+        } else {
+            scr_parse_expr(mut c)?
+        }
+        c.ops.push(.ReturnVal)
+        scr_consume_semi_opt(mut c)
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // Standalone block { ... }
+    if c.toks[c.idx].kind is .LBrace {
+        scr_parse_block(mut c)?
+        scr_leave_depth(mut c)
+        return ()
+    }
+    // Assignment statement: ident = expr
+    if c.idx + 1u64 < c.toks.len() && (c.toks[c.idx + 1u64].kind is .Assign) {
+        match c.toks[c.idx].kind {
+            .Ident(name) => {
+                let target_name = name.clone()
+                c.idx = c.idx + 2u64
+                scr_parse_expr(mut c)?
+                c.ops.push(.StoreVar { name: target_name })
+                scr_consume_semi_opt(mut c)
+                scr_leave_depth(mut c)
+                return ()
+            },
+            _ => (),
+        }
+    }
+    // Expression statement
+    scr_parse_expr(mut c)?
+    c.ops.push(.PopToLast)
+    scr_consume_semi_opt(mut c)
+    scr_leave_depth(mut c)
+}
+
+priv fn scr_parse_expr(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_or(mut c)?
+}
+
+priv fn scr_parse_or(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_and(mut c)?
+    while !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .OrOr) {
+        c.idx = c.idx + 1u64
+        let j_idx = c.ops.len()
+        c.ops.push(.JumpIfTruePeek { target: 0u64 })
+        scr_parse_and(mut c)?
+        scr_patch_jump(mut c, j_idx, c.ops.len())
+    }
+}
+
+priv fn scr_parse_and(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_eq(mut c)?
+    while !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .AndAnd) {
+        c.idx = c.idx + 1u64
+        let j_idx = c.ops.len()
+        c.ops.push(.JumpIfFalsePeek { target: 0u64 })
+        scr_parse_eq(mut c)?
+        scr_patch_jump(mut c, j_idx, c.ops.len())
+    }
+}
+
+priv fn scr_parse_eq(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_rel(mut c)?
+    while !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .EqEq {
+            c.idx = c.idx + 1u64
+            scr_parse_rel(mut c)?
+            c.ops.push(.BinEq)
+        } else if c.toks[c.idx].kind is .NotEq {
+            c.idx = c.idx + 1u64
+            scr_parse_rel(mut c)?
+            c.ops.push(.BinNe)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn scr_parse_rel(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_add(mut c)?
+    while !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .Lt {
+            c.idx = c.idx + 1u64
+            scr_parse_add(mut c)?
+            c.ops.push(.BinLt)
+        } else if c.toks[c.idx].kind is .LtEq {
+            c.idx = c.idx + 1u64
+            scr_parse_add(mut c)?
+            c.ops.push(.BinLe)
+        } else if c.toks[c.idx].kind is .Gt {
+            c.idx = c.idx + 1u64
+            scr_parse_add(mut c)?
+            c.ops.push(.BinGt)
+        } else if c.toks[c.idx].kind is .GtEq {
+            c.idx = c.idx + 1u64
+            scr_parse_add(mut c)?
+            c.ops.push(.BinGe)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn scr_parse_add(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_mul(mut c)?
+    while !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .Plus {
+            c.idx = c.idx + 1u64
+            scr_parse_mul(mut c)?
+            c.ops.push(.BinAdd)
+        } else if c.toks[c.idx].kind is .Minus {
+            c.idx = c.idx + 1u64
+            scr_parse_mul(mut c)?
+            c.ops.push(.BinSub)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn scr_parse_mul(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_unary(mut c)?
+    while !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .Star {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            c.ops.push(.BinMul)
+        } else if c.toks[c.idx].kind is .Slash {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            c.ops.push(.BinDiv)
+        } else if c.toks[c.idx].kind is .Percent {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            c.ops.push(.BinMod)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn scr_parse_unary(mut c: ScrCompiler) fails { CoreError } {
+    scr_enter_depth(mut c)?
+    if !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .Minus {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            c.ops.push(.UnaryNeg)
+            scr_leave_depth(mut c)
+            return ()
+        }
+        if c.toks[c.idx].kind is .Plus {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            scr_leave_depth(mut c)
+            return ()
+        }
+        if c.toks[c.idx].kind is .Bang {
+            c.idx = c.idx + 1u64
+            scr_parse_unary(mut c)?
+            c.ops.push(.UnaryNot)
+            scr_leave_depth(mut c)
+            return ()
+        }
+    }
+    scr_parse_postfix(mut c)?
+    scr_leave_depth(mut c)
+}
+
+priv fn scr_parse_call_args(mut c: ScrCompiler) -> u64 fails { CoreError } {
+    scr_expect_lparen(mut c)?
+    let argc = 0u64
+    if !scr_peek_is_eof(c) && !(c.toks[c.idx].kind is .RParen) {
+        while true {
+            scr_parse_expr(mut c)?
+            argc = argc + 1u64
+            if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Comma) {
+                c.idx = c.idx + 1u64
+                if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RParen) {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    scr_expect_rparen(mut c)?
+    argc
+}
+
+priv fn scr_parse_postfix(mut c: ScrCompiler) fails { CoreError } {
+    scr_parse_primary(mut c)?
+    while !scr_peek_is_eof(c) {
+        if c.toks[c.idx].kind is .Dot {
+            c.idx = c.idx + 1u64
+            let field = scr_expect_ident(mut c)?
+            c.ops.push(.GetProp { field })
+        } else if c.toks[c.idx].kind is .LBracket {
+            c.idx = c.idx + 1u64
+            scr_parse_expr(mut c)?
+            if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RBracket) {
+                c.idx = c.idx + 1u64
+            } else {
+                fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected ']'")
+            }
+            c.ops.push(.GetIndex)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn scr_parse_primary(mut c: ScrCompiler) fails { CoreError } {
+    if scr_peek_is_eof(c) {
+        fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unexpected end of script")
+    }
+    let tok_kind = c.toks[c.idx].kind.clone()
+    match tok_kind {
+        .Null => {
+            c.idx = c.idx + 1u64
+            c.ops.push(.PushNull)
+        },
+        .Bool(b) => {
+            c.idx = c.idx + 1u64
+            c.ops.push(.PushBool { value: b })
+        },
+        .Num(n) => {
+            c.idx = c.idx + 1u64
+            c.ops.push(.PushNum { value: n })
+        },
+        .Str(s) => {
+            c.idx = c.idx + 1u64
+            c.ops.push(.PushStr { value: s.clone() })
+        },
+        .LParen => {
+            c.idx = c.idx + 1u64
+            scr_parse_expr(mut c)?
+            scr_expect_rparen(mut c)?
+        },
+        .LBracket => {
+            c.idx = c.idx + 1u64
+            let count = 0u64
+            if !scr_peek_is_eof(c) && !(c.toks[c.idx].kind is .RBracket) {
+                while true {
+                    scr_parse_expr(mut c)?
+                    count = count + 1u64
+                    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Comma) {
+                        c.idx = c.idx + 1u64
+                        if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RBracket) {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RBracket) {
+                c.idx = c.idx + 1u64
+            } else {
+                fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected ']'")
+            }
+            c.ops.push(.MakeArray { count })
+        },
+        .LBrace => {
+            c.idx = c.idx + 1u64
+            let count = 0u64
+            if !scr_peek_is_eof(c) && !(c.toks[c.idx].kind is .RBrace) {
+                while true {
+                    let key: str = match c.toks[c.idx].kind.clone() {
+                        .Ident(k) => {
+                            c.idx = c.idx + 1u64
+                            k.clone()
+                        },
+                        .Str(k) => {
+                            c.idx = c.idx + 1u64
+                            k.clone()
+                        },
+                        _ => fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected object key"),
+                    }
+                    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Colon) {
+                        c.idx = c.idx + 1u64
+                    } else {
+                        fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "expected ':' after object key")
+                    }
+                    c.ops.push(.PushStr { value: key })
+                    scr_parse_expr(mut c)?
+                    count = count + 1u64
+                    if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .Comma) {
+                        c.idx = c.idx + 1u64
+                        if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .RBrace) {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            scr_expect_rbrace(mut c)?
+            c.ops.push(.MakeObject { count })
+        },
+        .Ident(name) => {
+            c.idx = c.idx + 1u64
+            // Built-in free calls: log(...), assert(...)
+            if !scr_peek_is_eof(c) && (c.toks[c.idx].kind is .LParen) {
+                let argc = scr_parse_call_args(mut c)?
+                if name == "log" {
+                    c.ops.push(.CallLog { argc })
+                } else if name == "assert" {
+                    c.ops.push(.CallAssert { argc })
+                } else {
+                    fail CoreError.coded("SCRIPT_UNSUPPORTED_CALL", "sandbox denies call to '$name(...)'")
+                }
+                return ()
+            }
+            // Built-in namespace calls: phone.<cmd>(...) and console.log(...)
+            if (name == "phone" || name == "console")
+                && c.idx + 2u64 < c.toks.len()
+                && (c.toks[c.idx].kind is .Dot)
+                && (c.toks[c.idx + 2u64].kind is .LParen)
+            {
+                c.idx = c.idx + 1u64
+                let method = scr_expect_ident(mut c)?
+                let argc = scr_parse_call_args(mut c)?
+                if name == "console" {
+                    if method == "log" {
+                        c.ops.push(.CallLog { argc })
+                        return ()
+                    }
+                    fail CoreError.coded("SCRIPT_UNSUPPORTED_CALL", "unsupported console method: $method")
+                }
+                if !scr_is_allowed_phone_cmd(method) {
+                    fail CoreError.coded("SCRIPT_UNKNOWN_COMMAND", "unknown phone.<cmd>: $method")
+                }
+                c.ops.push(.CallPhone { cmd: method, argc })
+                return ()
+            }
+            c.ops.push(.LoadVar { name: name.clone() })
+        },
+        _ => fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "unexpected token in expression"),
+    }
+}
+
+priv fn scr_compile_program(source: str) -> ScrProgram fails { CoreError } {
+    let toks = scr_tokenize(source)?
+    let c = ScrCompiler {
+        toks: move toks,
+        idx: 0u64,
+        ops: Vec.new(),
+        loop_slots: 0u64,
+        depth: 0u64,
+    }
+    while !scr_peek_is_eof(c) {
+        scr_parse_stmt(mut c)?
+    }
+    ScrProgram { ops: move c.ops, loop_slots: c.loop_slots }
+}
+
+priv fn scr_compile_expression(expr: str) -> ScrProgram fails { CoreError } {
+    let toks = scr_tokenize(expr)?
+    let c = ScrCompiler {
+        toks: move toks,
+        idx: 0u64,
+        ops: Vec.new(),
+        loop_slots: 0u64,
+        depth: 0u64,
+    }
+    scr_parse_expr(mut c)?
+    scr_consume_semi_opt(mut c)
+    if !scr_peek_is_eof(c) {
+        fail CoreError.coded("SCRIPT_SYNTAX_ERROR", "trailing tokens in expression")
+    }
+    c.ops.push(.ReturnVal)
+    ScrProgram { ops: move c.ops, loop_slots: c.loop_slots }
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Machine Virtual Machine (Zero Closure Forwarding)
+// ---------------------------------------------------------------------------
+
+priv struct ScrVar {
+    name: str
+    val: ScrVal
+}
+
+priv enum ScrStepOut {
+    Done
+    PhoneCall { cmd: str, args_json: str }
+}
+
+priv struct ScrVm {
+    prog: ScrProgram
+    budget: ScriptBudget
+    pc: u64
+    steps: u64
+    output_bytes: u64
+    stack: Vec<ScrVal>
+    vars: Vec<ScrVar>
+    loop_counters: Vec<u64>
+    logs: Vec<str>
+    actions_invoked: Vec<str>
+    last_val: ScrVal
+    returned: bool
+}
+
+priv fn scr_vm_new(move prog: ScrProgram, budget: ScriptBudget) -> ScrVm {
+    let counters: Vec<u64> = Vec.with_capacity(prog.loop_slots)
+    for _ in 0u64..prog.loop_slots {
+        counters.push(0u64)
+    }
+    ScrVm {
+        prog: move prog,
+        budget: budget.clone(),
+        pc: 0u64,
+        steps: 0u64,
+        output_bytes: 0u64,
+        stack: Vec.new(),
+        vars: Vec.new(),
+        loop_counters: move counters,
+        logs: Vec.new(),
+        actions_invoked: Vec.new(),
+        last_val: .Null,
+        returned: false,
+    }
+}
+
+priv fn scr_vm_pop(mut vm: ScrVm) -> ScrVal fails { CoreError } {
+    if vm.stack.len() == 0u64 {
+        fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "evaluation stack underflow")
+    }
+    let idx = vm.stack.len() - 1u64
+    let v = vm.stack[idx].clone()
+    vm.stack.truncate(idx)
+    v
+}
+
+priv fn scr_vm_pop_args(mut vm: ScrVm, argc: u64) -> Vec<ScrVal> fails { CoreError } {
+    if vm.stack.len() < argc {
+        fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "argument stack underflow")
+    }
+    let start = vm.stack.len() - argc
+    let out: Vec<ScrVal> = Vec.with_capacity(argc)
+    for i in start..vm.stack.len() {
+        out.push(vm.stack[i].clone())
+    }
+    vm.stack.truncate(start)
+    out
+}
+
+priv fn scr_vm_get_var(vm: ScrVm, name: str) -> ScrVal fails { CoreError } {
+    let i = vm.vars.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if vm.vars[i].name == name {
+            return vm.vars[i].val.clone()
+        }
+    }
+    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "undefined variable '$name'")
+}
+
+priv fn scr_vm_set_var(mut vm: ScrVm, name: str, move val: ScrVal, create_if_missing: bool) fails { CoreError } {
+    let i = vm.vars.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if vm.vars[i].name == name {
+            let _ = std.mem.replace(mut vm.vars[i], ScrVar { name: name.clone(), val: move val })
+            return ()
+        }
+    }
+    if create_if_missing {
+        vm.vars.push(ScrVar { name: name.clone(), val: move val })
+        return ()
+    }
+    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "assignment to undeclared variable '$name'")
+}
+
+priv fn scr_vm_require_num(v: ScrVal, op_name: str) -> f64 fails { CoreError } {
+    match v {
+        .Num(n) => n,
+        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "operator '$op_name' requires numeric operands"),
+    }
+}
+
+priv fn scr_encode_phone_args(args: Vec<ScrVal>) -> str {
+    if args.len() == 0u64 {
+        return "{}"
+    }
+    if args.len() == 1u64 {
+        return scr_val_to_json(args[0u64])
+    }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_array()
+    for i in 0u64..args.len() {
+        scr_val_write_json(mut w, args[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn scr_vm_run_until_yield(mut vm: ScrVm) -> ScrStepOut fails { CoreError } {
+    while vm.pc < vm.prog.ops.len() && !vm.returned {
+        if vm.steps >= vm.budget.max_steps {
+            fail CoreError.with_hint(
+                "SCRIPT_BUDGET_EXCEEDED",
+                "script exceeded max_steps budget (${vm.budget.max_steps})",
+                "Simplify the loop or raise ScriptBudget.max_steps.",
+            )
+        }
+        vm.steps = vm.steps + 1u64
+        let op = vm.prog.ops[vm.pc].clone()
+        vm.pc = vm.pc + 1u64
+
+        match op {
+            .PushNull => vm.stack.push(.Null),
+            .PushBool { value } => vm.stack.push(.Bool(value)),
+            .PushNum { value } => vm.stack.push(.Num(value)),
+            .PushStr { value } => vm.stack.push(.Str(value.clone())),
+            .MakeArray { count } => {
+                let items = scr_vm_pop_args(mut vm, count)?
+                vm.stack.push(.Arr(move items))
+            },
+            .MakeObject { count } => {
+                let raw = scr_vm_pop_args(mut vm, count * 2u64)?
+                let entries: Vec<ScrEntry> = Vec.with_capacity(count)
+                let i = 0u64
+                while i + 1u64 < raw.len() {
+                    let k = scr_val_to_display(raw[i])
+                    entries.push(ScrEntry { key: k, val: raw[i + 1u64].clone() })
+                    i = i + 2u64
+                }
+                vm.stack.push(.Obj(move entries))
+            },
+            .LoadVar { name } => {
+                let v = scr_vm_get_var(vm, name)?
+                vm.stack.push(move v)
+            },
+            .DeclareVar { name } => {
+                let v = scr_vm_pop(mut vm)?
+                scr_vm_set_var(mut vm, name, move v, true)?
+            },
+            .StoreVar { name } => {
+                let v = scr_vm_pop(mut vm)?
+                scr_vm_set_var(mut vm, name, move v, false)?
+            },
+            .GetProp { field } => {
+                let target = scr_vm_pop(mut vm)?
+                let res: ScrVal = match target {
+                    .Obj(entries) => {
+                        let found: ScrVal = .Null
+                        for i in 0u64..entries.len() {
+                            if entries[i].key == field {
+                                found = entries[i].val.clone()
+                                break
+                            }
+                        }
+                        found
+                    },
+                    .Arr(items) => {
+                        if field == "length" {
+                            .Num(items.len().to_f64())
+                        } else {
+                            .Null
+                        }
+                    },
+                    .Str(s) => {
+                        if field == "length" {
+                            .Num(s.len().to_f64())
+                        } else {
+                            .Null
+                        }
+                    },
+                    _ => .Null,
+                }
+                vm.stack.push(move res)
+            },
+            .GetIndex => {
+                let idx_val = scr_vm_pop(mut vm)?
+                let target = scr_vm_pop(mut vm)?
+                let res: ScrVal = match target {
+                    .Arr(items) => match idx_val {
+                        .Num(n) => {
+                            if std.f64.is_finite(n) && n >= 0.0 {
+                                let idx = n.to_u64()
+                                if idx < items.len() {
+                                    items[idx].clone()
+                                } else {
+                                    .Null
+                                }
+                            } else {
+                                .Null
+                            }
+                        },
+                        _ => .Null,
+                    },
+                    .Obj(entries) => {
+                        let key = scr_val_to_display(idx_val)
+                        let found: ScrVal = .Null
+                        for i in 0u64..entries.len() {
+                            if entries[i].key == key {
+                                found = entries[i].val.clone()
+                                break
+                            }
+                        }
+                        found
+                    },
+                    _ => .Null,
+                }
+                vm.stack.push(move res)
+            },
+            .UnaryNeg => {
+                let v = scr_vm_pop(mut vm)?
+                let n = scr_vm_require_num(v, "-")?
+                vm.stack.push(.Num(0.0 - n))
+            },
+            .UnaryNot => {
+                let v = scr_vm_pop(mut vm)?
+                vm.stack.push(.Bool(!scr_val_truthy(v)))
+            },
+            .BinAdd => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                let out: ScrVal = match lhs {
+                    .Str(ls) => .Str("${ls}${scr_val_to_display(rhs)}"),
+                    .Num(ln) => match rhs {
+                        .Num(rn) => .Num(ln + rn),
+                        .Str(rs) => .Str("${scr_val_to_display(.Num(ln))}${rs}"),
+                        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "invalid operands for '+'"),
+                    },
+                    _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "invalid operands for '+'"),
+                }
+                vm.stack.push(move out)
+            },
+            .BinSub => {
+                let rhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "-")?
+                let lhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "-")?
+                vm.stack.push(.Num(lhs - rhs))
+            },
+            .BinMul => {
+                let rhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "*")?
+                let lhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "*")?
+                vm.stack.push(.Num(lhs * rhs))
+            },
+            .BinDiv => {
+                let rhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "/")?
+                let lhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "/")?
+                if rhs == 0.0 {
+                    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "division by zero")
+                }
+                vm.stack.push(.Num(lhs / rhs))
+            },
+            .BinMod => {
+                let rhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "%")?
+                let lhs = scr_vm_require_num(scr_vm_pop(mut vm)?, "%")?
+                if rhs == 0.0 {
+                    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "modulo by zero")
+                }
+                vm.stack.push(.Num(lhs % rhs))
+            },
+            .BinEq => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                vm.stack.push(.Bool(scr_val_eq(lhs, rhs)))
+            },
+            .BinNe => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                vm.stack.push(.Bool(!scr_val_eq(lhs, rhs)))
+            },
+            .BinLt => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                let ok = match lhs {
+                    .Num(a) => a < scr_vm_require_num(rhs, "<")?,
+                    .Str(a) => match rhs {
+                        .Str(b) => std.text.cmp(a, b) is .Less,
+                        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "cannot compare str with non-str"),
+                    },
+                    _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "operator '<' requires numbers or strings"),
+                }
+                vm.stack.push(.Bool(ok))
+            },
+            .BinLe => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                let ok = match lhs {
+                    .Num(a) => a <= scr_vm_require_num(rhs, "<=")?,
+                    .Str(a) => match rhs {
+                        .Str(b) => !(std.text.cmp(a, b) is .Greater),
+                        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "cannot compare str with non-str"),
+                    },
+                    _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "operator '<=' requires numbers or strings"),
+                }
+                vm.stack.push(.Bool(ok))
+            },
+            .BinGt => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                let ok = match lhs {
+                    .Num(a) => a > scr_vm_require_num(rhs, ">")?,
+                    .Str(a) => match rhs {
+                        .Str(b) => std.text.cmp(a, b) is .Greater,
+                        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "cannot compare str with non-str"),
+                    },
+                    _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "operator '>' requires numbers or strings"),
+                }
+                vm.stack.push(.Bool(ok))
+            },
+            .BinGe => {
+                let rhs = scr_vm_pop(mut vm)?
+                let lhs = scr_vm_pop(mut vm)?
+                let ok = match lhs {
+                    .Num(a) => a >= scr_vm_require_num(rhs, ">=")?,
+                    .Str(a) => match rhs {
+                        .Str(b) => !(std.text.cmp(a, b) is .Less),
+                        _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "cannot compare str with non-str"),
+                    },
+                    _ => fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "operator '>=' requires numbers or strings"),
+                }
+                vm.stack.push(.Bool(ok))
+            },
+            .Jump { target } => {
+                vm.pc = target
+            },
+            .JumpIfFalse { target } => {
+                let v = scr_vm_pop(mut vm)?
+                if !scr_val_truthy(v) {
+                    vm.pc = target
+                }
+            },
+            .JumpIfFalsePeek { target } => {
+                if vm.stack.len() == 0u64 {
+                    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "stack underflow on '&&'")
+                }
+                let top_idx = vm.stack.len() - 1u64
+                if !scr_val_truthy(vm.stack[top_idx]) {
+                    vm.pc = target
+                } else {
+                    vm.stack.truncate(top_idx)
+                }
+            },
+            .JumpIfTruePeek { target } => {
+                if vm.stack.len() == 0u64 {
+                    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "stack underflow on '||'")
+                }
+                let top_idx = vm.stack.len() - 1u64
+                if scr_val_truthy(vm.stack[top_idx]) {
+                    vm.pc = target
+                } else {
+                    vm.stack.truncate(top_idx)
+                }
+            },
+            .Pop => {
+                let _ = scr_vm_pop(mut vm)?
+            },
+            .PopToLast => {
+                vm.last_val = scr_vm_pop(mut vm)?
+            },
+            .ReturnVal => {
+                vm.last_val = scr_vm_pop(mut vm)?
+                vm.returned = true
+            },
+            .CallLog { argc } => {
+                let args = scr_vm_pop_args(mut vm, argc)?
+                let line = std.text.with_capacity(64u64)
+                for i in 0u64..args.len() {
+                    if i > 0u64 {
+                        line.push(" ")
+                    }
+                    line.push(scr_val_to_display(args[i]))
+                }
+                let redacted = redact_for_logging(line)
+                vm.output_bytes = vm.output_bytes + redacted.len() + 1u64
+                if vm.output_bytes > vm.budget.max_output_bytes {
+                    fail CoreError.coded(
+                        "SCRIPT_OUTPUT_LIMIT",
+                        "script log output exceeded max_output_bytes (${vm.budget.max_output_bytes})",
+                    )
+                }
+                vm.logs.push(move redacted)
+                vm.stack.push(.Null)
+            },
+            .CallAssert { argc } => {
+                let args = scr_vm_pop_args(mut vm, argc)?
+                if args.len() == 0u64 {
+                    fail CoreError.coded("SCRIPT_ASSERTION_FAILED", "assert() requires a condition argument")
+                }
+                if !scr_val_truthy(args[0u64]) {
+                    let msg: str = if args.len() >= 2u64 {
+                        scr_val_to_display(args[1u64])
+                    } else {
+                        "assertion failed"
+                    }
+                    fail CoreError.coded("SCRIPT_ASSERTION_FAILED", msg)
+                }
+                vm.stack.push(.Null)
+            },
+            .CallPhone { cmd, argc } => {
+                let args = scr_vm_pop_args(mut vm, argc)?
+                vm.actions_invoked.push(cmd.clone())
+                if cmd == "help" {
+                    let topic: Option<str> = if args.len() >= 1u64 {
+                        .Some(scr_val_to_display(args[0u64]))
+                    } else {
+                        .None
+                    }
+                    vm.stack.push(.Str(quickjs_api_help(topic)))
+                } else if cmd == "appGuide" {
+                    let target = if args.len() >= 1u64 {
+                        scr_val_to_display(args[0u64])
+                    } else {
+                        ""
+                    }
+                    let guide_json = app_guide_lookup_json(target)
+                    vm.stack.push(scr_parse_json_to_val(guide_json))
+                } else {
+                    let args_json = scr_encode_phone_args(args)
+                    return .PhoneCall { cmd: cmd.clone(), args_json }
+                }
+            },
+            .RepeatInit { slot } => {
+                let v = scr_vm_pop(mut vm)?
+                let n = scr_vm_require_num(v, "repeat")?
+                if !std.f64.is_finite(n) || n < 0.0 {
+                    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", "repeat() count must be a non-negative finite number")
+                }
+                let count = n.to_u64()
+                if count > SCR_MAX_REPEAT_COUNT {
+                    fail CoreError.coded("SCRIPT_BUDGET_EXCEEDED", "repeat() count exceeds limit ($SCR_MAX_REPEAT_COUNT)")
+                }
+                vm.loop_counters[slot] = count
+            },
+            .RepeatCheck { slot, exit_target } => {
+                let rem = vm.loop_counters[slot]
+                if rem == 0u64 {
+                    vm.pc = exit_target
+                } else {
+                    vm.loop_counters[slot] = rem - 1u64
+                }
+            },
+        }
+    }
+    .Done
+}
+
+priv fn scr_finish_result(move vm: ScrVm, elapsed_ms: u64) -> ScriptResult {
+    let ret_json = scr_val_to_json(vm.last_val)
+    ScriptResult {
+        ok: true,
+        engine: SCR_ENGINE_NAME,
+        steps_executed: vm.steps,
+        logs: vm.logs.clone(),
+        actions_invoked: vm.actions_invoked.clone(),
+        return_value_json: move ret_json,
+        elapsed_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Script & Expression Evaluation Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Evaluate a sandboxed script, dispatching `phone.<cmd>(...)` calls to `on_phone_call(cmd, args_json)`.
+pub fn eval_script(
+    source: str,
+    budget: ScriptBudget,
+    on_phone_call: (str, str) -> str,
+) -> ScriptResult fails { CoreError } {
+    let prog = scr_compile_program(source)?
+    let vm = scr_vm_new(move prog, budget)
+    while true {
+        match scr_vm_run_until_yield(mut vm)? {
+            .Done => break,
+            .PhoneCall { cmd, args_json } => {
+                let reply = on_phone_call(cmd, args_json)
+                let val = scr_parse_json_to_val(reply)
+                vm.stack.push(move val)
+            },
+        }
+    }
+    scr_finish_result(move vm, 0u64)
+}
+
+/// Clock-aware variant of `eval_script` that tracks `elapsed_ms` and enforces `budget.timeout_ms`.
+pub fn eval_script_timed(
+    source: str,
+    budget: ScriptBudget,
+    on_phone_call: (str, str) -> str,
+) -> ScriptResult needs { std.sys.Clock } fails { CoreError } {
+    let start_ms = wall_epoch_ms()
+    let prog = scr_compile_program(source)?
+    let vm = scr_vm_new(move prog, budget)
+    while true {
+        let now_ms = wall_epoch_ms()
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        if budget.timeout_ms > 0u64 && elapsed > budget.timeout_ms {
+            fail CoreError.coded("SCRIPT_TIMEOUT", "script exceeded timeout_ms (${budget.timeout_ms})")
+        }
+        match scr_vm_run_until_yield(mut vm)? {
+            .Done => break,
+            .PhoneCall { cmd, args_json } => {
+                let reply = on_phone_call(cmd, args_json)
+                let val = scr_parse_json_to_val(reply)
+                vm.stack.push(move val)
+            },
+        }
+    }
+    let end_ms = wall_epoch_ms()
+    let elapsed_ms = if end_ms >= start_ms { end_ms - start_ms } else { 0u64 }
+    scr_finish_result(move vm, elapsed_ms)
+}
+
+/// Non-closure variant that records every `phone.<cmd>(...)` invocation in `actions_invoked`
+/// and `logs` while returning a deterministic synthetic JSON acknowledgment.
+pub fn eval_script_with_log(source: str, budget: ScriptBudget) -> ScriptResult fails { CoreError } {
+    let prog = scr_compile_program(source)?
+    let vm = scr_vm_new(move prog, budget)
+    while true {
+        match scr_vm_run_until_yield(mut vm)? {
+            .Done => break,
+            .PhoneCall { cmd, args_json } => {
+                let redacted_args = redact_for_logging(args_json)
+                let note = "phone.$cmd($redacted_args)"
+                vm.output_bytes = vm.output_bytes + note.len() + 1u64
+                if vm.output_bytes > vm.budget.max_output_bytes {
+                    fail CoreError.coded(
+                        "SCRIPT_OUTPUT_LIMIT",
+                        "script log output exceeded max_output_bytes (${vm.budget.max_output_bytes})",
+                    )
+                }
+                vm.logs.push(move note)
+                let w = std.json.Writer.with_capacity(96u64)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("command", cmd)
+                w.end_object()
+                let reply = w.finish()
+                vm.stack.push(scr_parse_json_to_val(reply))
+            },
+        }
+    }
+    scr_finish_result(move vm, 0u64)
+}
+
+/// Evaluate a single sandboxed expression (powering `phone_eval`) and return compact JSON.
+pub fn eval_expression(expr: str, budget: ScriptBudget) -> str fails { CoreError } {
+    let prog = scr_compile_expression(expr)?
+    let vm = scr_vm_new(move prog, budget)
+    match scr_vm_run_until_yield(mut vm)? {
+        .Done => scr_val_to_json(vm.last_val),
+        .PhoneCall { cmd, .. } => {
+            fail CoreError.coded(
+                "SCRIPT_UNSUPPORTED_CALL",
+                "eval_expression does not dispatch phone.$cmd; use eval_script",
+            )
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 QuickJS-Compatible API Help & Sticky REPL Session
+// ---------------------------------------------------------------------------
+
+/// Return concise inline documentation for the synchronous `phone.*` scripting surface.
+pub fn quickjs_api_help(topic: Option<str>) -> str {
+    let key = match topic {
+        .Some(t) => ascii_lower(t.trim()),
+        .None => "",
+    }
+    if key == "readtree" || key == "read_tree" || key == "ax" {
+        return "phone.readTree(opts?): synchronous accessibility tree snapshot. opts: { interactive?: bool, maxDepth?: number, query?: string }."
+    }
+    if key == "appguide" || key == "app_guide" || key == "guide" {
+        return "phone.appGuide(bundleOrName): returns lazy per-app navigation micro-guide JSON (id, name, tips) without extra device I/O."
+    }
+    if key == "repl" || key == "replstatus" || key == "replreset" {
+        return "Sticky REPL persists top-level variables across turns (16 MiB memory cap, 10m idle TTL). Fails closed and wipes state on taint, pause, yield, unlock, or phone.replReset()."
+    }
+    if key == "taint" || key == "taintstatus" {
+        return "phone.taintStatus(): inspects FIDES-Lite session taint level. Sensitive sinks fail closed with TAINT_BLOCKED while tainted."
+    }
+    if key == "tap" || key == "actions" || key == "input" {
+        return "Synchronous actions: phone.tap(target), phone.doubleTap(target), phone.longPress(target), phone.type(text), phone.scroll(dir), phone.scrollUntil(target), phone.axAction(id, action)."
+    }
+    if key == "async" || key == "promise" {
+        return "All phone.* calls are synchronous; async, await, and Promise are rejected with SCRIPT_ASYNC_UNSUPPORTED."
+    }
+    "agent-iphone synchronous sandbox API: phone.observe(), phone.readTree(opts?), phone.find(q), phone.tap(t), phone.doubleTap(t), phone.longPress(t), phone.type(s), phone.scroll(dir), phone.scrollUntil(q), phone.axAction(id, act), phone.launch(bundle), phone.openUrl(url), phone.wait(ms), phone.appGuide(app), phone.help(topic?), phone.replStatus(), phone.replReset(), phone.taintStatus(), phone.yieldStatus(). Async/await/Promise are unsupported (SCRIPT_ASYNC_UNSUPPORTED)."
+}
+
+/// Configuration for a persistent `StickyReplSession`.
+@derive(std.Json)
+pub struct ReplConfig {
+    pub max_memory_bytes: u64 = 16777216u64
+    pub idle_ttl_secs: u64 = 600u64
+    pub max_sessions: u64 = 16u64
+    pub budget: ScriptBudget
+}
+
+pub fn ReplConfig.default() -> ReplConfig {
+    ReplConfig {
+        max_memory_bytes: DEFAULT_REPL_MEMORY_BYTES,
+        idle_ttl_secs: DEFAULT_REPL_IDLE_TTL_SECS,
+        max_sessions: MAX_REPL_SESSIONS,
+        budget: ScriptBudget.default(),
+    }
+}
+
+/// Inspectable status snapshot of a `StickyReplSession`.
+@derive(std.Json)
+pub struct ReplStatus {
+    pub session_id: str
+    pub active: bool
+    pub turn_count: u64
+    pub var_count: u64
+    pub estimated_memory_bytes: u64
+    pub max_memory_bytes: u64
+    pub idle_ttl_secs: u64
+    pub last_activity_ms: u64
+    pub reset_count: u64
+    pub last_reset_reason: str
+}
+
+/// Result returned by a single `StickyReplSession.eval_turn` call.
+@derive(std.Json)
+pub struct ReplEvalResult {
+    pub ok: bool
+    pub session_id: str
+    pub turn: u64
+    pub result: ScriptResult
+    pub status: ReplStatus
+}
+
+/// Persistent multi-turn REPL sandbox session with 16 MiB memory ceiling,
+/// 10-minute idle TTL, and fail-closed security boundary resets.
+pub struct StickyReplSession {
+    pub session_id: str
+    pub config: ReplConfig
+    priv vars: Vec<ScrVar>
+    pub turn_count: u64
+    pub last_activity_ms: u64
+    pub reset_count: u64
+    pub last_reset_reason: str
+    pub active: bool
+}
+
+pub fn StickyReplSession.new(
+    session_id: str,
+    config: ReplConfig,
+    now_ms: u64,
+) -> StickyReplSession {
+    StickyReplSession {
+        session_id: session_id.clone(),
+        config: config.clone(),
+        vars: Vec.new(),
+        turn_count: 0u64,
+        last_activity_ms: now_ms,
+        reset_count: 0u64,
+        last_reset_reason: "",
+        active: true,
+    }
+}
+
+/// Return true if idle time since last activity exceeds `config.idle_ttl_secs`.
+pub fn StickyReplSession.is_expired(me: StickyReplSession, now_ms: u64) -> bool {
+    if me.config.idle_ttl_secs == 0u64 || now_ms <= me.last_activity_ms {
+        return false
+    }
+    let elapsed_ms = now_ms - me.last_activity_ms
+    elapsed_ms > me.config.idle_ttl_secs * 1000u64
+}
+
+/// Wipe all persisted variables and record reset metadata.
+pub fn StickyReplSession.reset(mut me: StickyReplSession, reason: str, now_ms: u64) {
+    me.vars = Vec.new()
+    me.reset_count = me.reset_count + 1u64
+    me.last_reset_reason = reason.clone()
+    me.last_activity_ms = now_ms
+}
+
+/// Fail-closed wipe triggered on security boundaries (`taint`, `pause`, `yield`, `unlock`, `reset`).
+pub fn StickyReplSession.on_security_boundary(mut me: StickyReplSession, boundary: str, now_ms: u64) {
+    let b = ascii_lower(boundary.trim())
+    if b == "taint" || b == "pause" || b == "yield" || b == "unlock" || b == "reset"
+        || b == "ttl_expired" || b == "memory_exceeded"
+    {
+        me.reset(b, now_ms)
+    } else {
+        me.reset("security_boundary:${b}", now_ms)
+    }
+}
+
+/// Current inspectable REPL status snapshot.
+pub fn StickyReplSession.status(me: StickyReplSession) -> ReplStatus {
+    ReplStatus {
+        session_id: me.session_id.clone(),
+        active: me.active,
+        turn_count: me.turn_count,
+        var_count: me.vars.len(),
+        estimated_memory_bytes: repl_estimate_vars_bytes(me.vars),
+        max_memory_bytes: me.config.max_memory_bytes,
+        idle_ttl_secs: me.config.idle_ttl_secs,
+        last_activity_ms: me.last_activity_ms,
+        reset_count: me.reset_count,
+        last_reset_reason: me.last_reset_reason.clone(),
+    }
+}
+
+/// Compact single-line JSON status snapshot.
+pub fn StickyReplSession.status_json(me: StickyReplSession) -> str {
+    std.json.encode(me.status())
+}
+
+/// Execute one REPL turn with persistent variable bindings across turns.
+pub fn StickyReplSession.eval_turn(
+    mut me: StickyReplSession,
+    source: str,
+    now_ms: u64,
+    on_phone_call: (str, str) -> str,
+) -> ReplEvalResult fails { CoreError } {
+    if me.is_expired(now_ms) {
+        me.reset("ttl_expired", now_ms)
+    }
+    let prog = scr_compile_program(source)?
+    let vm = scr_vm_new(move prog, me.config.budget)
+    vm.vars = me.vars.clone()
+    let requested_reset = false
+
+    while true {
+        match scr_vm_run_until_yield(mut vm)? {
+            .Done => break,
+            .PhoneCall { cmd, args_json } => {
+                if cmd == "replStatus" {
+                    let st_j = me.status_json()
+                    vm.stack.push(scr_parse_json_to_val(st_j))
+                } else if cmd == "replReset" {
+                    requested_reset = true
+                    vm.vars = Vec.new()
+                    vm.stack.push(.Bool(true))
+                } else {
+                    let reply = on_phone_call(cmd, args_json)
+                    vm.stack.push(scr_parse_json_to_val(reply))
+                }
+            },
+        }
+    }
+
+    let est_bytes = repl_estimate_vars_bytes(vm.vars)
+    if me.config.max_memory_bytes > 0u64 && est_bytes > me.config.max_memory_bytes {
+        me.reset("memory_exceeded", now_ms)
+        fail CoreError.with_hint(
+            "REPL_MEMORY_LIMIT",
+            "sticky REPL heap (${est_bytes} bytes) exceeded max_memory_bytes (${me.config.max_memory_bytes}); session wiped",
+            "Reduce persisted payload size or call phone.replReset().",
+        )
+    }
+
+    if requested_reset {
+        me.reset("repl_reset", now_ms)
+    } else {
+        me.vars = vm.vars.clone()
+        me.last_activity_ms = now_ms
+    }
+    me.turn_count = me.turn_count + 1u64
+    let res = scr_finish_result(move vm, 0u64)
+    let st = me.status()
+    ReplEvalResult {
+        ok: true,
+        session_id: me.session_id.clone(),
+        turn: me.turn_count,
+        result: move res,
+        status: move st,
+    }
+}
+
+/// Non-closure convenience variant of `StickyReplSession.eval_turn`.
+pub fn StickyReplSession.eval_turn_with_log(
+    mut me: StickyReplSession,
+    source: str,
+    now_ms: u64,
+) -> ReplEvalResult fails { CoreError } {
+    me.eval_turn(source, now_ms, { cmd, _args_json =>
+        let w = std.json.Writer.with_capacity(96u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("command", cmd)
+        w.end_object()
+        w.finish()
+    })?
+}
+
+priv fn repl_estimate_val_bytes(v: ScrVal, depth: u64) -> u64 {
+    if depth > 32u64 {
+        return 16u64
+    }
+    match v {
+        .Null => 8u64,
+        .Bool(_) => 8u64,
+        .Num(_) => 16u64,
+        .Str(s) => 24u64 + s.len(),
+        .Arr(items) => {
+            let total: u64 = 32u64
+            for i in 0u64..items.len() {
+                total = total + repl_estimate_val_bytes(items[i], depth + 1u64)
+            }
+            total
+        },
+        .Obj(entries) => {
+            let total: u64 = 32u64
+            for i in 0u64..entries.len() {
+                total = total + 24u64 + entries[i].key.len() + repl_estimate_val_bytes(entries[i].val, depth + 1u64)
+            }
+            total
+        },
+    }
+}
+
+priv fn repl_estimate_vars_bytes(vars: Vec<ScrVar>) -> u64 {
+    let total: u64 = 64u64
+    for i in 0u64..vars.len() {
+        total = total + 32u64 + vars[i].name.len() + repl_estimate_val_bytes(vars[i].val, 0u64)
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "core_scripting_sandbox_eval_budget_and_phone_bindings" {
+    let budget = ScriptBudget.default()
+
+    // 1. Expression evaluation (arithmetic, comparisons, string concat, objects)
+    let sum_json = eval_expression("2 + 3 * 4", budget)?
+    assert sum_json == "14"
+    let cmp_json = eval_expression("(10 > 3) && (\"a\" != \"b\")", budget)?
+    assert cmp_json == "true"
+
+    // 2. Full script with variables, if/else, repeat(N), log, assert, return, and phone.<cmd>
+    let script = "let total = 0; repeat(3) { let r = phone.observe(); if (r.ok == true) { total = total + 10; } } phone.tap(\"Settings\"); assert(total == 30, \"expected 30\"); log(\"done\", total); return { total: total, status: \"ok\" };"
+    let res = eval_script(script, budget, { cmd, _args_json =>
+        if cmd == "observe" {
+            "{\"ok\":true,\"elements\":5}"
+        } else {
+            "{\"ok\":true,\"tapped\":true}"
+        }
+    })?
+    assert res.ok
+    assert res.engine == "blood-sandbox-js"
+    assert res.actions_invoked.len() == 4u64
+    assert res.actions_invoked[0u64] == "observe"
+    assert res.actions_invoked[3u64] == "tap"
+    assert res.logs.len() == 1u64
+    assert res.logs[0u64] == "done 30"
+    assert res.return_value_json == "{\"total\":30,\"status\":\"ok\"}"
+
+    // 3. Non-closure eval_script_with_log variant
+    let log_res = eval_script_with_log("let s = phone.status(); phone.sleep(10); return s.ok;", budget)?
+    assert log_res.ok
+    assert log_res.actions_invoked.len() == 2u64
+    assert log_res.return_value_json == "true"
+
+    // 4. Budget exhaustion enforces SCRIPT_BUDGET_EXCEEDED
+    let tiny = ScriptBudget { max_steps: 20u64, max_output_bytes: 1024u64, timeout_ms: 1000u64 }
+    let budget_res: Result<ScriptResult, CoreError> = try eval_script_with_log("let i = 0; repeat(50) { i = i + 1; }", tiny)
+    match budget_res {
+        .Ok(_) => fail CoreError.coded("TEST_ASSERT", "expected budget exceeded"),
+        .Err(e) => assert e.code == "SCRIPT_BUDGET_EXCEEDED",
+    }
+
+    // 5. Assertion failure enforces SCRIPT_ASSERTION_FAILED
+    let assert_res: Result<ScriptResult, CoreError> = try eval_script_with_log("assert(1 == 2, \"bad math\");", budget)
+    match assert_res {
+        .Ok(_) => fail CoreError.coded("TEST_ASSERT", "expected assertion failed"),
+        .Err(e) => assert e.code == "SCRIPT_ASSERTION_FAILED",
+    }
+
+    // 6. Built-in script catalog JSON is compact single-line
+    let catalog_json = list_builtin_scripts_json()
+    assert catalog_json.contains("\"engine\":\"blood-sandbox-js\"")
+    assert catalog_json.contains("\"health-check\"")
+    assert !catalog_json.contains("\n")
+    let hc = find_builtin_script("health-check")
+    assert hc is .Some(_)
+}
+
+test "core_scripting_v050_sticky_repl_async_reject_and_help" {
+    let budget = ScriptBudget.default()
+
+    // 1. Reject async / await / Promise with SCRIPT_ASYNC_UNSUPPORTED
+    let r_async: Result<ScriptResult, CoreError> = try eval_script_with_log("let x = await phone.observe(); return x;", budget)
+    match r_async {
+        .Ok(_) => fail CoreError.coded("TEST_ASSERT", "expected SCRIPT_ASYNC_UNSUPPORTED for await"),
+        .Err(e) => assert e.code == ERR_SCRIPT_ASYNC_UNSUPPORTED,
+    }
+    let r_prom: Result<ScriptResult, CoreError> = try eval_script_with_log("let p = Promise; return p;", budget)
+    match r_prom {
+        .Ok(_) => fail CoreError.coded("TEST_ASSERT", "expected SCRIPT_ASYNC_UNSUPPORTED for Promise"),
+        .Err(e) => assert e.code == ERR_SCRIPT_ASYNC_UNSUPPORTED,
+    }
+
+    // 2. Built-in phone.help() and phone.appGuide() work synchronously without yielding
+    let help_res = eval_script_with_log("let h = phone.help(\"readTree\"); let g = phone.appGuide(\"com.apple.Preferences\"); return { help_ok: h != \"\", found: g.found };", budget)?
+    assert help_res.ok
+    assert help_res.return_value_json == "{\"help_ok\":true,\"found\":true}"
+    assert quickjs_api_help(.None).contains("readTree")
+
+    // 3. phone.readTree() yields cleanly
+    let rt_res = eval_script("let t = phone.readTree({ interactive: true }); return t.nodes;", budget, { cmd, _args =>
+        if cmd == "readTree" { "{\"nodes\":7}" } else { "{\"ok\":true}" }
+    })?
+    assert rt_res.return_value_json == "7"
+
+    // 4. StickyReplSession persists state across turns, resets on TTL and security boundaries, and enforces memory cap
+    let cfg = ReplConfig.default()
+    let repl = StickyReplSession.new("repl-1", cfg, 1000u64)
+    let t1 = repl.eval_turn_with_log("let counter = 40;", 1100u64)?
+    assert t1.turn == 1u64
+    let t2 = repl.eval_turn_with_log("counter = counter + 2; return counter;", 1200u64)?
+    assert t2.turn == 2u64
+    assert t2.result.return_value_json == "42"
+    assert t2.status.var_count == 1u64
+
+    // Security boundary fail-closed wipe
+    repl.on_security_boundary("taint", 1300u64)
+    assert repl.status().var_count == 0u64
+    assert repl.status().last_reset_reason == "taint"
+
+    // TTL expiration auto-wipe (> 600s)
+    let _t3 = repl.eval_turn_with_log("let kept = 99;", 2000u64)?
+    assert repl.is_expired(2000u64 + 601000u64)
+    let t4: Result<ReplEvalResult, CoreError> = try repl.eval_turn_with_log("return kept;", 2000u64 + 601000u64)
+    assert t4 is .Err(_)
+    assert repl.status().last_reset_reason == "ttl_expired"
+
+    // Memory ceiling fail-closed wipe
+    let tiny_cfg = ReplConfig {
+        max_memory_bytes: 120u64,
+        idle_ttl_secs: 600u64,
+        max_sessions: 4u64,
+        budget: ScriptBudget.default(),
+    }
+    let tight = StickyReplSession.new("repl-tight", tiny_cfg, 100u64)
+    let oom_res: Result<ReplEvalResult, CoreError> = try tight.eval_turn_with_log(
+        "let big = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";",
+        200u64,
+    )
+    match oom_res {
+        .Ok(_) => fail CoreError.coded("TEST_ASSERT", "expected REPL_MEMORY_LIMIT"),
+        .Err(e) => assert e.code == "REPL_MEMORY_LIMIT",
+    }
+    assert tight.status().var_count == 0u64
+    assert tight.status().last_reset_reason == "memory_exceeded"
+}

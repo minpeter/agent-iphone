@@ -1,0 +1,1085 @@
+namespace agent_iphone_core
+
+// Layer 3 — App Navigation Graph & Persistent Memory Store (Wave 4)
+// Ported from `crates/agent-iphone-core/src/app_graph.rs`.
+//
+// Maintains:
+//   - `AppGraph`: screen-node & transition-edge graph with dHash Hamming clustering,
+//     BFS shortest-path routing over verified transitions, frequent-path shortcut mining,
+//     trajectory indexing, and append-only JSONL persistence + compaction.
+//   - `MemoryStore`: per-app tips and multi-step shortcuts with automatic demotion
+//     when reliability drops below 50% after >= 3 runs.
+
+pub const DEFAULT_GRAPH_DHASH_CLUSTER_BITS: u32 = 8u32
+
+/// Compute Hamming distance between two equal-length hex-encoded dHash strings (e.g. 16 hex chars = 64 bits).
+pub fn dhash_hamming_distance_hex(a_hex: str, b_hex: str) -> Option<u32> {
+    let a = a_hex.trim()
+    let b = b_hex.trim()
+    if a.len() == 0u64 || a.len() != b.len() {
+        return .None
+    }
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let dist: u32 = 0u32
+    for i in 0u64..ba.len() {
+        let na = grp_hex_nibble(ba[i])
+        let nb = grp_hex_nibble(bb[i])
+        if na < 0i32 || nb < 0i32 {
+            return .None
+        }
+        let diff = (na ^ nb).to_u32()
+        dist = dist + grp_popcount4(diff)
+    }
+    .Some(dist)
+}
+
+/// Screen state node in the app navigation graph.
+@derive(std.Json)
+pub struct GraphScreenNode {
+    pub id: str
+    pub bundle_id: str
+    pub structural_fingerprint: str
+    pub visual_dhash: Option<str>
+    pub anchors: Vec<str>
+    pub visit_count: u64
+    pub first_seen_ms: u64
+    pub last_seen_ms: u64
+}
+
+/// Directed transition edge between two observed screen nodes.
+@derive(std.Json)
+pub struct GraphEdge {
+    pub from_screen: str
+    pub to_screen: str
+    pub action: str
+    pub intent: str
+    pub success_count: u64
+    pub failure_count: u64
+    pub avg_duration_ms: f64
+    pub last_seen_ms: u64
+}
+
+pub fn GraphEdge.success_rate(me: GraphEdge) -> f64 {
+    let total = me.success_count + me.failure_count
+    if total == 0u64 {
+        0.0
+    } else {
+        me.success_count.to_f64() / total.to_f64()
+    }
+}
+
+/// Candidate multi-hop shortcut mined from frequently traversed graph edges.
+@derive(std.Json)
+pub struct MinedShortcutCandidate {
+    pub bundle_id: str
+    pub from_screen: str
+    pub to_screen: str
+    pub actions: Vec<str>
+    pub intents: Vec<str>
+    pub support_count: u64
+    pub avg_total_duration_ms: f64
+}
+
+/// Directed screen-transition navigation graph.
+@derive(std.Json)
+pub struct AppGraph {
+    pub nodes: Vec<GraphScreenNode>
+    pub edges: Vec<GraphEdge>
+}
+
+pub fn AppGraph.new() -> AppGraph {
+    AppGraph {
+        nodes: Vec.new(),
+        edges: Vec.new(),
+    }
+}
+
+pub fn AppGraph.node_count(me: AppGraph) -> u64 {
+    me.nodes.len()
+}
+
+pub fn AppGraph.edge_count(me: AppGraph) -> u64 {
+    me.edges.len()
+}
+
+/// Record or update a screen node and return its canonical node ID.
+/// If `visual_dhash` matches an existing screen in the same bundle within
+/// `DEFAULT_GRAPH_DHASH_CLUSTER_BITS`, merges into that existing screen node.
+pub fn AppGraph.record_node(
+    mut me: AppGraph,
+    bundle_id: str,
+    structural_fingerprint: str,
+    visual_dhash: Option<str>,
+    anchors: Vec<str>,
+    now_ms: u64,
+) -> str {
+    let b = ascii_lower(bundle_id.trim())
+    let fp = ascii_lower(structural_fingerprint.trim())
+    let canonical_id = "${b}::${fp}"
+
+    for i in 0u64..me.nodes.len() {
+        if me.nodes[i].id == canonical_id {
+            me.nodes[i].visit_count = me.nodes[i].visit_count + 1u64
+            me.nodes[i].last_seen_ms = now_ms
+            if me.nodes[i].visual_dhash is .None {
+                me.nodes[i].visual_dhash = visual_dhash.clone()
+            }
+            grp_merge_anchors(mut me.nodes[i].anchors, anchors)
+            return me.nodes[i].id.clone()
+        }
+    }
+
+    if visual_dhash is .Some(dh) {
+        if grp_find_similar_idx(me.nodes, b, dh, DEFAULT_GRAPH_DHASH_CLUSTER_BITS) is .Some(idx) {
+            me.nodes[idx].visit_count = me.nodes[idx].visit_count + 1u64
+            me.nodes[idx].last_seen_ms = now_ms
+            grp_merge_anchors(mut me.nodes[idx].anchors, anchors)
+            return me.nodes[idx].id.clone()
+        }
+    }
+
+    me.nodes.push(GraphScreenNode {
+        id: canonical_id.clone(),
+        bundle_id: move b,
+        structural_fingerprint: move fp,
+        visual_dhash: visual_dhash.clone(),
+        anchors: anchors.clone(),
+        visit_count: 1u64,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+    })
+    canonical_id
+}
+
+/// Find the visually closest screen node in the same app bundle within `max_hamming_bits`.
+pub fn AppGraph.find_similar_screen(
+    me: AppGraph,
+    bundle_id: str,
+    visual_dhash: str,
+    max_hamming_bits: u32,
+) -> Option<GraphScreenNode> {
+    let b = ascii_lower(bundle_id.trim())
+    match grp_find_similar_idx(me.nodes, b, visual_dhash, max_hamming_bits) {
+        .Some(idx) => .Some(me.nodes[idx].clone()),
+        .None => .None,
+    }
+}
+
+/// Record a directed transition between two screen IDs, updating success/failure counts & EMA latency.
+pub fn AppGraph.record_transition(
+    mut me: AppGraph,
+    from_screen: str,
+    to_screen: str,
+    action: str,
+    intent: str,
+    succeeded: bool,
+    duration_ms: u64,
+    now_ms: u64,
+) {
+    let act = ascii_lower(action.trim())
+    let int_norm = intent.trim().clone()
+    for i in 0u64..me.edges.len() {
+        let e = me.edges[i]
+        if e.from_screen == from_screen
+            && e.to_screen == to_screen
+            && e.action == act
+            && e.intent == int_norm
+        {
+            let prev_total = me.edges[i].success_count + me.edges[i].failure_count
+            if succeeded {
+                me.edges[i].success_count = me.edges[i].success_count + 1u64
+            } else {
+                me.edges[i].failure_count = me.edges[i].failure_count + 1u64
+            }
+            let new_total = prev_total + 1u64
+            me.edges[i].avg_duration_ms =
+                ((me.edges[i].avg_duration_ms * prev_total.to_f64()) + duration_ms.to_f64())
+                / new_total.to_f64()
+            me.edges[i].last_seen_ms = now_ms
+            return
+        }
+    }
+    me.edges.push(GraphEdge {
+        from_screen: from_screen.clone(),
+        to_screen: to_screen.clone(),
+        action: move act,
+        intent: move int_norm,
+        success_count: if succeeded { 1u64 } else { 0u64 },
+        failure_count: if succeeded { 0u64 } else { 1u64 },
+        avg_duration_ms: duration_ms.to_f64(),
+        last_seen_ms: now_ms,
+    })
+}
+
+/// Compute shortest path (minimum hops) between two screen IDs over edges with `success_count > 0`.
+pub fn AppGraph.shortest_path(me: AppGraph, from_screen: str, to_screen: str) -> Option<Vec<GraphEdge>> {
+    if from_screen == to_screen {
+        let empty: Vec<GraphEdge> = Vec.new()
+        return .Some(move empty)
+    }
+    let queue: Vec<str> = Vec.new()
+    let visited: Vec<str> = Vec.new()
+    let parent_node: Vec<str> = Vec.new()
+    let parent_edge_idx: Vec<u64> = Vec.new()
+
+    queue.push(from_screen.clone())
+    visited.push(from_screen.clone())
+    parent_node.push("")
+    parent_edge_idx.push(0u64)
+
+    let head: u64 = 0u64
+    let found_idx: i64 = -1i64
+
+    while head < queue.len() {
+        let curr = queue[head].clone()
+        head = head + 1u64
+        for ei in 0u64..me.edges.len() {
+            let e = me.edges[ei]
+            if e.from_screen != curr || e.success_count == 0u64 {
+                continue
+            }
+            if grp_str_vec_index_of(visited, e.to_screen) >= 0i64 {
+                continue
+            }
+            visited.push(e.to_screen.clone())
+            parent_node.push(curr.clone())
+            parent_edge_idx.push(ei)
+            if e.to_screen == to_screen {
+                found_idx = (visited.len() - 1u64).to_i64()
+                break
+            }
+            queue.push(e.to_screen.clone())
+        }
+        if found_idx >= 0i64 {
+            break
+        }
+    }
+
+    if found_idx < 0i64 {
+        return .None
+    }
+
+    let rev_edges: Vec<GraphEdge> = Vec.new()
+    let cur_vis = found_idx.to_u64()
+    while cur_vis > 0u64 {
+        let ei = parent_edge_idx[cur_vis]
+        rev_edges.push(me.edges[ei].clone())
+        let p_id = parent_node[cur_vis].clone()
+        let p_idx = grp_str_vec_index_of(visited, p_id)
+        if p_idx < 0i64 {
+            break
+        }
+        cur_vis = p_idx.to_u64()
+    }
+
+    let path: Vec<GraphEdge> = Vec.with_capacity(rev_edges.len())
+    let k = rev_edges.len()
+    while k > 0u64 {
+        k = k - 1u64
+        path.push(rev_edges[k].clone())
+    }
+    .Some(move path)
+}
+
+/// Mine simple multi-hop frequent paths (`min_hops..=max_hops`) whose every edge has `success_count >= min_support`.
+pub fn AppGraph.mine_frequent_paths(
+    me: AppGraph,
+    min_support: u64,
+    min_hops: u64,
+    max_hops: u64,
+) -> Vec<MinedShortcutCandidate> {
+    let out: Vec<MinedShortcutCandidate> = Vec.new()
+    let lo_hops = if min_hops < 2u64 { 2u64 } else { min_hops }
+    let hi_hops = if max_hops < lo_hops { lo_hops } else { max_hops }
+    let eff_support = if min_support == 0u64 { 1u64 } else { min_support }
+
+    for start_i in 0u64..me.nodes.len() {
+        let start_node = me.nodes[start_i]
+        let path_nodes: Vec<str> = Vec.new()
+        let path_edges: Vec<u64> = Vec.new()
+        path_nodes.push(start_node.id.clone())
+        grp_dfs_mine(
+            me.edges,
+            start_node.bundle_id,
+            start_node.id,
+            eff_support,
+            lo_hops,
+            hi_hops,
+            mut path_nodes,
+            mut path_edges,
+            mut out,
+        )
+    }
+    out
+}
+
+/// Index a sequence of `TrajectoryStep` records into screen nodes and directed transition edges.
+/// Returns the number of transitions recorded.
+pub fn AppGraph.index_trajectory_steps(mut me: AppGraph, steps: Vec<TrajectoryStep>) -> u64 {
+    let prev_node_id: Option<str> = .None
+    let transitions: u64 = 0u64
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        let bundle = if st.app_bundle_id.trim().len() > 0u64 {
+            st.app_bundle_id.trim().clone()
+        } else {
+            "unknown.bundle"
+        }
+        let fp_src = if st.screenshot_sha256.trim().len() > 0u64 {
+            st.screenshot_sha256.trim().clone()
+        } else {
+            let h = sha256_fips180_hex("${bundle}|${st.action}|${st.element_count}|${st.seq}")
+            grp_slice(h, 0u64, 16u64)
+        }
+        let dhash_opt: Option<str> = if st.screenshot_sha256.trim().len() >= 16u64 {
+            .Some(grp_slice(st.screenshot_sha256.trim(), 0u64, 16u64))
+        } else {
+            .None
+        }
+        let anchors: Vec<str> = Vec.new()
+        if st.action.trim().len() > 0u64 {
+            anchors.push(st.action.trim().clone())
+        }
+        let node_id = me.record_node(bundle, fp_src, dhash_opt, anchors, st.timestamp_ms)
+        if prev_node_id is .Some(prev_id) {
+            if st.kind == "act" || st.kind == "wait" {
+                let succeeded = st.outcome == "done" && st.error_code.trim().len() == 0u64
+                me.record_transition(
+                    prev_id,
+                    node_id.clone(),
+                    st.action,
+                    st.params_redacted,
+                    succeeded,
+                    st.duration_ms,
+                    st.timestamp_ms,
+                )
+                transitions = transitions + 1u64
+            }
+        }
+        prev_node_id = .Some(move node_id)
+    }
+    transitions
+}
+
+/// Encode graph nodes and edges as newline-delimited JSONL records (`kind: "node"` / `kind: "edge"`).
+pub fn AppGraph.to_jsonl(me: AppGraph) -> str {
+    let out = std.text.with_capacity(512u64)
+    for i in 0u64..me.nodes.len() {
+        let n = me.nodes[i]
+        let enc = std.json.encode(n)
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_str("kind", "node")
+        w.key("data")
+        let _ = try { w.raw(enc)? } catch { std.json.Bad { .. } => w.null() }
+        w.end_object()
+        out.push(w.finish())
+        out.push("\n")
+    }
+    for i in 0u64..me.edges.len() {
+        let e = me.edges[i]
+        let enc = std.json.encode(e)
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_str("kind", "edge")
+        w.key("data")
+        let _ = try { w.raw(enc)? } catch { std.json.Bad { .. } => w.null() }
+        w.end_object()
+        out.push(w.finish())
+        out.push("\n")
+    }
+    out
+}
+
+/// Replay a JSONL log of `node`/`edge` records into an `AppGraph` (last-write-wins per node/edge key).
+pub fn AppGraph.from_jsonl(jsonl: str) -> AppGraph {
+    let g = AppGraph.new()
+    let lines = jsonl.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.contains("\"kind\":\"node\"") {
+            if grp_extract_data_object(line) is .Some(data_json) {
+                let dec: Result<GraphScreenNode, std.json.Bad> = try std.json.decode<GraphScreenNode>(data_json)
+                match move dec {
+                    .Ok(node) => grp_upsert_node_direct(mut g.nodes, move node),
+                    .Err(_) => (),
+                }
+            }
+        } else if line.contains("\"kind\":\"edge\"") {
+            if grp_extract_data_object(line) is .Some(data_json) {
+                let dec: Result<GraphEdge, std.json.Bad> = try std.json.decode<GraphEdge>(data_json)
+                match move dec {
+                    .Ok(edge) => grp_upsert_edge_direct(mut g.edges, move edge),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    g
+}
+
+/// Append graph records to a JSONL file on disk.
+pub fn AppGraph.append_jsonl(me: AppGraph, path: str) needs { std.sys.Fs } fails { CoreError } {
+    let chunk = me.to_jsonl()
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let existing = if exists {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("APP_GRAPH_IO", "failed to read graph JSONL '${path}'"),
+            std.Malformed { .. } => fail CoreError.coded("APP_GRAPH_IO", "invalid UTF-8 in graph JSONL '${path}'"),
+        }
+    } else {
+        ""
+    }
+    let combined = "${existing}${chunk}"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(combined))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("APP_GRAPH_IO", "failed to append graph JSONL '${path}'"),
+    }
+}
+
+/// Load an `AppGraph` from a JSONL file (returning an empty graph if absent).
+pub fn AppGraph.load_from_jsonl(path: str) -> AppGraph needs { std.sys.Fs } fails { CoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return AppGraph.new()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("APP_GRAPH_IO", "failed to read graph JSONL '${path}'"),
+        std.Malformed { .. } => fail CoreError.coded("APP_GRAPH_IO", "invalid UTF-8 in graph JSONL '${path}'"),
+    }
+    AppGraph.from_jsonl(raw)
+}
+
+/// Compact a JSONL graph file in place by overwriting it with deduplicated current state.
+pub fn AppGraph.compact_jsonl(me: AppGraph, path: str) needs { std.sys.Fs } fails { CoreError } {
+    let payload = me.to_jsonl()
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("APP_GRAPH_IO", "failed to compact graph JSONL '${path}'"),
+    }
+}
+
+/// Return compact single-line JSON summary for a specific app bundle.
+pub fn AppGraph.summary_for_bundle_json(me: AppGraph, bundle_id: str) -> str {
+    let target = ascii_lower(bundle_id.trim())
+    let n_count: u64 = 0u64
+    let total_visits: u64 = 0u64
+    let node_ids: Vec<str> = Vec.new()
+    for i in 0u64..me.nodes.len() {
+        let n = me.nodes[i]
+        if n.bundle_id == target {
+            n_count = n_count + 1u64
+            total_visits = total_visits + n.visit_count
+            node_ids.push(n.id.clone())
+        }
+    }
+    let e_count: u64 = 0u64
+    let e_ok: u64 = 0u64
+    let e_fail: u64 = 0u64
+    for i in 0u64..me.edges.len() {
+        let e = me.edges[i]
+        if grp_str_vec_index_of(node_ids, e.from_screen) >= 0i64 {
+            e_count = e_count + 1u64
+            e_ok = e_ok + e.success_count
+            e_fail = e_fail + e.failure_count
+        }
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("bundle_id", target)
+    w.field_u64("screen_nodes", n_count)
+    w.field_u64("total_visits", total_visits)
+    w.field_u64("edges", e_count)
+    w.field_u64("edge_successes", e_ok)
+    w.field_u64("edge_failures", e_fail)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Persistent App Tips & Multi-Step Shortcuts (`MemoryStore`)
+// ---------------------------------------------------------------------------
+
+/// Learned tip associated with an app (and optionally a specific screen fingerprint).
+@derive(std.Json)
+pub struct AppTip {
+    pub id: str
+    pub bundle_id: str
+    pub screen_fingerprint: Option<str>
+    pub text: str
+    pub confidence: f64
+    pub hits: u64
+    pub created_ms: u64
+}
+
+/// Single step in a learned navigation shortcut.
+@derive(std.Json)
+pub struct ShortcutStep {
+    pub action: str
+    pub intent: str
+    pub params_hint: Option<str>
+}
+
+/// Multi-step reusable shortcut with reliability tracking and auto-demotion.
+@derive(std.Json)
+pub struct AppShortcut {
+    pub id: str
+    pub bundle_id: str
+    pub name: str
+    pub from_screen: str
+    pub to_screen: str
+    pub steps: Vec<ShortcutStep>
+    pub successes: u64
+    pub failures: u64
+    pub demoted: bool
+    pub last_used_ms: u64
+}
+
+pub fn AppShortcut.success_rate(me: AppShortcut) -> f64 {
+    let total = me.successes + me.failures
+    if total == 0u64 {
+        1.0
+    } else {
+        me.successes.to_f64() / total.to_f64()
+    }
+}
+
+/// Query result returned by `MemoryStore.query_for_screen`.
+@derive(std.Json)
+pub struct MemoryHints {
+    pub tips: Vec<AppTip>
+    pub shortcuts: Vec<AppShortcut>
+}
+
+/// Persistent memory store for per-app tips and shortcuts.
+@derive(std.Json)
+pub struct MemoryStore {
+    pub tips: Vec<AppTip>
+    pub shortcuts: Vec<AppShortcut>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore {
+        tips: Vec.new(),
+        shortcuts: Vec.new(),
+    }
+}
+
+/// Add or reinforce an app tip and return its deterministic tip ID.
+pub fn MemoryStore.add_tip(
+    mut me: MemoryStore,
+    bundle_id: str,
+    screen_fingerprint: Option<str>,
+    text: str,
+    confidence: f64,
+    now_ms: u64,
+) -> str {
+    let b = ascii_lower(bundle_id.trim())
+    let fp_norm: Option<str> = match screen_fingerprint {
+        .Some(f) => {
+            let t = ascii_lower(f.trim())
+            if t.len() > 0u64 { .Some(move t) } else { .None }
+        },
+        .None => .None,
+    }
+    let clean_text = text.trim().clone()
+    let fp_key = match fp_norm { .Some(f) => f, .None => "*" }
+    let tip_id = "tip_${grp_slice(sha256_fips180_hex("${b}|${fp_key}|${clean_text}"), 0u64, 12u64)}"
+    let clamped_conf = std.f64.clamp(confidence, 0.0, 1.0)
+
+    for i in 0u64..me.tips.len() {
+        if me.tips[i].id == tip_id {
+            me.tips[i].hits = me.tips[i].hits + 1u64
+            me.tips[i].confidence = std.f64.max(me.tips[i].confidence, clamped_conf)
+            return tip_id
+        }
+    }
+    me.tips.push(AppTip {
+        id: tip_id.clone(),
+        bundle_id: move b,
+        screen_fingerprint: move fp_norm,
+        text: move clean_text,
+        confidence: clamped_conf,
+        hits: 1u64,
+        created_ms: now_ms,
+    })
+    tip_id
+}
+
+/// Add or replace a named shortcut and return its deterministic shortcut ID.
+pub fn MemoryStore.add_shortcut(
+    mut me: MemoryStore,
+    bundle_id: str,
+    name: str,
+    from_screen: str,
+    to_screen: str,
+    steps: Vec<ShortcutStep>,
+    now_ms: u64,
+) -> str {
+    let b = ascii_lower(bundle_id.trim())
+    let n = name.trim().clone()
+    let sc_id = "sc_${grp_slice(sha256_fips180_hex("${b}|${n}|${from_screen}|${to_screen}"), 0u64, 12u64)}"
+    for i in 0u64..me.shortcuts.len() {
+        if me.shortcuts[i].id == sc_id {
+            me.shortcuts[i].steps = steps.clone()
+            me.shortcuts[i].last_used_ms = now_ms
+            me.shortcuts[i].demoted = false
+            return sc_id
+        }
+    }
+    me.shortcuts.push(AppShortcut {
+        id: sc_id.clone(),
+        bundle_id: move b,
+        name: move n,
+        from_screen: from_screen.clone(),
+        to_screen: to_screen.clone(),
+        steps: steps.clone(),
+        successes: 0u64,
+        failures: 0u64,
+        demoted: false,
+        last_used_ms: now_ms,
+    })
+    sc_id
+}
+
+/// Record a shortcut execution outcome. Automatically demotes the shortcut if
+/// `total >= 3` and `success_rate < 0.5`. Returns `true` if the shortcut was found.
+pub fn MemoryStore.record_shortcut_outcome(
+    mut me: MemoryStore,
+    shortcut_id: str,
+    succeeded: bool,
+    now_ms: u64,
+) -> bool {
+    for i in 0u64..me.shortcuts.len() {
+        if me.shortcuts[i].id == shortcut_id {
+            if succeeded {
+                me.shortcuts[i].successes = me.shortcuts[i].successes + 1u64
+            } else {
+                me.shortcuts[i].failures = me.shortcuts[i].failures + 1u64
+            }
+            me.shortcuts[i].last_used_ms = now_ms
+            let total = me.shortcuts[i].successes + me.shortcuts[i].failures
+            if total >= 3u64 && me.shortcuts[i].success_rate() < 0.5 {
+                me.shortcuts[i].demoted = true
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Retrieve active (non-demoted) tips and shortcuts relevant to `(bundle_id, screen_fingerprint)`.
+pub fn MemoryStore.query_for_screen(
+    me: MemoryStore,
+    bundle_id: str,
+    screen_fingerprint: Option<str>,
+    max_tips: u64,
+    max_shortcuts: u64,
+) -> MemoryHints {
+    let target_b = ascii_lower(bundle_id.trim())
+    let target_fp: Option<str> = match screen_fingerprint {
+        .Some(f) => {
+            let t = ascii_lower(f.trim())
+            if t.len() > 0u64 { .Some(move t) } else { .None }
+        },
+        .None => .None,
+    }
+
+    let matched_tips: Vec<AppTip> = Vec.new()
+    for i in 0u64..me.tips.len() {
+        if matched_tips.len() >= max_tips {
+            break
+        }
+        let tip = me.tips[i]
+        if tip.bundle_id != target_b {
+            continue
+        }
+        let fp_ok = match tip.screen_fingerprint {
+            .None => true,
+            .Some(tfp) => match target_fp {
+                .Some(want) => tfp == want,
+                .None => true,
+            },
+        }
+        if fp_ok {
+            matched_tips.push(tip.clone())
+        }
+    }
+
+    let matched_sc: Vec<AppShortcut> = Vec.new()
+    for i in 0u64..me.shortcuts.len() {
+        if matched_sc.len() >= max_shortcuts {
+            break
+        }
+        let sc = me.shortcuts[i]
+        if sc.demoted || sc.bundle_id != target_b {
+            continue
+        }
+        let sc_ok = match target_fp {
+            .None => true,
+            .Some(want) => sc.from_screen.contains(want) || sc.from_screen == "*",
+        }
+        if sc_ok {
+            matched_sc.push(sc.clone())
+        }
+    }
+
+    MemoryHints {
+        tips: move matched_tips,
+        shortcuts: move matched_sc,
+    }
+}
+
+/// Mine failure/recovery tips automatically from a recorded trajectory.
+/// Returns the number of tips added or reinforced.
+pub fn MemoryStore.mine_tips_from_trajectory(
+    mut me: MemoryStore,
+    steps: Vec<TrajectoryStep>,
+    now_ms: u64,
+) -> u64 {
+    let added: u64 = 0u64
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        if st.error_code.trim().len() > 0u64 && st.app_bundle_id.trim().len() > 0u64 {
+            let tip_text = "Avoid repeating '${st.action}' after error ${st.error_code}; re-observe screen first."
+            let _ = me.add_tip(st.app_bundle_id, .None, tip_text, 0.70, now_ms)
+            added = added + 1u64
+        }
+    }
+    added
+}
+
+pub fn MemoryStore.to_json(me: MemoryStore) -> str {
+    std.json.encode(me)
+}
+
+pub fn MemoryStore.from_json(raw: str) -> MemoryStore fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        return MemoryStore.new()
+    }
+    let dec: Result<MemoryStore, std.json.Bad> = try std.json.decode<MemoryStore>(trimmed)
+    match move dec {
+        .Ok(store) => store,
+        .Err(_) => fail CoreError.coded("MEMORY_STORE_PARSE", "invalid MemoryStore JSON"),
+    }
+}
+
+pub fn MemoryStore.save_json(me: MemoryStore, path: str) needs { std.sys.Fs } fails { CoreError } {
+    let payload = me.to_json()
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("MEMORY_STORE_IO", "failed to save MemoryStore to '${path}'"),
+    }
+}
+
+pub fn MemoryStore.load_json(path: str) -> MemoryStore needs { std.sys.Fs } fails { CoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return MemoryStore.new()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("MEMORY_STORE_IO", "failed to load MemoryStore from '${path}'"),
+        std.Malformed { .. } => fail CoreError.coded("MEMORY_STORE_IO", "invalid UTF-8 in MemoryStore '${path}'"),
+    }
+    MemoryStore.from_json(raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Private Helpers (prefix `grp_`)
+// ---------------------------------------------------------------------------
+
+priv fn grp_slice(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= s.len() {
+        return ""
+    }
+    let clamped = if hi > s.len() { s.len() } else { hi }
+    let sub: view str = s[lo..clamped]
+    sub.clone()
+}
+
+priv fn grp_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn grp_popcount4(v: u32) -> u32 {
+    let n = v & 15u32
+    let c: u32 = 0u32
+    if (n & 1u32) != 0u32 { c = c + 1u32 }
+    if (n & 2u32) != 0u32 { c = c + 1u32 }
+    if (n & 4u32) != 0u32 { c = c + 1u32 }
+    if (n & 8u32) != 0u32 { c = c + 1u32 }
+    c
+}
+
+priv fn grp_find_similar_idx(
+    nodes: Vec<GraphScreenNode>,
+    bundle_lower: str,
+    visual_dhash: str,
+    max_bits: u32,
+) -> Option<u64> {
+    let best_idx: i64 = -1i64
+    let best_dist: u32 = max_bits + 1u32
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.bundle_id != bundle_lower {
+            continue
+        }
+        if n.visual_dhash is .Some(ndh) {
+            if dhash_hamming_distance_hex(ndh, visual_dhash) is .Some(d) {
+                if d <= max_bits && d < best_dist {
+                    best_dist = d
+                    best_idx = i.to_i64()
+                }
+            }
+        }
+    }
+    if best_idx >= 0i64 { .Some(best_idx.to_u64()) } else { .None }
+}
+
+priv fn grp_merge_anchors(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0u64..src.len() {
+        let s = src[i].trim()
+        if s.len() == 0u64 || dst.len() >= 16u64 {
+            continue
+        }
+        if grp_str_vec_index_of(dst, s.clone()) < 0i64 {
+            dst.push(s.clone())
+        }
+    }
+}
+
+priv fn grp_str_vec_index_of(list: Vec<str>, needle: str) -> i64 {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn grp_dfs_mine(
+    edges: Vec<GraphEdge>,
+    bundle_id: str,
+    start_screen: str,
+    min_support: u64,
+    min_hops: u64,
+    max_hops: u64,
+    mut path_nodes: Vec<str>,
+    mut path_edges: Vec<u64>,
+    mut out: Vec<MinedShortcutCandidate>,
+) {
+    let depth = path_edges.len()
+    let curr = path_nodes[path_nodes.len() - 1u64].clone()
+    if depth >= min_hops {
+        let actions: Vec<str> = Vec.with_capacity(depth)
+        let intents: Vec<str> = Vec.with_capacity(depth)
+        let min_sup: u64 = 18446744073709551615u64
+        let total_dur: f64 = 0.0
+        for i in 0u64..depth {
+            let e = edges[path_edges[i]]
+            actions.push(e.action.clone())
+            intents.push(e.intent.clone())
+            if e.success_count < min_sup {
+                min_sup = e.success_count
+            }
+            total_dur = total_dur + e.avg_duration_ms
+        }
+        out.push(MinedShortcutCandidate {
+            bundle_id: bundle_id.clone(),
+            from_screen: start_screen.clone(),
+            to_screen: curr.clone(),
+            actions: move actions,
+            intents: move intents,
+            support_count: min_sup,
+            avg_total_duration_ms: total_dur,
+        })
+    }
+    if depth >= max_hops || out.len() >= 64u64 {
+        return
+    }
+    for ei in 0u64..edges.len() {
+        let e = edges[ei]
+        if e.from_screen != curr || e.success_count < min_support {
+            continue
+        }
+        if grp_str_vec_index_of(path_nodes, e.to_screen) >= 0i64 {
+            continue
+        }
+        path_nodes.push(e.to_screen.clone())
+        path_edges.push(ei)
+        grp_dfs_mine(
+            edges,
+            bundle_id,
+            start_screen,
+            min_support,
+            min_hops,
+            max_hops,
+            mut path_nodes,
+            mut path_edges,
+            mut out,
+        )
+        path_nodes.truncate(path_nodes.len() - 1u64)
+        path_edges.truncate(path_edges.len() - 1u64)
+    }
+}
+
+priv fn grp_extract_data_object(line: str) -> Option<str> {
+    let marker = "\"data\":"
+    let pos = try {
+        line.find(marker)?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let start = pos + marker.len()
+    if start >= line.len() {
+        return .None
+    }
+    let end = line.len()
+    if line.ends_with("}") && end > start + 1u64 {
+        .Some(grp_slice(line, start, end - 1u64).trim().clone())
+    } else {
+        .None
+    }
+}
+
+priv fn grp_upsert_node_direct(mut nodes: Vec<GraphScreenNode>, move node: GraphScreenNode) {
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == node.id {
+            let _ = std.mem.replace(mut nodes[i], move node)
+            return
+        }
+    }
+    nodes.push(move node)
+}
+
+priv fn grp_upsert_edge_direct(mut edges: Vec<GraphEdge>, move edge: GraphEdge) {
+    for i in 0u64..edges.len() {
+        if edges[i].from_screen == edge.from_screen
+            && edges[i].to_screen == edge.to_screen
+            && edges[i].action == edge.action
+            && edges[i].intent == edge.intent
+        {
+            let _ = std.mem.replace(mut edges[i], move edge)
+            return
+        }
+    }
+    edges.push(move edge)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "core_app_graph_bfs_dhash_mining_jsonl_and_memory_store" {
+    // 1. dHash Hamming distance
+    assert dhash_hamming_distance_hex("0000000000000000", "0000000000000000") == .Some(0u32)
+    assert dhash_hamming_distance_hex("000000000000000f", "0000000000000000") == .Some(4u32)
+    assert dhash_hamming_distance_hex("zzzz", "0000") is .None
+
+    // 2. Graph recording, dHash clustering, BFS shortest path, and path mining
+    let g = AppGraph.new()
+    let a1: Vec<str> = Vec.new()
+    a1.push("Settings")
+    let n_root = g.record_node("com.apple.Preferences", "fp_root", .Some("0000000000000000"), a1, 100u64)
+    // Similar dHash (2 bits diff <= 8) merges into n_root
+    let n_root_dup = g.record_node("com.apple.Preferences", "fp_root_jitter", .Some("0000000000000003"), Vec.new(), 150u64)
+    assert n_root_dup == n_root
+    assert g.node_count() == 1u64
+
+    let n_gen = g.record_node("com.apple.Preferences", "fp_general", .Some("ffffffff00000000"), Vec.new(), 200u64)
+    let n_about = g.record_node("com.apple.Preferences", "fp_about", .Some("ffffffffffffffff"), Vec.new(), 300u64)
+    assert g.node_count() == 3u64
+
+    for _k in 0u64..3u64 {
+        g.record_transition(n_root, n_gen, "tap", "General", true, 120u64, 400u64)
+        g.record_transition(n_gen, n_about, "tap", "About", true, 90u64, 500u64)
+    }
+    // Failed shortcut edge must not be chosen by BFS
+    g.record_transition(n_root, n_about, "tap", "BrokenDirect", false, 50u64, 550u64)
+
+    let sp = g.shortest_path(n_root, n_about)
+    let .Some(edges) = sp else {
+        fail CoreError.coded("TEST_ASSERT", "expected shortest path")
+    }
+    assert edges.len() == 2u64
+    assert edges[0u64].intent == "General"
+    assert edges[1u64].intent == "About"
+
+    let mined = g.mine_frequent_paths(3u64, 2u64, 3u64)
+    assert mined.len() >= 1u64
+    assert mined[0u64].from_screen == n_root
+    assert mined[0u64].to_screen == n_about
+    assert mined[0u64].support_count == 3u64
+
+    let summary = g.summary_for_bundle_json("com.apple.Preferences")
+    assert summary.contains("\"screen_nodes\":3")
+    assert !summary.contains("\n")
+
+    // 3. JSONL append + compact round-trip
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_grp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "app_graph.jsonl")
+        g.append_jsonl(path)?
+        g.append_jsonl(path)?
+        let loaded = AppGraph.load_from_jsonl(path)?
+        assert loaded.node_count() == 3u64
+        assert loaded.edge_count() == 3u64
+        loaded.compact_jsonl(path)?
+        let reloaded = AppGraph.load_from_jsonl(path)?
+        assert reloaded.node_count() == 3u64
+    }
+
+    // 4. MemoryStore tips, shortcuts, and <50% reliability auto-demotion
+    let mem = MemoryStore.new()
+    let _tid = mem.add_tip("com.apple.Preferences", .Some("fp_root"), "Scroll down for Developer settings", 0.9, 1000u64)
+    let steps: Vec<ShortcutStep> = Vec.new()
+    steps.push(ShortcutStep { action: "tap", intent: "General", params_hint: .None })
+    steps.push(ShortcutStep { action: "tap", intent: "About", params_hint: .None })
+    let sc_id = mem.add_shortcut("com.apple.Preferences", "open_about", n_root, n_about, steps, 1000u64)
+
+    let h1 = mem.query_for_screen("com.apple.Preferences", .Some("fp_root"), 5u64, 5u64)
+    assert h1.tips.len() == 1u64
+    assert h1.shortcuts.len() == 1u64
+
+    // 1 success + 2 failures -> 33% < 50% after 3 runs -> demoted
+    assert mem.record_shortcut_outcome(sc_id, true, 1100u64)
+    assert mem.record_shortcut_outcome(sc_id, false, 1200u64)
+    assert mem.record_shortcut_outcome(sc_id, false, 1300u64)
+    let h2 = mem.query_for_screen("com.apple.Preferences", .Some("fp_root"), 5u64, 5u64)
+    assert h2.shortcuts.len() == 0u64
+}

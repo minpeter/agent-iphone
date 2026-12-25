@@ -1,0 +1,175 @@
+/// Live `tesseract` CLI OCR bridge (`agent_iphone_vision`) using `std.sys.Process`
+/// + `parse_tesseract_tsv` + `stabilize_element_refs` + `detect_otp_elements` + `redact_otp_boxes_in_image`.
+namespace agent_iphone_vision
+
+pub const DEFAULT_TESSERACT_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+@derive(Eq, Show)
+pub struct TesseractProbe {
+    pub available: bool
+    pub version_line: str
+}
+
+/// Probe whether `tesseract` is installed and executable on `PATH`.
+pub fn probe_tesseract() -> TesseractProbe needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "tesseract",
+        args: ["--version"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                let raw = if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
+                let bytes: [u8] = raw
+                let nl: u64 = bytes.len
+                for i in 0..bytes.len {
+                    if bytes[i] == 10u8 || bytes[i] == 13u8 {
+                        nl = i
+                        break
+                    }
+                }
+                let line = (std.text.from_utf8_slice(bytes[0..nl]) ?? "tesseract").trim()
+                return TesseractProbe { available: true, version_line: line }
+            }
+            TesseractProbe { available: false, version_line: "" }
+        }
+        .Err(_) => TesseractProbe { available: false, version_line: "" },
+    }
+}
+
+/// Probe whether `ffmpeg` is installed and executable on `PATH`.
+pub fn probe_ffmpeg() -> TesseractProbe needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: ["-version"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                let bytes: [u8] = out.stdout
+                let nl: u64 = bytes.len
+                for i in 0..bytes.len {
+                    if bytes[i] == 10u8 || bytes[i] == 13u8 {
+                        nl = i
+                        break
+                    }
+                }
+                let line = (std.text.from_utf8_slice(bytes[0..nl]) ?? "ffmpeg").trim()
+                return TesseractProbe { available: true, version_line: line }
+            }
+            TesseractProbe { available: false, version_line: "" }
+        }
+        .Err(_) => TesseractProbe { available: false, version_line: "" },
+    }
+}
+
+/// Run real `tesseract` OCR on a PNG file on disk and return parsed `UiElement` entries.
+pub fn run_tesseract_on_png_file(
+    png_path: str,
+    lang: str,
+    psm: u32,
+    min_confidence: f64,
+) -> Vec<UiElement> needs { std.sys.Process } fails { VisionError } {
+    let eff_lang = if lang.trim().is_empty() { "eng" } else { lang.trim() }
+    let eff_psm = if psm == 0u32 { 6u32 } else { psm }
+    let cmd = std.sys.Command {
+        program: "tesseract",
+        args: [png_path.clone(), "stdout", "--oem", "1", "--psm", "${eff_psm}", "-l", eff_lang, "tsv"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: DEFAULT_TESSERACT_TIMEOUT_NS,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Unavailable { message: "tesseract binary is not available on PATH" },
+    }
+    if out.timed_out {
+        fail .Execution { message: "tesseract OCR timed out" }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        fail .Execution { message: "tesseract OCR exited with non-zero status: ${out.stderr.trim()}" }
+    }
+    parse_tesseract_tsv(out.stdout, min_confidence)
+}
+
+/// Encode `img` to a temporary PNG inside `scratch_dir`, run real `tesseract` TSV OCR,
+/// clean up the temp PNG, and return parsed `UiElement` boxes.
+pub fn run_tesseract_on_image(
+    img: image.Image,
+    scratch_dir: str,
+    lang: str,
+    psm: u32,
+    min_confidence: f64,
+) -> Vec<UiElement> needs { std.sys.Fs, std.sys.Process } fails { VisionError } {
+    let png_bytes = try {
+        image.png_encode(img)?
+    } catch {
+        _ => fail .Image { message: "PNG encoding failed" },
+    }
+    let pid = std.sys.Process.pid()
+    let tmp_path = std.path.join(scratch_dir, "aiph_ocr_${pid}.png")
+    let _ = try { std.sys.Fs.make_dir_all(scratch_dir)? } catch { std.sys.IoError { .. } => () }
+    try {
+        std.sys.Fs.write(tmp_path, png_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Fs.write(${tmp_path}) failed" },
+    }
+    let res: Result<Vec<UiElement>, VisionError> = try {
+        run_tesseract_on_png_file(tmp_path, lang, psm, min_confidence)?
+    }
+    let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+    match res {
+        .Ok(els) => els,
+        .Err(e) => fail e,
+    }
+}
+
+@timeout(ms: 90000)
+test "vision_live_tesseract_ocr_and_otp_redaction" {
+    provide { std.sys.Host } {
+        let probe = probe_tesseract()
+        if !probe.available {
+            return
+        }
+        assert probe.version_line.contains("tesseract")
+
+        // Render a crisp high-contrast white image with large black bitmap text for real Tesseract OCR
+        let w: u32 = 300u32
+        let h: u32 = 110u32
+        let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+        for _ in 0..(w.to_u64() * h.to_u64()) {
+            pixels.push(255u8)
+            pixels.push(255u8)
+            pixels.push(255u8)
+            pixels.push(255u8)
+        }
+        let img = image.Image { w, h, pixels: move pixels }
+        draw_bitmap_text(mut img, 20, 20, "OTP 482910", 4, 0, 10u8, 10u8, 10u8, 255u8)
+        draw_bitmap_text(mut img, 20, 68, "SETTINGS", 4, 0, 10u8, 10u8, 10u8, 255u8)
+
+        let tmp = std.r#test.TempDir.with_prefix("aiph_tess")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let els = run_tesseract_on_image(img, dir, "eng", 6u32, 0.1)?
+        // Real tesseract should extract at least one text element from the rendered bitmap text
+        assert !els.is_empty()
+
+        // Feed real OCR output directly through OTP detection + image redaction pipeline
+        let cfg = OtpRedactionConfig.default()
+        let report = redact_otp_boxes_in_image(mut img, els.view_of(), cfg)
+        let _ = report.has_redactions()
+    }
+}

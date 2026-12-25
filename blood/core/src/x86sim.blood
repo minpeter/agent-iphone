@@ -1,0 +1,1096 @@
+/// Real local `x86sim` / iOS Simulator driver (`agent_iphone_core`).
+///
+/// Supports:
+/// - Strictly read-only discovery of active simulator sockets (`/run/user/<uid>/x86sim-ax-*.sock`,
+///   `x86sim-a64-*-simfb.ring`, and `simhid.sock`).
+/// - Continuous `SimHidWireEvent` touch streaming over UDS `simhid.sock` via `std.sys.Unix`
+///   (`touch down` / smooth interpolated `touch move` / `touch up`).
+/// - Direct UDS AX hierarchy RPC (`x86sim_ax_rpc`).
+/// - `iosmux` CLI bridge via `std.sys.Process.run_status`.
+///
+/// Mirrors `X86SimDriver` in `crates/agent-iphone-core/src/driver.rs`.
+namespace agent_iphone_core
+
+pub const IOSMUX_BIN_ENV: str = "IOSMUX_BIN"
+pub const X86SIM_BIN_ENV: str = "X86SIM_BIN"
+pub const X86SIM_ROOT_ENV: str = "X86SIM_ROOT"
+/// Minimum delay between consecutive `touch move` events on `simhid.sock` so 60 Hz
+/// IndigoHID dedup does not drop intermediate polyline vertices.
+pub const SIMHID_MIN_MOVE_STEP_MS: u64 = 18u64
+pub const DEFAULT_IOSMUX_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Read-only discovered local `x86sim` simulator target.
+@derive(Eq, Show, std.Json)
+pub struct X86SimTarget {
+    pub name: str
+    pub udid: str
+    pub ax_socket: str = ""
+    pub simhid_socket: str = ""
+    pub simfb_ring: str = ""
+    pub runtime_dir: str = ""
+}
+
+/// Wire phase for a `simhid.sock` normalized touch event.
+@derive(Copy, Eq, Show)
+pub enum SimHidEventKind {
+    TouchDown
+    TouchMove
+    TouchUp
+}
+
+pub fn SimHidEventKind.as_wire_verb(k: SimHidEventKind) -> str {
+    match k {
+        .TouchDown => "down",
+        .TouchMove => "move",
+        .TouchUp => "up",
+    }
+}
+
+/// Single normalized (`[0.0..=1.0]`) touch wire event for `x86sim` `simhid.sock`.
+@derive(Copy, Eq, Show)
+pub struct SimHidWireEvent {
+    pub kind: SimHidEventKind
+    pub nx: f64
+    pub ny: f64
+}
+
+priv fn x86_clamp_unit(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return 0.0
+    }
+    std.f64.clamp(v, 0.0, 1.0)
+}
+
+/// Encode a `SimHidWireEvent` to its exact newline-terminated `simhid.sock` wire line
+/// (`"touch down 0.500000 0.500000\n"`).
+pub fn SimHidWireEvent.encode_line(ev: SimHidWireEvent) -> str {
+    let verb = ev.kind.as_wire_verb()
+    let sx = std.text.fmt_f64_fixed(x86_clamp_unit(ev.nx), 6u64)
+    let sy = std.text.fmt_f64_fixed(x86_clamp_unit(ev.ny), 6u64)
+    "touch ${verb} ${sx} ${sy}\n"
+}
+
+/// Parse one `simhid.sock` line back into a `SimHidWireEvent`.
+pub fn SimHidWireEvent.parse_line(line: str) -> Option<SimHidWireEvent> {
+    let parts = line.trim().split(" ")
+    if parts.len() < 4u64 || parts[0] != "touch" {
+        return .None
+    }
+    let kind: SimHidEventKind = match parts[1] {
+        "down" => .TouchDown,
+        "move" => .TouchMove,
+        "up" => .TouchUp,
+        _ => return .None,
+    }
+    let nx_opt: Option<f64> = try { .Some(std.num.parse_f64(parts[2])?) } catch { std.Malformed { .. } => .None }
+    let ny_opt: Option<f64> = try { .Some(std.num.parse_f64(parts[3])?) } catch { std.Malformed { .. } => .None }
+    let .Some(nx) = nx_opt else { return .None }
+    let .Some(ny) = ny_opt else { return .None }
+    .Some(SimHidWireEvent { kind, nx, ny })
+}
+
+/// Local `x86sim` / iOS Simulator driver combining UDS `simhid.sock` streaming,
+/// UDS `x86sim-ax-*.sock` queries, and the `iosmux` CLI bridge.
+@derive(Eq, Show)
+pub struct X86SimDriver {
+    pub phone: str = ""
+    pub ax_socket: str = ""
+    pub simhid_socket: str = ""
+    pub simfb_ring: str = ""
+    pub iosmux_bin: str = ""
+    pub screen_width: f64 = 402.0
+    pub screen_height: f64 = 874.0
+}
+
+pub fn X86SimDriver.new(phone: str, ax_socket: str, simhid_socket: str) -> X86SimDriver {
+    X86SimDriver {
+        phone: phone.trim(),
+        ax_socket: ax_socket.trim(),
+        simhid_socket: simhid_socket.trim(),
+        simfb_ring: "",
+        iosmux_bin: "",
+        screen_width: 402.0,
+        screen_height: 874.0,
+    }
+}
+
+pub fn X86SimDriver.from_target(t: X86SimTarget) -> X86SimDriver {
+    X86SimDriver {
+        phone: t.name.clone(),
+        ax_socket: t.ax_socket.clone(),
+        simhid_socket: t.simhid_socket.clone(),
+        simfb_ring: t.simfb_ring.clone(),
+        iosmux_bin: "",
+        screen_width: 402.0,
+        screen_height: 874.0,
+    }
+}
+
+// ============================================================================
+// Strictly Read-Only Discovery of Running `x86sim` Sockets & Rings
+// ============================================================================
+
+priv fn x86_find_target_index(targets: [X86SimTarget], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < targets.len {
+        if targets[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn x86_ensure_target(
+    mut targets: Vec<X86SimTarget>,
+    name: str,
+    runtime_dir: str,
+) -> u64 {
+    match x86_find_target_index(targets.view_of(), name) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = targets.len()
+            targets.push(X86SimTarget {
+                name: name.clone(),
+                udid: "x86sim-${name}",
+                ax_socket: "",
+                simhid_socket: "",
+                simfb_ring: "",
+                runtime_dir: runtime_dir.clone(),
+            })
+            idx
+        }
+    }
+}
+
+priv fn x86_slice_middle(s: str, prefix_len: u64, suffix_len: u64) -> str {
+    let raw: [u8] = s
+    if raw.len <= prefix_len + suffix_len {
+        return ""
+    }
+    std.text.from_utf8_slice(raw[prefix_len..raw.len - suffix_len]) ?? ""
+}
+
+/// Resolve the active per-user runtime directory (`/run/user/<uid>` or `$XDG_RUNTIME_DIR`).
+pub fn resolve_x86sim_runtime_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("UID") is .Some(uid_str) {
+        let trimmed = uid_str.trim()
+        if !trimmed.is_empty() {
+            let candidate = "/run/user/${trimmed}"
+            let ok = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return candidate
+            }
+        }
+    }
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list("/run/user")
+    if list_res is .Ok(entries) {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let cand = "/run/user/${entries[i].name}"
+            let readable: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(cand)
+            if readable is .Ok(_) {
+                return cand
+            }
+            i = i + 1u64
+        }
+    }
+    "/tmp"
+}
+
+/// Strictly read-only scan of `runtime_dir` (for `x86sim-ax-*.sock`, `x86sim-a64-*-simfb.ring`,
+/// `simhid.sock`) and optional `x86sim_root/var/device-*/data/simhid.sock`.
+/// Never connects to or mutates any discovered socket.
+pub fn discover_x86sim_targets_in(
+    runtime_dir: str,
+    x86sim_root: str,
+) -> Vec<X86SimTarget> needs { std.sys.Fs } {
+    let targets: Vec<X86SimTarget> = []
+    let loose_simhid = ""
+
+    if !runtime_dir.trim().is_empty() {
+        let rd_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(runtime_dir)
+        if rd_res is .Ok(entries) {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let name = entries[i].name.clone()
+                let full = std.path.join(runtime_dir, name)
+                if name.starts_with("x86sim-ax-") && name.ends_with(".sock") {
+                    let target_name = x86_slice_middle(name, 10u64, 5u64)
+                    if !target_name.is_empty() {
+                        let idx = x86_ensure_target(mut targets, target_name, runtime_dir)
+                        targets[idx].ax_socket = full
+                    }
+                } else if name.starts_with("x86sim-a64-") && name.ends_with("-simfb.ring") {
+                    let target_name = x86_slice_middle(name, 11u64, 11u64)
+                    if !target_name.is_empty() {
+                        let idx = x86_ensure_target(mut targets, target_name, runtime_dir)
+                        targets[idx].simfb_ring = full
+                    }
+                } else if name.starts_with("x86sim-") && name.ends_with("-simfb.ring") {
+                    let target_name = x86_slice_middle(name, 7u64, 11u64)
+                    if !target_name.is_empty() {
+                        let idx = x86_ensure_target(mut targets, target_name, runtime_dir)
+                        targets[idx].simfb_ring = full
+                    }
+                } else if name == "simhid.sock" {
+                    loose_simhid = full
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    // Scan `<x86sim_root>/var/device-a64-<name>/data/simhid.sock` & `device-<name>/data/simhid.sock`.
+    if !x86sim_root.trim().is_empty() {
+        let var_dir = std.path.join(x86sim_root, "var")
+        let var_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(var_dir)
+        if var_res is .Ok(var_entries) {
+            let j: u64 = 0u64
+            while j < var_entries.len() {
+                let dname = var_entries[j].name.clone()
+                let target_name = if dname.starts_with("device-a64-") {
+                    x86_slice_middle(dname, 11u64, 0u64)
+                } else if dname.starts_with("device-") {
+                    x86_slice_middle(dname, 7u64, 0u64)
+                } else {
+                    ""
+                }
+                if !target_name.is_empty() {
+                    let sock = std.path.join(std.path.join(std.path.join(var_dir, dname), "data"), "simhid.sock")
+                    let exists = try { std.sys.Fs.exists(sock)? } catch { std.sys.IoError { .. } => false }
+                    if exists {
+                        let idx = x86_ensure_target(mut targets, target_name, runtime_dir)
+                        targets[idx].simhid_socket = sock
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+    }
+
+    if !loose_simhid.is_empty() {
+        if targets.is_empty() {
+            targets.push(X86SimTarget {
+                name: "default",
+                udid: "x86sim-default",
+                ax_socket: "",
+                simhid_socket: loose_simhid,
+                simfb_ring: "",
+                runtime_dir: runtime_dir.clone(),
+            })
+        } else {
+            let k: u64 = 0u64
+            while k < targets.len() {
+                if targets[k].simhid_socket.is_empty() {
+                    targets[k].simhid_socket = loose_simhid.clone()
+                }
+                k = k + 1u64
+            }
+        }
+    }
+
+    targets
+}
+
+/// Non-destructive UDS reachability check: returns `true` only if a live listener accepts
+/// connections on `sock_path` (filters out stale leftover `simhid.sock` files from stopped sims).
+pub fn x86_uds_is_live(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    if sock_path.trim().is_empty() {
+        return false
+    }
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    match move res {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.close(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Discover ONLY actively booted `x86sim` targets whose `ax_socket` or `simhid_socket`
+/// actually accepts a UDS connection (eliminating stale-socket false positives).
+pub fn discover_x86sim_targets_live_in(
+    runtime_dir: str,
+    x86sim_root: str,
+) -> Vec<X86SimTarget> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let raw = discover_x86sim_targets_in(runtime_dir, x86sim_root)
+    let live: Vec<X86SimTarget> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t = raw[i]
+        let ax_ok = !t.ax_socket.is_empty() && x86_uds_is_live(t.ax_socket)
+        let hid_ok = !t.simhid_socket.is_empty() && x86_uds_is_live(t.simhid_socket)
+        if ax_ok || hid_ok {
+            live.push(X86SimTarget {
+                name: t.name.clone(),
+                udid: t.udid.clone(),
+                ax_socket: if ax_ok { t.ax_socket.clone() } else { "" },
+                simhid_socket: if hid_ok { t.simhid_socket.clone() } else { "" },
+                simfb_ring: t.simfb_ring.clone(),
+                runtime_dir: t.runtime_dir.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    live
+}
+
+/// Strictly read-only host probe detecting live booted `x86sim` simulator sockets (ignoring stale files).
+pub fn discover_x86sim_targets() -> Vec<X86SimTarget> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let rt_dir = resolve_x86sim_runtime_dir()
+    let root = match std.sys.Env.var(X86SIM_ROOT_ENV) {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else { "" },
+        .None => "",
+    }
+    let eff_root = if !root.is_empty() {
+        root
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(h) => if !h.trim().is_empty() { "${h.trim()}/.local/share/x86sim" } else { "" },
+            .None => "",
+        }
+    }
+    discover_x86sim_targets_live_in(rt_dir, eff_root)
+}
+
+// ============================================================================
+// Continuous `simhid.sock` UDS Touch Streaming
+// ============================================================================
+
+priv fn x86_uds_send_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { CoreError } {
+    let bytes = std.bytes.of_str(line)
+    try {
+        std.sys.Net.send(fd, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded("X86SIM_HID_ERROR", "Failed writing touch wire event to simhid.sock.")
+        }
+    }
+}
+
+priv fn x86_uds_connect(sock_path: str, code: str) -> std.os.Fd from {} needs { std.sys.Unix } fails { CoreError } {
+    if sock_path.trim().is_empty() {
+        fail CoreError.coded(code, "x86sim Unix domain socket path is empty.")
+    }
+    try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded(code, "Failed connecting to x86sim Unix socket '${sock_path}'.")
+        }
+    }
+}
+
+/// Send a single `touch down` event over `simhid.sock`.
+pub fn send_simhid_touch_down(
+    sock_path: str,
+    nx: f64,
+    ny: f64,
+) needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let ev = SimHidWireEvent { kind: .TouchDown, nx, ny }
+    x86_uds_send_line(fd, ev.encode_line())?
+}
+
+/// Send a single `touch move` event over `simhid.sock`.
+pub fn send_simhid_touch_move(
+    sock_path: str,
+    nx: f64,
+    ny: f64,
+) needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let ev = SimHidWireEvent { kind: .TouchMove, nx, ny }
+    x86_uds_send_line(fd, ev.encode_line())?
+}
+
+/// Send a single `touch up` event over `simhid.sock`.
+pub fn send_simhid_touch_up(
+    sock_path: str,
+    nx: f64,
+    ny: f64,
+) needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let ev = SimHidWireEvent { kind: .TouchUp, nx, ny }
+    x86_uds_send_line(fd, ev.encode_line())?
+}
+
+/// Stream a sequence of `SimHidWireEvent` frames over a single persistent UDS connection.
+pub fn send_simhid_events(
+    sock_path: str,
+    events: [SimHidWireEvent],
+    step_delay_ms: u64,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CoreError } {
+    if events.len == 0u64 {
+        return
+    }
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let i: u64 = 0u64
+    while i < events.len {
+        x86_uds_send_line(fd, events[i].encode_line())?
+        if step_delay_ms > 0u64 && i + 1u64 < events.len {
+            std.sys.Clock.sleep(std.time.millis(step_delay_ms.to_i64()))
+        }
+        i = i + 1u64
+    }
+}
+
+/// Perform a clean normalized tap (`touch down` -> hold -> `touch up`) over a single `simhid.sock` stream.
+pub fn simhid_tap(
+    sock_path: str,
+    nx: f64,
+    ny: f64,
+    hold_ms: u64,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CoreError } {
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let down = SimHidWireEvent { kind: .TouchDown, nx, ny }
+    let up = SimHidWireEvent { kind: .TouchUp, nx, ny }
+    x86_uds_send_line(fd, down.encode_line())?
+    let eff_hold = if hold_ms == 0u64 { 35u64 } else { hold_ms }
+    std.sys.Clock.sleep(std.time.millis(eff_hold.to_i64()))
+    x86_uds_send_line(fd, up.encode_line())?
+}
+
+/// Stream a smooth interpolated swipe (`touch down` -> `steps` `touch move` frames -> `touch up`)
+/// over a single `simhid.sock` UDS connection, keeping move steps >= `SIMHID_MIN_MOVE_STEP_MS` (18ms).
+pub fn simhid_swipe(
+    sock_path: str,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    duration_ms: u64,
+    steps: u64,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CoreError } {
+    let eff_steps = if steps < 1u64 { 1u64 } else if steps > 120u64 { 120u64 } else { steps }
+    let raw_step_ms = if duration_ms == 0u64 {
+        SIMHID_MIN_MOVE_STEP_MS
+    } else {
+        duration_ms / eff_steps
+    }
+    let step_ms = if raw_step_ms < SIMHID_MIN_MOVE_STEP_MS {
+        SIMHID_MIN_MOVE_STEP_MS
+    } else {
+        raw_step_ms
+    }
+
+    let cx1 = x86_clamp_unit(x1)
+    let cy1 = x86_clamp_unit(y1)
+    let cx2 = x86_clamp_unit(x2)
+    let cy2 = x86_clamp_unit(y2)
+
+    let fd = x86_uds_connect(sock_path, "X86SIM_HID_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    x86_uds_send_line(fd, (SimHidWireEvent { kind: .TouchDown, nx: cx1, ny: cy1 }).encode_line())?
+    std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+
+    let s: u64 = 1u64
+    while s <= eff_steps {
+        let t = s.to_f64() / eff_steps.to_f64()
+        let mx = cx1 + (cx2 - cx1) * t
+        let my = cy1 + (cy2 - cy1) * t
+        x86_uds_send_line(fd, (SimHidWireEvent { kind: .TouchMove, nx: mx, ny: my }).encode_line())?
+        std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+        s = s + 1u64
+    }
+
+    x86_uds_send_line(fd, (SimHidWireEvent { kind: .TouchUp, nx: cx2, ny: cy2 }).encode_line())?
+}
+
+// ============================================================================
+// Direct UDS AX Hierarchy RPC (`x86sim-ax-*.sock`)
+// ============================================================================
+
+/// Send one newline-delimited JSON RPC query to a live `x86sim-ax-*.sock` endpoint and return the response line.
+pub fn x86sim_ax_rpc(
+    sock_path: str,
+    req_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let fd = x86_uds_connect(sock_path, "X86SIM_AX_ERROR")?
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    let out = std.bytes.Bytes.with_capacity(req_json.len() + 1u64)
+    out.push_str(req_json)
+    if !req_json.ends_with("\n") {
+        out.push_byte(10u8)
+    }
+    try {
+        std.sys.Net.send(fd, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded("X86SIM_AX_ERROR", "Failed sending AX RPC request to '${sock_path}'.")
+        }
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if resp_buf.len() >= MAX_IPC_FRAME_BYTES {
+            fail CoreError.coded("X86SIM_AX_ERROR", "x86sim AX RPC response exceeded ${MAX_IPC_FRAME_BYTES} bytes.")
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                let view = chunk.view_of()
+                let done = false
+                for i in 0..view.len {
+                    let b = view[i]
+                    if b == 10u8 {
+                        done = true
+                        break
+                    }
+                    if b != 13u8 {
+                        resp_buf.push_byte(b)
+                    }
+                }
+                if done {
+                    break
+                }
+            }
+            .Err(_) => {
+                if resp_buf.is_empty() {
+                    fail CoreError.coded("X86SIM_AX_ERROR", "Failed reading AX RPC response from '${sock_path}'.")
+                }
+                break
+            }
+        }
+    }
+    if resp_buf.is_empty() {
+        fail CoreError.coded("X86SIM_AX_ERROR", "x86sim AX server closed '${sock_path}' without replying.")
+    }
+    try {
+        resp_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CoreError.coded("X86SIM_AX_ERROR", "x86sim AX RPC returned invalid UTF-8."),
+    }
+}
+
+// ============================================================================
+// `iosmux` CLI Bridge via `std.sys.Process.run_status`
+// ============================================================================
+
+/// Locate the native `x86sim` launcher executable via `$X86SIM_BIN`,
+/// `~/.local/share/x86sim/app/*/tools/launcher/target/release/x86sim`,
+/// `~/.local/share/x86sim/cli/x86sim`, `~/.local/bin/x86sim`, or `$PATH`.
+pub fn resolve_x86sim_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(X86SIM_BIN_ENV) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let exists = try { std.sys.Fs.exists(trimmed)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                return .Some(trimmed)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            // Scan `~/.local/share/x86sim/app/<ver>/tools/launcher/target/release/x86sim`
+            let app_dir = "${h}/.local/share/x86sim/app"
+            let app_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(app_dir)
+            if app_res is .Ok(entries) {
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    let cand = "${app_dir}/${entries[i].name}/tools/launcher/target/release/x86sim"
+                    let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+                    if exists {
+                        return .Some(cand)
+                    }
+                    i = i + 1u64
+                }
+            }
+            let cands: [str; 2] = [
+                "${h}/.local/share/x86sim/cli/x86sim",
+                "${h}/.local/bin/x86sim",
+            ]
+            let ci: u64 = 0u64
+            while ci < 2u64 {
+                let exists = try { std.sys.Fs.exists(cands[ci])? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    return .Some(cands[ci].clone())
+                }
+                ci = ci + 1u64
+            }
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let dirs = path_env.split(":")
+        let i: u64 = 0u64
+        while i < dirs.len() {
+            let d = dirs[i].trim()
+            if !d.is_empty() {
+                let candidate = std.path.join(d, "x86sim")
+                let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    return .Some(candidate)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+/// Execute a native `x86sim` CLI command and return trimmed stdout.
+pub fn run_x86sim_command(
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    let .Some(bin) = resolve_x86sim_binary() else {
+        fail CoreError.with_hint(
+            "X86SIM_NOT_FOUND",
+            "Native x86sim binary not found on host.",
+            "Install x86sim or set ${X86SIM_BIN_ENV}.",
+        )
+    }
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: DEFAULT_IOSMUX_TIMEOUT_NS,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded("X86SIM_EXEC_ERROR", "Failed executing x86sim binary '${bin}'.")
+        }
+    }
+    if out.timed_out {
+        fail CoreError.coded("X86SIM_TIMEOUT", "x86sim command timed out.")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail CoreError.coded("X86SIM_ERROR", "x86sim exited non-zero: ${detail}")
+    }
+    out.stdout.trim()
+}
+
+/// Parse `x86sim snapshot --json` output into a typed `AxScreen` (matching Rust `driver.rs`).
+pub fn parse_x86sim_snapshot_json(raw: str) -> agent_iphone_protocol.AxScreen fails { CoreError } {
+    let root = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail CoreError.coded("X86SIM_PARSE_ERROR", "Invalid x86sim snapshot JSON."),
+    }
+    let sw: f64 = 402.0
+    let sh: f64 = 874.0
+    if root.get_view("screen") is .Some(.List { items }) {
+        if items.len() >= 2u64 {
+            sw = items.get(0u64).as_f64() ?? 402.0
+            sh = items.get(1u64).as_f64() ?? 874.0
+        }
+    }
+    let app_name = "SpringBoard"
+    let bundle_id = "com.apple.springboard"
+    if root.get_view("front") is .Some(.List { items }) {
+        if items.len() > 0u64 {
+            let first = items.get(0u64).as_str() ?? ""
+            if !first.trim().is_empty() {
+                bundle_id = first.trim()
+                app_name = bundle_id.clone()
+            }
+        }
+    }
+    let elements: Vec<agent_iphone_protocol.AxElement> = []
+    if root.get_view("elements") is .Some(.List { items }) {
+        let i: u64 = 0u64
+        while i < items.len() {
+            let it = items.get(i)
+            let role = match it.get_view("role") { .Some(v) => v.as_str() ?? "element", .None => "element" }
+            let label = match it.get_view("label") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let val_s = match it.get_view("value") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let ident = match it.get_view("id") {
+                .Some(v) => v.as_str() ?? "",
+                .None => match it.get_view("identifier") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+            }
+            let hint = match it.get_view("hint") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let fx: f64 = 0.0
+            let fy: f64 = 0.0
+            let fw: f64 = 0.0
+            let fh: f64 = 0.0
+            if it.get_view("frame") is .Some(fv) {
+                if fv is .List { items: farr } {
+                    if farr.len() >= 4u64 {
+                        fx = farr.get(0u64).as_f64() ?? 0.0
+                        fy = farr.get(1u64).as_f64() ?? 0.0
+                        fw = farr.get(2u64).as_f64() ?? 0.0
+                        fh = farr.get(3u64).as_f64() ?? 0.0
+                    }
+                } else {
+                    fx = match fv.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                    fy = match fv.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                    fw = match fv.get_view("w") {
+                        .Some(v) => v.as_f64() ?? 0.0,
+                        .None => match fv.get_view("width") { .Some(v2) => v2.as_f64() ?? 0.0, .None => 0.0 },
+                    }
+                    fh = match fv.get_view("h") {
+                        .Some(v) => v.as_f64() ?? 0.0,
+                        .None => match fv.get_view("height") { .Some(v2) => v2.as_f64() ?? 0.0, .None => 0.0 },
+                    }
+                }
+            }
+            let idx_1 = i + 1u64
+            let ref_id = match it.get_view("ref") {
+                .Some(v) => {
+                    let s = (v.as_str() ?? "").trim()
+                    if s.is_empty() { "e${idx_1}" } else { s }
+                }
+                .None => "e${idx_1}",
+            }
+            let enabled = match it.get_view("enabled") { .Some(v) => v.as_bool() ?? true, .None => true }
+            let visible = fw > 0.0 && fh > 0.0
+            elements.push(agent_iphone_protocol.AxElement {
+                id: ref_id,
+                role,
+                label,
+                value: val_s,
+                identifier: ident,
+                hint,
+                frame: agent_iphone_protocol.AxRect { x: fx, y: fy, width: fw, height: fh },
+                enabled,
+                visible,
+                traits: [],
+                depth: 0u64,
+            })
+            i = i + 1u64
+        }
+    }
+    agent_iphone_protocol.AxScreen {
+        app: agent_iphone_protocol.AxAppInfo { name: app_name, bundle_id, pid: 1 },
+        screen_width: sw,
+        screen_height: sh,
+        elements: move elements,
+    }
+}
+
+priv fn X86SimDriver.build_x86sim_args(d: X86SimDriver, subcmd_args: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(subcmd_args.len + 2u64)
+    if !d.phone.is_empty() && d.phone != "default" {
+        out.push("--phone")
+        out.push(d.phone.clone())
+    }
+    let i: u64 = 0u64
+    while i < subcmd_args.len {
+        out.push(subcmd_args[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Locate the `iosmux` executable via `$IOSMUX_BIN`, `~/.local/bin/iosmux`, or `$PATH`.
+pub fn resolve_iosmux_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(IOSMUX_BIN_ENV) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let exists = try { std.sys.Fs.exists(trimmed)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                return .Some(trimmed)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            let candidate = "${trimmed}/.local/bin/iosmux"
+            let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                return .Some(candidate)
+            }
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let dirs = path_env.split(":")
+        let i: u64 = 0u64
+        while i < dirs.len() {
+            let d = dirs[i].trim()
+            if !d.is_empty() {
+                let candidate = std.path.join(d, "iosmux")
+                let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    return .Some(candidate)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+/// Execute an `iosmux` CLI command via `std.sys.Process.run_status` and return trimmed stdout.
+pub fn run_iosmux_command(
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    let bin = resolve_iosmux_binary() ?? "iosmux"
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: DEFAULT_IOSMUX_TIMEOUT_NS,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.with_hint(
+                "IOSMUX_NOT_FOUND",
+                "Failed executing iosmux binary '${bin}'.",
+                "Install iosmux to ~/.local/bin/iosmux or set ${IOSMUX_BIN_ENV}.",
+            )
+        }
+    }
+    if out.timed_out {
+        fail CoreError.coded("IOSMUX_TIMEOUT", "iosmux command timed out.")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail CoreError.coded("IOSMUX_ERROR", "iosmux exited non-zero: ${detail}")
+    }
+    out.stdout.trim()
+}
+
+priv fn X86SimDriver.build_iosmux_args(d: X86SimDriver, subcmd_args: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(subcmd_args.len + 2u64)
+    if !d.phone.is_empty() && d.phone != "default" {
+        out.push("--device")
+        out.push(d.phone.clone())
+    }
+    let i: u64 = 0u64
+    while i < subcmd_args.len {
+        out.push(subcmd_args[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// List devices via `iosmux devices --json`.
+pub fn X86SimDriver.devices(d: X86SimDriver) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    let _ = d.phone
+    run_iosmux_command(["devices", "--json"])?
+}
+
+/// Observe simulator screen (prefers direct UDS `ax_socket`, then native `x86sim snapshot --json`, else `iosmux`).
+pub fn X86SimDriver.observe(
+    d: X86SimDriver,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process } fails { CoreError } {
+    if !d.ax_socket.is_empty() {
+        let ax_res: Result<str, CoreError> = try x86sim_ax_rpc(d.ax_socket, "{\"method\":\"snapshot\",\"params\":{}}")
+        if ax_res is .Ok(raw) {
+            return raw
+        }
+    }
+    if resolve_x86sim_binary().is_some() {
+        let native_res: Result<str, CoreError> = try run_x86sim_command(d.build_x86sim_args(["snapshot", "--json"]))
+        if native_res is .Ok(raw2) {
+            return raw2
+        }
+    }
+    run_iosmux_command(d.build_iosmux_args(["observe", "--json"]))?
+}
+
+/// Tap at logical points `(x, y)` (prefers continuous UDS `simhid.sock`, falls back to `iosmux tap`).
+pub fn X86SimDriver.tap(
+    d: X86SimDriver,
+    x: f64,
+    y: f64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } fails { CoreError } {
+    if !d.simhid_socket.is_empty() {
+        let sw = if d.screen_width > 0.0 { d.screen_width } else { 402.0 }
+        let sh = if d.screen_height > 0.0 { d.screen_height } else { 874.0 }
+        let nx = x86_clamp_unit(x / sw)
+        let ny = x86_clamp_unit(y / sh)
+        simhid_tap(d.simhid_socket, nx, ny, 35u64)?
+        return "{\"ok\":true,\"transport\":\"simhid_uds\",\"action\":\"tap\"}"
+    }
+    let sx = std.text.fmt_f64_fixed(x, 1u64)
+    let sy = std.text.fmt_f64_fixed(y, 1u64)
+    run_iosmux_command(d.build_iosmux_args(["tap", sx, sy]))?
+}
+
+/// Swipe between logical points `(x1, y1)` -> `(x2, y2)` (prefers UDS `simhid.sock`, falls back to `iosmux swipe`).
+pub fn X86SimDriver.swipe(
+    d: X86SimDriver,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    duration_secs: f64,
+    steps: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } fails { CoreError } {
+    if !d.simhid_socket.is_empty() {
+        let sw = if d.screen_width > 0.0 { d.screen_width } else { 402.0 }
+        let sh = if d.screen_height > 0.0 { d.screen_height } else { 874.0 }
+        let dur_ms = std.f64.round(std.f64.clamp(duration_secs, 0.05, 10.0) * 1000.0).to_u64()
+        simhid_swipe(
+            d.simhid_socket,
+            x86_clamp_unit(x1 / sw),
+            x86_clamp_unit(y1 / sh),
+            x86_clamp_unit(x2 / sw),
+            x86_clamp_unit(y2 / sh),
+            dur_ms,
+            steps,
+        )?
+        return "{\"ok\":true,\"transport\":\"simhid_uds\",\"action\":\"swipe\"}"
+    }
+    let sx1 = std.text.fmt_f64_fixed(x1, 1u64)
+    let sy1 = std.text.fmt_f64_fixed(y1, 1u64)
+    let sx2 = std.text.fmt_f64_fixed(x2, 1u64)
+    let sy2 = std.text.fmt_f64_fixed(y2, 1u64)
+    run_iosmux_command(d.build_iosmux_args(["swipe", sx1, sy1, sx2, sy2]))?
+}
+
+/// Type text into the focused simulator field via `iosmux type`.
+pub fn X86SimDriver.type_text(
+    d: X86SimDriver,
+    text: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    run_iosmux_command(d.build_iosmux_args(["type", text.clone()]))?
+}
+
+/// Launch an app bundle ID in the simulator via `iosmux launch`.
+pub fn X86SimDriver.launch_app(
+    d: X86SimDriver,
+    bundle_id: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    run_iosmux_command(d.build_iosmux_args(["launch", bundle_id.clone()]))?
+}
+
+/// Capture a PNG screenshot from the simulator (prefers native `x86sim screenshot`, falls back to `iosmux`).
+pub fn X86SimDriver.screenshot(
+    d: X86SimDriver,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CoreError } {
+    if resolve_x86sim_binary().is_some() {
+        let res: Result<str, CoreError> = try run_x86sim_command(d.build_x86sim_args(["screenshot", out_path.clone()]))
+        if res is .Ok(ok_out) {
+            return ok_out
+        }
+    }
+    run_iosmux_command(d.build_iosmux_args(["screenshot", out_path.clone()]))?
+}
+
+// ============================================================================
+// Live UDS Loopback Test (`simhid.sock` + `x86sim-ax-*.sock` + Discovery)
+// ============================================================================
+
+priv fn x86_test_run_simhid_server(
+    sock_path: str,
+    ready_ch: std.sync.Channel<bool>,
+    out_ch: std.sync.Channel<str>,
+    expected_conns: u64,
+) needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    errdefer { let _ = ready_ch.try_send(false) }
+    let listener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 8i32, 0o600u32)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("X86_TEST_LISTEN", "UDS listen failed"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let _ = ready_ch.try_send(true)
+
+    let all_text = std.bytes.Bytes.with_capacity(512u64)
+    let count: u64 = 0u64
+    while count < expected_conns {
+        let cfd = try { std.sys.Unix.accept(listener)? } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("X86_TEST_ACCEPT", "UDS accept failed"),
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+        loop {
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut all_text, 1024u64)
+            match n_res {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(_) => break,
+            }
+        }
+        count = count + 1u64
+    }
+    let received = all_text.to_str() ?? ""
+    let _ = out_ch.try_send(received)
+}
+
+@timeout(ms: 15000)
+test "core_x86sim_simhid_uds_touch_stream" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "aiph_simhid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        // 1. Verify read-only socket & ring discovery in an isolated runtime dir
+        std.sys.Fs.write(std.path.join(root, "x86sim-ax-qa1.sock"), Vec.new<u8>())?
+        std.sys.Fs.write(std.path.join(root, "x86sim-a64-qa1-simfb.ring"), Vec.new<u8>())?
+        let discovered = discover_x86sim_targets_in(root, "")
+        assert discovered.len() == 1u64
+        assert discovered[0].name == "qa1"
+        assert discovered[0].ax_socket.ends_with("x86sim-ax-qa1.sock")
+        assert discovered[0].simfb_ring.ends_with("x86sim-a64-qa1-simfb.ring")
+        // Stale non-listening socket file MUST be filtered out by live discovery!
+        let live_discovered = discover_x86sim_targets_live_in(root, "")
+        assert live_discovered.is_empty()
+
+        // Verify native x86sim snapshot JSON parser
+        let snap = parse_x86sim_snapshot_json("{\"screen\":[402,874],\"front\":[\"com.apple.Preferences\"],\"elements\":[{\"ref\":\"e1\",\"role\":\"button\",\"label\":\"Wi-Fi\",\"frame\":[16,120,370,44]}]}")?
+        assert snap.app.bundle_id == "com.apple.Preferences"
+        assert snap.elements.len() == 1u64
+        assert snap.elements[0].label == "Wi-Fi"
+        assert snap.elements[0].visible
+
+        // 2. Live UDS loopback test for continuous `simhid_tap` + `simhid_swipe` streaming
+        let sock_path = std.path.join(root, "simhid.sock")
+        let ready_ch = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release<bool>(move ready_ch)
+        let out_ch = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release<str>(move out_ch)
+
+        let srv_sock = sock_path.clone()
+        scope {
+            let server = fork {
+                x86_test_run_simhid_server(srv_sock, ready_ch, out_ch, 2u64)?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            let ok = ready_ch.recv()?
+            assert ok
+
+            // Stream 1: tap (down + up = 2 lines)
+            simhid_tap(sock_path, 0.25, 0.75, 20u64)?
+            // Stream 2: swipe with 3 interpolated moves (down + 3 moves + up = 5 lines)
+            simhid_swipe(sock_path, 0.1, 0.2, 0.9, 0.8, 60u64, 3u64)?
+
+            let captured = out_ch.recv()?
+            let lines = captured.trim().lines()
+            assert lines.len() == 7u64
+            assert lines[0] == "touch down 0.250000 0.750000"
+            assert lines[1] == "touch up 0.250000 0.750000"
+            assert lines[2] == "touch down 0.100000 0.200000"
+            assert lines[3].starts_with("touch move 0.366667 0.400000")
+            assert lines[4].starts_with("touch move 0.633333 0.600000")
+            assert lines[5] == "touch move 0.900000 0.800000"
+            assert lines[6] == "touch up 0.900000 0.800000"
+
+            // Verify SimHidWireEvent round-trip parser
+            let parsed_ev = SimHidWireEvent.parse_line(lines[0])
+            assert parsed_ev is .Some(SimHidWireEvent { kind: .TouchDown, .. })
+
+            assert server.join() is .Ok(_)
+        }
+    }
+}

@@ -1,0 +1,918 @@
+/// Declarative per-app `capabilities.toml` capability profile parser & action/scope evaluator.
+///
+/// Hard invariants:
+/// - Zero hardcoded default financial-app blocklists: `default_capability_profile()` allows
+///   all action classes unless the operator explicitly configures rules in `capabilities.toml`.
+/// - Rule specificity: exact bundle ID > prefix/wildcard glob > `*` > `[default]`.
+/// - Precedence within a matched rule: `deny > confirm > allow > tier > default_decision`.
+namespace agent_iphone_core
+
+pub const CAPABILITIES_FILENAME: str = "capabilities.toml"
+pub const CAPABILITIES_PATH_ENV: str = "AGENT_IPHONE_CAPABILITIES_PATH"
+
+/// Canonical action classes governed by `capabilities.toml` and FIDES-Lite taint checks.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActionClass {
+    Read
+    Navigate
+    Type
+    Submit
+    Pay
+    Delete
+    Export
+    Secret
+}
+
+pub fn ActionClass.as_str(cls: ActionClass) -> str {
+    match cls {
+        .Read => "read",
+        .Navigate => "navigate",
+        .Type => "type",
+        .Submit => "submit",
+        .Pay => "pay",
+        .Delete => "delete",
+        .Export => "export",
+        .Secret => "secret",
+    }
+}
+
+/// Parse a canonical action class name (accepts aliases like `"send"`, `"observe"`, `"fill_secret"`).
+pub fn ActionClass.parse(raw: str) -> Option<ActionClass> {
+    let low = ascii_lower(raw.trim())
+    match low {
+        "read" | "observe" | "inspect" => .Some(.Read),
+        "navigate" | "nav" | "tap" | "scroll" => .Some(.Navigate),
+        "type" | "input" | "fill" | "text" => .Some(.Type),
+        "submit" | "send" | "post" | "confirm" => .Some(.Submit),
+        "pay" | "payment" | "purchase" | "transfer" => .Some(.Pay),
+        "delete" | "remove" | "destructive" | "uninstall" => .Some(.Delete),
+        "export" | "share" | "exfiltrate" | "clipboard" | "open_url" => .Some(.Export),
+        "secret" | "fill_secret" | "credential" => .Some(.Secret),
+        _ => .None,
+    }
+}
+
+/// Returns `true` for high-privilege / irreversible action classes subject to FIDES-Lite
+/// taint gating (`pay`, `delete`, `export`, `secret`, `submit`/`send`).
+pub fn ActionClass.is_high_privilege(cls: ActionClass) -> bool {
+    match cls {
+        .Pay | .Delete | .Export | .Secret | .Submit => true,
+        .Read | .Navigate | .Type => false,
+    }
+}
+
+priv const CAP_PAY_KEYWORDS: [str; 12] = [
+    "pay",
+    "purchase",
+    "buy now",
+    "checkout",
+    "transfer",
+    "wire",
+    "remit",
+    "apple pay",
+    "송금",
+    "결제",
+    "이체",
+    "구매",
+]
+
+priv const CAP_DELETE_KEYWORDS: [str; 11] = [
+    "delete",
+    "erase",
+    "wipe",
+    "uninstall",
+    "remove account",
+    "close account",
+    "factory reset",
+    "삭제",
+    "초기화",
+    "탈퇴",
+    "영구 삭제",
+]
+
+priv const CAP_EXPORT_KEYWORDS: [str; 7] = [
+    "export",
+    "share",
+    "airdrop",
+    "copy link",
+    "download all",
+    "공유",
+    "내보내기",
+]
+
+priv const CAP_SUBMIT_KEYWORDS: [str; 10] = [
+    "send",
+    "submit",
+    "post",
+    "publish",
+    "place order",
+    "confirm order",
+    "전송",
+    "보내기",
+    "등록",
+    "발송",
+]
+
+priv fn cap_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn cap_is_ascii_word_kw(kw: str) -> bool {
+    let raw: [u8] = kw
+    if raw.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 128u8 || b == 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cap_has_ascii_word(haystack_lower: str, kw: str) -> bool {
+    let raw: [u8] = haystack_lower
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !cap_is_ascii_alnum(raw[i]) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && cap_is_ascii_alnum(raw[i]) {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok: view str = haystack_lower[start..i]
+            if tok == kw {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cap_matches_keyword_list(haystack_lower: str, kw: str) -> bool {
+    if haystack_lower.is_empty() || kw.is_empty() {
+        return false
+    }
+    if cap_is_ascii_word_kw(kw) {
+        cap_has_ascii_word(haystack_lower, kw)
+    } else {
+        haystack_lower.contains(kw)
+    }
+}
+
+priv fn cap_contains_pay_kw(lower: str) -> bool {
+    for i in 0u64..CAP_PAY_KEYWORDS.len() {
+        if cap_matches_keyword_list(lower, CAP_PAY_KEYWORDS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cap_contains_delete_kw(lower: str) -> bool {
+    for i in 0u64..CAP_DELETE_KEYWORDS.len() {
+        if cap_matches_keyword_list(lower, CAP_DELETE_KEYWORDS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cap_contains_export_kw(lower: str) -> bool {
+    for i in 0u64..CAP_EXPORT_KEYWORDS.len() {
+        if cap_matches_keyword_list(lower, CAP_EXPORT_KEYWORDS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cap_contains_submit_kw(lower: str) -> bool {
+    for i in 0u64..CAP_SUBMIT_KEYWORDS.len() {
+        if cap_matches_keyword_list(lower, CAP_SUBMIT_KEYWORDS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify a normalized `agent-iphone` action, optional UI label, optional URL, and submit flag
+/// into a canonical `ActionClass`.
+pub fn ActionClass.classify(
+    action: str,
+    target_label: Option<str>,
+    target_url: Option<str>,
+    submit: bool,
+) -> ActionClass {
+    let act = ascii_lower(action.trim())
+    if act == "fill_secret" || act == "phone_fill_secret" {
+        return .Secret
+    }
+    match act {
+        "read" | "observe" | "find" | "status" | "apps" | "icons" | "clipboard_get"
+        | "alert_status" | "live_activities" | "wait" | "wait_ready" | "wait_auth" => {
+            return .Read
+        }
+        "uninstall_app" => return .Delete,
+        "clipboard_set" | "push_file" | "pull_file" => return .Export,
+        "open_url" => {
+            if target_url is .Some(url) {
+                let low_url = ascii_lower(url.trim())
+                if low_url.starts_with("kakaopay:")
+                    || low_url.starts_with("supertoss:")
+                    || low_url.starts_with("venmo:")
+                    || low_url.starts_with("cashapp:")
+                    || low_url.starts_with("paypal:")
+                {
+                    return .Pay
+                }
+            }
+            return .Export
+        }
+        _ => (),
+    }
+
+    if target_label is .Some(lbl) {
+        let lower = ascii_lower(lbl.trim())
+        if cap_contains_pay_kw(lower) {
+            return .Pay
+        }
+        if cap_contains_delete_kw(lower) {
+            return .Delete
+        }
+        if cap_contains_export_kw(lower) {
+            return .Export
+        }
+        if cap_contains_submit_kw(lower) {
+            return .Submit
+        }
+    }
+
+    if act == "type_text" || act == "type" || act == "fill" || act == "press_key" || act == "key" {
+        if submit {
+            return .Submit
+        }
+        return .Type
+    }
+
+    .Navigate
+}
+
+/// Evaluation verdict returned by `CapabilityProfile.evaluate`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CapabilityDecision {
+    Allow
+    Confirm
+    Deny
+}
+
+pub fn CapabilityDecision.as_str(d: CapabilityDecision) -> str {
+    match d {
+        .Allow => "allow",
+        .Confirm => "confirm",
+        .Deny => "deny",
+    }
+}
+
+pub fn CapabilityDecision.parse(raw: str) -> Option<CapabilityDecision> {
+    let low = ascii_lower(raw.trim())
+    match low {
+        "allow" | "permit" => .Some(.Allow),
+        "confirm" | "ask" | "approve" | "approval" => .Some(.Confirm),
+        "deny" | "block" | "forbid" => .Some(.Deny),
+        _ => .None,
+    }
+}
+
+/// Shorthand preset tier for a bundle-id rule in `capabilities.toml`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CapabilityTier {
+    Deny
+    ReadOnly
+    NavigateOnly
+    ControlConfirmIrreversible
+    ControlFull
+}
+
+pub fn CapabilityTier.parse(raw: str) -> Option<CapabilityTier> {
+    let low = ascii_lower(raw.trim())
+    match low {
+        "deny" | "blocked" => .Some(.Deny),
+        "read_only" | "readonly" | "read-only" => .Some(.ReadOnly),
+        "navigate_only" | "navigate-only" => .Some(.NavigateOnly),
+        "control_confirm_irreversible" | "confirm_irreversible" | "confirm-irreversible" => {
+            .Some(.ControlConfirmIrreversible)
+        }
+        "control_full" | "full" | "allow_all" => .Some(.ControlFull),
+        _ => .None,
+    }
+}
+
+pub fn CapabilityTier.as_str(t: CapabilityTier) -> str {
+    match t {
+        .Deny => "deny",
+        .ReadOnly => "read_only",
+        .NavigateOnly => "navigate_only",
+        .ControlConfirmIrreversible => "control_confirm_irreversible",
+        .ControlFull => "control_full",
+    }
+}
+
+pub fn CapabilityTier.decision_for(t: CapabilityTier, cls: ActionClass) -> CapabilityDecision {
+    match t {
+        .Deny => .Deny,
+        .ReadOnly => match cls {
+            .Read => .Allow,
+            _ => .Deny,
+        },
+        .NavigateOnly => match cls {
+            .Read | .Navigate => .Allow,
+            _ => .Deny,
+        },
+        .ControlConfirmIrreversible => match cls {
+            .Read | .Navigate | .Type => .Allow,
+            .Submit | .Pay | .Delete | .Export | .Secret => .Confirm,
+        },
+        .ControlFull => .Allow,
+    }
+}
+
+/// Case-insensitive wildcard glob matcher supporting `*` segments.
+pub fn glob_match_ci(pattern: str, text: str) -> bool {
+    let p_str = ascii_lower(pattern)
+    let t_str = ascii_lower(text)
+    let p: [u8] = p_str
+    let t: [u8] = t_str
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_idx: Option<u64> = .None
+    let match_idx: u64 = 0u64
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < p.len() && p[pi] == 42u8 {
+            star_idx = .Some(pi)
+            match_idx = ti
+            pi = pi + 1u64
+        } else if star_idx is .Some(si) {
+            pi = si + 1u64
+            match_idx = match_idx + 1u64
+            ti = match_idx
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == p.len()
+}
+
+priv fn cap_vec_contains_class(list: Vec<ActionClass>, cls: ActionClass) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == cls {
+            return true
+        }
+    }
+    false
+}
+
+/// Per-bundle-id glob rule parsed from `[apps."<pattern>"]` in `capabilities.toml`.
+@derive(Eq, Show, std.Json)
+pub struct CapabilityRule {
+    pub bundle_pattern: str
+    pub tier: Option<CapabilityTier> = .None
+    pub default_decision: Option<CapabilityDecision> = .None
+    pub allow: Vec<ActionClass> = []
+    pub confirm: Vec<ActionClass> = []
+    pub deny: Vec<ActionClass> = []
+}
+
+priv fn cap_rule_specificity(rule: CapabilityRule) -> (u8, u64) {
+    let pat = rule.bundle_pattern.trim()
+    if pat == "*" {
+        return (0u8, 0u64)
+    }
+    if pat.contains("*") {
+        let raw: [u8] = pat
+        let lit: u64 = 0u64
+        for i in 0u64..raw.len() {
+            if raw[i] != 42u8 {
+                lit = lit + 1u64
+            }
+        }
+        return (1u8, lit)
+    }
+    (2u8, pat.len())
+}
+
+priv fn cap_spec_is_higher(a: (u8, u64), b: (u8, u64)) -> bool {
+    if a.0 != b.0 {
+        a.0 > b.0
+    } else {
+        a.1 > b.1
+    }
+}
+
+pub fn CapabilityRule.matches_bundle(rule: CapabilityRule, bundle_id: str) -> bool {
+    glob_match_ci(rule.bundle_pattern.trim(), bundle_id.trim())
+}
+
+/// Evaluate an `ActionClass` against this rule. Precedence: `deny > confirm > allow > tier > default_decision`.
+pub fn CapabilityRule.decision_for(rule: CapabilityRule, cls: ActionClass) -> Option<CapabilityDecision> {
+    if cap_vec_contains_class(rule.deny, cls) {
+        return .Some(.Deny)
+    }
+    if cap_vec_contains_class(rule.confirm, cls) {
+        return .Some(.Confirm)
+    }
+    if cap_vec_contains_class(rule.allow, cls) {
+        return .Some(.Allow)
+    }
+    if rule.tier is .Some(t) {
+        return .Some(t.decision_for(cls))
+    }
+    rule.default_decision
+}
+
+/// Evaluation result returned by `CapabilityProfile.evaluate`.
+@derive(Eq, Show, std.Json)
+pub struct CapabilityEvalResult {
+    pub decision: CapabilityDecision
+    pub action_class: ActionClass
+    pub bundle_id: Option<str> = .None
+    pub matched_pattern: Option<str> = .None
+    pub reason: str = ""
+}
+
+/// Declarative per-app capability profile parsed from `capabilities.toml` (or JSON).
+@derive(Eq, Show, std.Json)
+pub struct CapabilityProfile {
+    pub default_decision: CapabilityDecision = .Allow
+    pub default_tier: Option<CapabilityTier> = .None
+    pub default_allow: Vec<ActionClass> = []
+    pub default_confirm: Vec<ActionClass> = []
+    pub default_deny: Vec<ActionClass> = []
+    pub rules: Vec<CapabilityRule> = []
+}
+
+/// Return the default open capability profile (`Allow` with zero hardcoded app blocklists).
+pub fn default_capability_profile() -> CapabilityProfile {
+    CapabilityProfile {
+        default_decision: .Allow,
+        default_tier: .None,
+        default_allow: [],
+        default_confirm: [],
+        default_deny: [],
+        rules: [],
+    }
+}
+
+pub fn CapabilityProfile.default() -> CapabilityProfile {
+    default_capability_profile()
+}
+
+priv fn cap_strip_toml_comment(line: str) -> str {
+    let raw: [u8] = line
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if ch == 92u8 {
+                escaped = true
+            } else if ch == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if ch == 39u8 {
+                in_single = false
+            }
+        } else if ch == 34u8 {
+            in_double = true
+        } else if ch == 39u8 {
+            in_single = true
+        } else if ch == 35u8 {
+            let sub: view str = line[0u64..i]
+            return sub.to_owned()
+        }
+    }
+    line.clone()
+}
+
+priv fn cap_unquote_str(raw: str, key: str, line_no: u64) -> str fails { CoreError } {
+    let t = raw.trim()
+    let bytes: [u8] = t
+    if bytes.len() >= 2u64 {
+        let first = bytes[0u64]
+        let last = bytes[bytes.len() - 1u64]
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let inner: str = std.text.from_utf8_slice(bytes[1u64..(bytes.len() - 1u64)]) ?? ""
+            return inner
+        }
+    }
+    fail CoreError.coded(
+        "CAPABILITIES_POLICY_INVALID",
+        "Expected quoted string for '${key}' at line ${line_no}, got '${t}'",
+    )
+}
+
+priv fn cap_parse_action_array(raw: str, key: str, line_no: u64) -> Vec<ActionClass> fails { CoreError } {
+    let t = raw.trim()
+    let bytes: [u8] = t
+    if bytes.len() < 2u64 || bytes[0u64] != 91u8 || bytes[bytes.len() - 1u64] != 93u8 {
+        fail CoreError.coded(
+            "CAPABILITIES_POLICY_INVALID",
+            "Expected string array [...] for '${key}' at line ${line_no}",
+        )
+    }
+    let inner: str = std.text.from_utf8_slice(bytes[1u64..(bytes.len() - 1u64)]) ?? ""
+    let out: Vec<ActionClass> = []
+    if inner.trim().is_empty() {
+        return out
+    }
+    let parts = inner.split(",")
+    for i in 0u64..parts.len() {
+        let item_raw = parts[i].trim()
+        if item_raw.is_empty() {
+            continue
+        }
+        let item = cap_unquote_str(item_raw, key, line_no)?
+        let .Some(cls) = ActionClass.parse(item) else {
+            fail CoreError.coded(
+                "CAPABILITIES_POLICY_INVALID",
+                "Unknown ActionClass '${item}' in '${key}' at line ${line_no}",
+            )
+        }
+        out.push(cls)
+    }
+    out
+}
+
+priv fn cap_split_once_eq(line: str) -> Option<(str, str)> {
+    let raw: [u8] = line
+    let in_double = false
+    let in_single = false
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch == 34u8 && !in_single {
+            in_double = !in_double
+        } else if ch == 39u8 && !in_double {
+            in_single = !in_single
+        } else if ch == 61u8 && !in_double && !in_single {
+            let lhs: view str = line[0u64..i]
+            let rhs: view str = line[(i + 1u64)..raw.len()]
+            return .Some((lhs.to_owned(), rhs.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn cap_trim_quotes(s: str) -> str {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len() >= 2u64 {
+        let f = b[0u64]
+        let l = b[b.len() - 1u64]
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            let inner: view str = t[1u64..(b.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+/// Strictly parse declarative `capabilities.toml` (or JSON) text into a `CapabilityProfile`.
+pub fn parse_capabilities_toml_strict(text: str) -> CapabilityProfile fails { CoreError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return default_capability_profile()
+    }
+    if trimmed.starts_with("{") {
+        let dec = try {
+            std.json.decode<CapabilityProfile>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Invalid JSON capabilities profile")
+            }
+        }
+        return dec
+    }
+
+    let profile = default_capability_profile()
+    // section_kind: 0 = Root/Default, 1 = App(rule_idx)
+    let section_kind: u8 = 0u8
+    let active_rule_idx: u64 = 0u64
+
+    let lines = trimmed.lines()
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1u64
+        let stripped = cap_strip_toml_comment(lines[idx])
+        let line = stripped.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let header_v: view str = line[1u64..(line.len() - 1u64)]
+            let header = header_v.to_owned().trim()
+            if header == "default" || header == "defaults" {
+                section_kind = 0u8
+            } else if header.starts_with("apps.") || header.starts_with("bundles.") {
+                let prefix_len: u64 = if header.starts_with("apps.") { 5u64 } else { 8u64 }
+                let rest_v: view str = header[prefix_len..header.len()]
+                let pat = cap_trim_quotes(rest_v.to_owned())
+                if pat.is_empty() {
+                    fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Empty bundle pattern at line ${line_no}")
+                }
+                let found_idx: Option<u64> = .None
+                let pat_low = ascii_lower(pat)
+                for r in 0u64..profile.rules.len() {
+                    if ascii_lower(profile.rules[r].bundle_pattern) == pat_low {
+                        found_idx = .Some(r)
+                        break
+                    }
+                }
+                match found_idx {
+                    .Some(pos) => {
+                        active_rule_idx = pos
+                    }
+                    .None => {
+                        profile.rules.push(CapabilityRule {
+                            bundle_pattern: pat,
+                            tier: .None,
+                            default_decision: .None,
+                            allow: [],
+                            confirm: [],
+                            deny: [],
+                        })
+                        active_rule_idx = profile.rules.len() - 1u64
+                    }
+                }
+                section_kind = 1u8
+            } else {
+                fail CoreError.coded(
+                    "CAPABILITIES_POLICY_INVALID",
+                    "Unknown section [${header}] at line ${line_no}",
+                )
+            }
+            continue
+        }
+
+        let .Some((k_raw, v_raw)) = cap_split_once_eq(line) else {
+            fail CoreError.coded(
+                "CAPABILITIES_POLICY_INVALID",
+                "Expected key = value at line ${line_no}",
+            )
+        }
+        let key = k_raw.trim()
+        let val = v_raw.trim()
+
+        if section_kind == 0u8 {
+            match key {
+                "decision" | "default_decision" => {
+                    let s = cap_unquote_str(val, key, line_no)?
+                    let .Some(d) = CapabilityDecision.parse(s) else {
+                        fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Invalid decision '${s}' at line ${line_no}")
+                    }
+                    profile.default_decision = d
+                }
+                "tier" | "default_tier" => {
+                    let s = cap_unquote_str(val, key, line_no)?
+                    let .Some(t) = CapabilityTier.parse(s) else {
+                        fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Invalid tier '${s}' at line ${line_no}")
+                    }
+                    profile.default_tier = .Some(t)
+                }
+                "allow" => profile.default_allow = cap_parse_action_array(val, key, line_no)?,
+                "confirm" => profile.default_confirm = cap_parse_action_array(val, key, line_no)?,
+                "deny" => profile.default_deny = cap_parse_action_array(val, key, line_no)?,
+                _ => {
+                    fail CoreError.coded(
+                        "CAPABILITIES_POLICY_INVALID",
+                        "Unknown key '${key}' in [default] at line ${line_no}",
+                    )
+                }
+            }
+        } else {
+            match key {
+                "decision" | "default_decision" => {
+                    let s = cap_unquote_str(val, key, line_no)?
+                    let .Some(d) = CapabilityDecision.parse(s) else {
+                        fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Invalid decision '${s}' at line ${line_no}")
+                    }
+                    profile.rules[active_rule_idx].default_decision = .Some(d)
+                }
+                "tier" => {
+                    let s = cap_unquote_str(val, key, line_no)?
+                    let .Some(t) = CapabilityTier.parse(s) else {
+                        fail CoreError.coded("CAPABILITIES_POLICY_INVALID", "Invalid tier '${s}' at line ${line_no}")
+                    }
+                    profile.rules[active_rule_idx].tier = .Some(t)
+                }
+                "allow" => {
+                    profile.rules[active_rule_idx].allow = cap_parse_action_array(val, key, line_no)?
+                }
+                "confirm" => {
+                    profile.rules[active_rule_idx].confirm = cap_parse_action_array(val, key, line_no)?
+                }
+                "deny" => {
+                    profile.rules[active_rule_idx].deny = cap_parse_action_array(val, key, line_no)?
+                }
+                _ => {
+                    fail CoreError.coded(
+                        "CAPABILITIES_POLICY_INVALID",
+                        "Unknown key '${key}' in app rule at line ${line_no}",
+                    )
+                }
+            }
+        }
+    }
+    profile
+}
+
+/// Parse declarative `capabilities.toml` text into a `CapabilityProfile`.
+/// If `text` is malformed, fails closed to a `Deny`-default profile so broken operator policy
+/// text never silently widens permissions.
+pub fn parse_capabilities_toml(text: str) -> CapabilityProfile {
+    let res: Result<CapabilityProfile, CoreError> = try parse_capabilities_toml_strict(text)
+    match move res {
+        .Ok(prof) => move prof,
+        .Err(_) => CapabilityProfile {
+            default_decision: .Deny,
+            default_tier: .None,
+            default_allow: [],
+            default_confirm: [],
+            default_deny: [],
+            rules: [],
+        },
+    }
+}
+
+/// Evaluate `(bundle_id, action_class)` selecting the most specific matching app rule first.
+pub fn CapabilityProfile.evaluate(
+    profile: CapabilityProfile,
+    bundle_id: Option<str>,
+    action_class: ActionClass,
+) -> CapabilityEvalResult {
+    let clean_bundle: Option<str> = match bundle_id {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+
+    if clean_bundle is .Some(bid) {
+        let matched: Vec<CapabilityRule> = []
+        for i in 0u64..profile.rules.len() {
+            if profile.rules[i].matches_bundle(bid) {
+                matched.push(profile.rules[i].clone())
+            }
+        }
+        // Sort matching rules by descending specificity (exact > prefix glob > `*`).
+        let i: u64 = 1u64
+        while i < matched.len() {
+            let j = i
+            while j > 0u64 {
+                if cap_spec_is_higher(cap_rule_specificity(matched[j]), cap_rule_specificity(matched[j - 1u64])) {
+                    let prev = matched[j - 1u64].clone()
+                    let curr = matched[j].clone()
+                    let _ = std.mem.replace(mut matched[j - 1u64], move curr)
+                    let _ = std.mem.replace(mut matched[j], move prev)
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            i = i + 1u64
+        }
+        for k in 0u64..matched.len() {
+            if matched[k].decision_for(action_class) is .Some(dec) {
+                let pat = matched[k].bundle_pattern.clone()
+                return CapabilityEvalResult {
+                    decision: dec,
+                    action_class,
+                    bundle_id: .Some(bid.clone()),
+                    matched_pattern: .Some(pat.clone()),
+                    reason: "capabilities.toml rule '${pat}' -> ${dec.as_str()} for action class '${action_class.as_str()}'",
+                }
+            }
+        }
+    }
+
+    let def_dec: CapabilityDecision = if cap_vec_contains_class(profile.default_deny, action_class) {
+        .Deny
+    } else if cap_vec_contains_class(profile.default_confirm, action_class) {
+        .Confirm
+    } else if cap_vec_contains_class(profile.default_allow, action_class) {
+        .Allow
+    } else if profile.default_tier is .Some(tier) {
+        tier.decision_for(action_class)
+    } else {
+        profile.default_decision
+    }
+
+    CapabilityEvalResult {
+        decision: def_dec,
+        action_class,
+        bundle_id: clean_bundle,
+        matched_pattern: .None,
+        reason: "capabilities.toml default -> ${def_dec.as_str()} for action class '${action_class.as_str()}'",
+    }
+}
+
+/// Enforce policy evaluation, returning `CAPABILITY_DENIED` or `CAPABILITY_CONFIRM_REQUIRED`.
+pub fn CapabilityProfile.enforce(
+    profile: CapabilityProfile,
+    bundle_id: Option<str>,
+    action_class: ActionClass,
+    confirmed: bool,
+) -> CapabilityEvalResult fails { CoreError } {
+    let eval = profile.evaluate(bundle_id, action_class)
+    let bid_str = match eval.bundle_id {
+        .Some(b) => b.clone(),
+        .None => "<unknown>",
+    }
+    match eval.decision {
+        .Allow => eval,
+        .Confirm => {
+            if confirmed {
+                eval
+            } else {
+                fail CoreError.with_hint(
+                    "CAPABILITY_CONFIRM_REQUIRED",
+                    "Action class '${action_class.as_str()}' on '${bid_str}' requires explicit confirmation (${eval.reason})",
+                    "Re-run with confirm_risky=true or an operator approval card after verifying intent.",
+                )
+            }
+        }
+        .Deny => fail CoreError.with_hint(
+            "CAPABILITY_DENIED",
+            "Action class '${action_class.as_str()}' is denied on '${bid_str}' by capabilities.toml (${eval.reason})",
+            "Update operator capabilities.toml to permit this bundle/action class if intended.",
+        ),
+    }
+}
+
+/// Serialize `CapabilityProfile` to compact single-line JSON.
+pub fn CapabilityProfile.to_json(profile: CapabilityProfile) -> str {
+    std.json.encode(profile)
+}
+
+test "core_capabilities_toml_parser_specificity_and_enforce" {
+    // Default profile allows all classes with zero hardcoded blocklists
+    let def = default_capability_profile()
+    assert def.evaluate(.Some("com.any.bank"), .Pay).decision == .Allow
+    assert def.evaluate(.Some("com.any.app"), .Delete).decision == .Allow
+
+    let toml_text = "# Operator capability policy\n[default]\ntier = \"control_confirm_irreversible\"\n\n[apps.\"com.apple.Preferences\"]\nallow = [\"read\", \"navigate\", \"type\"]\ndeny = [\"delete\", \"pay\"]\n\n[apps.\"com.example.bank.*\"]\ntier = \"read_only\"\n\n[apps.\"com.example.bank.sandbox\"]\nallow = [\"read\", \"navigate\", \"type\"]\nconfirm = [\"pay\", \"submit\"]\ndeny = [\"delete\"]\n"
+
+    let prof = parse_capabilities_toml(toml_text)
+
+    // Exact bundle match beats prefix glob
+    assert prof.evaluate(.Some("com.example.bank.sandbox"), .Navigate).decision == .Allow
+    assert prof.evaluate(.Some("com.example.bank.sandbox"), .Pay).decision == .Confirm
+    assert prof.evaluate(.Some("com.example.bank.sandbox"), .Delete).decision == .Deny
+
+    // Prefix glob read_only allows read and blocks navigate
+    assert prof.evaluate(.Some("com.example.bank.prod"), .Read).decision == .Allow
+    assert prof.evaluate(.Some("com.example.bank.prod"), .Navigate).decision == .Deny
+
+    // Unmatched bundle falls back to [default] tier
+    assert prof.evaluate(.Some("com.other.app"), .Type).decision == .Allow
+    assert prof.evaluate(.Some("com.other.app"), .Export).decision == .Confirm
+
+    // Enforce returns CAPABILITY_DENIED / CAPABILITY_CONFIRM_REQUIRED
+    let deny_res = try prof.enforce(.Some("com.apple.Preferences"), .Delete, true)
+    assert deny_res is .Err(CoreError { code: "CAPABILITY_DENIED", .. })
+    let conf_res = try prof.enforce(.Some("com.example.bank.sandbox"), .Pay, false)
+    assert conf_res is .Err(CoreError { code: "CAPABILITY_CONFIRM_REQUIRED", .. })
+    let ok_res = prof.enforce(.Some("com.example.bank.sandbox"), .Pay, true)?
+    assert ok_res.decision == .Confirm
+
+    // Malformed TOML fails closed to Deny default
+    let bad_prof = parse_capabilities_toml("[unknown_section]\nfoo = 123\n")
+    assert bad_prof.evaluate(.Some("com.apple.Preferences"), .Navigate).decision == .Deny
+
+    // ActionClass classification checks
+    assert ActionClass.classify("fill_secret", .None, .None, false) == .Secret
+    assert ActionClass.classify("tap", .Some("Pay $$12.00"), .None, false) == .Pay
+    assert ActionClass.classify("tap", .Some("Delete Message"), .None, false) == .Delete
+    assert ActionClass.classify("tap", .Some("Send"), .None, false) == .Submit
+    assert ActionClass.classify("clipboard_set", .None, .None, false) == .Export
+    assert ActionClass.classify("type_text", .None, .None, false) == .Type
+    assert ActionClass.classify("type_text", .None, .None, true) == .Submit
+    assert ActionClass.classify("tap", .Some("General"), .None, false) == .Navigate
+    assert !prof.to_json().contains("\n")
+}

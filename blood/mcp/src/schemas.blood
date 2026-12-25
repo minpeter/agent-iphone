@@ -1,0 +1,387 @@
+/// Canonical MCP tool definitions (v0.5.0 profiles: `full`, `compact`, `code`, `repl`)
+/// and target schema profile compiler (`gemini`, `strict_mcp`, `openai`, `openai_strict`,
+/// `anthropic_strict`, `deepseek_strict`, `openapi`).
+namespace agent_iphone_mcp
+
+pub const MCP_PROFILE_ENV: str = "AGENT_IPHONE_MCP_PROFILE"
+pub const SEP_1865_UI_PROTOCOL_VERSION: str = "2026-01-26"
+pub const STUDIO_RESOURCE_URI: str = "ui://agent-iphone/studio"
+pub const MAX_INLINE_IMAGE_DIM: u64 = 1920u64
+
+@derive(Copy, Eq, Show)
+pub enum McpProfile {
+    Full,
+    Compact,
+    Code,
+    Repl,
+}
+
+pub fn McpProfile.as_str(p: McpProfile) -> str {
+    match p {
+        .Full => "full",
+        .Compact => "compact",
+        .Code => "code",
+        .Repl => "repl",
+    }
+}
+
+pub fn McpProfile.from_str(raw: str) -> Option<McpProfile> {
+    match wf_ascii_lower(raw.trim()) {
+        "full" | "default" | "" => .Some(.Full),
+        "compact" | "5" | "lean" | "minimal" => .Some(.Compact),
+        "code" | "2" | "codemode" | "code_mode" => .Some(.Code),
+        "repl" | "1" | "single" => .Some(.Repl),
+        _ => .None,
+    }
+}
+
+pub fn McpProfile.parse(raw: str) -> Option<McpProfile> {
+    McpProfile.from_str(raw)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchemaProfile {
+    StrictMcp,
+    Gemini,
+    OpenAi,
+    OpenAiStrict,
+    AnthropicStrict,
+    DeepSeekStrict,
+    OpenApi,
+}
+
+pub fn SchemaProfile.as_str(p: SchemaProfile) -> str {
+    match p {
+        .StrictMcp => "strict_mcp",
+        .Gemini => "gemini",
+        .OpenAi => "openai",
+        .OpenAiStrict => "openai_strict",
+        .AnthropicStrict => "anthropic_strict",
+        .DeepSeekStrict => "deepseek_strict",
+        .OpenApi => "openapi",
+    }
+}
+
+pub fn SchemaProfile.parse(raw: str) -> Option<SchemaProfile> {
+    match wf_ascii_lower(raw.trim()).replace("-", "_") {
+        "strict_mcp" | "mcp" => .Some(.StrictMcp),
+        "gemini" | "" => .Some(.Gemini),
+        "openai" => .Some(.OpenAi),
+        "openai_strict" => .Some(.OpenAiStrict),
+        "anthropic_strict" | "anthropic" => .Some(.AnthropicStrict),
+        "deepseek_strict" | "deepseek" => .Some(.DeepSeekStrict),
+        "openapi" => .Some(.OpenApi),
+        _ => .None,
+    }
+}
+
+pub fn SchemaProfile.is_strict(p: SchemaProfile) -> bool {
+    p is .OpenAiStrict | .AnthropicStrict | .DeepSeekStrict
+}
+
+@derive(Eq, Show)
+pub struct McpToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+/// Compile a raw JSON Schema object string for a target LLM harness `SchemaProfile`.
+/// Always returns compact single-line JSON (zero newlines).
+pub fn compile_schema_for_profile(raw_schema: str, profile: SchemaProfile) -> str {
+    let trimmed = raw_schema.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return "{\"type\":\"object\",\"properties\":{}}"
+    }
+    if profile.is_strict() {
+        if trimmed.contains("\"additionalProperties\"") {
+            return trimmed
+        }
+        let prefix = trimmed[0..(trimmed.len() - 1u64)]
+        return "${prefix},\"additionalProperties\":false}"
+    }
+    trimmed
+}
+
+priv fn mk_tool(
+    name: str,
+    description: str,
+    raw_schema: str,
+    profile: SchemaProfile,
+) -> McpToolDef {
+    McpToolDef {
+        name: name.clone(),
+        description: description.clone(),
+        input_schema_json: compile_schema_for_profile(raw_schema, profile),
+    }
+}
+
+priv const SESSION_ONLY_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const DEVICES_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"include_mdns\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}}}"
+
+priv const CONTROL_LOCK_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"status\",\"acquire\",\"release\",\"wait\"]},\"action\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"},\"auto_acquire\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"interval\":{\"type\":\"number\"},\"end_keep_awake\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const APPS_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"},\"include_internal\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const AX_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"max_elements\":{\"type\":\"integer\"},\"timeout\":{\"type\":\"number\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"tree\",\"diff\"]},\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"interactive\":{\"type\":\"boolean\"},\"max_depth\":{\"type\":\"integer\"},\"auto_settle_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const PUSH_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"identifier\":{\"type\":\"string\"},\"transport\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"remote_path\"]}"
+
+priv const PULL_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"remote_path\":{\"type\":\"string\"},\"local_path\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"},\"domain\":{\"type\":\"string\"},\"identifier\":{\"type\":\"string\"},\"transport\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}},\"required\":[\"remote_path\"]}"
+
+priv const OBSERVE_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"output_path\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"elements_mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"ax\",\"hybrid\",\"vision\",\"ocr\",\"none\"]},\"ocr_lang\":{\"type\":\"string\"},\"max_dim\":{\"type\":\"integer\"},\"grid\":{\"type\":\"boolean\"},\"grid_step\":{\"type\":\"integer\"},\"som\":{\"type\":\"boolean\"},\"include_diff\":{\"type\":\"boolean\"},\"point_coords\":{\"type\":\"boolean\"},\"coord_space\":{\"type\":\"string\",\"enum\":[\"points\",\"pixels\"]},\"include_image\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"jpeg\",\"png\"]},\"image_quality\":{\"type\":\"integer\"},\"wait_stable\":{\"type\":\"boolean\"},\"stable_timeout\":{\"type\":\"number\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"tree\",\"diff\"]},\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"interactive\":{\"type\":\"boolean\"},\"max_depth\":{\"type\":\"integer\"},\"auto_settle_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const ACT_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"identifier\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"coord_space\":{\"type\":\"string\",\"enum\":[\"points\",\"pixels\",\"normalized\"]},\"text\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"button\":{\"type\":\"string\"},\"bundle_id\":{\"type\":\"string\"},\"direction\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"svg_path\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"},\"observe_after\":{\"type\":\"boolean\"},\"confirm_risky\":{\"type\":\"boolean\"},\"command_id\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const BATCH_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"flow_yaml\":{\"type\":\"string\"},\"explore\":{\"type\":\"boolean\"},\"pilot_goal\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const PAUSE_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const WAIT_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"identifier\":{\"type\":\"string\"},\"gone_text\":{\"type\":\"string\"},\"screen_changed\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"interval\":{\"type\":\"number\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const WAIT_AUTH_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"timeout\":{\"type\":\"number\"},\"settle\":{\"type\":\"number\"},\"include_image\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const WAIT_READY_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"timeout\":{\"type\":\"number\"},\"auto_acquire\":{\"type\":\"boolean\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"},\"gone_bundle_id\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const DOCTOR_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"install_ddi\":{\"type\":\"boolean\"},\"reset_stream\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const READ_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"app_only\":{\"type\":\"boolean\"},\"include_offscreen\":{\"type\":\"boolean\"},\"full\":{\"type\":\"boolean\"},\"fallback\":{\"type\":\"string\",\"enum\":[\"auto\",\"vision\",\"ocr\"]},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"tree\",\"diff\"]},\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"interactive\":{\"type\":\"boolean\"},\"max_depth\":{\"type\":\"integer\"},\"max_lines\":{\"type\":\"integer\"},\"auto_settle_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const FIND_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"selector\":{\"type\":\"string\"},\"include_offscreen\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}},\"required\":[\"selector\"]}"
+
+priv const SYSLOG_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"after\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"level\":{\"type\":\"string\"},\"grep\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const RECORD_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"status\"]},\"output_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const SCRIPT_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"show\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const DND_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"on\",\"off\",\"toggle\"]},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const CONNECT_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"list\",\"pair\",\"connect\",\"remove\"]},\"wifi_host\":{\"type\":\"string\"},\"tailnet_ip\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const DIAGNOSE_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"include_pcap\":{\"type\":\"boolean\"},\"webview_mode\":{\"type\":\"string\"},\"mitm_action\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const CRASHES_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"process\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"include_retired\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const FILL_SECRET_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"},\"confirm_risky\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}},\"required\":[\"handle\"]}"
+
+priv const MANAGE_WORKFLOWS_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"enable\",\"disable\",\"set\"]},\"workflows\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"core\",\"input\",\"vision\",\"safety\",\"diagnostics\",\"audio\"]}}}}"
+
+priv const AUDIO_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"capture\",\"capture_and_transcribe\",\"check_silence\",\"transcribe\"]},\"duration_s\":{\"type\":\"number\"},\"wav_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const CANVAS_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"observe\",\"act\",\"status\"]},\"devices\":{\"type\":\"string\"},\"actions\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"layout\":{\"type\":\"string\",\"enum\":[\"auto\",\"horizontal\",\"vertical\",\"grid\"]},\"include_image\":{\"type\":\"boolean\"},\"emit_events\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}}}"
+
+priv const GLIMPSE_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"delta\",\"full\",\"thumbnail\"]},\"max_dim\":{\"type\":\"integer\"},\"include_image\":{\"type\":\"boolean\"},\"include_diff\":{\"type\":\"boolean\"},\"query\":{\"type\":\"string\"},\"privacy_redact\":{\"type\":\"boolean\"},\"fence_untrusted\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const REPL_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"},\"reset\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+priv const HELP_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\",\"description\":\"Optional topic (all, observe, act, repl, guards, guides, or method name)\"},\"app\":{\"type\":\"string\",\"description\":\"Optional iOS bundle ID or app name for lazy app micro-guide lookup\"},\"session_key\":{\"type\":\"string\"}}}"
+
+priv const EVAL_SCHEMA: str =
+    "{\"type\":\"object\",\"properties\":{\"suite\":{\"type\":\"string\",\"enum\":[\"safetybench\",\"iosworld\",\"bmoca\",\"all\"]},\"code\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"show\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"},\"udid\":{\"type\":\"string\"}}}"
+
+/// Build MCP tool definitions for `tool_profile` (`Full`, `Compact`, `Code`, `Repl`)
+/// compiled for `schema_profile`.
+pub fn build_tool_definitions(
+    control_enabled: bool,
+    schema_profile: SchemaProfile,
+    tool_profile: McpProfile,
+) -> Vec<McpToolDef> {
+    let control_note = if control_enabled {
+        "Control is ENABLED for this session."
+    } else {
+        "Control is DISABLED (read-only mode); pass --allow-control to enable."
+    }
+
+    let defs = Vec.new<McpToolDef>()
+    match tool_profile {
+        .Compact => {
+            defs.push(mk_tool(
+                "phone_read",
+                "Read the iPhone accessibility tree over RemoteAX with format=json|tree|diff, query/scope/interactive/max_depth filtering, and auto_settle_ms. Read-only.",
+                READ_SCHEMA,
+                schema_profile,
+            ))
+            defs.push(mk_tool(
+                "phone_act",
+                "Perform UI, HID, app, file, secret-fill, or batched actions on the iPhone. Mutating (${control_note}).",
+                ACT_SCHEMA,
+                schema_profile,
+            ))
+            defs.push(mk_tool(
+                "phone_observe",
+                "Capture the current iPhone screen (inline images capped <=1920px) and extract clickable `@e1..@eN` elements with optional Cobalt SoM, grid, and format=tree|diff. Read-only.",
+                OBSERVE_SCHEMA,
+                schema_profile,
+            ))
+            defs.push(mk_tool(
+                "phone_apps",
+                "List installed applications on the iPhone, optionally filtered by substring query. Read-only.",
+                APPS_SCHEMA,
+                schema_profile,
+            ))
+            defs.push(mk_tool(
+                "phone_status",
+                "Inspect the connected iPhone UDID, iOS version, screen dimensions, lock state, pause state, and control_enabled. Read-only.",
+                SESSION_ONLY_SCHEMA,
+                schema_profile,
+            ))
+            return defs
+        }
+        .Code => {
+            defs.push(mk_tool(
+                "phone_repl",
+                "Evaluate synchronous JavaScript in a persistent sticky QuickJS-NG session (16 MiB cap, 10m idle TTL) with the `phone.*` iOS automation API (`observe`, `readTree`, `readDiff`, `find`, `tap`, `fill`, `swipe`, `scroll`, `openApp`, `waitFor`, `appGuide`, `help`, `replStatus`, `replReset`, `taintStatus`, `yieldStatus`). Top-level bindings persist across calls and auto-wipe fail-closed on taint escalation, pause, yield, or `reset=true`. ${control_note}",
+                REPL_SCHEMA,
+                schema_profile,
+            ))
+            defs.push(mk_tool(
+                "phone_help",
+                "Return runtime QuickJS `phone.*` API reference and lazy iOS app micro-guides (`appGuide`) for `--profile code`. Read-only.",
+                HELP_SCHEMA,
+                schema_profile,
+            ))
+            return defs
+        }
+        .Repl => {
+            defs.push(mk_tool(
+                "phone_repl",
+                "Single-tool persistent sticky REPL session for iOS automation. Top-level bindings persist across calls until reset=true. ${control_note}",
+                REPL_SCHEMA,
+                schema_profile,
+            ))
+            return defs
+        }
+        .Full => ()
+    }
+
+    defs.push(mk_tool("phone_devices", "List all discoverable iOS devices across USB (usbmux), tunneld, saved Wi-Fi tunnels, and optional LAN mDNS. Read-only.", DEVICES_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_capabilities", "Inspect supported features on this Blood/OpenSSL CoreDevice bridge (vision, OCR, HID, RemoteAX, control_enabled). Read-only.", SESSION_ONLY_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_status", "Inspect the connected iPhone UDID, iOS version, screen dimensions, lock state, pause state, and control_enabled. Read-only.", SESSION_ONLY_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_control_lock", "Inspect, acquire, release, or wait for the exclusive multi-agent device control lock.", CONTROL_LOCK_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_apps", "List installed applications on the iPhone, optionally filtered by substring query. Read-only.", APPS_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_icons", "List the SpringBoard home-screen layout including pages, slots, apps, and folders. Read-only.", SESSION_ONLY_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_ax", "Walk focused accessibility elements of the foreground app over RemoteAX (supports format=json|tree|diff). Read-only.", AX_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_push", "Upload one local file into an iPhone file-service domain or USB AFC path. Mutating (${control_note}).", PUSH_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_pull", "Download one file or list remote directory entries from an iPhone file service. Read-only.", PULL_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_observe", "Capture the current iPhone screen (inline images capped <=1920px) and extract clickable `@e1..@eN` elements with optional Cobalt SoM, grid, and format=tree|diff. Read-only.", OBSERVE_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_act", "Perform one UI, HID, or device action (tap, swipe, scroll, type_text, press_key, press_button, home, launch_app, svg_path, etc.). Mutating (${control_note}).", ACT_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_batch", "Execute ordered action steps in one round-trip. Mutating (${control_note}).", BATCH_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_pause", "Release virtual HID temporarily so the human owner can type safely. Persistent halts require local CLI `agent-iphone stop`.", PAUSE_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_wait", "Poll screen observations until a UI condition matches or timeout expires. Read-only.", WAIT_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_wait_auth", "Release virtual HID and block until human Face ID, PIN, or passcode authentication completes.", WAIT_AUTH_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_wait_ready", "Wait without screenshots until control_lock is free, unlocked, and unpaused.", WAIT_READY_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_doctor", "Run workstation and iPhone readiness checks covering pairing, HID gate, invariants, and vision readiness.", DOCTOR_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_read", "Read the iPhone full accessibility tree over RemoteAX with exact logical-point frames (supports format=json|tree|diff, query, scope, interactive, max_depth, auto_settle_ms). Read-only.", READ_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_find", "Find accessibility-tree elements matching a selector string or JSON object. Read-only.", FIND_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_syslog", "Capture and incrementally read the iPhone live system log ring buffer. Read-only.", SYSLOG_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_record", "Record the iPhone screen to HEVC MP4 (`start`, `stop`, `status`). Mutating (${control_note}).", RECORD_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_script", "Run an automation script or inspect saved scripts in one call. ${control_note}", SCRIPT_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_dnd", "Inspect iPhone Do Not Disturb / Focus availability (mutating toggles fail closed with DND_DEVICE_UNSUPPORTED). ${control_note}", DND_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_connect", "Manage paired Wi-Fi or Tailscale device connection addresses. ${control_note}", CONNECT_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_diagnose", "Collect a secret-redacted diagnostic report inside the private runtime directory.", DIAGNOSE_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_crashes", "List and summarize iOS crash reports from the connected device. Read-only.", CRASHES_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_fill_secret", "Inject a credential, PIN, or OTP via opaque handle URI without echoing raw secrets. Never cold-auto-acquires lock; mutating (${control_note}).", FILL_SECRET_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_manage_workflows", "List, enable, disable, or set active MCP tool workflow groups and emit notifications/tools/list_changed. Always callable.", MANAGE_WORKFLOWS_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_audio", "Capture or inspect system audio with a -50 dB RMS silence gate. Read-only.", AUDIO_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_canvas", "Orchestrate multiple devices concurrently (`agent-canvas/v1`): observe composite PNG + namespaced elements, act across targets, or inspect status. ${control_note}", CANVAS_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_glimpse", "Fast visual + AX delta/glimpse capture (<=1280px default, <=1920px cap) with optional diff and privacy redaction. Read-only.", GLIMPSE_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_repl", "Evaluate expressions or commands in a persistent sticky REPL session across calls until reset=true. ${control_note}", REPL_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_help", "Return runtime QuickJS `phone.*` API reference and lazy iOS app micro-guides (`appGuide`). Read-only.", HELP_SCHEMA, schema_profile))
+    defs.push(mk_tool("phone_eval", "Run built-in v0.5.0 benchmark eval suites (`safetybench`, `iosworld`, `bmoca`, `all`) or evaluate an expression/script. ${control_note}", EVAL_SCHEMA, schema_profile))
+    defs
+}
+
+/// Filter tool definitions by an optional allowlist (case-insensitive). Empty allowlist keeps all.
+pub fn filter_tools(tools: [McpToolDef], allowlist: [str]) -> Vec<McpToolDef> {
+    let out = Vec.with_capacity<McpToolDef>(tools.len())
+    if allowlist.is_empty() {
+        for i in 0..tools.len() {
+            out.push(tools[i].clone())
+        }
+        return out
+    }
+    for i in 0..tools.len() {
+        let low = wf_ascii_lower(tools[i].name)
+        let matched = false
+        for j in 0..allowlist.len() {
+            if wf_ascii_lower(allowlist[j].trim()) == low {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            out.push(tools[i].clone())
+        }
+    }
+    out
+}
+
+/// Return SEP-1865 `_meta.ui.resourceUri` for visual tools bound to the Studio MCP App.
+pub fn tool_ui_resource_uri(tool_name: str) -> Option<str> {
+    match tool_name {
+        "phone_observe" | "phone_canvas" | "phone_glimpse" => .Some(STUDIO_RESOURCE_URI),
+        _ => .None,
+    }
+}
+
+/// Encode an MCP `tools/list` result object (`{"tools":[...]}`) as compact single-line JSON.
+pub fn encode_tools_list_result(tools: [McpToolDef]) -> str {
+    let w = std.json.Writer.with_capacity(tools.len() * 360u64 + 64u64)
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for i in 0..tools.len() {
+        let t = tools[i]
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.key("inputSchema")
+        let _ = try { w.raw(t.input_schema_json)? } catch { std.json.Bad { .. } => w.str("{}") }
+        if tool_ui_resource_uri(t.name) is .Some(uri) {
+            w.key("_meta")
+            w.begin_object()
+            w.key("ui")
+            w.begin_object()
+            w.field_str("resourceUri", uri)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

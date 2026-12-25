@@ -1,0 +1,307 @@
+/// Apple Mobile File Integrity (`com.apple.amfi.lockdown`) Developer Mode
+/// status, reveal, enable, accept, and signer-trust XML plist protocol helpers.
+///
+/// Pure-Blood port of `crates/agent-iphone-protocol/src/amfi.rs` and `idevice::services::amfi`.
+namespace agent_iphone_protocol
+
+/// Lockdown AMFI service name (iOS <= 16 or lockdownd USB transport).
+pub const AMFI_SERVICE: str = "com.apple.amfi.lockdown"
+
+/// CoreDevice Remote Service Discovery (RSD) AMFI shim service name (iOS 17+ tunnel).
+pub const AMFI_RSD_SERVICE: str = "com.apple.amfi.lockdown.shim.remote"
+
+/// Wire action codes sent under the `"action"` integer key in AMFI XML plist requests.
+pub const AMFI_ACTION_REVEAL: i64 = 0
+pub const AMFI_ACTION_ENABLE: i64 = 1
+pub const AMFI_ACTION_ACCEPT: i64 = 2
+pub const AMFI_ACTION_STATUS: i64 = 3
+pub const AMFI_ACTION_TRUST_SIGNER: i64 = 4
+
+/// Supported AMFI Developer Mode protocol actions.
+@derive(Copy, Eq, Show)
+pub enum AmfiAction {
+    Reveal
+    Enable
+    Accept
+    Status
+    TrustSigner
+}
+
+pub fn AmfiAction.code(a: AmfiAction) -> i64 {
+    match a {
+        .Reveal => AMFI_ACTION_REVEAL
+        .Enable => AMFI_ACTION_ENABLE
+        .Accept => AMFI_ACTION_ACCEPT
+        .Status => AMFI_ACTION_STATUS
+        .TrustSigner => AMFI_ACTION_TRUST_SIGNER
+    }
+}
+
+pub fn AmfiAction.as_str(a: AmfiAction) -> str {
+    match a {
+        .Reveal => "reveal"
+        .Enable => "enable"
+        .Accept => "accept"
+        .Status => "status"
+        .TrustSigner => "trust_signer"
+    }
+}
+
+/// Result of querying iOS Developer Mode status via AMFI.
+@derive(Eq, Show, std.Json)
+pub struct DeveloperModeStatus {
+    pub enabled: bool
+    pub transport: str
+    pub service: str
+}
+
+/// Result of invoking a Developer Mode reveal/enable/accept/trust AMFI action.
+@derive(Eq, Show, std.Json)
+pub struct DeveloperModeActionResult {
+    pub action: str
+    pub ok: bool
+    pub requires_device_reboot: bool
+    pub user_prompt_shown: bool
+    pub transport: str
+    pub message: str
+}
+
+priv fn amfi_err(code: str, msg: str) -> ProtocolError {
+    ProtocolError { code: code.clone(), message: msg.clone() }
+}
+
+/// Build the AMFI request dictionary `{"action": <code>}` for `Reveal`/`Enable`/`Accept`/`Status`.
+pub fn build_amfi_request_plist(action: AmfiAction) -> agent_iphone_mux.PlistValue {
+    let entries: Vec<(str, agent_iphone_mux.PlistValue)> = [
+        ("action", .Int { value: action.code() }),
+    ]
+    agent_iphone_mux.PlistValue.Dict { entries: move entries }
+}
+
+/// Build the AMFI trust-profile-signer request dictionary (`action = 4`, `input_profile_uuid`).
+pub fn build_amfi_trust_signer_plist(
+    profile_uuid: str,
+) -> agent_iphone_mux.PlistValue fails { ProtocolError } {
+    let trimmed = profile_uuid.trim()
+    if trimmed.is_empty() {
+        fail amfi_err("amfi_invalid_uuid", "profile_uuid must be non-empty")
+    }
+    let entries: Vec<(str, agent_iphone_mux.PlistValue)> = [
+        ("action", .Int { value: AMFI_ACTION_TRUST_SIGNER }),
+        ("input_profile_uuid", .Str { value: trimmed }),
+    ]
+    agent_iphone_mux.PlistValue.Dict { entries: move entries }
+}
+
+/// Encode an AMFI action request as an Apple XML plist payload.
+pub fn encode_amfi_request_xml(action: AmfiAction) -> Vec<u8> {
+    std.bytes.of_str(agent_iphone_mux.encode_xml_plist(build_amfi_request_plist(action)))
+}
+
+/// Build the XML plist request for querying Developer Mode status (`action = 3`).
+pub fn build_amfi_status_request_xml() -> Vec<u8> {
+    encode_amfi_request_xml(.Status)
+}
+
+/// Build the XML plist request for revealing the Developer Mode toggle in Settings (`action = 0`).
+pub fn build_amfi_reveal_request_xml() -> Vec<u8> {
+    encode_amfi_request_xml(.Reveal)
+}
+
+/// Build the XML plist request for enabling Developer Mode (`action = 1`, triggers reboot prompt).
+pub fn build_amfi_enable_request_xml() -> Vec<u8> {
+    encode_amfi_request_xml(.Enable)
+}
+
+/// Build the XML plist request for accepting Developer Mode post-reboot (`action = 2`).
+pub fn build_amfi_accept_request_xml() -> Vec<u8> {
+    encode_amfi_request_xml(.Accept)
+}
+
+/// Build the XML plist request for trusting a provisioning profile signer (`action = 4`).
+pub fn build_amfi_trust_signer_request_xml(profile_uuid: str) -> Vec<u8> fails { ProtocolError } {
+    let plist = build_amfi_trust_signer_plist(profile_uuid)?
+    std.bytes.of_str(agent_iphone_mux.encode_xml_plist(plist))
+}
+
+/// Parse an AMFI `Status` (`action = 3`) response dictionary and return `enabled: bool`.
+///
+/// Mirrors `idevice::services::amfi::AmfiClient::get_developer_mode_status`:
+/// requires `"success" == true` and reads `"status"` as a boolean (failing on `"Error"` key).
+pub fn parse_amfi_status_response(
+    plist: agent_iphone_mux.PlistValue,
+) -> bool fails { ProtocolError } {
+    if plist.dict_get("Error") is .Some(err_v) {
+        let detail = err_v.as_str() ?? "unknown AMFI error"
+        fail amfi_err("amfi_device_error", "AMFI returned error: $detail")
+    }
+    let .Some(succ_v) = plist.dict_get("success") else {
+        fail amfi_err("amfi_missing_success", "AMFI status response missing 'success' field")
+    }
+    if succ_v.as_bool() != .Some(true) {
+        fail amfi_err("amfi_status_failed", "AMFI status request did not succeed")
+    }
+    let .Some(status_v) = plist.dict_get("status") else {
+        fail amfi_err("amfi_missing_status", "AMFI status response missing 'status' boolean")
+    }
+    match status_v.as_bool() {
+        .Some(b) => b,
+        .None => fail amfi_err("amfi_bad_status", "AMFI 'status' field is not a boolean"),
+    }
+}
+
+/// Decode raw AMFI XML plist response bytes for a `Status` query.
+pub fn parse_amfi_status_xml(xml_bytes: [u8]) -> bool fails { ProtocolError } {
+    let parsed: Result<agent_iphone_mux.PlistValue, agent_iphone_mux.MuxError> =
+        try agent_iphone_mux.parse_xml_plist(xml_bytes)
+    let plist = match parsed {
+        .Ok(p) => p,
+        .Err(e) => fail amfi_err("amfi_xml_parse", "failed to parse AMFI XML plist: ${e.message}"),
+    }
+    parse_amfi_status_response(plist)?
+}
+
+/// Parse an AMFI action response dictionary (`Reveal`, `Enable`, `Accept`, `Status`, `TrustSigner`).
+///
+/// Matches `idevice::services::amfi`:
+/// - `Reveal`/`Enable`/`Accept` succeed when `"success"` key is present (and not explicitly `false`)
+///   and no `"Error"` key is returned.
+/// - `Status` / `TrustSigner` require `"success" == true`.
+pub fn parse_amfi_action_response(
+    action: AmfiAction,
+    plist: agent_iphone_mux.PlistValue,
+) -> bool fails { ProtocolError } {
+    if plist.dict_get("Error") is .Some(err_v) {
+        let detail = err_v.as_str() ?? "unknown AMFI error"
+        fail amfi_err("amfi_device_error", "AMFI ${action.as_str()} error: $detail")
+    }
+    let .Some(succ_v) = plist.dict_get("success") else {
+        fail amfi_err(
+            "amfi_missing_success",
+            "AMFI ${action.as_str()} response missing 'success' field",
+        )
+    }
+    match action {
+        .Status | .TrustSigner => {
+            if succ_v.as_bool() != .Some(true) {
+                fail amfi_err("amfi_action_failed", "AMFI ${action.as_str()} returned success != true")
+            }
+            match plist.dict_get("status") {
+                .Some(sv) => sv.as_bool() ?? true,
+                .None => true,
+            }
+        }
+        .Reveal | .Enable | .Accept => {
+            match succ_v.as_bool() {
+                .Some(false) => {
+                    fail amfi_err("amfi_action_failed", "AMFI ${action.as_str()} returned success = false")
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Decode raw AMFI XML plist response bytes for an action invocation.
+pub fn parse_amfi_action_xml(action: AmfiAction, xml_bytes: [u8]) -> bool fails { ProtocolError } {
+    let parsed: Result<agent_iphone_mux.PlistValue, agent_iphone_mux.MuxError> =
+        try agent_iphone_mux.parse_xml_plist(xml_bytes)
+    let plist = match parsed {
+        .Ok(p) => p,
+        .Err(e) => fail amfi_err("amfi_xml_parse", "failed to parse AMFI XML plist: ${e.message}"),
+    }
+    parse_amfi_action_response(action, plist)?
+}
+
+/// Construct a structured `DeveloperModeStatus` record for a given transport (`"rsd"` or `"lockdown"`).
+pub fn developer_mode_status(enabled: bool, transport: str) -> DeveloperModeStatus {
+    let svc = if transport == "rsd" { AMFI_RSD_SERVICE } else { AMFI_SERVICE }
+    DeveloperModeStatus {
+        enabled,
+        transport: transport.clone(),
+        service: svc,
+    }
+}
+
+/// Construct a structured `DeveloperModeActionResult` describing reboot/prompt side effects.
+pub fn developer_mode_action_result(
+    action: AmfiAction,
+    ok: bool,
+    transport: str,
+) -> DeveloperModeActionResult {
+    let (reboot, prompt, msg) = match action {
+        .Reveal => (false, false, "Developer Mode toggle revealed in Settings > Privacy & Security"),
+        .Enable => (true, true, "Developer Mode enable requested; confirm restart prompt on device"),
+        .Accept => (false, false, "Developer Mode post-reboot confirmation accepted"),
+        .Status => (false, false, "Developer Mode status queried"),
+        .TrustSigner => (false, false, "Provisioning profile signer trusted via AMFI"),
+    }
+    DeveloperModeActionResult {
+        action: action.as_str(),
+        ok,
+        requires_device_reboot: reboot,
+        user_prompt_shown: prompt,
+        transport: transport.clone(),
+        message: msg,
+    }
+}
+
+test "proto_amfi_request_and_response_roundtrip" {
+    assert AmfiAction.Reveal.code() == 0
+    assert AmfiAction.Enable.code() == 1
+    assert AmfiAction.Accept.code() == 2
+    assert AmfiAction.Status.code() == 3
+    assert AmfiAction.TrustSigner.code() == 4
+
+    // Request XML roundtrip for status & reveal.
+    let status_xml = build_amfi_status_request_xml()
+    let parsed_req = agent_iphone_mux.parse_xml_plist(status_xml.view_of())?
+    assert parsed_req.dict_get("action") == .Some(.Int { value: 3 })
+
+    let reveal_xml = build_amfi_reveal_request_xml()
+    let parsed_rev = agent_iphone_mux.parse_xml_plist(reveal_xml.view_of())?
+    assert parsed_rev.dict_get("action") == .Some(.Int { value: 0 })
+
+    // Trust signer validates non-empty UUID.
+    let trust_xml = build_amfi_trust_signer_request_xml("550E8400-E29B-41D4-A716-446655440000")?
+    let parsed_trust = agent_iphone_mux.parse_xml_plist(trust_xml.view_of())?
+    assert parsed_trust.dict_get("action") == .Some(.Int { value: 4 })
+    assert parsed_trust.dict_get("input_profile_uuid") == .Some(.Str { value: "550E8400-E29B-41D4-A716-446655440000" })
+
+    let bad_uuid: Result<Vec<u8>, ProtocolError> = try build_amfi_trust_signer_request_xml("   ")
+    assert bad_uuid.is_err()
+
+    // Status response parsing (enabled = true / false / error).
+    let ok_true = std.bytes.of_str(agent_iphone_mux.encode_xml_plist(.Dict {
+        entries: [
+            ("success", .Bool { value: true }),
+            ("status", .Bool { value: true }),
+        ],
+    }))
+    assert parse_amfi_status_xml(ok_true.view_of())? == true
+
+    let ok_false = std.bytes.of_str(agent_iphone_mux.encode_xml_plist(.Dict {
+        entries: [
+            ("success", .Bool { value: true }),
+            ("status", .Bool { value: false }),
+        ],
+    }))
+    assert parse_amfi_status_xml(ok_false.view_of())? == false
+
+    let err_resp = std.bytes.of_str(agent_iphone_mux.encode_xml_plist(.Dict {
+        entries: [("Error", .Str { value: "PasscodeLocked" })],
+    }))
+    let err_res: Result<bool, ProtocolError> = try parse_amfi_status_xml(err_resp.view_of())
+    assert err_res.is_err()
+
+    // Reveal / Enable response parsing + structured result metadata.
+    let enable_resp = std.bytes.of_str(agent_iphone_mux.encode_xml_plist(.Dict {
+        entries: [("success", .Bool { value: true })],
+    }))
+    assert parse_amfi_action_xml(.Enable, enable_resp.view_of())? == true
+    let info = developer_mode_action_result(.Enable, true, "rsd")
+    assert info.requires_device_reboot
+    assert info.user_prompt_shown
+    let st = developer_mode_status(true, "rsd")
+    assert st.service == AMFI_RSD_SERVICE
+}

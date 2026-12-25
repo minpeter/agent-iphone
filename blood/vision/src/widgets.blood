@@ -1,0 +1,721 @@
+/// Sub-millisecond pure-pixel UI widget detectors & spatial tap grounding helpers:
+/// - `snap_point_to_element` & `spatial_kernel_consensus` (tap grounding)
+/// - `detect_soft_keyboard` (iOS bottom keyboard geometry & contrast heuristic)
+/// - `detect_spinner_motion` (two-frame small localized activity-indicator motion detector)
+/// - `classify_switch_state_rgba`, `detect_segmented_control_selected_index`,
+///   `detect_progress_bar_percent`, and `detect_widget_states`
+///
+/// Pure-Blood port of `crates/agent-iphone-vision/src/widgets.rs`.
+namespace agent_iphone_vision
+
+/// 2D integer screen pixel point.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point2i {
+    pub x: i32
+    pub y: i32
+}
+
+/// Default maximum Euclidean distance (px) to snap a predicted tap point onto a UI element.
+pub const DEFAULT_POINT_SNAP_RADIUS_PX: f64 = 44.0
+
+/// Default spatial kernel consensus bandwidth (px) for multi-proposal point voting.
+pub const DEFAULT_KERNEL_CONSENSUS_RADIUS_PX: f64 = 24.0
+
+/// Result of snapping a proposed tap point `(x, y)` onto the nearest interactive element.
+@derive(Eq, Show, std.Json)
+pub struct PointSnapResult {
+    pub snapped: bool
+    pub point: Point2i
+    pub original: Point2i
+    pub ref_id: Option<str>
+    pub label: Option<str>
+    pub distance_px: f64
+}
+
+priv fn point_to_bounds_dist(p: Point2i, b: Bounds) -> f64 {
+    let x0 = b.x
+    let y0 = b.y
+    let x1 = b.x + std.num.max<i32>(0, b.width)
+    let y1 = b.y + std.num.max<i32>(0, b.height)
+    let dx = if p.x < x0 { x0 - p.x } else if p.x > x1 { p.x - x1 } else { 0 }
+    let dy = if p.y < y0 { y0 - p.y } else if p.y > y1 { p.y - y1 } else { 0 }
+    std.f64.sqrt((dx * dx + dy * dy).to_f64())
+}
+
+/// Snap a candidate pixel coordinate `pt` to the containing or nearest element center within
+/// `max_radius_px` (preferring interactive elements and smaller containing hit targets).
+pub fn snap_point_to_element(
+    pt: Point2i,
+    elements: [UiElement],
+    max_radius_px: f64,
+) -> PointSnapResult {
+    let radius = if max_radius_px.is_finite() && max_radius_px > 0.0 {
+        max_radius_px
+    } else {
+        DEFAULT_POINT_SNAP_RADIUS_PX
+    }
+    let best_idx: i64 = -1
+    let best_score = 1_000_000_000.0
+    let best_dist = radius + 1.0
+
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let b = el.bounds
+        if b.width > 0 && b.height > 0 {
+            let dist = point_to_bounds_dist(pt, b)
+            if dist <= radius {
+                let interactive_bonus = if is_ui_element_interactive(el) { 0.0 } else { 18.0 }
+                let area_tie = std.f64.sqrt(b.area().to_f64()) * 0.02
+                let score = dist + interactive_bonus + area_tie
+                if score < best_score {
+                    best_score = score
+                    best_dist = dist
+                    best_idx = i.to_i64()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    if best_idx < 0 {
+        return PointSnapResult {
+            snapped: false,
+            point: pt,
+            original: pt,
+            ref_id: .None,
+            label: .None,
+            distance_px: 0.0,
+        }
+    }
+    let chosen = elements[best_idx.to_u64()]
+    PointSnapResult {
+        snapped: true,
+        point: Point2i { x: chosen.bounds.center_x(), y: chosen.bounds.center_y() },
+        original: pt,
+        ref_id: .Some(chosen.ref_id.clone()),
+        label: .Some(chosen.label.clone()),
+        distance_px: best_dist,
+    }
+}
+
+/// Compute a weighted spatial-kernel consensus point across multiple `(Point2i, weight)` proposals
+/// (rejecting isolated outliers via triangular kernel support within `radius_px`).
+pub fn spatial_kernel_consensus(
+    proposals: [(Point2i, f64)],
+    radius_px: f64,
+) -> Option<Point2i> {
+    if proposals.len() == 0u64 {
+        return .None
+    }
+    if proposals.len() == 1u64 {
+        return .Some(proposals[0u64].0)
+    }
+    let rad = if radius_px.is_finite() && radius_px > 0.0 {
+        radius_px
+    } else {
+        DEFAULT_KERNEL_CONSENSUS_RADIUS_PX
+    }
+
+    // Find the mode candidate with maximum kernel density.
+    let best_idx: u64 = 0u64
+    let best_density = -1.0
+    let i: u64 = 0u64
+    while i < proposals.len() {
+        let pi = proposals[i].0
+        let dens = 0.0
+        let j: u64 = 0u64
+        while j < proposals.len() {
+            let (pj, wj) = proposals[j]
+            let w = if wj.is_finite() && wj > 0.0 { wj } else { 1.0 }
+            let dx = (pi.x - pj.x).to_f64()
+            let dy = (pi.y - pj.y).to_f64()
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d <= rad {
+                dens = dens + w * (1.0 - (d / rad))
+            }
+            j = j + 1u64
+        }
+        if dens > best_density {
+            best_density = dens
+            best_idx = i
+        }
+        i = i + 1u64
+    }
+
+    // Weighted centroid of proposals within `rad` of the mode.
+    let center = proposals[best_idx].0
+    let sx = 0.0
+    let sy = 0.0
+    let sw = 0.0
+    let k: u64 = 0u64
+    while k < proposals.len() {
+        let (pk, wk) = proposals[k]
+        let w = if wk.is_finite() && wk > 0.0 { wk } else { 1.0 }
+        let dx = (center.x - pk.x).to_f64()
+        let dy = (center.y - pk.y).to_f64()
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        if d <= rad {
+            let kw = w * (1.0 - (d / (rad * 1.25)))
+            sx = sx + pk.x.to_f64() * kw
+            sy = sy + pk.y.to_f64() * kw
+            sw = sw + kw
+        }
+        k = k + 1u64
+    }
+    if sw <= 0.0 {
+        return .Some(center)
+    }
+    .Some(Point2i {
+        x: std.f64.round(sx / sw).to_i32(),
+        y: std.f64.round(sy / sw).to_i32(),
+    })
+}
+
+/// Detected iOS on-screen soft keyboard state.
+@derive(Eq, Show, std.Json)
+pub struct SoftKeyboardState {
+    pub visible: bool
+    pub top_y: i32
+    pub height_px: i32
+    pub confidence: f64
+    pub reason: str
+}
+
+/// Detect whether the iOS software keyboard is visible in the bottom ~35% of the screen by
+/// checking AX keyboard-key elements first and falling back to a fast horizontal-row key-cap
+/// edge transition pixel detector.
+pub fn detect_soft_keyboard(img: image.Image, elements: [UiElement]) -> SoftKeyboardState {
+    let w = img.w.to_i32()
+    let h = img.h.to_i32()
+    if w < 64 || h < 120 {
+        return SoftKeyboardState {
+            visible: false,
+            top_y: h,
+            height_px: 0,
+            confidence: 0.0,
+            reason: "image_too_small",
+        }
+    }
+
+    // 1. High-precision AX keyboard-key check.
+    let key_count: u64 = 0u64
+    let min_key_y = h
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let r = ascii_lower(el.role.trim())
+        if (r == "key" || r == "keyboard_key" || r == "xcuielementtypekey")
+            && el.bounds.y >= (h * 45) / 100
+            && el.bounds.width > 0
+            && el.bounds.height > 0
+        {
+            key_count = key_count + 1u64
+            if el.bounds.y < min_key_y {
+                min_key_y = el.bounds.y
+            }
+        }
+        i = i + 1u64
+    }
+    if key_count >= 8u64 {
+        let kb_top = std.num.max<i32>(0, min_key_y - 8)
+        return SoftKeyboardState {
+            visible: true,
+            top_y: kb_top,
+            height_px: h - kb_top,
+            confidence: 0.98,
+            reason: "ax_keyboard_keys",
+        }
+    }
+
+    // 2. Pure-pixel fallback: scan rows in bottom 36% for periodic key-cap vertical edges.
+    let scan_top = (h * 64) / 100
+    let scan_bot = (h * 93) / 100
+    let w_u64 = img.w.to_u64()
+    let key_rows: u64 = 0u64
+    let first_key_row = h
+    let step_y = std.num.max<i32>(2, (scan_bot - scan_top) / 28)
+    let y = scan_top
+    while y < scan_bot {
+        let edges: u64 = 0u64
+        let prev_luma: f64 = -1.0
+        let x: i32 = 4
+        while x < w - 4 {
+            let idx = (y.to_u64() * w_u64 + x.to_u64()) * 4u64
+            let lum = 0.299 * img.pixels[idx].to_f64()
+                + 0.587 * img.pixels[idx + 1u64].to_f64()
+                + 0.114 * img.pixels[idx + 2u64].to_f64()
+            if prev_luma >= 0.0 && std.f64.abs(lum - prev_luma) >= 18.0 {
+                edges = edges + 1u64
+            }
+            prev_luma = lum
+            x = x + 2
+        }
+        // Standard QWERTY row has ~10 keys -> >= 14 vertical edge transitions.
+        if edges >= 14u64 && edges <= 60u64 {
+            key_rows = key_rows + 1u64
+            if y < first_key_row {
+                first_key_row = y
+            }
+        }
+        y = y + step_y
+    }
+
+    if key_rows >= 4u64 {
+        let conf = std.f64.clamp(0.55 + (key_rows.to_f64() * 0.04), 0.55, 0.90)
+        return SoftKeyboardState {
+            visible: true,
+            top_y: first_key_row,
+            height_px: h - first_key_row,
+            confidence: conf,
+            reason: "pixel_keycap_grid",
+        }
+    }
+
+    SoftKeyboardState {
+        visible: false,
+        top_y: h,
+        height_px: 0,
+        confidence: 0.0,
+        reason: "not_detected",
+    }
+}
+
+/// One localized animated spinner / loading-indicator cluster.
+@derive(Eq, Show, std.Json)
+pub struct SpinnerRegion {
+    pub bounds: Bounds
+    pub changed_pixels: u64
+    pub change_density: f64
+}
+
+/// Result of comparing two consecutive frames for localized spinner motion.
+@derive(Eq, Show, std.Json)
+pub struct SpinnerMotionReport {
+    pub spinner_detected: bool
+    pub total_changed_ratio: f64
+    pub regions: Vec<SpinnerRegion>
+}
+
+/// Detect small localized loading spinners between two consecutive same-size frames:
+/// rejects full-screen animations (`total_changed_ratio > 0.08`) and flags compact, roughly
+/// square active clusters (`12..=120 px` side) with internal pixel delta density `>= 0.08`.
+pub fn detect_spinner_motion(
+    frame_a: image.Image,
+    frame_b: image.Image,
+    pixel_delta_thresh: u8,
+) -> SpinnerMotionReport fails { VisionError } {
+    if frame_a.w != frame_b.w || frame_a.h != frame_b.h || frame_a.w == 0u32 || frame_a.h == 0u32 {
+        fail VisionError.InvalidParams {
+            message: "detect_spinner_motion requires non-empty same-dimension frames",
+        }
+    }
+    let w = frame_a.w.to_i32()
+    let h = frame_a.h.to_i32()
+    let total_pixels = frame_a.w.to_u64() * frame_a.h.to_u64()
+    let thresh = if pixel_delta_thresh == 0u8 { 18u8 } else { pixel_delta_thresh }
+    let w_u64 = frame_a.w.to_u64()
+    let ignore_top = std.f64.round(h.to_f64() * recommended_ignore_top_ratio(frame_a.w, frame_a.h)).to_i32()
+
+    let changed_total: u64 = 0u64
+    let min_x = w
+    let min_y = h
+    let max_x: i32 = -1
+    let max_y: i32 = -1
+
+    let y = ignore_top
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            let idx = (y.to_u64() * w_u64 + x.to_u64()) * 4u64
+            let dr = abs_i32(frame_a.pixels[idx].to_i32() - frame_b.pixels[idx].to_i32())
+            let dg = abs_i32(frame_a.pixels[idx + 1u64].to_i32() - frame_b.pixels[idx + 1u64].to_i32())
+            let db = abs_i32(frame_a.pixels[idx + 2u64].to_i32() - frame_b.pixels[idx + 2u64].to_i32())
+            let max_d = std.num.max<i32>(dr, std.num.max<i32>(dg, db))
+            if max_d >= thresh.to_i32() {
+                changed_total = changed_total + 1u64
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    let ratio = changed_total.to_f64() / total_pixels.to_f64()
+    let regions: Vec<SpinnerRegion> = []
+    if changed_total >= 16u64 && ratio <= 0.08 && max_x >= min_x && max_y >= min_y {
+        let bw = max_x - min_x + 1
+        let bh = max_y - min_y + 1
+        let area = (bw.to_i64() * bh.to_i64()).to_f64()
+        let density = changed_total.to_f64() / std.f64.max(1.0, area)
+        let aspect = bw.to_f64() / std.f64.max(1.0, bh.to_f64())
+        if bw >= 8 && bh >= 8 && bw <= 140 && bh <= 140 && aspect >= 0.5 && aspect <= 2.0 && density >= 0.06 {
+            regions.push(SpinnerRegion {
+                bounds: Bounds { x: min_x, y: min_y, width: bw, height: bh },
+                changed_pixels: changed_total,
+                change_density: density,
+            })
+        }
+    }
+
+    let detected = !regions.is_empty()
+    SpinnerMotionReport {
+        spinner_detected: detected,
+        total_changed_ratio: ratio,
+        regions: move regions,
+    }
+}
+
+/// Pure-Blood fifth-root via Newton iteration so sRGB `t^2.4 = t^2 * (t^(1/5))^2` needs no `powf`.
+priv fn fifth_root_f64(v: f64) -> f64 {
+    if v <= 0.0 { return 0.0 }
+    let x = if v >= 1.0 { 1.0 } else { 0.5 + 0.5 * v }
+    let iter: u64 = 0u64
+    while iter < 12u64 {
+        let x2 = x * x
+        let x4 = x2 * x2
+        if x4 <= 1e-18 { break }
+        x = x - (x4 * x - v) / (5.0 * x4)
+        iter = iter + 1u64
+    }
+    x
+}
+
+priv fn srgb_channel_linear(c_u8: u8) -> f64 {
+    let c = c_u8.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        let t = (c + 0.055) / 1.055
+        let r = fifth_root_f64(t)
+        t * t * r * r
+    }
+}
+
+priv fn pixel_rel_luma(img: image.Image, x: i32, y: i32) -> f64 {
+    let idx = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    0.2126 * srgb_channel_linear(img.pixels[idx])
+        + 0.7152 * srgb_channel_linear(img.pixels[idx + 1u64])
+        + 0.0722 * srgb_channel_linear(img.pixels[idx + 2u64])
+}
+
+/// Classify an iOS toggle switch bounding box directly from RGBA8 pixels as `Some(true)` (ON),
+/// `Some(false)` (OFF), or `None` (indeterminate) by comparing left-half vs right-half white thumb
+/// luminance and green/blue active-track chroma.
+pub fn classify_switch_state_rgba(img: image.Image, bounds: Bounds) -> Option<bool> {
+    let sw = img.w.to_i32()
+    let sh = img.h.to_i32()
+    if sw <= 0 || sh <= 0 || bounds.width < 12 || bounds.height < 8 {
+        return .None
+    }
+    let x0 = std.num.clamp<i32>(bounds.x, 0, sw - 1)
+    let y0 = std.num.clamp<i32>(bounds.y, 0, sh - 1)
+    let x1 = std.num.clamp<i32>(bounds.x + bounds.width, x0 + 1, sw)
+    let y1 = std.num.clamp<i32>(bounds.y + bounds.height, y0 + 1, sh)
+    let bw = x1 - x0
+    let bh = y1 - y0
+    if bw < 12 || bh < 8 {
+        return .None
+    }
+
+    let mid_x = x0 + (bw / 2)
+    let w_u64 = img.w.to_u64()
+    let left_luma = 0.0
+    let right_luma = 0.0
+    let left_cnt: u64 = 0u64
+    let right_cnt: u64 = 0u64
+    let active_chroma_cnt: u64 = 0u64
+    let total_cnt: u64 = 0u64
+
+    let y = y0 + (bh / 5)
+    let y_end = std.num.max<i32>(y + 1, y1 - (bh / 5))
+    while y < y_end {
+        let x = x0 + 1
+        while x < x1 - 1 {
+            let idx = (y.to_u64() * w_u64 + x.to_u64()) * 4u64
+            let r = img.pixels[idx].to_i32()
+            let g = img.pixels[idx + 1u64].to_i32()
+            let b = img.pixels[idx + 2u64].to_i32()
+            let lum = pixel_rel_luma(img, x, y)
+            if x < mid_x {
+                left_luma = left_luma + lum
+                left_cnt = left_cnt + 1u64
+            } else {
+                right_luma = right_luma + lum
+                right_cnt = right_cnt + 1u64
+            }
+            // iOS active toggle track is typically saturated green (`g - r >= 40`) or tint blue (`b - r >= 45`).
+            if (g - r >= 40 && g >= 120) || (b - r >= 45 && b >= 140) {
+                active_chroma_cnt = active_chroma_cnt + 1u64
+            }
+            total_cnt = total_cnt + 1u64
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    if left_cnt == 0u64 || right_cnt == 0u64 || total_cnt == 0u64 {
+        return .None
+    }
+    let chroma_ratio = active_chroma_cnt.to_f64() / total_cnt.to_f64()
+    let l_mean = left_luma / left_cnt.to_f64()
+    let r_mean = right_luma / right_cnt.to_f64()
+
+    if chroma_ratio >= 0.18 {
+        return .Some(true)
+    }
+    if r_mean > l_mean + 0.08 {
+        return .Some(true)
+    }
+    if l_mean > r_mean + 0.08 {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Detect the selected segment index (`0..segment_count`) of an iOS segmented control by finding
+/// the segment whose interior luminance diverges most from the remaining segments (elevated pill).
+pub fn detect_segmented_control_selected_index(
+    img: image.Image,
+    bounds: Bounds,
+    segment_count: u64,
+) -> Option<u64> {
+    if segment_count < 2u64 || img.w == 0u32 || img.h == 0u32 {
+        return .None
+    }
+    let sw = img.w.to_i32()
+    let sh = img.h.to_i32()
+    let x0 = std.num.clamp<i32>(bounds.x, 0, sw - 1)
+    let y0 = std.num.clamp<i32>(bounds.y, 0, sh - 1)
+    let x1 = std.num.clamp<i32>(bounds.x + bounds.width, x0 + 1, sw)
+    let y1 = std.num.clamp<i32>(bounds.y + bounds.height, y0 + 1, sh)
+    let bw = x1 - x0
+    let bh = y1 - y0
+    if bw < segment_count.to_i32() * 6 || bh < 8 {
+        return .None
+    }
+
+    let means: Vec<f64> = []
+    let seg: u64 = 0u64
+    while seg < segment_count {
+        let sx0 = x0 + ((seg.to_i32() * bw) / segment_count.to_i32()) + 2
+        let sx1 = x0 + (((seg.to_i32() + 1) * bw) / segment_count.to_i32()) - 2
+        let sum = 0.0
+        let cnt: u64 = 0u64
+        let y = y0 + 2
+        while y < y1 - 2 {
+            let x = sx0
+            while x < sx1 {
+                sum = sum + pixel_rel_luma(img, x, y)
+                cnt = cnt + 1u64
+                x = x + 1
+            }
+            y = y + 1
+        }
+        means.push(if cnt > 0u64 { sum / cnt.to_f64() } else { 0.0 })
+        seg = seg + 1u64
+    }
+
+    let best_idx: u64 = 0u64
+    let best_dev = 0.0
+    seg = 0u64
+    while seg < segment_count {
+        let others_sum = 0.0
+        let j: u64 = 0u64
+        while j < segment_count {
+            if j != seg { others_sum = others_sum + means[j] }
+            j = j + 1u64
+        }
+        let others_mean = others_sum / (segment_count - 1u64).to_f64()
+        let dev = std.f64.abs(means[seg] - others_mean)
+        if dev > best_dev {
+            best_dev = dev
+            best_idx = seg
+        }
+        seg = seg + 1u64
+    }
+    if best_dev < 0.04 {
+        return .None
+    }
+    .Some(best_idx)
+}
+
+/// Estimate horizontal progress-bar fill percentage (`0.0..=100.0`) by comparing each column's
+/// color against the rightmost track color along the bar's vertical center band.
+pub fn detect_progress_bar_percent(img: image.Image, bounds: Bounds) -> Option<f64> {
+    let sw = img.w.to_i32()
+    let sh = img.h.to_i32()
+    if sw <= 0 || sh <= 0 || bounds.width < 16 || bounds.height < 2 {
+        return .None
+    }
+    let x0 = std.num.clamp<i32>(bounds.x, 0, sw - 1)
+    let y0 = std.num.clamp<i32>(bounds.y, 0, sh - 1)
+    let x1 = std.num.clamp<i32>(bounds.x + bounds.width, x0 + 1, sw)
+    let y1 = std.num.clamp<i32>(bounds.y + bounds.height, y0 + 1, sh)
+    let bw = x1 - x0
+    if bw < 16 {
+        return .None
+    }
+    let cy = (y0 + y1) / 2
+    let w_u64 = img.w.to_u64()
+    let r_idx = (cy.to_u64() * w_u64 + (x1 - 2).to_u64()) * 4u64
+    let tr = img.pixels[r_idx].to_i32()
+    let tg = img.pixels[r_idx + 1u64].to_i32()
+    let tb = img.pixels[r_idx + 2u64].to_i32()
+
+    let l_idx = (cy.to_u64() * w_u64 + (x0 + 1).to_u64()) * 4u64
+    let lr = img.pixels[l_idx].to_i32()
+    let lg = img.pixels[l_idx + 1u64].to_i32()
+    let lb = img.pixels[l_idx + 2u64].to_i32()
+
+    let end_diff = abs_i32(lr - tr) + abs_i32(lg - tg) + abs_i32(lb - tb)
+    if end_diff < 36 {
+        // Uniform bar: either 0% or 100% depending on saturation.
+        let max_c = std.num.max<i32>(lr, std.num.max<i32>(lg, lb))
+        let min_c = std.num.min<i32>(lr, std.num.min<i32>(lg, lb))
+        return if max_c - min_c >= 45 { .Some(100.0) } else { .Some(0.0) }
+    }
+
+    let filled_cols: i32 = 0
+    let x = x0
+    while x < x1 {
+        let idx = (cy.to_u64() * w_u64 + x.to_u64()) * 4u64
+        let d_left = abs_i32(img.pixels[idx].to_i32() - lr)
+            + abs_i32(img.pixels[idx + 1u64].to_i32() - lg)
+            + abs_i32(img.pixels[idx + 2u64].to_i32() - lb)
+        let d_right = abs_i32(img.pixels[idx].to_i32() - tr)
+            + abs_i32(img.pixels[idx + 1u64].to_i32() - tg)
+            + abs_i32(img.pixels[idx + 2u64].to_i32() - tb)
+        if d_left < d_right {
+            filled_cols = filled_cols + 1
+        }
+        x = x + 1
+    }
+    .Some(std.f64.clamp((filled_cols.to_f64() / bw.to_f64()) * 100.0, 0.0, 100.0))
+}
+
+/// Kind of widget state observed from pixels.
+@derive(Copy, Eq, Show)
+pub enum WidgetStateKind {
+    Switch
+    ProgressBar
+}
+
+/// One pixel-inferred widget state observation attached to a `UiElement`.
+@derive(Eq, Show, std.Json)
+pub struct WidgetStateObservation {
+    pub ref_id: str
+    pub kind: str
+    pub state: str
+    pub percent: Option<f64>
+    pub bounds: Bounds
+}
+
+/// Scan `elements` for switch/toggle and progress-bar controls and infer their live pixel state.
+pub fn detect_widget_states(img: image.Image, elements: [UiElement]) -> Vec<WidgetStateObservation> {
+    let out: Vec<WidgetStateObservation> = []
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let r = ascii_lower(el.role.trim())
+        if r.contains("switch") || r.contains("toggle") {
+            if classify_switch_state_rgba(img, el.bounds) is .Some(on) {
+                out.push(WidgetStateObservation {
+                    ref_id: el.ref_id.clone(),
+                    kind: "switch",
+                    state: if on { "on" } else { "off" },
+                    percent: .None,
+                    bounds: el.bounds,
+                })
+            }
+        } else if r.contains("progress") || r.contains("slider") {
+            if detect_progress_bar_percent(img, el.bounds) is .Some(pct) {
+                out.push(WidgetStateObservation {
+                    ref_id: el.ref_id.clone(),
+                    kind: "progress_bar",
+                    state: "${std.f64.round(pct).to_i32()}%",
+                    percent: .Some(pct),
+                    bounds: el.bounds,
+                })
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "vision_widgets_snap_consensus_keyboard_spinner_and_controls" {
+    // 1. Point snapping & spatial kernel consensus.
+    let els: Vec<UiElement> = [
+        UiElement.new("@e1", "Continue", Bounds { x: 100, y: 200, width: 120, height: 44 }, "button", 1.0, "ax"),
+    ]
+    let snap = snap_point_to_element(Point2i { x: 105, y: 190 }, els.view_of(), 30.0)
+    assert snap.snapped
+    assert snap.point == Point2i { x: 160, y: 222 }
+    assert snap.ref_id == .Some("@e1")
+
+    let props: Vec<(Point2i, f64)> = [
+        (Point2i { x: 100, y: 200 }, 1.0),
+        (Point2i { x: 104, y: 202 }, 1.0),
+        (Point2i { x: 102, y: 198 }, 1.0),
+        (Point2i { x: 350, y: 700 }, 1.0), // outlier ignored
+    ]
+    let .Some(cons) = spatial_kernel_consensus(props.view_of(), 24.0) else {
+        assert false
+        return
+    }
+    assert abs_i32(cons.x - 102) <= 2 && abs_i32(cons.y - 200) <= 2
+
+    // 2. Soft keyboard AX detection.
+    let kb_img = rgba_image_new(390u32, 844u32, 240u8, 240u8, 245u8, 255u8)
+    let keys: Vec<UiElement> = []
+    let ki: i32 = 0
+    while ki < 10 {
+        keys.push(UiElement.new("@k$ki", "A", Bounds { x: 10 + ki * 36, y: 600, width: 32, height: 42 }, "key", 1.0, "ax"))
+        ki = ki + 1
+    }
+    let kb = detect_soft_keyboard(kb_img, keys.view_of())
+    assert kb.visible
+    assert kb.reason == "ax_keyboard_keys"
+
+    // 3. Localized spinner motion detection.
+    let f1 = rgba_image_new(300u32, 600u32, 240u8, 240u8, 240u8, 255u8)
+    let f2 = rgba_image_new(300u32, 600u32, 240u8, 240u8, 240u8, 255u8)
+    fill_rect(mut f1, 140, 280, 164, 286, 60u8, 60u8, 60u8, 255u8)
+    fill_rect(mut f2, 148, 272, 156, 296, 60u8, 60u8, 60u8, 255u8)
+    let sp = detect_spinner_motion(f1, f2, 18u8)?
+    assert sp.spinner_detected
+    assert sp.regions.len() == 1u64
+
+    // 4. Switch ON/OFF, Segmented Control, Progress Bar & batch `detect_widget_states`.
+    let sw_on_img = rgba_image_new(100u32, 60u32, 242u8, 242u8, 247u8, 255u8)
+    fill_rect(mut sw_on_img, 20, 15, 72, 45, 52u8, 199u8, 89u8, 255u8)
+    fill_rect(mut sw_on_img, 46, 18, 69, 42, 255u8, 255u8, 255u8, 255u8)
+    assert classify_switch_state_rgba(sw_on_img, Bounds { x: 20, y: 15, width: 52, height: 30 }) == .Some(true)
+
+    let sw_off_img = rgba_image_new(100u32, 60u32, 242u8, 242u8, 247u8, 255u8)
+    fill_rect(mut sw_off_img, 20, 15, 72, 45, 140u8, 140u8, 146u8, 255u8)
+    fill_rect(mut sw_off_img, 23, 18, 44, 42, 255u8, 255u8, 255u8, 255u8)
+    assert classify_switch_state_rgba(sw_off_img, Bounds { x: 20, y: 15, width: 52, height: 30 }) == .Some(false)
+
+    let seg_img = rgba_image_new(300u32, 60u32, 220u8, 220u8, 226u8, 255u8)
+    fill_rect(mut seg_img, 102, 10, 198, 50, 255u8, 255u8, 255u8, 255u8)
+    assert detect_segmented_control_selected_index(seg_img, Bounds { x: 0, y: 10, width: 300, height: 40 }, 3u64) == .Some(1u64)
+
+    let prog_img = rgba_image_new(220u32, 40u32, 220u8, 220u8, 226u8, 255u8)
+    fill_rect(mut prog_img, 10, 16, 109, 24, 0u8, 122u8, 255u8, 255u8)
+    let .Some(pct) = detect_progress_bar_percent(prog_img, Bounds { x: 10, y: 16, width: 200, height: 8 }) else {
+        assert false
+        return
+    }
+    assert pct >= 45.0 && pct <= 55.0
+
+    let widget_els: Vec<UiElement> = [
+        UiElement.new("@w1", "Wi-Fi", Bounds { x: 20, y: 15, width: 52, height: 30 }, "switch", 1.0, "ax"),
+    ]
+    let obs = detect_widget_states(sw_on_img, widget_els.view_of())
+    assert obs.len() == 1u64 && obs[0u64].state == "on"
+}

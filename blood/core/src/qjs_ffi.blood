@@ -1,0 +1,222 @@
+/// Native QuickJS-NG C-FFI persistent sticky REPL engine (`c/qjs_bridge.c`).
+///
+/// Mirrors `crates/agent-iphone-core/src/scripting.rs` Wave 4 sticky QuickJS-NG REPL:
+/// - Real ES2023 JavaScript (`var`/`let`/`const`/`globalThis`/functions/closures/JSON/RegExp)
+/// - 16 MiB default memory cap (`JS_SetMemoryLimit`), 512 KiB stack limit, monotonic timeout guard
+/// - Rejects `async`/`await`/`Promise` fail-closed with `SCRIPT_ASYNC_UNSUPPORTED`
+/// - Exposes a clean `QuickJsService` abstraction (`LiveQuickJs` for production, `FallbackQuickJs`
+///   for FFI-free unit tests) so upper layers never invoke raw FFI directly.
+namespace agent_iphone_core
+
+pub shareable extern service QuickJsFfi {
+    priv fn version(mut out_buf: [u8]) -> i32 = "aiph_qjs_version"
+    priv fn session_open(max_memory_bytes: u64) -> u64 = "aiph_qjs_session_open"
+    priv fn session_close(handle: u64) = "aiph_qjs_session_close"
+    priv fn session_memory_bytes(handle: u64) -> u64 = "aiph_qjs_session_memory_bytes"
+    priv fn session_eval(
+        handle: u64,
+        code: [u8],
+        timeout_ms: u64,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "aiph_qjs_session_eval"
+}
+
+priv fn qjs_alloc_zeros(len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        v.push(0u8)
+        i = i + 1u64
+    }
+    v
+}
+
+/// Return the embedded QuickJS-NG engine label (e.g. `"quickjs-ng"`).
+pub fn qjs_engine_version() -> str needs { QuickJsFfi } {
+    let buf = qjs_alloc_zeros(64u64)
+    let n = QuickJsFfi.version(mut buf.slice_mut(0u64, 64u64))
+    if n <= 0 {
+        return "quickjs-ng"
+    }
+    let un = n.to_u64()
+    let cut = if un > 64u64 { 64u64 } else { un }
+    buf.truncate(cut)
+    std.text.from_utf8_slice(buf.view_of()) ?? "quickjs-ng"
+}
+
+/// Open a persistent QuickJS-NG session with `max_memory_bytes` cap (0 = 16 MiB default).
+pub fn qjs_open_session(max_memory_bytes: u64) -> u64 needs { QuickJsFfi } fails { CoreError } {
+    let limit = if max_memory_bytes == 0u64 { DEFAULT_REPL_MEMORY_BYTES } else { max_memory_bytes }
+    let h = QuickJsFfi.session_open(limit)
+    if h == 0u64 {
+        fail CoreError.coded("QJS_INIT_FAILED", "Failed to initialize QuickJS-NG persistent session (pool full or OOM).")
+    }
+    h
+}
+
+/// Fail-closed close & wipe of a persistent QuickJS-NG session.
+pub fn qjs_close_session(handle: u64) needs { QuickJsFfi } {
+    if handle != 0u64 {
+        QuickJsFfi.session_close(handle)
+    }
+}
+
+/// Query exact live QuickJS-NG heap usage in bytes (`JS_ComputeMemoryUsage`).
+pub fn qjs_session_memory_bytes(handle: u64) -> u64 needs { QuickJsFfi } {
+    if handle == 0u64 {
+        return 0u64
+    }
+    QuickJsFfi.session_memory_bytes(handle)
+}
+
+/// Evaluate synchronous ES2023 JavaScript in a persistent QuickJS-NG `JSContext`.
+/// Rejects `async`/`await`/`Promise` fail-closed with `SCRIPT_ASYNC_UNSUPPORTED`.
+pub fn qjs_eval_session(
+    handle: u64,
+    code: str,
+    timeout_ms: u64,
+) -> str needs { QuickJsFfi } fails { CoreError } {
+    // Reject lexical async/await/Promise upfront to match Wave 4 contract.
+    if qjs_contains_async_token(code) {
+        fail CoreError.coded(
+            ERR_SCRIPT_ASYNC_UNSUPPORTED,
+            "async/await and Promise are disabled in synchronous sticky QuickJS-NG phone_repl.",
+        )
+    }
+    let cap: u64 = 131_072u64
+    let out_buf = qjs_alloc_zeros(cap)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let eff_timeout = if timeout_ms == 0u64 { 5_000u64 } else { timeout_ms }
+    let rc = QuickJsFfi.session_eval(
+        handle,
+        code,
+        eff_timeout,
+        mut out_buf.slice_mut(0u64, cap),
+        mut out_len,
+    )
+    let n = out_len.to_u64()
+    let cut = if n > cap { cap } else { n }
+    out_buf.truncate(cut)
+    let text = std.text.from_utf8_slice(out_buf.view_of()) ?? ""
+    if rc == 0 {
+        return text
+    }
+    if rc == -5 {
+        fail CoreError.coded(ERR_SCRIPT_ASYNC_UNSUPPORTED, if text.is_empty() { "Promises are unsupported in sticky phone_repl." } else { text })
+    }
+    if rc == -3 {
+        fail CoreError.coded("SCRIPT_TIMEOUT", if text.is_empty() { "QuickJS-NG script exceeded timeout budget." } else { text })
+    }
+    if rc == -4 {
+        fail CoreError.coded("SCRIPT_MEMORY_EXCEEDED", if text.is_empty() { "QuickJS-NG script exceeded 16 MiB memory cap." } else { text })
+    }
+    fail CoreError.coded("SCRIPT_RUNTIME_ERROR", if text.is_empty() { "QuickJS-NG evaluation failed (rc=${rc})." } else { text })
+}
+
+priv fn qjs_is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8
+}
+
+priv fn qjs_has_word(src: str, word: str) -> bool {
+    let sb: [u8] = src
+    let wb: [u8] = word
+    let sl = sb.len()
+    let wl = wb.len()
+    if wl == 0u64 || sl < wl {
+        return false
+    }
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let i: u64 = 0u64
+    while i + wl <= sl {
+        let ch = sb[i]
+        if ch == 92u8 && (in_sq || in_dq || in_bt) {
+            i = i + 2u64
+            continue
+        }
+        if !in_dq && !in_bt && ch == 39u8 { in_sq = !in_sq; i = i + 1u64; continue }
+        if !in_sq && !in_bt && ch == 34u8 { in_dq = !in_dq; i = i + 1u64; continue }
+        if !in_sq && !in_dq && ch == 96u8 { in_bt = !in_bt; i = i + 1u64; continue }
+        if !in_sq && !in_dq && !in_bt {
+            let prev_ok = i == 0u64 || !qjs_is_ident_byte(sb[i - 1u64])
+            let next_ok = (i + wl) == sl || !qjs_is_ident_byte(sb[i + wl])
+            if prev_ok && next_ok {
+                let matched = true
+                let j: u64 = 0u64
+                while j < wl {
+                    if sb[i + j] != wb[j] {
+                        matched = false
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if matched {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn qjs_contains_async_token(src: str) -> bool {
+    qjs_has_word(src, "async") || qjs_has_word(src, "await") || qjs_has_word(src, "Promise")
+}
+
+/// High-level shareable service so MCP/CLI can run real QuickJS-NG in production
+/// while unit tests without FFI can provide `NullQuickJsService` or `LiveQuickJsService`.
+pub shareable service QuickJsService {
+    fn engine_name() -> str
+    fn open(max_memory_bytes: u64) -> u64 fails { CoreError }
+    fn close(handle: u64)
+    fn memory_bytes(handle: u64) -> u64
+    fn eval(handle: u64, code: str, timeout_ms: u64) -> str fails { CoreError }
+}
+
+pub layer LiveQuickJsService: QuickJsService needs { QuickJsFfi } {
+    fn engine_name() -> str {
+        qjs_engine_version()
+    }
+    fn open(max_memory_bytes: u64) -> u64 fails { CoreError } {
+        qjs_open_session(max_memory_bytes)?
+    }
+    fn close(handle: u64) {
+        qjs_close_session(handle)
+    }
+    fn memory_bytes(handle: u64) -> u64 {
+        qjs_session_memory_bytes(handle)
+    }
+    fn eval(handle: u64, code: str, timeout_ms: u64) -> str fails { CoreError } {
+        qjs_eval_session(handle, code, timeout_ms)?
+    }
+}
+
+test "core_quickjs_ng_sticky_repl_closures_memory_and_async_reject" {
+    provide { QuickJsFfi } {
+        assert qjs_engine_version() == "quickjs-ng"
+        let h = qjs_open_session(DEFAULT_REPL_MEMORY_BYTES)?
+        defer qjs_close_session(h)
+
+        // 1. Persistent var / function / closure across multiple calls
+        let _ = qjs_eval_session(h, "var counter = 40; function bump(n) { counter += n; return counter; }", 2000u64)?
+        let r1 = qjs_eval_session(h, "bump(2)", 2000u64)?
+        assert r1 == "42"
+        let r2 = qjs_eval_session(h, "globalThis.counter + 8", 2000u64)?
+        assert r2 == "50"
+
+        // 2. Full ES2023 array/map/JSON support
+        let r3 = qjs_eval_session(h, "[1,2,3].map(x => x * x).reduce((a, b) => a + b, 0)", 2000u64)?
+        assert r3 == "14"
+
+        // 3. Real heap memory tracking (> 0 and < 16 MiB)
+        let mem = qjs_session_memory_bytes(h)
+        assert mem > 0u64 && mem < DEFAULT_REPL_MEMORY_BYTES
+
+        // 4. Async / Promise rejected fail-closed with SCRIPT_ASYNC_UNSUPPORTED
+        let bad_async: Result<str, CoreError> = try qjs_eval_session(h, "async function f() { return 1; }", 2000u64)
+        assert bad_async is .Err(CoreError { code: "SCRIPT_ASYNC_UNSUPPORTED", .. })
+    }
+}

@@ -1,0 +1,1231 @@
+namespace agent_iphone_core
+
+// Layer 3 — Semantic Locator Cache & 3-Tier Self-Healing Replay (Wave 3)
+// Ported from `crates/agent-iphone-core/src/locator_cache.rs`.
+//
+// Caches resolved UI targets keyed by `(bundle_id, screen_fingerprint, intent, action)`
+// and heals drifted UIs across 3 deterministic tiers:
+//   Tier 1: Exact accessibility identifier / ref_id match
+//   Tier 2: Semantic text/label/role anchor match (Levenshtein + bigram Dice + containment)
+//   Tier 3: Normalized bounding-box IoU + center-distance fallback
+// Refuses to cache sensitive, FLAG_SECURE, or secret-bearing actions.
+
+pub const LOCATOR_CACHE_SCHEMA_VERSION: str = "agent-iphone.locator-cache.v1"
+pub const DEFAULT_SEMANTIC_HEAL_THRESHOLD: f64 = 0.72
+pub const DEFAULT_GEOMETRY_IOU_THRESHOLD: f64 = 0.35
+pub const DEFAULT_GEOMETRY_CENTER_DIST_MAX: f64 = 0.08
+
+/// Decide whether an action is eligible for semantic locator caching.
+/// Never caches sensitive/FLAG_SECURE surfaces, secret inputs, or non-targeting actions.
+pub fn is_cacheable_action(action: str, flag_secure: bool, is_secret: bool) -> bool {
+    if flag_secure || is_secret {
+        return false
+    }
+    let lower = ascii_lower(action.trim())
+    if lower == "fill_secret" || lower == "type_secret" || lower == "auth" || lower == "unlock"
+        || lower == "observe" || lower == "screenshot" || lower == "wait" || lower == "sleep"
+        || lower == "home" || lower == "lock" || lower == "status"
+    {
+        return false
+    }
+    lower == "tap" || lower == "double_tap" || lower == "long_press"
+        || lower == "type" || lower == "fill" || lower == "scroll_to"
+        || lower == "swipe" || lower == "ax_action" || lower == "select"
+        || lower == "toggle" || lower == "press"
+}
+
+/// Resolution status returned by `SemanticLocatorCache.resolve_and_heal`.
+@derive(std.Json)
+pub enum CacheStatus {
+    Hit
+    Healed
+    Miss
+}
+
+pub fn CacheStatus.as_str(me: CacheStatus) -> str {
+    match me {
+        .Hit => "hit",
+        .Healed => "healed",
+        .Miss => "miss",
+    }
+}
+
+/// Tier at which a cached locator matched or healed.
+@derive(std.Json)
+pub enum HealTier {
+    Exact
+    SemanticAnchor
+    GeometryFallback
+    Unresolved
+}
+
+pub fn HealTier.as_str(me: HealTier) -> str {
+    match me {
+        .Exact => "exact",
+        .SemanticAnchor => "semantic_anchor",
+        .GeometryFallback => "geometry_fallback",
+        .Unresolved => "unresolved",
+    }
+}
+
+/// Phase in which a step diverged from the expected screen state.
+@derive(std.Json)
+pub enum DivergencePhase {
+    Before
+    Action
+    After
+}
+
+pub fn DivergencePhase.as_str(me: DivergencePhase) -> str {
+    match me {
+        .Before => "before",
+        .Action => "action",
+        .After => "after",
+    }
+}
+
+/// Resolution-independent normalized bounding box in `[0.0, 1.0]` screen coordinates.
+@derive(std.Json)
+pub struct NormalizedBbox {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn NormalizedBbox.from_bounds(
+    bounds: agent_iphone_vision.Bounds,
+    screen_w: u32,
+    screen_h: u32,
+) -> NormalizedBbox {
+    let sw = if screen_w == 0u32 { 1.0 } else { screen_w.to_f64() }
+    let sh = if screen_h == 0u32 { 1.0 } else { screen_h.to_f64() }
+    let nx = std.f64.clamp(bounds.x.to_f64() / sw, 0.0, 1.0)
+    let ny = std.f64.clamp(bounds.y.to_f64() / sh, 0.0, 1.0)
+    let nw = std.f64.clamp(bounds.width.to_f64() / sw, 0.0, 1.0)
+    let nh = std.f64.clamp(bounds.height.to_f64() / sh, 0.0, 1.0)
+    NormalizedBbox { x: nx, y: ny, width: nw, height: nh }
+}
+
+pub fn NormalizedBbox.center_x(me: NormalizedBbox) -> f64 {
+    me.x + me.width * 0.5
+}
+
+pub fn NormalizedBbox.center_y(me: NormalizedBbox) -> f64 {
+    me.y + me.height * 0.5
+}
+
+pub fn NormalizedBbox.iou(me: NormalizedBbox, other: NormalizedBbox) -> f64 {
+    let x1 = std.f64.max(me.x, other.x)
+    let y1 = std.f64.max(me.y, other.y)
+    let x2 = std.f64.min(me.x + me.width, other.x + other.width)
+    let y2 = std.f64.min(me.y + me.height, other.y + other.height)
+    let iw = std.f64.max(0.0, x2 - x1)
+    let ih = std.f64.max(0.0, y2 - y1)
+    let inter = iw * ih
+    let area_a = std.f64.max(0.0, me.width) * std.f64.max(0.0, me.height)
+    let area_b = std.f64.max(0.0, other.width) * std.f64.max(0.0, other.height)
+    let uni = area_a + area_b - inter
+    if uni <= 0.0 {
+        0.0
+    } else {
+        inter / uni
+    }
+}
+
+pub fn NormalizedBbox.center_distance(me: NormalizedBbox, other: NormalizedBbox) -> f64 {
+    let dx = me.center_x() - other.center_x()
+    let dy = me.center_y() - other.center_y()
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Multi-signal locator descriptor stored per cache entry.
+@derive(std.Json)
+pub struct LocatorBundle {
+    pub ax_id: Option<str>
+    pub label: Option<str>
+    pub text: Option<str>
+    pub role: Option<str>
+    pub bounds: Option<NormalizedBbox>
+    pub screen_anchors: Vec<str>
+}
+
+pub fn LocatorBundle.from_ui_element(
+    el: agent_iphone_vision.UiElement,
+    screen_w: u32,
+    screen_h: u32,
+    screen_anchors: Vec<str>,
+) -> LocatorBundle {
+    let ax_id: Option<str> = if el.identifier.trim().len() > 0u64 {
+        .Some(el.identifier.trim().clone())
+    } else {
+        .None
+    }
+    let label: Option<str> = if el.label.trim().len() > 0u64 {
+        .Some(el.label.trim().clone())
+    } else {
+        .None
+    }
+    let text: Option<str> = if el.text.trim().len() > 0u64 {
+        .Some(el.text.trim().clone())
+    } else {
+        .None
+    }
+    let role: Option<str> = if el.role.trim().len() > 0u64 {
+        .Some(el.role.trim().clone())
+    } else {
+        .None
+    }
+    let bounds: Option<NormalizedBbox> = if el.bounds.width > 0i32 && el.bounds.height > 0i32 {
+        .Some(NormalizedBbox.from_bounds(el.bounds, screen_w, screen_h))
+    } else {
+        .None
+    }
+    LocatorBundle {
+        ax_id,
+        label,
+        text,
+        role,
+        bounds,
+        screen_anchors: screen_anchors.clone(),
+    }
+}
+
+/// Composite lookup key for cached UI targets.
+@derive(std.Json)
+pub struct LocatorCacheKey {
+    pub bundle_id: str
+    pub screen_fingerprint: str
+    pub intent: str
+    pub action: str
+}
+
+pub fn LocatorCacheKey.new(
+    bundle_id: str,
+    screen_fingerprint: str,
+    intent: str,
+    action: str,
+) -> LocatorCacheKey {
+    LocatorCacheKey {
+        bundle_id: ascii_lower(bundle_id.trim()),
+        screen_fingerprint: ascii_lower(screen_fingerprint.trim()),
+        intent: lc_normalize_text(intent),
+        action: ascii_lower(action.trim()),
+    }
+}
+
+pub fn LocatorCacheKey.canonical_string(me: LocatorCacheKey) -> str {
+    "${me.bundle_id}|${me.screen_fingerprint}|${me.action}|${me.intent}"
+}
+
+/// Persisted cache entry with hit/heal/miss counters.
+@derive(std.Json)
+pub struct LocatorCacheEntry {
+    pub key: LocatorCacheKey
+    pub locator: LocatorBundle
+    pub hits: u64
+    pub heals: u64
+    pub misses: u64
+    pub last_used_epoch_ms: u64
+    pub schema_version: str
+}
+
+/// Aggregate cache hit/heal/miss/invalidation telemetry.
+@derive(std.Json)
+pub struct CacheTelemetry {
+    pub hits: u64 = 0u64
+    pub heals: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub invalidations: u64 = 0u64
+    pub writebacks: u64 = 0u64
+}
+
+pub fn CacheTelemetry.total_lookups(me: CacheTelemetry) -> u64 {
+    me.hits + me.heals + me.misses
+}
+
+pub fn CacheTelemetry.hit_or_heal_rate(me: CacheTelemetry) -> f64 {
+    let total = me.total_lookups()
+    if total == 0u64 {
+        0.0
+    } else {
+        (me.hits + me.heals).to_f64() / total.to_f64()
+    }
+}
+
+/// Candidate UI element observed on the current live screen during healing.
+@derive(std.Json)
+pub struct HealCandidate {
+    pub ref_id: str
+    pub ax_id: Option<str>
+    pub label: Option<str>
+    pub text: Option<str>
+    pub role: Option<str>
+    pub bounds: Option<NormalizedBbox>
+    pub enabled: bool
+}
+
+pub fn HealCandidate.from_ui_element(
+    el: agent_iphone_vision.UiElement,
+    screen_w: u32,
+    screen_h: u32,
+) -> HealCandidate {
+    let ax_id: Option<str> = if el.identifier.trim().len() > 0u64 {
+        .Some(el.identifier.trim().clone())
+    } else {
+        .None
+    }
+    let label: Option<str> = if el.label.trim().len() > 0u64 {
+        .Some(el.label.trim().clone())
+    } else {
+        .None
+    }
+    let text: Option<str> = if el.text.trim().len() > 0u64 {
+        .Some(el.text.trim().clone())
+    } else {
+        .None
+    }
+    let role: Option<str> = if el.role.trim().len() > 0u64 {
+        .Some(el.role.trim().clone())
+    } else {
+        .None
+    }
+    let bounds: Option<NormalizedBbox> = if el.bounds.width > 0i32 && el.bounds.height > 0i32 {
+        .Some(NormalizedBbox.from_bounds(el.bounds, screen_w, screen_h))
+    } else {
+        .None
+    }
+    HealCandidate {
+        ref_id: el.ref_id.clone(),
+        ax_id,
+        label,
+        text,
+        role,
+        bounds,
+        enabled: el.enabled,
+    }
+}
+
+/// Structured divergence report emitted when a cached locator fails to heal.
+@derive(std.Json)
+pub struct StepDivergence {
+    pub phase: DivergencePhase
+    pub expected_fingerprint: str
+    pub observed_fingerprint: str
+    pub expected_anchors: Vec<str>
+    pub observed_anchors: Vec<str>
+    pub similarity: f64
+    pub reason: str
+}
+
+/// Resolution output from `SemanticLocatorCache.resolve_and_heal`.
+@derive(std.Json)
+pub struct HealResolution {
+    pub status: CacheStatus
+    pub tier: HealTier
+    pub matched_ref_id: Option<str>
+    pub score: f64
+    pub healed_locator: Option<LocatorBundle>
+    pub divergence: Option<StepDivergence>
+}
+
+/// Semantic locator cache with 3-tier self-healing and `.cache.yaml` / JSON persistence.
+@derive(std.Json)
+pub struct SemanticLocatorCache {
+    pub schema_version: str
+    pub entries: Vec<LocatorCacheEntry>
+    pub telemetry: CacheTelemetry
+}
+
+pub fn SemanticLocatorCache.new() -> SemanticLocatorCache {
+    SemanticLocatorCache {
+        schema_version: LOCATOR_CACHE_SCHEMA_VERSION,
+        entries: Vec.new(),
+        telemetry: CacheTelemetry {
+            hits: 0u64,
+            heals: 0u64,
+            misses: 0u64,
+            invalidations: 0u64,
+            writebacks: 0u64,
+        },
+    }
+}
+
+pub fn SemanticLocatorCache.len(me: SemanticLocatorCache) -> u64 {
+    me.entries.len()
+}
+
+pub fn SemanticLocatorCache.is_empty(me: SemanticLocatorCache) -> bool {
+    me.entries.len() == 0u64
+}
+
+priv fn lc_find_entry_idx(cache: SemanticLocatorCache, canonical: str) -> Option<u64> {
+    for i in 0u64..cache.entries.len() {
+        if cache.entries[i].key.canonical_string() == canonical {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SemanticLocatorCache.upsert(
+    mut me: SemanticLocatorCache,
+    key: LocatorCacheKey,
+    locator: LocatorBundle,
+    now_ms: u64,
+) {
+    let canonical = key.canonical_string()
+    match lc_find_entry_idx(me, canonical) {
+        .Some(idx) => {
+            me.entries[idx].locator = locator.clone()
+            me.entries[idx].last_used_epoch_ms = now_ms
+            me.entries[idx].schema_version = LOCATOR_CACHE_SCHEMA_VERSION
+        },
+        .None => {
+            me.entries.push(LocatorCacheEntry {
+                key: key.clone(),
+                locator: locator.clone(),
+                hits: 0u64,
+                heals: 0u64,
+                misses: 0u64,
+                last_used_epoch_ms: now_ms,
+                schema_version: LOCATOR_CACHE_SCHEMA_VERSION,
+            })
+        },
+    }
+}
+
+pub fn SemanticLocatorCache.lookup(me: SemanticLocatorCache, key: LocatorCacheKey) -> Option<LocatorCacheEntry> {
+    let canonical = key.canonical_string()
+    match lc_find_entry_idx(me, canonical) {
+        .Some(idx) => .Some(me.entries[idx].clone()),
+        .None => .None,
+    }
+}
+
+pub fn SemanticLocatorCache.record_hit(mut me: SemanticLocatorCache, key: LocatorCacheKey, now_ms: u64) {
+    me.telemetry.hits = me.telemetry.hits + 1u64
+    let canonical = key.canonical_string()
+    if lc_find_entry_idx(me, canonical) is .Some(idx) {
+        me.entries[idx].hits = me.entries[idx].hits + 1u64
+        me.entries[idx].last_used_epoch_ms = now_ms
+    }
+}
+
+pub fn SemanticLocatorCache.record_miss(mut me: SemanticLocatorCache, key: LocatorCacheKey) {
+    me.telemetry.misses = me.telemetry.misses + 1u64
+    let canonical = key.canonical_string()
+    if lc_find_entry_idx(me, canonical) is .Some(idx) {
+        me.entries[idx].misses = me.entries[idx].misses + 1u64
+    }
+}
+
+pub fn SemanticLocatorCache.record_heal_writeback(
+    mut me: SemanticLocatorCache,
+    key: LocatorCacheKey,
+    new_locator: LocatorBundle,
+    now_ms: u64,
+) {
+    me.telemetry.heals = me.telemetry.heals + 1u64
+    me.telemetry.writebacks = me.telemetry.writebacks + 1u64
+    let canonical = key.canonical_string()
+    match lc_find_entry_idx(me, canonical) {
+        .Some(idx) => {
+            me.entries[idx].locator = new_locator.clone()
+            me.entries[idx].heals = me.entries[idx].heals + 1u64
+            me.entries[idx].last_used_epoch_ms = now_ms
+        },
+        .None => {
+            me.entries.push(LocatorCacheEntry {
+                key: key.clone(),
+                locator: new_locator.clone(),
+                hits: 0u64,
+                heals: 1u64,
+                misses: 0u64,
+                last_used_epoch_ms: now_ms,
+                schema_version: LOCATOR_CACHE_SCHEMA_VERSION,
+            })
+        },
+    }
+}
+
+pub fn SemanticLocatorCache.invalidate_for_screen(
+    mut me: SemanticLocatorCache,
+    bundle_id: str,
+    screen_fingerprint: str,
+) -> u64 {
+    let target_bundle = ascii_lower(bundle_id.trim())
+    let target_fp = ascii_lower(screen_fingerprint.trim())
+    let kept: Vec<LocatorCacheEntry> = Vec.with_capacity(me.entries.len())
+    let removed: u64 = 0u64
+    for i in 0u64..me.entries.len() {
+        let e = me.entries[i]
+        if e.key.bundle_id == target_bundle && e.key.screen_fingerprint == target_fp {
+            removed = removed + 1u64
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    me.entries = move kept
+    me.telemetry.invalidations = me.telemetry.invalidations + removed
+    removed
+}
+
+/// Resolve a cached target against live screen candidates across 3 deterministic tiers:
+///   1) Exact `ax_id` match -> `CacheStatus.Hit` / `HealTier.Exact`
+///   2) Semantic label/text/role fuzzy match (>= 0.72) -> `CacheStatus.Healed` / `HealTier.SemanticAnchor`
+///   3) Geometry IoU (>= 0.35) & center distance (<= 0.08) -> `CacheStatus.Healed` / `HealTier.GeometryFallback`
+/// Otherwise records a miss and returns a structured `StepDivergence`.
+pub fn SemanticLocatorCache.resolve_and_heal(
+    mut me: SemanticLocatorCache,
+    key: LocatorCacheKey,
+    candidates: Vec<HealCandidate>,
+    observed_fingerprint: str,
+    observed_anchors: Vec<str>,
+    now_ms: u64,
+    auto_writeback: bool,
+) -> HealResolution {
+    let entry_opt = me.lookup(key)
+    let .Some(entry) = entry_opt else {
+        me.telemetry.misses = me.telemetry.misses + 1u64
+        return HealResolution {
+            status: .Miss,
+            tier: .Unresolved,
+            matched_ref_id: .None,
+            score: 0.0,
+            healed_locator: .None,
+            divergence: .Some(StepDivergence {
+                phase: .Before,
+                expected_fingerprint: key.screen_fingerprint.clone(),
+                observed_fingerprint: ascii_lower(observed_fingerprint.trim()),
+                expected_anchors: Vec.new(),
+                observed_anchors: observed_anchors.clone(),
+                similarity: 0.0,
+                reason: "cache entry not found",
+            }),
+        }
+    }
+
+    let loc = entry.locator
+
+    // Tier 1: Exact accessibility identifier match
+    if loc.ax_id is .Some(expected_id) {
+        let want_id = expected_id.trim()
+        if want_id.len() > 0u64 {
+            for i in 0u64..candidates.len() {
+                let c = candidates[i]
+                if !c.enabled {
+                    continue
+                }
+                if c.ax_id is .Some(cand_id) {
+                    if cand_id.trim() == want_id {
+                        me.record_hit(key, now_ms)
+                        return HealResolution {
+                            status: .Hit,
+                            tier: .Exact,
+                            matched_ref_id: .Some(c.ref_id.clone()),
+                            score: 1.0,
+                            healed_locator: .None,
+                            divergence: .None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 2: Semantic label/text/role anchor match
+    let best_sem_idx: i64 = -1i64
+    let best_sem_score: f64 = 0.0
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        if !c.enabled {
+            continue
+        }
+        let s = lc_semantic_score(loc, c)
+        if s > best_sem_score {
+            best_sem_score = s
+            best_sem_idx = i.to_i64()
+        }
+    }
+    if best_sem_idx >= 0i64 && best_sem_score >= DEFAULT_SEMANTIC_HEAL_THRESHOLD {
+        let c = candidates[best_sem_idx.to_u64()]
+        let healed = LocatorBundle {
+            ax_id: c.ax_id.clone(),
+            label: c.label.clone(),
+            text: c.text.clone(),
+            role: c.role.clone(),
+            bounds: c.bounds.clone(),
+            screen_anchors: observed_anchors.clone(),
+        }
+        if auto_writeback {
+            me.record_heal_writeback(key, healed.clone(), now_ms)
+        } else {
+            me.telemetry.heals = me.telemetry.heals + 1u64
+        }
+        return HealResolution {
+            status: .Healed,
+            tier: .SemanticAnchor,
+            matched_ref_id: .Some(c.ref_id.clone()),
+            score: best_sem_score,
+            healed_locator: .Some(move healed),
+            divergence: .None,
+        }
+    }
+
+    // Tier 3: Geometry fallback (IoU >= 0.35 && center distance <= 0.08, role-compatible)
+    let anchor_sim = fingerprint_similarity(loc.screen_anchors, observed_anchors)
+    if loc.bounds is .Some(exp_box) {
+        let best_geo_idx: i64 = -1i64
+        let best_geo_score: f64 = 0.0
+        for i in 0u64..candidates.len() {
+            let c = candidates[i]
+            if !c.enabled {
+                continue
+            }
+            if !lc_roles_compatible(loc.role, c.role) {
+                continue
+            }
+            if c.bounds is .Some(cand_box) {
+                let iou = exp_box.iou(cand_box)
+                let dist = exp_box.center_distance(cand_box)
+                if iou >= DEFAULT_GEOMETRY_IOU_THRESHOLD && dist <= DEFAULT_GEOMETRY_CENTER_DIST_MAX {
+                    let dist_bonus = std.f64.clamp(1.0 - (dist / DEFAULT_GEOMETRY_CENTER_DIST_MAX), 0.0, 1.0)
+                    let score = iou * 0.7 + dist_bonus * 0.3
+                    if score > best_geo_score {
+                        best_geo_score = score
+                        best_geo_idx = i.to_i64()
+                    }
+                }
+            }
+        }
+        if best_geo_idx >= 0i64 {
+            let c = candidates[best_geo_idx.to_u64()]
+            let healed = LocatorBundle {
+                ax_id: c.ax_id.clone(),
+                label: c.label.clone(),
+                text: c.text.clone(),
+                role: c.role.clone(),
+                bounds: c.bounds.clone(),
+                screen_anchors: observed_anchors.clone(),
+            }
+            if auto_writeback {
+                me.record_heal_writeback(key, healed.clone(), now_ms)
+            } else {
+                me.telemetry.heals = me.telemetry.heals + 1u64
+            }
+            return HealResolution {
+                status: .Healed,
+                tier: .GeometryFallback,
+                matched_ref_id: .Some(c.ref_id.clone()),
+                score: best_geo_score,
+                healed_locator: .Some(move healed),
+                divergence: .None,
+            }
+        }
+    }
+
+    // All tiers failed -> miss + divergence report
+    me.record_miss(key)
+    let obs_fp = ascii_lower(observed_fingerprint.trim())
+    let phase: DivergencePhase = if obs_fp != key.screen_fingerprint && anchor_sim < 0.4 {
+        .Before
+    } else {
+        .Action
+    }
+    let reason = if phase is .Before {
+        "screen diverged before action (anchor similarity below 0.40)"
+    } else {
+        "target element not resolved by exact, semantic, or geometry tiers"
+    }
+    HealResolution {
+        status: .Miss,
+        tier: .Unresolved,
+        matched_ref_id: .None,
+        score: best_sem_score,
+        healed_locator: .None,
+        divergence: .Some(StepDivergence {
+            phase,
+            expected_fingerprint: key.screen_fingerprint.clone(),
+            observed_fingerprint: move obs_fp,
+            expected_anchors: loc.screen_anchors.clone(),
+            observed_anchors: observed_anchors.clone(),
+            similarity: anchor_sim,
+            reason,
+        }),
+    }
+}
+
+/// Serialize cache as compact single-line JSON.
+pub fn SemanticLocatorCache.to_json(me: SemanticLocatorCache) -> str {
+    std.json.encode(me)
+}
+
+/// Serialize cache as human-readable YAML 1.2 (valid YAML and parseable by `SemanticLocatorCache.parse`).
+pub fn SemanticLocatorCache.to_yaml(me: SemanticLocatorCache) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("# agent-iphone semantic locator cache\n")
+    out.push("schema_version: ")
+    out.push(lc_yaml_quote(me.schema_version))
+    out.push("\n")
+    out.push("telemetry:\n")
+    out.push("  hits: ${me.telemetry.hits}\n")
+    out.push("  heals: ${me.telemetry.heals}\n")
+    out.push("  misses: ${me.telemetry.misses}\n")
+    out.push("  invalidations: ${me.telemetry.invalidations}\n")
+    out.push("  writebacks: ${me.telemetry.writebacks}\n")
+    out.push("entries:\n")
+    for i in 0u64..me.entries.len() {
+        let e = me.entries[i]
+        out.push("  - ")
+        out.push(std.json.encode(e))
+        out.push("\n")
+    }
+    out
+}
+
+/// Parse a `SemanticLocatorCache` from either JSON or `.cache.yaml`.
+pub fn SemanticLocatorCache.parse(text: str) -> SemanticLocatorCache fails { CoreError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return SemanticLocatorCache.new()
+    }
+    if trimmed.starts_with("{") {
+        let decoded: Result<SemanticLocatorCache, std.json.Bad> = try std.json.decode<SemanticLocatorCache>(trimmed)
+        match move decoded {
+            .Ok(c) => return c,
+            .Err(_) => fail CoreError.coded("LOCATOR_CACHE_PARSE", "invalid locator cache JSON"),
+        }
+    }
+
+    // Parse YAML format emitted by `to_yaml`
+    let cache = SemanticLocatorCache.new()
+    let in_telemetry = false
+    let lines = trimmed.lines()
+    for i in 0u64..lines.len() {
+        let raw_line = lines[i]
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("schema_version:") {
+            in_telemetry = false
+            let rest = lc_str_slice(line, 15u64, line.len()).trim()
+            cache.schema_version = lc_yaml_unquote(rest)
+        } else if line == "telemetry:" {
+            in_telemetry = true
+        } else if line == "entries:" {
+            in_telemetry = false
+        } else if line.starts_with("- {") {
+            in_telemetry = false
+            let json_part = lc_str_slice(line, 2u64, line.len()).trim()
+            let dec_entry: Result<LocatorCacheEntry, std.json.Bad> = try std.json.decode<LocatorCacheEntry>(json_part)
+            match move dec_entry {
+                .Ok(entry) => cache.entries.push(move entry),
+                .Err(_) => fail CoreError.coded("LOCATOR_CACHE_PARSE", "invalid locator cache YAML entry"),
+            }
+        } else if in_telemetry {
+            let colon_opt: Option<u64> = try {
+                .Some(line.find(":")?)
+            } catch {
+                NotFound {} => .None,
+            }
+            if colon_opt is .Some(colon_idx) {
+                let k = lc_str_slice(line, 0u64, colon_idx).trim()
+                let v_str = lc_str_slice(line, colon_idx + 1u64, line.len()).trim()
+                let v = try { std.num.parse_u64(v_str)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                if k == "hits" {
+                    cache.telemetry.hits = v
+                } else if k == "heals" {
+                    cache.telemetry.heals = v
+                } else if k == "misses" {
+                    cache.telemetry.misses = v
+                } else if k == "invalidations" {
+                    cache.telemetry.invalidations = v
+                } else if k == "writebacks" {
+                    cache.telemetry.writebacks = v
+                }
+            }
+        }
+    }
+    cache
+}
+
+/// Save cache to disk (`.yaml`/`.yml` writes YAML, otherwise JSON).
+pub fn SemanticLocatorCache.save_to_path(me: SemanticLocatorCache, path: str) needs { std.sys.Fs } fails { CoreError } {
+    let lower = ascii_lower(path)
+    let payload: str = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        me.to_yaml()
+    } else {
+        me.to_json()
+    }
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("LOCATOR_CACHE_IO", "failed to write locator cache to '${path}'"),
+    }
+}
+
+/// Load cache from disk, returning an empty cache if the file does not exist.
+pub fn SemanticLocatorCache.load_from_path(path: str) -> SemanticLocatorCache needs { std.sys.Fs } fails { CoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return SemanticLocatorCache.new()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("LOCATOR_CACHE_IO", "failed to read locator cache from '${path}'"),
+        std.Malformed { .. } => fail CoreError.coded("LOCATOR_CACHE_IO", "invalid UTF-8 in locator cache '${path}'"),
+    }
+    SemanticLocatorCache.parse(raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Structural Fingerprinting & Fuzzy Text Similarity
+// ---------------------------------------------------------------------------
+
+/// Compute a deterministic SHA-256 (16-hex-char prefix) structural fingerprint for a screen.
+/// Uses bundle_id + sorted normalized role/identifier/label tokens (ignoring volatile coordinates).
+pub fn compute_structural_fingerprint(
+    bundle_id: str,
+    elements: Vec<agent_iphone_vision.UiElement>,
+) -> str {
+    let tokens: Vec<str> = Vec.with_capacity(elements.len())
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let role = ascii_lower(el.role.trim())
+        let ident = el.identifier.trim()
+        let lbl = if el.label.trim().len() > 0u64 {
+            lc_normalize_text(el.label)
+        } else {
+            lc_normalize_text(el.text)
+        }
+        if role.len() == 0u64 && ident.len() == 0u64 && lbl.len() == 0u64 {
+            continue
+        }
+        let tok = "${role}|${ident}|${lbl}"
+        tokens.push(move tok)
+    }
+    lc_sort_strings(mut tokens)
+    let buf = std.text.with_capacity(256u64)
+    buf.push("v1|")
+    buf.push(ascii_lower(bundle_id.trim()))
+    for i in 0u64..tokens.len() {
+        buf.push("\n")
+        buf.push(tokens[i])
+    }
+    let full_hex = sha256_fips180_hex(buf)
+    if full_hex.len() >= 16u64 {
+        lc_str_slice(full_hex, 0u64, 16u64)
+    } else {
+        full_hex
+    }
+}
+
+/// Extract up to `max_anchors` stable normalized screen anchor strings from elements.
+pub fn extract_screen_anchors(
+    elements: Vec<agent_iphone_vision.UiElement>,
+    max_anchors: u64,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if max_anchors == 0u64 {
+        return out
+    }
+    for i in 0u64..elements.len() {
+        if out.len() >= max_anchors {
+            break
+        }
+        let el = elements[i]
+        let cand_raw: str = if el.identifier.trim().len() > 0u64 {
+            "id:${el.identifier.trim()}"
+        } else if el.label.trim().len() > 0u64 {
+            lc_normalize_text(el.label)
+        } else {
+            lc_normalize_text(el.text)
+        }
+        if cand_raw.len() == 0u64 || cand_raw.len() > 80u64 {
+            continue
+        }
+        if !lc_vec_contains(out, cand_raw) {
+            out.push(move cand_raw)
+        }
+    }
+    out
+}
+
+/// Jaccard similarity between two sets of screen anchors in `[0.0, 1.0]`.
+pub fn fingerprint_similarity(a: Vec<str>, b: Vec<str>) -> f64 {
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return 1.0
+    }
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return 0.0
+    }
+    let ua = lc_dedup_norm(a)
+    let ub = lc_dedup_norm(b)
+    let inter: u64 = 0u64
+    for i in 0u64..ua.len() {
+        if lc_vec_contains(ub, ua[i]) {
+            inter = inter + 1u64
+        }
+    }
+    let uni = ua.len() + ub.len() - inter
+    if uni == 0u64 {
+        0.0
+    } else {
+        inter.to_f64() / uni.to_f64()
+    }
+}
+
+/// Combined NFC-normalized Levenshtein + character bigram Dice + substring similarity in `[0.0, 1.0]`.
+pub fn fuzzy_text_similarity(a: str, b: str) -> f64 {
+    let na = lc_normalize_text(a)
+    let nb = lc_normalize_text(b)
+    if na.len() == 0u64 && nb.len() == 0u64 {
+        return 1.0
+    }
+    if na.len() == 0u64 || nb.len() == 0u64 {
+        return 0.0
+    }
+    if na == nb {
+        return 1.0
+    }
+    let ca = lc_chars_vec(na)
+    let cb = lc_chars_vec(nb)
+    let max_len = std.num.max<u64>(ca.len(), cb.len())
+    let lev_dist = lc_levenshtein(ca, cb)
+    let lev_sim = 1.0 - (lev_dist.to_f64() / max_len.to_f64())
+    let dice_sim = lc_bigram_dice(ca, cb)
+    let contain_bonus: f64 = if na.contains(nb) || nb.contains(na) {
+        let min_len = std.num.min<u64>(ca.len(), cb.len())
+        let ratio = min_len.to_f64() / max_len.to_f64()
+        std.f64.clamp(0.75 + 0.25 * ratio, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let blended = lev_sim * 0.55 + dice_sim * 0.45
+    std.f64.clamp(std.f64.max(blended, contain_bonus), 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Private Helpers (prefix `lc_`)
+// ---------------------------------------------------------------------------
+
+priv fn lc_str_slice(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= s.len() {
+        return ""
+    }
+    let clamped_hi = if hi > s.len() { s.len() } else { hi }
+    let sub: view str = s[lo..clamped_hi]
+    sub.clone()
+}
+
+priv fn lc_normalize_text(s: str) -> str {
+    let nfc = normalize_hangul_nfc(s)
+    let lower = ascii_lower(nfc.trim())
+    let out = std.text.with_capacity(lower.len())
+    let prev_ws = false
+    for ch: u32 in lower.chars() {
+        if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 {
+            if !prev_ws {
+                out.push(" ")
+                prev_ws = true
+            }
+        } else {
+            std.text.push_scalar(mut out, ch)
+            prev_ws = false
+        }
+    }
+    out.trim().clone()
+}
+
+priv fn lc_chars_vec(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for ch: u32 in s.chars() {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn lc_levenshtein(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 {
+        return n
+    }
+    if n == 0u64 {
+        return m
+    }
+    let prev: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let curr: Vec<u64> = Vec.with_capacity(n + 1u64)
+    for j in 0u64..(n + 1u64) {
+        prev.push(j)
+        curr.push(0u64)
+    }
+    for i in 0u64..m {
+        curr[0u64] = i + 1u64
+        for j in 0u64..n {
+            let cost: u64 = if a[i] == b[j] { 0u64 } else { 1u64 }
+            let del = prev[j + 1u64] + 1u64
+            let ins = curr[j] + 1u64
+            let sub = prev[j] + cost
+            curr[j + 1u64] = std.num.min<u64>(std.num.min<u64>(del, ins), sub)
+        }
+        for j in 0u64..(n + 1u64) {
+            prev[j] = curr[j]
+        }
+    }
+    prev[n]
+}
+
+priv fn lc_bigram_dice(a: Vec<u32>, b: Vec<u32>) -> f64 {
+    if a.len() < 2u64 || b.len() < 2u64 {
+        return if a.len() == 1u64 && b.len() == 1u64 && a[0u64] == b[0u64] { 1.0 } else { 0.0 }
+    }
+    let na = a.len() - 1u64
+    let nb = b.len() - 1u64
+    let used: Vec<bool> = Vec.with_capacity(nb)
+    for _j in 0u64..nb {
+        used.push(false)
+    }
+    let matches: u64 = 0u64
+    for i in 0u64..na {
+        for j in 0u64..nb {
+            if !used[j] && a[i] == b[j] && a[i + 1u64] == b[j + 1u64] {
+                used[j] = true
+                matches = matches + 1u64
+                break
+            }
+        }
+    }
+    (2.0 * matches.to_f64()) / (na + nb).to_f64()
+}
+
+priv fn lc_roles_compatible(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => true,
+        .Some(ra) => match b {
+            .None => true,
+            .Some(rb) => {
+                let la = ascii_lower(ra.trim())
+                let lb = ascii_lower(rb.trim())
+                if la.len() == 0u64 || lb.len() == 0u64 {
+                    true
+                } else {
+                    la == lb
+                }
+            },
+        },
+    }
+}
+
+priv fn lc_semantic_score(loc: LocatorBundle, cand: HealCandidate) -> f64 {
+    let best_text: f64 = 0.0
+    if loc.label is .Some(ll) {
+        if cand.label is .Some(cl) {
+            best_text = std.f64.max(best_text, fuzzy_text_similarity(ll, cl))
+        }
+        if cand.text is .Some(ct) {
+            best_text = std.f64.max(best_text, fuzzy_text_similarity(ll, ct))
+        }
+    }
+    if loc.text is .Some(lt) {
+        if cand.text is .Some(ct) {
+            best_text = std.f64.max(best_text, fuzzy_text_similarity(lt, ct))
+        }
+        if cand.label is .Some(cl) {
+            best_text = std.f64.max(best_text, fuzzy_text_similarity(lt, cl))
+        }
+    }
+    if best_text <= 0.0 {
+        return 0.0
+    }
+    if !lc_roles_compatible(loc.role, cand.role) {
+        best_text * 0.75
+    } else {
+        std.f64.clamp(best_text * 0.92 + 0.08, 0.0, 1.0)
+    }
+}
+
+priv fn lc_vec_contains(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_dedup_norm(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..items.len() {
+        let n = lc_normalize_text(items[i])
+        if n.len() > 0u64 && !lc_vec_contains(out, n) {
+            out.push(move n)
+        }
+    }
+    out
+}
+
+priv fn lc_sort_strings(mut list: Vec<str>) {
+    let n = list.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = list[i].clone()
+        let j = i
+        while j > 0u64 && (std.text.cmp(list[j - 1u64], key) is .Greater) {
+            let prev = list[j - 1u64].clone()
+            let _ = std.mem.replace(mut list[j], move prev)
+            j = j - 1u64
+        }
+        let _ = std.mem.replace(mut list[j], move key)
+    }
+}
+
+priv fn lc_yaml_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn lc_yaml_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        let dec: Result<str, std.json.Bad> = try std.json.decode<str>(t)
+        match move dec {
+            .Ok(v) => return v,
+            .Err(_) => (),
+        }
+    }
+    t.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "core_locator_cache_3tier_healing_divergence_and_yaml_persistence" {
+    // 1. Cacheability hygiene
+    assert is_cacheable_action("tap", false, false)
+    assert is_cacheable_action("type", false, false)
+    assert !is_cacheable_action("tap", true, false)
+    assert !is_cacheable_action("tap", false, true)
+    assert !is_cacheable_action("fill_secret", false, false)
+    assert !is_cacheable_action("observe", false, false)
+
+    // 2. Structural fingerprint & anchors
+    let el1 = agent_iphone_vision.UiElement {
+        ref_id: "e1",
+        text: "Wi-Fi",
+        label: "Wi-Fi",
+        role: "cell",
+        bounds: agent_iphone_vision.Bounds { x: 20i32, y: 120i32, width: 350i32, height: 48i32 },
+        confidence: 1.0,
+        source: "ax",
+        enabled: true,
+        identifier: "settings.wifi",
+        value: "HomeNet",
+    }
+    let el2 = agent_iphone_vision.UiElement {
+        ref_id: "e2",
+        text: "Bluetooth",
+        label: "Bluetooth",
+        role: "cell",
+        bounds: agent_iphone_vision.Bounds { x: 20i32, y: 170i32, width: 350i32, height: 48i32 },
+        confidence: 1.0,
+        source: "ax",
+        enabled: true,
+        identifier: "settings.bluetooth",
+        value: "On",
+    }
+    let elems: Vec<agent_iphone_vision.UiElement> = Vec.new()
+    elems.push(el1.clone())
+    elems.push(el2.clone())
+    let fp = compute_structural_fingerprint("com.apple.Preferences", elems)
+    assert fp.len() == 16u64
+    let anchors = extract_screen_anchors(elems, 8u64)
+    assert anchors.len() == 2u64
+
+    let cache = SemanticLocatorCache.new()
+    let key = LocatorCacheKey.new("com.apple.Preferences", fp, "open wifi settings", "tap")
+    let bundle = LocatorBundle.from_ui_element(el1, 390u32, 844u32, anchors.clone())
+    cache.upsert(key, bundle, 1000u64)
+    assert cache.len() == 1u64
+
+    // Tier 1: Exact ax_id match
+    let cands_exact: Vec<HealCandidate> = Vec.new()
+    cands_exact.push(HealCandidate.from_ui_element(el1, 390u32, 844u32))
+    let r1 = cache.resolve_and_heal(key, cands_exact, fp, anchors.clone(), 2000u64, true)
+    assert r1.status is .Hit
+    assert r1.tier is .Exact
+    assert r1.matched_ref_id == .Some("e1")
+
+    // Tier 2: Semantic label heal when ax_id changed
+    let cands_sem: Vec<HealCandidate> = Vec.new()
+    cands_sem.push(HealCandidate {
+        ref_id: "e9",
+        ax_id: .Some("settings.wifi.v2"),
+        label: .Some("Wi-Fi Settings"),
+        text: .Some("Wi-Fi"),
+        role: .Some("cell"),
+        bounds: .Some(NormalizedBbox { x: 0.05, y: 0.25, width: 0.90, height: 0.06 }),
+        enabled: true,
+    })
+    let r2 = cache.resolve_and_heal(key, cands_sem, fp, anchors.clone(), 3000u64, false)
+    assert r2.status is .Healed
+    assert r2.tier is .SemanticAnchor
+    assert r2.matched_ref_id == .Some("e9")
+
+    // Tier 3: Geometry fallback when both ax_id and label changed
+    let cands_geo: Vec<HealCandidate> = Vec.new()
+    cands_geo.push(HealCandidate {
+        ref_id: "e12",
+        ax_id: .Some("settings.network.new"),
+        label: .Some("WLAN"),
+        text: .Some("WLAN"),
+        role: .Some("cell"),
+        bounds: .Some(NormalizedBbox.from_bounds(
+            agent_iphone_vision.Bounds { x: 22i32, y: 122i32, width: 348i32, height: 46i32 },
+            390u32,
+            844u32,
+        )),
+        enabled: true,
+    })
+    let r3 = cache.resolve_and_heal(key, cands_geo, fp, anchors.clone(), 4000u64, true)
+    assert r3.status is .Healed
+    assert r3.tier is .GeometryFallback
+    assert r3.matched_ref_id == .Some("e12")
+
+    // Miss + Divergence when completely different screen
+    let other_anchors: Vec<str> = Vec.new()
+    other_anchors.push("login_screen")
+    let empty_cands: Vec<HealCandidate> = Vec.new()
+    let r4 = cache.resolve_and_heal(key, empty_cands, "deadbeef00000000", other_anchors, 5000u64, true)
+    assert r4.status is .Miss
+    assert r4.tier is .Unresolved
+    assert r4.divergence is .Some(_)
+
+    // YAML persistence round-trip
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("aiph_lc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let yaml_path = std.path.join(std.r#test.TempDir.path(tmp), "locators.cache.yaml")
+        cache.save_to_path(yaml_path)?
+        let reloaded = SemanticLocatorCache.load_from_path(yaml_path)?
+        assert reloaded.len() == 1u64
+        assert reloaded.telemetry.hits == 1u64
+        assert reloaded.telemetry.heals == 2u64
+        assert reloaded.telemetry.misses == 1u64
+        assert reloaded.telemetry.writebacks == 1u64
+    }
+
+    // Invalidation
+    let inv = cache.invalidate_for_screen("com.apple.Preferences", fp)
+    assert inv == 1u64
+    assert cache.is_empty()
+}

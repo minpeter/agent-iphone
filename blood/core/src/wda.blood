@@ -1,0 +1,1094 @@
+/// Real WebDriverAgent (WDA) HTTP/1.1 client over `std.sys.Net` TCP (`agent_iphone_core`).
+///
+/// Implements the HTTP/1.1 request/response wire codec (with `Content-Length`,
+/// `Connection: close`, and chunked transfer decoding) and full WDA session,
+/// observation, touch/gesture, keyboard, button, app, and alert endpoints.
+///
+/// Mirrors `WdaHttpBackend` in `crates/agent-iphone-core/src/backend.rs`.
+namespace agent_iphone_core
+
+pub const DEFAULT_WDA_HOST: str = "127.0.0.1"
+pub const DEFAULT_WDA_PORT: u16 = 8100u16
+pub const DEFAULT_WDA_TIMEOUT_MS: u64 = 10000u64
+pub const MAX_WDA_HTTP_RESPONSE_BYTES: u64 = 16_777_216u64
+
+/// Real WDA HTTP/1.1 client targeting a local or LAN WebDriverAgent server.
+@derive(Eq, Show)
+pub struct WdaClient {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8100u16
+    pub session_id: str = ""
+    pub timeout_ms: u64 = 10000u64
+    pub point_width: f64 = 393.0
+    pub point_height: f64 = 852.0
+}
+
+pub fn WdaClient.new(host: str, port: u16) -> WdaClient {
+    let eff_host = if host.trim().is_empty() { DEFAULT_WDA_HOST } else { host.trim() }
+    let eff_port = if port == 0u16 { DEFAULT_WDA_PORT } else { port }
+    WdaClient {
+        host: eff_host,
+        port: eff_port,
+        session_id: "",
+        timeout_ms: DEFAULT_WDA_TIMEOUT_MS,
+        point_width: 393.0,
+        point_height: 852.0,
+    }
+}
+
+pub fn WdaClient.with_timeout(host: str, port: u16, timeout_ms: u64) -> WdaClient {
+    let c = WdaClient.new(host, port)
+    c.timeout_ms = if timeout_ms == 0u64 { DEFAULT_WDA_TIMEOUT_MS } else { timeout_ms }
+    c
+}
+
+/// Parse an `http://host:port` (or bare `host:port`) URL into a `WdaClient`.
+pub fn WdaClient.from_url(raw_url: str) -> WdaClient fails { CoreError } {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return WdaClient.new(DEFAULT_WDA_HOST, DEFAULT_WDA_PORT)
+    }
+    let low = ascii_lower(trimmed)
+    if low.starts_with("https://") {
+        fail CoreError.coded(
+            "WDA_HTTPS_UNSUPPORTED",
+            "WdaClient expects a local http:// WDA endpoint (e.g. http://127.0.0.1:8100).",
+        )
+    }
+    let rest = if low.starts_with("http://") {
+        let raw: [u8] = trimmed
+        std.text.from_utf8_slice(raw[7..raw.len]) ?? ""
+    } else {
+        trimmed.clone()
+    }
+
+    // Strip any trailing path (`/...`)
+    let raw_rest: [u8] = rest
+    let slash_pos = raw_rest.len
+    let i: u64 = 0u64
+    while i < raw_rest.len {
+        if raw_rest[i] == 47u8 {
+            slash_pos = i
+            break
+        }
+        i = i + 1u64
+    }
+    let authority = (std.text.from_utf8_slice(raw_rest[0..slash_pos]) ?? "").trim()
+    if authority.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "WDA URL '${raw_url}' has an empty host.")
+    }
+
+    // Handle bracketed IPv6 (`[::1]:8100`) vs IPv4/hostname (`127.0.0.1:8100`).
+    let auth_bytes: [u8] = authority
+    if auth_bytes[0] == 91u8 {
+        let close_pos: u64 = 0u64
+        let found_close = false
+        let j: u64 = 1u64
+        while j < auth_bytes.len {
+            if auth_bytes[j] == 93u8 {
+                close_pos = j
+                found_close = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !found_close {
+            fail CoreError.coded("INVALID_PARAMS", "Malformed IPv6 WDA URL '${raw_url}'.")
+        }
+        let host = std.text.from_utf8_slice(auth_bytes[1..close_pos]) ?? "::1"
+        let port = DEFAULT_WDA_PORT
+        if close_pos + 1u64 < auth_bytes.len && auth_bytes[close_pos + 1u64] == 58u8 {
+            let pstr = (std.text.from_utf8_slice(auth_bytes[close_pos + 2u64..auth_bytes.len]) ?? "").trim()
+            let parsed_port = try {
+                std.num.parse_u16(pstr)?
+            } catch {
+                std.Malformed { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid WDA port '${pstr}'."),
+                std.Overflow { .. } => fail CoreError.coded("INVALID_PARAMS", "WDA port out of range '${pstr}'."),
+            }
+            if parsed_port == 0u16 {
+                fail CoreError.coded("INVALID_PARAMS", "WDA port must be non-zero.")
+            }
+            port = parsed_port
+        }
+        return WdaClient.new(host, port)
+    }
+
+    let colon_pos: u64 = 0u64
+    let found_colon = false
+    let k: u64 = 0u64
+    while k < auth_bytes.len {
+        if auth_bytes[k] == 58u8 {
+            colon_pos = k
+            found_colon = true
+            break
+        }
+        k = k + 1u64
+    }
+    if !found_colon {
+        return WdaClient.new(authority, DEFAULT_WDA_PORT)
+    }
+    let host = (std.text.from_utf8_slice(auth_bytes[0..colon_pos]) ?? DEFAULT_WDA_HOST).trim()
+    let pstr = (std.text.from_utf8_slice(auth_bytes[colon_pos + 1u64..auth_bytes.len]) ?? "").trim()
+    let port = try {
+        std.num.parse_u16(pstr)?
+    } catch {
+        std.Malformed { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid WDA port '${pstr}'."),
+        std.Overflow { .. } => fail CoreError.coded("INVALID_PARAMS", "WDA port out of range '${pstr}'."),
+    }
+    if port == 0u16 {
+        fail CoreError.coded("INVALID_PARAMS", "WDA port must be non-zero.")
+    }
+    WdaClient.new(host, port)
+}
+
+pub fn WdaClient.base_url(c: WdaClient) -> str {
+    if c.host.contains(":") {
+        "http://[${c.host}]:${c.port}"
+    } else {
+        "http://${c.host}:${c.port}"
+    }
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Codec over `std.sys.Net` TCP
+// ============================================================================
+
+priv fn wda_parse_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { CoreError } {
+    if port == 0u16 {
+        fail CoreError.coded("WDA_INVALID_PORT", "WDA target port must be non-zero.")
+    }
+    let trimmed = host.trim()
+    let low = ascii_lower(trimmed)
+    if low.is_empty() || low == "localhost" {
+        return .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    }
+    let v4_res: Result<std.sys.Ipv4Addr, std.Malformed> = try std.sys.Ipv4Addr.parse(trimmed)
+    if v4_res is .Ok(ip4) {
+        return .V4 { ip: ip4, port }
+    }
+    let v6_text = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+        let raw: [u8] = trimmed
+        std.text.from_utf8_slice(raw[1..raw.len - 1u64]) ?? trimmed
+    } else {
+        trimmed.clone()
+    }
+    let v6_res: Result<std.sys.Ipv6Addr, std.Malformed> = try std.sys.Ipv6Addr.parse(v6_text)
+    if v6_res is .Ok(ip6) {
+        return std.sys.SocketAddr.v6(ip6, port)
+    }
+    fail CoreError.coded(
+        "WDA_INVALID_HOST",
+        "WDA host '${host}' must be 'localhost' or an IPv4/IPv6 literal.",
+    )
+}
+
+priv fn wda_find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 || haystack.len < needle.len || from > haystack.len - needle.len {
+        return .None
+    }
+    let last = haystack.len - needle.len
+    let i = from
+    while i <= last {
+        let ok = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub fn wda_decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let crlf: [u8; 2] = [13u8, 10u8]
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let .Some(line_end) = wda_find_bytes(raw, crlf, pos) else {
+            break
+        }
+        let size_line = (std.text.from_utf8_slice(raw[pos..line_end]) ?? "").trim()
+        // Strip optional chunk extension (`;ext=val`)
+        let sl_bytes: [u8] = size_line
+        let semi = sl_bytes.len
+        let k: u64 = 0u64
+        while k < sl_bytes.len {
+            if sl_bytes[k] == 59u8 {
+                semi = k
+                break
+            }
+            k = k + 1u64
+        }
+        let hex_part = (std.text.from_utf8_slice(sl_bytes[0..semi]) ?? "").trim()
+        let chunk_len_opt: Option<u64> = try {
+            .Some(std.num.parse_u64_radix(hex_part, 16u8)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(chunk_len) = chunk_len_opt else {
+            break
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 || pos + chunk_len > raw.len {
+            break
+        }
+        out.push_bytes(raw[pos..pos + chunk_len])
+        pos = pos + chunk_len
+        if pos + 2u64 <= raw.len && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+            pos = pos + 2u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse a raw HTTP/1.1 response byte buffer into `(status_code, decoded_body_str)`.
+pub fn wda_parse_http_response(raw: [u8]) -> (u16, str) fails { CoreError } {
+    let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+    let .Some(hdr_end) = wda_find_bytes(raw, sep, 0u64) else {
+        fail CoreError.coded(
+            "WDA_PROTOCOL_ERROR",
+            "Malformed HTTP/1.1 response from WDA (missing CRLFCRLF header terminator).",
+        )
+    }
+    let hdr_str = std.text.from_utf8_slice(raw[0..hdr_end]) ?? ""
+    let hdr_lines = hdr_str.lines()
+    if hdr_lines.is_empty() {
+        fail CoreError.coded("WDA_PROTOCOL_ERROR", "Empty HTTP status line from WDA.")
+    }
+
+    // Parse status code from `HTTP/1.1 200 OK`
+    let status_parts = hdr_lines[0].trim().split(" ")
+    let status_code: u16 = 0u16
+    let found_code = false
+    let p_idx: u64 = 1u64
+    while p_idx < status_parts.len() {
+        let tok = status_parts[p_idx].trim()
+        if !tok.is_empty() {
+            let parsed: Option<u16> = try {
+                .Some(std.num.parse_u16(tok)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(code) {
+                status_code = code
+                found_code = true
+            }
+            break
+        }
+        p_idx = p_idx + 1u64
+    }
+    if !found_code {
+        fail CoreError.coded("WDA_PROTOCOL_ERROR", "Malformed HTTP status line: '${hdr_lines[0]}'.")
+    }
+
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    let h_idx: u64 = 1u64
+    while h_idx < hdr_lines.len() {
+        let line = hdr_lines[h_idx].trim()
+        let low = ascii_lower(line)
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+            is_chunked = true
+        } else if low.starts_with("content-length:") {
+            let lb: [u8] = line
+            let val_str = (std.text.from_utf8_slice(lb[15..lb.len]) ?? "").trim()
+            let cl_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(val_str)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if cl_opt is .Some(n) {
+                content_len = .Some(n)
+            }
+        }
+        h_idx = h_idx + 1u64
+    }
+
+    let body_start = hdr_end + 4u64
+    let raw_body = raw[body_start..raw.len]
+    let decoded_str = if is_chunked {
+        let dec = wda_decode_chunked_body(raw_body)
+        std.text.from_utf8_slice(dec.view_of()) ?? ""
+    } else if content_len is .Some(cl) {
+        let eff_len = std.num.min<u64>(cl, raw_body.len)
+        std.text.from_utf8_slice(raw_body[0..eff_len]) ?? ""
+    } else {
+        std.text.from_utf8_slice(raw_body) ?? ""
+    }
+
+    (status_code, decoded_str)
+}
+
+/// Send an HTTP/1.1 request over `std.sys.Net` TCP with explicit connect timeout and return `(status_code, body)`.
+pub fn wda_http_request_with_timeout(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    body_json: str,
+    timeout_ms: u64,
+) -> (u16, str) needs { std.sys.Net } fails { CoreError } {
+    let addr = wda_parse_socket_addr(host, port)?
+    let eff_path = if path.trim().is_empty() { "/" } else { path.trim() }
+    let eff_method = if method.trim().is_empty() { "GET" } else { method.trim() }
+    let timeout_opt: Option<std.os.Timespec> = if timeout_ms > 0u64 {
+        .Some(std.os.Timespec {
+            sec: (timeout_ms / 1000u64).to_i64(),
+            nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+        })
+    } else {
+        .None
+    }
+
+    let fd = try {
+        std.sys.Net.connect(addr, timeout_opt)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.with_hint(
+                "WDA_CONNECTION_FAILED",
+                "Failed connecting to WDA at ${host}:${port} (${eff_method} ${eff_path}).",
+                "Ensure WebDriverAgent is running and forwarded (e.g. iproxy 8100 8100).",
+            )
+        }
+    }
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    let host_hdr = if host.contains(":") { "[${host}]:${port}" } else { "${host}:${port}" }
+    let body_bytes: [u8] = body_json
+    let needs_body_hdrs = !body_json.is_empty() || eff_method == "POST" || eff_method == "PUT"
+
+    let req = std.bytes.Bytes.with_capacity(256u64 + body_bytes.len)
+    req.push_str("${eff_method} ${eff_path} HTTP/1.1\r\n")
+    req.push_str("Host: ${host_hdr}\r\n")
+    req.push_str("Accept: application/json\r\n")
+    req.push_str("Connection: close\r\n")
+    if needs_body_hdrs {
+        req.push_str("Content-Type: application/json\r\n")
+        req.push_str("Content-Length: ${body_bytes.len}\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len > 0u64 {
+        req.push_bytes(body_bytes)
+    }
+
+    try {
+        std.sys.Net.send(fd, req.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CoreError.coded(
+                "WDA_SEND_FAILED",
+                "Failed sending WDA HTTP ${eff_method} ${eff_path} request to ${host}:${port}.",
+            )
+        }
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if resp_buf.len() >= MAX_WDA_HTTP_RESPONSE_BYTES {
+            fail CoreError.coded(
+                "WDA_RESPONSE_TOO_LARGE",
+                "WDA HTTP response exceeded ${MAX_WDA_HTTP_RESPONSE_BYTES} bytes.",
+            )
+        }
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut resp_buf, 16384u64)
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => {
+                if resp_buf.is_empty() {
+                    fail CoreError.coded(
+                        "WDA_RECV_FAILED",
+                        "Failed reading WDA HTTP response from ${host}:${port}.",
+                    )
+                }
+                break
+            }
+        }
+    }
+
+    wda_parse_http_response(resp_buf.view_of())?
+}
+
+/// Send an HTTP/1.1 request over `std.sys.Net` TCP with the default WDA timeout.
+pub fn wda_http_request(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    body_json: str,
+) -> (u16, str) needs { std.sys.Net } fails { CoreError } {
+    wda_http_request_with_timeout(host, port, method, path, body_json, DEFAULT_WDA_TIMEOUT_MS)?
+}
+
+/// Fast non-mutating reachability probe against `GET /status` on `(host, port)`.
+pub fn wda_probe_reachable(host: str, port: u16) -> bool needs { std.sys.Net } {
+    let res: Result<(u16, str), CoreError> = try wda_http_request_with_timeout(
+        host,
+        port,
+        "GET",
+        "/status",
+        "",
+        500u64,
+    )
+    match res {
+        .Ok((code, _)) => code >= 200u16 && code < 300u16,
+        .Err(_) => false,
+    }
+}
+
+// ============================================================================
+// WDA JSON Helpers & AX Tree Parser
+// ============================================================================
+
+priv fn wda_check_http_ok(
+    method: str,
+    path: str,
+    status_code: u16,
+    body: str,
+) -> std.json.Value fails { CoreError } {
+    let parsed: std.json.Value = if body.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        try {
+            std.json.Value.parse(body)?
+        } catch {
+            std.json.Bad { .. } => {
+                if status_code < 200u16 || status_code >= 300u16 {
+                    fail CoreError.coded(
+                        "WDA_HTTP_ERROR",
+                        "WDA HTTP ${status_code} on ${method} ${path}: ${body.trim()}",
+                    )
+                }
+                fail CoreError.coded(
+                    "WDA_PROTOCOL_ERROR",
+                    "Invalid JSON from WDA (HTTP ${status_code}) on ${method} ${path}.",
+                )
+            }
+        }
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        let detail = match parsed.get_view("value") {
+            .Some(v) => match v.get_view("message") {
+                .Some(m) => m.as_str() ?? "HTTP ${status_code}",
+                .None => match v.get_view("error") {
+                    .Some(e) => e.as_str() ?? "HTTP ${status_code}",
+                    .None => "HTTP ${status_code}",
+                },
+            },
+            .None => "HTTP ${status_code}",
+        }
+        fail CoreError.coded(
+            "WDA_HTTP_ERROR",
+            "WDA HTTP ${status_code} on ${method} ${path}: ${detail}",
+        )
+    }
+    parsed
+}
+
+priv fn wda_map_role(raw_type: str) -> str {
+    let low = ascii_lower(raw_type.trim())
+    let stripped = if low.starts_with("xcuielementtype") && low.len() > 15u64 {
+        let raw: [u8] = low
+        std.text.from_utf8_slice(raw[15..raw.len]) ?? low
+    } else {
+        low.clone()
+    }
+    match stripped {
+        "application" => "application",
+        "window" => "window",
+        "button" => "button",
+        "statictext" => "text",
+        "textfield" => "text_field",
+        "securetextfield" => "secure_text_field",
+        "searchfield" => "search_field",
+        "switch" | "toggle" => "switch",
+        "slider" => "slider",
+        "tabbar" => "tab_bar",
+        "key" => "key",
+        "image" => "image",
+        "link" => "link",
+        _ => if stripped.is_empty() { "other" } else { stripped },
+    }
+}
+
+priv fn wda_bool_flag(node: std.json.Value, key: str, default_val: bool) -> bool {
+    match node.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => match v.as_str() {
+                .Some(s) => s == "1" || ascii_lower(s) == "true",
+                .None => default_val,
+            },
+        },
+        .None => default_val,
+    }
+}
+
+priv fn wda_walk_ax_node(
+    node: std.json.Value,
+    parent_idx: i64,
+    depth: u64,
+    mut next_id: u64,
+    mut app_info: agent_iphone_protocol.AxAppInfo,
+    mut elements: Vec<agent_iphone_protocol.AxElement>,
+    mut max_w: f64,
+    mut max_h: f64,
+) {
+    if depth > 48u64 || elements.len() >= 2048u64 {
+        return
+    }
+    let my_idx = elements.len().to_i64()
+    let id = "wda${next_id}"
+    next_id = next_id + 1u64
+
+    let raw_type = match node.get_view("type") {
+        .Some(v) => v.as_str() ?? "Other",
+        .None => "Other",
+    }
+    let role = wda_map_role(raw_type)
+    let label = match node.get_view("label") {
+        .Some(v) => (v.as_str() ?? "").trim(),
+        .None => "",
+    }
+    let identifier = match node.get_view("name") {
+        .Some(v) => (v.as_str() ?? "").trim(),
+        .None => "",
+    }
+    let value = match node.get_view("value") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => match v.as_bool() {
+                .Some(b) => if b { "true" } else { "false" },
+                .None => match v.as_i64() {
+                    .Some(n) => "${n}",
+                    .None => "",
+                },
+            },
+        },
+        .None => "",
+    }
+    let frame = match node.get_view("rect") {
+        .Some(r) => {
+            let rx = match r.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let ry = match r.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let rw = match r.get_view("width") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let rh = match r.get_view("height") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            if rx + rw > max_w { max_w = rx + rw }
+            if ry + rh > max_h { max_h = ry + rh }
+            agent_iphone_protocol.AxRect { x: rx, y: ry, width: rw, height: rh }
+        }
+        .None => agent_iphone_protocol.AxRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+    }
+    let enabled = wda_bool_flag(node, "isEnabled", true)
+    let visible = wda_bool_flag(node, "isVisible", true)
+    let focused = wda_bool_flag(node, "isFocused", false)
+
+    if role == "application" && app_info.name.is_empty() {
+        app_info.name = if !label.is_empty() { label.clone() } else { identifier.clone() }
+        app_info.bundle_id = match node.get_view("bundleId") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        app_info.pid = 1i64
+    }
+
+    elements.push(agent_iphone_protocol.AxElement {
+        id,
+        role,
+        label,
+        value,
+        hint: "",
+        identifier,
+        traits: [],
+        frame,
+        enabled,
+        focused,
+        selected: false,
+        visible,
+        depth,
+        parent_index: parent_idx,
+        sibling_hash: "",
+    })
+
+    if node.get_view("children") is .Some(children) {
+        if children.is_array() {
+            let count = children.len()
+            let i: u64 = 0u64
+            while i < count {
+                if children.at_view(i) is .Some(child) {
+                    wda_walk_ax_node(
+                        child,
+                        my_idx,
+                        depth + 1u64,
+                        mut next_id,
+                        mut app_info,
+                        mut elements,
+                        mut max_w,
+                        mut max_h,
+                    )
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+/// Convert a WDA `/source?format=json` response into a canonical `AxScreen`.
+pub fn parse_wda_source_json_to_ax(raw_json: str) -> agent_iphone_protocol.AxScreen fails { CoreError } {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("WDA_PROTOCOL_ERROR", "WDA /source?format=json returned invalid JSON."),
+    }
+    let app_info = agent_iphone_protocol.AxAppInfo { name: "", bundle_id: "", pid: 0i64 }
+    let elements = Vec.new<agent_iphone_protocol.AxElement>()
+    let next_id: u64 = 1u64
+    let max_w = 393.0
+    let max_h = 852.0
+    match parsed.get_view("value") {
+        .Some(tree_root) => {
+            wda_walk_ax_node(
+                tree_root,
+                -1i64,
+                0u64,
+                mut next_id,
+                mut app_info,
+                mut elements,
+                mut max_w,
+                mut max_h,
+            )
+        }
+        .None => {
+            wda_walk_ax_node(
+                parsed,
+                -1i64,
+                0u64,
+                mut next_id,
+                mut app_info,
+                mut elements,
+                mut max_w,
+                mut max_h,
+            )
+        }
+    }
+    let total = elements.len()
+    agent_iphone_protocol.AxScreen {
+        app: app_info,
+        elements: move elements,
+        total_raw_nodes: total,
+        screen_width: max_w,
+        screen_height: max_h,
+    }
+}
+
+// ============================================================================
+// Full WDA Endpoint Methods on `WdaClient`
+// ============================================================================
+
+priv fn WdaClient.request_json(
+    c: WdaClient,
+    method: str,
+    path: str,
+    body_json: str,
+) -> std.json.Value needs { std.sys.Net } fails { CoreError } {
+    let (status_code, body) = wda_http_request_with_timeout(
+        c.host,
+        c.port,
+        method,
+        path,
+        body_json,
+        c.timeout_ms,
+    )?
+    wda_check_http_ok(method, path, status_code, body)?
+}
+
+/// `GET /status` — return raw compact WDA status JSON.
+pub fn WdaClient.status(c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let val = c.request_json("GET", "/status", "")?
+    val.encode()
+}
+
+/// `POST /session` — create a new WDA session, store `session_id`, and return it.
+pub fn WdaClient.create_session(mut c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let val = c.request_json("POST", "/session", "{\"capabilities\":{}}")?
+    let sid = match val.get_view("sessionId") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match val.get_view("value") {
+            .Some(inner) => match inner.get_view("sessionId") {
+                .Some(s) => s.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+    }
+    if sid.is_empty() {
+        fail CoreError.coded("WDA_SESSION_FAILED", "WDA /session response did not include a sessionId.")
+    }
+    c.session_id = sid.clone()
+    sid
+}
+
+/// Ensure `c.session_id` is initialized, creating a WDA session if absent.
+pub fn WdaClient.ensure_session(mut c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    if !c.session_id.is_empty() {
+        return c.session_id.clone()
+    }
+    c.create_session()?
+}
+
+/// `DELETE /session/{id}` — tear down the active WDA session if present.
+pub fn WdaClient.delete_session(mut c: WdaClient) needs { std.sys.Net } fails { CoreError } {
+    if c.session_id.is_empty() {
+        return
+    }
+    let sid = c.session_id.clone()
+    c.session_id = ""
+    let _ = c.request_json("DELETE", "/session/${sid}", "")?
+}
+
+/// `GET /screenshot` (or `/session/{id}/screenshot`) — return raw PNG base64 string.
+pub fn WdaClient.screenshot_base64(c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let path = if c.session_id.is_empty() {
+        "/screenshot"
+    } else {
+        "/session/${c.session_id}/screenshot"
+    }
+    let val = c.request_json("GET", path, "")?
+    let b64 = match val.get_view("value") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if b64.is_empty() {
+        fail CoreError.coded("WDA_PROTOCOL_ERROR", "WDA ${path} missing base64 screenshot value.")
+    }
+    b64
+}
+
+/// `GET /source?format=json` (or `/session/{id}/source?format=json`) — raw accessibility tree JSON.
+pub fn WdaClient.source_json(c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let path = if c.session_id.is_empty() {
+        "/source?format=json"
+    } else {
+        "/session/${c.session_id}/source?format=json"
+    }
+    let val = c.request_json("GET", path, "")?
+    val.encode()
+}
+
+/// Fetch and convert WDA `/source?format=json` into a canonical `AxScreen`.
+pub fn WdaClient.read_ax_screen(mut c: WdaClient) -> agent_iphone_protocol.AxScreen needs { std.sys.Net } fails { CoreError } {
+    let raw = c.source_json()?
+    let screen = parse_wda_source_json_to_ax(raw)?
+    if screen.screen_width > 0.0 && screen.screen_height > 0.0 {
+        c.point_width = screen.screen_width
+        c.point_height = screen.screen_height
+    }
+    screen
+}
+
+/// `GET /session/{id}/window/size` — query logical screen point dimensions `(width, height)`.
+pub fn WdaClient.window_size(mut c: WdaClient) -> (f64, f64) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let val = c.request_json("GET", "/session/${sid}/window/size", "")?
+    let .Some(inner) = val.get_view("value") else {
+        fail CoreError.coded("WDA_PROTOCOL_ERROR", "WDA /window/size response missing value object.")
+    }
+    let w = match inner.get_view("width") { .Some(v) => v.as_f64() ?? c.point_width, .None => c.point_width }
+    let h = match inner.get_view("height") { .Some(v) => v.as_f64() ?? c.point_height, .None => c.point_height }
+    if w > 0.0 && h > 0.0 {
+        c.point_width = w
+        c.point_height = h
+    }
+    (w, h)
+}
+
+/// `POST /session/{id}/wda/tap/0` — tap at logical points `(x, y)`.
+pub fn WdaClient.tap(mut c: WdaClient, x: f64, y: f64) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_f64("x", x)
+    w.field_f64("y", y)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/tap/0", w.finish())?
+}
+
+/// `POST /session/{id}/wda/doubleTap` — double-tap at logical points `(x, y)`.
+pub fn WdaClient.double_tap(mut c: WdaClient, x: f64, y: f64) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_f64("x", x)
+    w.field_f64("y", y)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/doubleTap", w.finish())?
+}
+
+/// `POST /session/{id}/wda/touchAndHold` — press and hold at `(x, y)` for `duration_secs`.
+pub fn WdaClient.long_press(
+    mut c: WdaClient,
+    x: f64,
+    y: f64,
+    duration_secs: f64,
+) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let dur = std.f64.clamp(duration_secs, 0.1, 15.0)
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_f64("x", x)
+    w.field_f64("y", y)
+    w.field_f64("duration", dur)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/touchAndHold", w.finish())?
+}
+
+/// `POST /session/{id}/wda/dragfromtoforduration` — drag/swipe between two point coordinates.
+pub fn WdaClient.swipe(
+    mut c: WdaClient,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    duration_secs: f64,
+) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let dur = std.f64.clamp(duration_secs, 0.05, 10.0)
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_f64("fromX", x1)
+    w.field_f64("fromY", y1)
+    w.field_f64("toX", x2)
+    w.field_f64("toY", y2)
+    w.field_f64("duration", dur)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/dragfromtoforduration", w.finish())?
+}
+
+/// `POST /session/{id}/wda/keys` — type Unicode text character-by-character.
+pub fn WdaClient.type_text(mut c: WdaClient, text: str) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(64u64 + text.len() * 4u64)
+    w.begin_object()
+    w.key("value")
+    w.begin_array()
+    for ch: u32 in text.chars() {
+        let piece = ""
+        std.text.push_scalar(mut piece, ch)
+        w.str(piece)
+    }
+    w.end_array()
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/keys", w.finish())?
+}
+
+/// Press hardware button (`"home"`, `"lock"`, `"volumeUp"`, `"volumeDown"`, etc.).
+pub fn WdaClient.press_button(mut c: WdaClient, name: str) needs { std.sys.Net } fails { CoreError } {
+    let low = ascii_lower(name.trim())
+    if low == "home" || low == "homescreen" {
+        let _ = c.request_json("POST", "/wda/homescreen", "{}")?
+        return
+    }
+    if low == "lock" || low == "power" {
+        let _ = c.request_json("POST", "/wda/lock", "{}")?
+        return
+    }
+    let wda_name = if low == "volume_up" || low == "volumeup" {
+        "volumeUp"
+    } else if low == "volume_down" || low == "volumedown" {
+        "volumeDown"
+    } else {
+        name.trim()
+    }
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("name", wda_name)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/pressButton", w.finish())?
+}
+
+/// `POST /session/{id}/wda/apps/launch` — launch an app by bundle ID.
+pub fn WdaClient.launch_app(mut c: WdaClient, bundle_id: str) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("bundleId", bundle_id)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/apps/launch", w.finish())?
+}
+
+/// `POST /session/{id}/wda/apps/terminate` — terminate an app by bundle ID.
+pub fn WdaClient.terminate_app(mut c: WdaClient, bundle_id: str) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("bundleId", bundle_id)
+    w.end_object()
+    let _ = c.request_json("POST", "/session/${sid}/wda/apps/terminate", w.finish())?
+}
+
+/// `GET /wda/activeAppInfo` — return compact JSON describing the foreground application.
+pub fn WdaClient.active_app_info(c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let val = c.request_json("GET", "/wda/activeAppInfo", "")?
+    val.encode()
+}
+
+/// `GET /session/{id}/alert/text` — return active system alert text.
+pub fn WdaClient.alert_text(mut c: WdaClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let val = c.request_json("GET", "/session/${sid}/alert/text", "")?
+    match val.get_view("value") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// `POST /session/{id}/alert/accept` — accept active system alert.
+pub fn WdaClient.alert_accept(mut c: WdaClient) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let _ = c.request_json("POST", "/session/${sid}/alert/accept", "{}")?
+}
+
+/// `POST /session/{id}/alert/dismiss` — dismiss active system alert.
+pub fn WdaClient.alert_dismiss(mut c: WdaClient) needs { std.sys.Net } fails { CoreError } {
+    let sid = c.ensure_session()?
+    let _ = c.request_json("POST", "/session/${sid}/alert/dismiss", "{}")?
+}
+
+// ============================================================================
+// Live Loopback TCP Unit Test
+// ============================================================================
+
+priv fn wda_test_extract_req_line(raw: str) -> (str, str) {
+    let lines = raw.lines()
+    if lines.is_empty() {
+        return ("GET", "/")
+    }
+    let parts = lines[0].trim().split(" ")
+    let m = if parts.len() >= 1u64 { parts[0].clone() } else { "GET" }
+    let p = if parts.len() >= 2u64 { parts[1].clone() } else { "/" }
+    (m, p)
+}
+
+priv fn wda_test_run_loopback_server(
+    port_ch: std.sync.Channel<u16>,
+    expected_requests: u64,
+) needs { std.sys.Net } fails { CoreError } {
+    errdefer { let _ = port_ch.try_send(0u16) }
+    let listener = try {
+        std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("WDA_TEST_LISTEN", "TCP listen failed"),
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
+
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("WDA_TEST_PORT", "local_port failed"),
+    }
+    let _ = port_ch.try_send(port)
+
+    let served: u64 = 0u64
+    while served < expected_requests {
+        let cfd = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("WDA_TEST_ACCEPT", "accept failed"),
+        }
+        defer { let _ = try std.sys.Net.close(move cfd) }
+
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+        let reads: u64 = 0u64
+        while reads < 16u64 && req_buf.len() < 4096u64 {
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut req_buf, 1024u64)
+            match n_res {
+                .Ok(0u64) => break,
+                .Ok(_) => {
+                    if wda_find_bytes(req_buf.view_of(), sep, 0u64).is_some() {
+                        break
+                    }
+                }
+                .Err(_) => break,
+            }
+            reads = reads + 1u64
+        }
+        let req_text = req_buf.to_str() ?? ""
+        let (method, path) = wda_test_extract_req_line(req_text)
+
+        let resp = if method == "GET" && path == "/status" {
+            let body = "{\"value\":{\"state\":\"success\",\"os\":{\"name\":\"iOS\",\"version\":\"27.3\"},\"ready\":true}}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else if method == "POST" && path == "/session" {
+            let body = "{\"value\":{\"sessionId\":\"wda-loopback-sess-1\",\"capabilities\":{}},\"sessionId\":\"wda-loopback-sess-1\"}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else if method == "POST" && path == "/session/wda-loopback-sess-1/wda/tap/0" {
+            let body = "{\"value\":null,\"sessionId\":\"wda-loopback-sess-1\"}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else if method == "GET" && path == "/session/wda-loopback-sess-1/screenshot" {
+            // Exercise HTTP/1.1 Transfer-Encoding: chunked decoder! (part1 = 22 = 0x16, part2 = 48 = 0x30)
+            let part1 = "{\"value\":\"iVBORw0KGgoA"
+            let part2 = "AAANSUhEUg==\",\"sessionId\":\"wda-loopback-sess-1\"}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n16\r\n${part1}\r\n30\r\n${part2}\r\n0\r\n\r\n"
+        } else {
+            let body = "{\"value\":{\"error\":\"unknown command\",\"message\":\"not found\"}}"
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        }
+
+        let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp).view_of())? } catch {
+            std.sys.IoError { .. } => (),
+        }
+        served = served + 1u64
+    }
+}
+
+@timeout(ms: 15000)
+test "core_wda_http_live_tcp_loopback" {
+    // Verify URL parsing invariants first
+    let parsed = WdaClient.from_url("http://127.0.0.1:8105/status")?
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 8105u16
+    assert (try WdaClient.from_url("https://127.0.0.1:8100")) is .Err(CoreError { code: "WDA_HTTPS_UNSUPPORTED", .. })
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        scope {
+            let server = fork {
+                wda_test_run_loopback_server(port_ch, 4u64)?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+
+            let port = port_ch.recv()?
+            assert port > 0u16
+
+            let client = WdaClient.new("127.0.0.1", port)
+            let st = client.status()?
+            assert st.contains("\"ready\":true")
+            assert st.contains("\"version\":\"27.3\"")
+
+            let sid = client.create_session()?
+            assert sid == "wda-loopback-sess-1"
+            assert client.session_id == "wda-loopback-sess-1"
+
+            client.tap(120.5, 240.25)?
+
+            let b64 = client.screenshot_base64()?
+            assert b64 == "iVBORw0KGgoAAAANSUhEUg=="
+
+            assert server.join() is .Ok(_)
+        }
+    }
+}

@@ -1,0 +1,1102 @@
+/// OAuth 2.1 + RFC 7591 Dynamic Client Registration (DCR) + RFC 8414 / RFC 9728 metadata
+/// + PKCE `S256` verification + constant-time Bearer token validation (`agent_iphone_mcp`).
+///
+/// Uses `agent_iphone_core.SessionHasher` / `sha256_fips180_hex` (NEVER `std.crypto`).
+/// Mirrors `crates/agent-iphone-mcp/src/oauth.rs`.
+namespace agent_iphone_mcp
+
+pub const OAUTH_DEFAULT_TOKEN_TTL_SECS: u64 = 3600u64
+pub const OAUTH_DEFAULT_AUTH_CODE_TTL_SECS: u64 = 120u64
+pub const OAUTH_DEFAULT_MAX_CLIENTS: u64 = 128u64
+pub const OAUTH_DEFAULT_MAX_TOKENS: u64 = 512u64
+pub const OAUTH_DEFAULT_MAX_AUTH_CODES: u64 = 256u64
+
+@derive(Eq, Show)
+pub struct OAuthConfig {
+    pub issuer: str = "http://127.0.0.1:8787"
+    pub client_id: str = ""
+    pub redirect_uris: Vec<str> = []
+    pub token_ttl_secs: u64 = OAUTH_DEFAULT_TOKEN_TTL_SECS
+    pub allow_dynamic_registration: bool = true
+    pub auth_code_ttl_secs: u64 = OAUTH_DEFAULT_AUTH_CODE_TTL_SECS
+    pub max_clients: u64 = OAUTH_DEFAULT_MAX_CLIENTS
+    pub max_tokens: u64 = OAUTH_DEFAULT_MAX_TOKENS
+    pub max_auth_codes: u64 = OAUTH_DEFAULT_MAX_AUTH_CODES
+}
+
+pub fn OAuthConfig.default() -> OAuthConfig {
+    OAuthConfig {}
+}
+
+pub fn OAuthConfig.for_issuer(issuer: str) -> OAuthConfig {
+    let trimmed = oauth_strip_trailing_slashes(issuer.trim())
+    let eff = if trimmed.is_empty() { "http://127.0.0.1:8787" } else { trimmed }
+    OAuthConfig {
+        issuer: eff,
+    }
+}
+
+@derive(Eq, Show)
+pub struct OAuthClientRecord {
+    pub client_id: str
+    pub client_name: str = "mcp-dynamic-client"
+    pub redirect_uris: Vec<str> = []
+    pub scope: str = "mcp:read mcp:control"
+    pub issued_at_secs: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct AuthCodeRecord {
+    pub code: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub code_challenge: str
+    pub scope: str = "mcp:read mcp:control"
+    pub expires_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct AccessTokenRecord {
+    pub token_sha256: str
+    pub client_id: str
+    pub scope: str = "mcp:read mcp:control"
+    pub expires_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct OAuthError {
+    pub code: str
+    pub description: str
+    pub http_status: u16 = 400u16
+}
+
+pub fn OAuthError.bad_request(code: str, description: str) -> OAuthError {
+    OAuthError {
+        code: code.clone(),
+        description: description.clone(),
+        http_status: 400u16,
+    }
+}
+
+pub fn OAuthError.unauthorized(code: str, description: str) -> OAuthError {
+    OAuthError {
+        code: code.clone(),
+        description: description.clone(),
+        http_status: 401u16,
+    }
+}
+
+pub fn OAuthError.forbidden(code: str, description: str) -> OAuthError {
+    OAuthError {
+        code: code.clone(),
+        description: description.clone(),
+        http_status: 403u16,
+    }
+}
+
+pub fn OAuthError.to_json(err: OAuthError) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("error", err.code)
+    w.field_str("error_description", err.description)
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+@derive(Eq, Show)
+pub struct OAuthTokenResponse {
+    pub access_token: str
+    pub token_type: str = "Bearer"
+    pub expires_in: u64
+    pub scope: str
+}
+
+pub fn OAuthTokenResponse.to_json(resp: OAuthTokenResponse) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("access_token", resp.access_token)
+    w.field_str("token_type", resp.token_type)
+    w.field_u64("expires_in", resp.expires_in)
+    w.field_str("scope", resp.scope)
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// In-memory OAuth 2.1 PKCE (S256) authorization server store.
+pub struct OAuthStore {
+    pub config: OAuthConfig
+    pub clients: Vec<OAuthClientRecord> = []
+    pub auth_codes: Vec<AuthCodeRecord> = []
+    pub tokens: Vec<AccessTokenRecord> = []
+    pub token_seq: u64 = 1u64
+}
+
+pub fn OAuthStore.new(move config: OAuthConfig) -> OAuthStore {
+    let clients = Vec.new<OAuthClientRecord>()
+    let static_cid = config.client_id.trim()
+    if !static_cid.is_empty() {
+        clients.push(OAuthClientRecord {
+            client_id: static_cid,
+            client_name: "mcp-configured-client",
+            redirect_uris: config.redirect_uris.clone(),
+            scope: "mcp:read mcp:control",
+            issued_at_secs: 0u64,
+        })
+    }
+    OAuthStore {
+        config: move config,
+        clients: move clients,
+        auth_codes: Vec.new<AuthCodeRecord>(),
+        tokens: Vec.new<AccessTokenRecord>(),
+        token_seq: 1u64,
+    }
+}
+
+// ============================================================================
+// Pure Encoding, SHA-256 Digest & Constant-Time Comparison Helpers
+// ============================================================================
+
+priv fn oauth_strip_trailing_slashes(s: str) -> str {
+    let bytes: [u8] = s
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    std.text.from_utf8_slice(bytes[0..end]) ?? ""
+}
+
+priv fn oauth_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 97u8 + 10u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 65u8 + 10u8)
+    }
+    .None
+}
+
+/// Decode a lowercase/uppercase hex string into raw bytes.
+pub fn oauth_hex_to_bytes(hex: str) -> Vec<u8> {
+    let raw: [u8] = hex
+    let out = Vec.with_capacity<u8>(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let hi = oauth_hex_nibble(raw[i]) ?? 0u8
+        let lo = oauth_hex_nibble(raw[i + 1u64]) ?? 0u8
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    out
+}
+
+/// RFC 4648 Section 5 Base64url encoding without `=` padding.
+pub fn base64url_no_pad(bytes: [u8]) -> str {
+    let std_b64 = std.enc.base64_str(bytes, .Standard)
+    let raw: [u8] = std_b64
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 43u8 {
+            out.push_byte(45u8) // '+' -> '-'
+        } else if b == 47u8 {
+            out.push_byte(95u8) // '/' -> '_'
+        } else if b != 61u8 {
+            out.push_byte(b) // drop '='
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn oauth_sha256_hex(input: str) -> str needs { agent_iphone_core.SessionHasher } {
+    let bytes: [u8] = input
+    try {
+        agent_iphone_core.SessionHasher.sha256_hex(bytes)?
+    } catch {
+        agent_iphone_core.CoreError { .. } => agent_iphone_core.sha256_fips180_hex(bytes),
+    }
+}
+
+/// Constant-time string comparison over FIPS 180-4 SHA-256 digests so secret lengths
+/// and mismatch positions are never leaked via early exit.
+pub fn ct_str_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let ha = agent_iphone_core.sha256_fips180_hex(ab)
+    let hb = agent_iphone_core.sha256_fips180_hex(bb)
+    let hab: [u8] = ha
+    let hbb: [u8] = hb
+    let diff: u8 = if hab.len() != hbb.len() { 1u8 } else { 0u8 }
+    let n = if hab.len() < hbb.len() { hab.len() } else { hbb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (hab[i] ^ hbb[i])
+        i = i + 1u64
+    }
+    diff == 0u8
+}
+
+/// Compute RFC 7636 PKCE `S256` challenge: `BASE64URL_NO_PAD(SHA256(code_verifier))`.
+pub fn compute_pkce_s256_challenge(code_verifier: str) -> str needs { agent_iphone_core.SessionHasher } {
+    let digest_hex = oauth_sha256_hex(code_verifier)
+    let digest_bytes = oauth_hex_to_bytes(digest_hex)
+    base64url_no_pad(digest_bytes.view_of())
+}
+
+/// Pure RFC 7636 PKCE `S256` challenge computation using `sha256_fips180_hex`.
+pub fn compute_pkce_s256_challenge_pure(code_verifier: str) -> str {
+    let bytes: [u8] = code_verifier
+    let digest_hex = agent_iphone_core.sha256_fips180_hex(bytes)
+    let digest_bytes = oauth_hex_to_bytes(digest_hex)
+    base64url_no_pad(digest_bytes.view_of())
+}
+
+priv fn oauth_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn oauth_is_unreserved_pkce_byte(b: u8) -> bool {
+    oauth_is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+priv fn oauth_is_base64url_byte(b: u8) -> bool {
+    oauth_is_ascii_alnum(b) || b == 45u8 || b == 95u8
+}
+
+priv fn oauth_is_valid_port_str(port_s: str) -> bool {
+    let raw: [u8] = port_s
+    if raw.len() == 0u64 || raw.len() > 5u64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        if raw[i] < 48u8 || raw[i] > 57u8 {
+            return false
+        }
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(port_s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v >= 1u64 && v <= 65535u64,
+        .None => false,
+    }
+}
+
+priv fn oauth_has_ascii_ws(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Verify an RFC 7636 PKCE `S256` `code_verifier` against `expected_challenge` in constant time.
+/// Enforces verifier length `43..=128` and unreserved charset `[A-Za-z0-9\-._~]`.
+pub fn verify_pkce_s256(
+    code_verifier: str,
+    expected_challenge: str,
+) -> bool needs { agent_iphone_core.SessionHasher } {
+    let raw: [u8] = code_verifier
+    if raw.len() < 43u64 || raw.len() > 128u64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        if !oauth_is_unreserved_pkce_byte(raw[i]) {
+            return false
+        }
+    }
+    let computed = compute_pkce_s256_challenge(code_verifier)
+    ct_str_eq(computed, expected_challenge)
+}
+
+/// Strictly validate an OAuth 2.1 `redirect_uri`:
+/// - Non-empty, no whitespace, no `*`, no `#`, no userinfo (`@`).
+/// - Plain `http://` MUST target loopback (`127.0.0.1`, `localhost`, or `[::1]`).
+/// - `https://` MUST have a non-empty valid hostname.
+pub fn validate_redirect_uri(uri: str) -> str fails { OAuthError } {
+    let trimmed = uri.trim()
+    if trimmed.is_empty()
+        || trimmed != uri
+        || oauth_has_ascii_ws(trimmed)
+        || trimmed.contains("*")
+        || trimmed.contains("#")
+    {
+        fail OAuthError.bad_request("invalid_redirect_uri", "Invalid redirect_uri '${uri}'")
+    }
+
+    let raw: [u8] = trimmed
+    let is_http = false
+    let rest_start: u64 = 0u64
+    if trimmed.starts_with("http://") {
+        is_http = true
+        rest_start = 7u64
+    } else if trimmed.starts_with("https://") {
+        is_http = false
+        rest_start = 8u64
+    } else {
+        fail OAuthError.bad_request(
+            "invalid_redirect_uri",
+            "redirect_uri must use loopback http:// or https:// scheme",
+        )
+    }
+
+    let auth_end = raw.len()
+    let i = rest_start
+    while i < raw.len() {
+        if raw[i] == 47u8 || raw[i] == 63u8 {
+            auth_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let authority = std.text.from_utf8_slice(raw[rest_start..auth_end]) ?? ""
+    if authority.is_empty() || authority.contains("@") {
+        fail OAuthError.bad_request("invalid_redirect_uri", "Malformed authority in redirect_uri")
+    }
+
+    let ab: [u8] = authority
+    let host = ""
+    if ab[0] == 91u8 {
+        // Bracketed IPv6 literal, e.g. `[::1]` or `[::1]:8080`
+        let close_pos: u64 = 0u64
+        let found_close = false
+        for j in 1..ab.len() {
+            if ab[j] == 93u8 {
+                close_pos = j
+                found_close = true
+                break
+            }
+        }
+        if !found_close {
+            fail OAuthError.bad_request("invalid_redirect_uri", "Unclosed IPv6 host in redirect_uri")
+        }
+        host = std.text.from_utf8_slice(ab[0..close_pos + 1u64]) ?? ""
+        if close_pos + 1u64 < ab.len() {
+            if ab[close_pos + 1u64] != 58u8 {
+                fail OAuthError.bad_request("invalid_redirect_uri", "Malformed port in redirect_uri")
+            }
+            let port_s = std.text.from_utf8_slice(ab[close_pos + 2u64..ab.len()]) ?? ""
+            if !oauth_is_valid_port_str(port_s) {
+                fail OAuthError.bad_request("invalid_redirect_uri", "Invalid port in redirect_uri")
+            }
+        }
+    } else {
+        // Check optional `:port` (at most one colon)
+        let colon_count: u64 = 0u64
+        let last_colon: u64 = 0u64
+        for j in 0..ab.len() {
+            if ab[j] == 58u8 {
+                colon_count = colon_count + 1u64
+                last_colon = j
+            }
+        }
+        if colon_count > 1u64 {
+            fail OAuthError.bad_request("invalid_redirect_uri", "Malformed host:port in redirect_uri")
+        }
+        if colon_count == 1u64 {
+            host = std.text.from_utf8_slice(ab[0..last_colon]) ?? ""
+            let port_s = std.text.from_utf8_slice(ab[last_colon + 1u64..ab.len()]) ?? ""
+            if host.is_empty() || !oauth_is_valid_port_str(port_s) {
+                fail OAuthError.bad_request("invalid_redirect_uri", "Invalid host or port in redirect_uri")
+            }
+        } else {
+            host = authority.clone()
+        }
+    }
+
+    if is_http {
+        let low_host = agent_iphone_core.ascii_lower(host)
+        if low_host != "127.0.0.1" && low_host != "localhost" && low_host != "[::1]" {
+            fail OAuthError.bad_request(
+                "invalid_redirect_uri",
+                "Plain http:// redirect_uri must target loopback (127.0.0.1, localhost, or [::1])",
+            )
+        }
+    } else {
+        let hb: [u8] = host
+        if hb.len() == 0u64 {
+            fail OAuthError.bad_request("invalid_redirect_uri", "Empty https:// host in redirect_uri")
+        }
+        for j in 0..hb.len() {
+            let b = hb[j]
+            let ok = oauth_is_ascii_alnum(b)
+                || b == 46u8 || b == 45u8 || b == 91u8 || b == 93u8 || b == 58u8
+            if !ok {
+                fail OAuthError.bad_request("invalid_redirect_uri", "Invalid https:// host in redirect_uri")
+            }
+        }
+    }
+
+    trimmed
+}
+
+priv fn oauth_parse_scopes(raw: str) -> str fails { OAuthError } {
+    let bytes: [u8] = raw
+    let has_read = false
+    let has_control = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 && bytes[i] != 13u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok = std.text.from_utf8_slice(bytes[start..i]) ?? ""
+            if tok == "mcp:read" {
+                has_read = true
+            } else if tok == "mcp:control" {
+                has_control = true
+            } else {
+                fail OAuthError.bad_request(
+                    "invalid_scope",
+                    "Unsupported OAuth scope '${tok}'; supported scopes: mcp:read, mcp:control",
+                )
+            }
+        }
+    }
+    if has_read && has_control {
+        "mcp:read mcp:control"
+    } else if has_read {
+        "mcp:read"
+    } else if has_control {
+        "mcp:control"
+    } else {
+        fail OAuthError.bad_request("invalid_scope", "At least one valid scope is required")
+    }
+}
+
+/// Extract the `<token>` portion from an `Authorization: Bearer <token>` header.
+pub fn extract_bearer_token(auth_header: str) -> Option<str> {
+    let trimmed = auth_header.trim()
+    let raw: [u8] = trimmed
+    if raw.len() < 8u64 {
+        return .None
+    }
+    let sp: u64 = 0u64
+    let found = false
+    for i in 0..raw.len() {
+        if raw[i] == 32u8 || raw[i] == 9u8 {
+            sp = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+    let scheme = agent_iphone_core.ascii_lower(std.text.from_utf8_slice(raw[0..sp]) ?? "")
+    if scheme != "bearer" {
+        return .None
+    }
+    let tok = (std.text.from_utf8_slice(raw[sp + 1u64..raw.len()]) ?? "").trim()
+    if tok.is_empty() {
+        .None
+    } else {
+        .Some(tok)
+    }
+}
+
+priv fn oauth_generate_opaque_token(
+    mut store: OAuthStore,
+    prefix: str,
+) -> str needs { std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let seq = store.token_seq
+    store.token_seq = store.token_seq + 1u64
+    let wall_ns = std.sys.Clock.wall().ns
+    let seed = "${prefix}:${seq}:${wall_ns}:${store.config.issuer}:${store.clients.len()}:${store.tokens.len()}"
+    let digest_hex = oauth_sha256_hex(seed)
+    let digest_bytes = oauth_hex_to_bytes(digest_hex)
+    "${prefix}_${base64url_no_pad(digest_bytes.view_of())}"
+}
+
+priv fn oauth_prune_expired_tokens(mut store: OAuthStore, now_ms: u64) {
+    let kept = Vec.with_capacity<AccessTokenRecord>(store.tokens.len())
+    for i in 0..store.tokens.len() {
+        if store.tokens[i].expires_at_ms > now_ms {
+            kept.push(store.tokens[i].clone())
+        }
+    }
+    store.tokens = move kept
+}
+
+priv fn oauth_prune_expired_codes(mut store: OAuthStore, now_ms: u64) {
+    let kept = Vec.with_capacity<AuthCodeRecord>(store.auth_codes.len())
+    for i in 0..store.auth_codes.len() {
+        if store.auth_codes[i].expires_at_ms > now_ms {
+            kept.push(store.auth_codes[i].clone())
+        }
+    }
+    store.auth_codes = move kept
+}
+
+priv fn oauth_client_has_live_token(store: OAuthStore, client_id: str) -> bool {
+    for i in 0..store.tokens.len() {
+        if store.tokens[i].client_id == client_id {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// RFC 8414 / RFC 9728 Metadata, RFC 7591 DCR & OAuth 2.1 PKCE Handlers
+// ============================================================================
+
+/// RFC 8414 Authorization Server Metadata (`GET /.well-known/oauth-authorization-server`).
+pub fn OAuthStore.metadata_json(store: OAuthStore) -> str {
+    let issuer = oauth_strip_trailing_slashes(store.config.issuer.trim())
+    let eff = if issuer.is_empty() { "http://127.0.0.1:8787" } else { issuer }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("issuer", eff)
+    w.field_str("authorization_endpoint", "${eff}/oauth/authorize")
+    w.field_str("token_endpoint", "${eff}/oauth/token")
+    w.field_str("registration_endpoint", "${eff}/oauth/register")
+    w.key("response_types_supported")
+    w.begin_array()
+    w.str("code")
+    w.end_array()
+    w.key("grant_types_supported")
+    w.begin_array()
+    w.str("authorization_code")
+    w.end_array()
+    w.key("code_challenge_methods_supported")
+    w.begin_array()
+    w.str("S256")
+    w.end_array()
+    w.key("token_endpoint_auth_methods_supported")
+    w.begin_array()
+    w.str("none")
+    w.end_array()
+    w.key("scopes_supported")
+    w.begin_array()
+    w.str("mcp:read")
+    w.str("mcp:control")
+    w.end_array()
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata (`GET /.well-known/oauth-protected-resource`).
+pub fn OAuthStore.protected_resource_metadata_json(store: OAuthStore) -> str {
+    let issuer = oauth_strip_trailing_slashes(store.config.issuer.trim())
+    let eff = if issuer.is_empty() { "http://127.0.0.1:8787" } else { issuer }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("resource", "${eff}/mcp")
+    w.key("authorization_servers")
+    w.begin_array()
+    w.str(eff)
+    w.end_array()
+    w.key("bearer_methods_supported")
+    w.begin_array()
+    w.str("header")
+    w.end_array()
+    w.key("scopes_supported")
+    w.begin_array()
+    w.str("mcp:read")
+    w.str("mcp:control")
+    w.end_array()
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
+/// Returns compact single-line JSON containing the registered `client_id` and metadata.
+pub fn OAuthStore.register_client(
+    mut store: OAuthStore,
+    body_json: str,
+) -> str needs { std.sys.Clock, agent_iphone_core.SessionHasher } fails { OAuthError } {
+    if !store.config.allow_dynamic_registration {
+        fail OAuthError.forbidden(
+            "registration_disabled",
+            "Dynamic client registration is disabled on this server",
+        )
+    }
+    let root = try {
+        std.json.Value.parse(body_json)?
+    } catch {
+        std.json.Bad { .. } => fail OAuthError.bad_request(
+            "invalid_client_metadata",
+            "Registration request body must be valid JSON",
+        ),
+    }
+
+    let validated_uris = Vec.new<str>()
+    match root.get_view("redirect_uris") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let uri_raw = items.get(i).as_str() ?? ""
+                validated_uris.push(validate_redirect_uri(uri_raw)?)
+            }
+        }
+        _ => (),
+    }
+    if validated_uris.is_empty() {
+        fail OAuthError.bad_request(
+            "invalid_redirect_uri",
+            "redirect_uris must contain at least one valid redirect URI",
+        )
+    }
+
+    if root.get_view("grant_types") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let g = items.get(i).as_str() ?? ""
+            if g != "authorization_code" {
+                fail OAuthError.bad_request(
+                    "invalid_client_metadata",
+                    "Only grant_types=['authorization_code'] is supported",
+                )
+            }
+        }
+    }
+    if root.get_view("response_types") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let r = items.get(i).as_str() ?? ""
+            if r != "code" {
+                fail OAuthError.bad_request(
+                    "invalid_client_metadata",
+                    "Only response_types=['code'] is supported",
+                )
+            }
+        }
+    }
+    let auth_method = match root.get_view("token_endpoint_auth_method") {
+        .Some(v) => {
+            let s = (v.as_str() ?? "").trim()
+            if s.is_empty() { "none" } else { s }
+        }
+        .None => "none",
+    }
+    if auth_method != "none" {
+        fail OAuthError.bad_request(
+            "invalid_client_metadata",
+            "Only token_endpoint_auth_method='none' is supported",
+        )
+    }
+
+    let client_name = match root.get_view("client_name") {
+        .Some(v) => {
+            let s = (v.as_str() ?? "").trim()
+            if s.is_empty() { "mcp-dynamic-client" } else { s }
+        }
+        .None => "mcp-dynamic-client",
+    }
+    let scope = match root.get_view("scope") {
+        .Some(v) => {
+            let raw_s = (v.as_str() ?? "").trim()
+            if raw_s.is_empty() { "mcp:read mcp:control" } else { oauth_parse_scopes(raw_s)? }
+        }
+        .None => "mcp:read mcp:control",
+    }
+
+    let now_ms = agent_iphone_core.wall_epoch_ms()
+    oauth_prune_expired_tokens(mut store, now_ms)
+
+    let max_c = if store.config.max_clients == 0u64 { 1u64 } else { store.config.max_clients }
+    while store.clients.len() >= max_c {
+        let evict_idx: u64 = store.clients.len()
+        for i in 0..store.clients.len() {
+            if !oauth_client_has_live_token(store, store.clients[i].client_id) {
+                evict_idx = i
+                break
+            }
+        }
+        if evict_idx >= store.clients.len() {
+            fail OAuthError {
+                code: "too_many_clients",
+                description: "Maximum number of active registered OAuth clients reached",
+                http_status: 429u16,
+            }
+        }
+        let next_clients = Vec.with_capacity<OAuthClientRecord>(store.clients.len() - 1u64)
+        for i in 0..store.clients.len() {
+            if i != evict_idx {
+                next_clients.push(store.clients[i].clone())
+            }
+        }
+        store.clients = move next_clients
+    }
+
+    let cid = oauth_generate_opaque_token(mut store, "cid")
+    let issued_at = now_ms / 1000u64
+    let rec = OAuthClientRecord {
+        client_id: cid.clone(),
+        client_name: client_name.clone(),
+        redirect_uris: validated_uris.clone(),
+        scope: scope.clone(),
+        issued_at_secs: issued_at,
+    }
+    store.clients.push(move rec)
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("client_id", cid)
+    w.field_str("client_name", client_name)
+    w.key("redirect_uris")
+    w.begin_array()
+    for i in 0..validated_uris.len() {
+        w.str(validated_uris[i])
+    }
+    w.end_array()
+    w.key("grant_types")
+    w.begin_array()
+    w.str("authorization_code")
+    w.end_array()
+    w.key("response_types")
+    w.begin_array()
+    w.str("code")
+    w.end_array()
+    w.field_str("token_endpoint_auth_method", "none")
+    w.field_str("scope", scope)
+    w.field_u64("client_id_issued_at", issued_at)
+    w.end_object()
+    enforce_single_line_json(w.finish())
+}
+
+/// Issue a short-lived single-use PKCE `S256` authorization code.
+/// Enforces `method == "S256"`, exact 43-char base64url `code_challenge`, and loopback/registered `redirect_uri`.
+pub fn OAuthStore.issue_auth_code(
+    mut store: OAuthStore,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    method: str,
+) -> str needs { std.sys.Clock, agent_iphone_core.SessionHasher } fails { OAuthError } {
+    if method != "S256" {
+        fail OAuthError.bad_request(
+            "invalid_request",
+            "OAuth 2.1 requires code_challenge_method='S256'",
+        )
+    }
+    let ch_raw: [u8] = code_challenge
+    if ch_raw.len() != 43u64 {
+        fail OAuthError.bad_request(
+            "invalid_request",
+            "code_challenge must be an exact 43-character base64url-encoded SHA-256 digest",
+        )
+    }
+    for i in 0..ch_raw.len() {
+        if !oauth_is_base64url_byte(ch_raw[i]) {
+            fail OAuthError.bad_request(
+                "invalid_request",
+                "code_challenge contains invalid base64url characters",
+            )
+        }
+    }
+
+    let valid_uri = validate_redirect_uri(redirect_uri)?
+    let now_ms = agent_iphone_core.wall_epoch_ms()
+    oauth_prune_expired_codes(mut store, now_ms)
+
+    let found_client = false
+    let uri_matches = false
+    let client_scope = "mcp:read mcp:control"
+    for i in 0..store.clients.len() {
+        if store.clients[i].client_id == client_id {
+            found_client = true
+            client_scope = store.clients[i].scope.clone()
+            for j in 0..store.clients[i].redirect_uris.len() {
+                if store.clients[i].redirect_uris[j] == valid_uri {
+                    uri_matches = true
+                    break
+                }
+            }
+            break
+        }
+    }
+    if !found_client {
+        fail OAuthError.unauthorized(
+            "invalid_client",
+            "Unknown client_id; register via /oauth/register",
+        )
+    }
+    if !uri_matches {
+        fail OAuthError.bad_request(
+            "invalid_request",
+            "redirect_uri does not match registered redirect_uris",
+        )
+    }
+
+    let max_codes = if store.config.max_auth_codes == 0u64 { 1u64 } else { store.config.max_auth_codes }
+    if store.auth_codes.len() >= max_codes {
+        let trimmed = Vec.with_capacity<AuthCodeRecord>(max_codes)
+        for i in 1..store.auth_codes.len() {
+            trimmed.push(store.auth_codes[i].clone())
+        }
+        store.auth_codes = move trimmed
+    }
+
+    let ttl_s = if store.config.auth_code_ttl_secs == 0u64 { 120u64 } else { store.config.auth_code_ttl_secs }
+    let code = oauth_generate_opaque_token(mut store, "ac")
+    store.auth_codes.push(AuthCodeRecord {
+        code: code.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: valid_uri,
+        code_challenge: code_challenge.clone(),
+        scope: client_scope,
+        expires_at_ms: now_ms + (ttl_s * 1000u64),
+    })
+    code
+}
+
+/// Exchange a single-use authorization code + PKCE `S256` `code_verifier` for a Bearer token.
+pub fn OAuthStore.exchange_code_for_token(
+    mut store: OAuthStore,
+    code: str,
+    client_id: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> OAuthTokenResponse needs { std.sys.Clock, agent_iphone_core.SessionHasher } fails { OAuthError } {
+    let now_ms = agent_iphone_core.wall_epoch_ms()
+
+    // Locate and immediately consume the code so replay is impossible even on failed verification.
+    let found_opt: Option<AuthCodeRecord> = .None
+    let remaining = Vec.with_capacity<AuthCodeRecord>(store.auth_codes.len())
+    for i in 0..store.auth_codes.len() {
+        if found_opt.is_none() && ct_str_eq(store.auth_codes[i].code, code) {
+            found_opt = .Some(store.auth_codes[i].clone())
+        } else {
+            remaining.push(store.auth_codes[i].clone())
+        }
+    }
+    store.auth_codes = move remaining
+
+    let .Some(rec) = found_opt else {
+        fail OAuthError.bad_request(
+            "invalid_grant",
+            "Authorization code is invalid or already used",
+        )
+    }
+    if rec.expires_at_ms <= now_ms {
+        fail OAuthError.bad_request("invalid_grant", "Authorization code has expired")
+    }
+    if rec.client_id != client_id {
+        fail OAuthError.unauthorized("invalid_client", "client_id does not match authorization code")
+    }
+    if rec.redirect_uri != redirect_uri {
+        fail OAuthError.bad_request("invalid_grant", "redirect_uri does not match authorization code")
+    }
+    if !verify_pkce_s256(code_verifier, rec.code_challenge) {
+        fail OAuthError.bad_request(
+            "invalid_grant",
+            "PKCE S256 code_verifier verification failed",
+        )
+    }
+
+    oauth_prune_expired_tokens(mut store, now_ms)
+    let max_toks = if store.config.max_tokens == 0u64 { 1u64 } else { store.config.max_tokens }
+    if store.tokens.len() >= max_toks {
+        let trimmed = Vec.with_capacity<AccessTokenRecord>(max_toks)
+        for i in 1..store.tokens.len() {
+            trimmed.push(store.tokens[i].clone())
+        }
+        store.tokens = move trimmed
+    }
+
+    let ttl_s = if store.config.token_ttl_secs == 0u64 { OAUTH_DEFAULT_TOKEN_TTL_SECS } else { store.config.token_ttl_secs }
+    let access_token = oauth_generate_opaque_token(mut store, "at")
+    let token_hash = oauth_sha256_hex(access_token)
+    store.tokens.push(AccessTokenRecord {
+        token_sha256: token_hash,
+        client_id: rec.client_id,
+        scope: rec.scope.clone(),
+        expires_at_ms: now_ms + (ttl_s * 1000u64),
+    })
+
+    OAuthTokenResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: ttl_s,
+        scope: rec.scope,
+    }
+}
+
+/// Validate an HTTP `Authorization: Bearer <token>` header against stored SHA-256 hashes
+/// using constant-time comparison (`ct_str_eq`) and expiration checks.
+pub fn OAuthStore.validate_bearer_header(
+    mut store: OAuthStore,
+    auth_header: str,
+) -> Option<AccessTokenRecord> needs { std.sys.Clock, agent_iphone_core.SessionHasher } {
+    let .Some(presented) = extract_bearer_token(auth_header) else {
+        return .None
+    }
+    let now_ms = agent_iphone_core.wall_epoch_ms()
+    oauth_prune_expired_tokens(mut store, now_ms)
+    let presented_hash = oauth_sha256_hex(presented)
+    let matched: Option<AccessTokenRecord> = .None
+    for i in 0..store.tokens.len() {
+        if ct_str_eq(store.tokens[i].token_sha256, presented_hash) {
+            if store.tokens[i].expires_at_ms > now_ms {
+                matched = .Some(store.tokens[i].clone())
+            }
+        }
+    }
+    matched
+}
+
+/// Revoke an active Bearer token by its raw string. Returns `true` if a matching token was removed.
+pub fn OAuthStore.revoke_token(
+    mut store: OAuthStore,
+    token: str,
+) -> bool needs { agent_iphone_core.SessionHasher } {
+    let target_hash = oauth_sha256_hex(token)
+    let removed = false
+    let kept = Vec.with_capacity<AccessTokenRecord>(store.tokens.len())
+    for i in 0..store.tokens.len() {
+        if ct_str_eq(store.tokens[i].token_sha256, target_hash) {
+            removed = true
+        } else {
+            kept.push(store.tokens[i].clone())
+        }
+    }
+    store.tokens = move kept
+    removed
+}
+
+pub fn OAuthStore.client_count(store: OAuthStore) -> u64 {
+    store.clients.len()
+}
+
+pub fn OAuthStore.active_token_count(
+    mut store: OAuthStore,
+) -> u64 needs { std.sys.Clock } {
+    oauth_prune_expired_tokens(mut store, agent_iphone_core.wall_epoch_ms())
+    store.tokens.len()
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "mcp_oauth21_pkce_s256_flow_and_constant_time_bearer" {
+    provide { std.sys.Host, agent_iphone_core.PureSha256Hasher } {
+        // 1. RFC 7636 Appendix B official PKCE S256 test vector
+        let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let rfc_expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        assert compute_pkce_s256_challenge(rfc_verifier) == rfc_expected
+        assert compute_pkce_s256_challenge_pure(rfc_verifier) == rfc_expected
+        assert verify_pkce_s256(rfc_verifier, rfc_expected)
+        assert !verify_pkce_s256("too-short", rfc_expected)
+        assert !verify_pkce_s256("wrong_verifier_of_sufficient_length_1234567890", rfc_expected)
+
+        // 2. Constant-time comparison check
+        assert ct_str_eq("secret-token-abc", "secret-token-abc")
+        assert !ct_str_eq("secret-token-abc", "secret-token-abd")
+        assert !ct_str_eq("short", "much-longer-secret")
+
+        // 3. RFC 8414 & RFC 9728 metadata JSON (single-line)
+        let store = OAuthStore.new(OAuthConfig.for_issuer("http://127.0.0.1:8787"))
+        let meta = store.metadata_json()
+        assert !meta.contains("\n")
+        assert meta.contains("\"issuer\":\"http://127.0.0.1:8787\"")
+        assert meta.contains("\"code_challenge_methods_supported\":[\"S256\"]")
+
+        let pr_meta = store.protected_resource_metadata_json()
+        assert !pr_meta.contains("\n")
+        assert pr_meta.contains("\"resource\":\"http://127.0.0.1:8787/mcp\"")
+        assert pr_meta.contains("\"bearer_methods_supported\":[\"header\"]")
+
+        // 4. RFC 7591 Dynamic Client Registration + loopback redirect_uri guard
+        let bad_dcr: Result<str, OAuthError> = try store.register_client(
+            "{\"client_name\":\"evil\",\"redirect_uris\":[\"http://evil.example.com/cb\"]}",
+        )
+        assert bad_dcr.is_err()
+
+        let reg_json = store.register_client(
+            "{\"client_name\":\"blood-mcp-client\",\"redirect_uris\":[\"http://127.0.0.1:4321/callback\"],\"scope\":\"mcp:read mcp:control\"}",
+        )?
+        assert !reg_json.contains("\n")
+        assert store.client_count() == 1u64
+        let reg_val = std.json.Value.parse(reg_json)?
+        let cid = match reg_val.get_view("client_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        assert cid.starts_with("cid_")
+
+        // 5. Enforce S256 only (reject plain) and registered redirect_uri
+        let plain_res: Result<str, OAuthError> = try store.issue_auth_code(
+            cid,
+            "http://127.0.0.1:4321/callback",
+            rfc_expected,
+            "plain",
+        )
+        assert plain_res.is_err()
+
+        let bad_uri_res: Result<str, OAuthError> = try store.issue_auth_code(
+            cid,
+            "http://127.0.0.1:9999/other",
+            rfc_expected,
+            "S256",
+        )
+        assert bad_uri_res.is_err()
+
+        // 6. Wrong verifier consumes single-use auth code and fails
+        let code1 = store.issue_auth_code(
+            cid,
+            "http://127.0.0.1:4321/callback",
+            rfc_expected,
+            "S256",
+        )?
+        let wrong_ex: Result<OAuthTokenResponse, OAuthError> = try store.exchange_code_for_token(
+            code1,
+            cid,
+            "http://127.0.0.1:4321/callback",
+            "wrong_verifier_of_sufficient_length_1234567890",
+        )
+        assert wrong_ex.is_err()
+        // Replay with valid verifier MUST ALSO fail because code1 was consumed
+        let replay_ex: Result<OAuthTokenResponse, OAuthError> = try store.exchange_code_for_token(
+            code1,
+            cid,
+            "http://127.0.0.1:4321/callback",
+            rfc_verifier,
+        )
+        assert replay_ex.is_err()
+
+        // 7. Full happy path: issue code -> exchange -> validate Bearer -> revoke
+        let code2 = store.issue_auth_code(
+            cid,
+            "http://127.0.0.1:4321/callback",
+            rfc_expected,
+            "S256",
+        )?
+        let tok_resp = store.exchange_code_for_token(
+            code2,
+            cid,
+            "http://127.0.0.1:4321/callback",
+            rfc_verifier,
+        )?
+        assert tok_resp.token_type == "Bearer"
+        assert tok_resp.access_token.starts_with("at_")
+        assert tok_resp.expires_in == OAUTH_DEFAULT_TOKEN_TTL_SECS
+        assert store.active_token_count() == 1u64
+
+        let valid = store.validate_bearer_header("Bearer ${tok_resp.access_token}")
+        assert valid.is_some()
+        if valid is .Some(rec) {
+            assert rec.client_id == cid
+            assert rec.scope == "mcp:read mcp:control"
+        }
+        assert store.validate_bearer_header("Bearer invalid_token_value").is_none()
+        assert store.validate_bearer_header("Basic dXNlcjpwYXNz").is_none()
+
+        assert store.revoke_token(tok_resp.access_token)
+        assert store.validate_bearer_header("Bearer ${tok_resp.access_token}").is_none()
+        assert store.active_token_count() == 0u64
+    }
+}

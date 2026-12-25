@@ -1,0 +1,30 @@
+/// Layer 0: Apple USB multiplex framing, libusb-1.0 transport bridge & usbmuxd/lockdownd client.
+Package {
+    name: "agent_iphone_mux"
+    caps: [.Fs, .Net, .Clock]
+    test_caps: [.Fs, .Net, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "xml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "aiph_usb_list_apple_devices",
+            "aiph_usb_open_mux",
+            "aiph_usb_max_packet_size",
+            "aiph_usb_bulk_write",
+            "aiph_usb_bulk_read",
+            "aiph_usb_close",
+        ]
+        linux: Link {
+            c_sources: ["c/usb_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/include/libusb-1.0"]
+            libs: ["usb-1.0"]
+        }
+        macos: Link {
+            c_sources: ["c/usb_bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["usb-1.0"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

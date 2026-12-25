@@ -1,0 +1,1451 @@
+/// Accessibility tree dumps from `remoteAXService` and screen element builder.
+///
+/// Direct Blood port of `crates/agent-iphone-protocol/src/ax_tree.rs`, using the canonical
+/// `AxRect`, `AxElement`, `AxAppInfo`, `AxScreen` types from `types.blood` and verified
+/// OpenSSL SHA-256 (`ossl_sha256_hex`) from `ossl.blood`.
+namespace agent_iphone_protocol
+
+// Numbered accessibility attributes observed on iOS 27.x.
+pub const ATTR_LABEL: i64 = 3
+pub const ATTR_CHILDREN: i64 = 8
+pub const ATTR_VISIBLE_CHILDREN: i64 = 9
+pub const ATTR_FRAME: i64 = 21
+pub const ATTR_HINT: i64 = 23
+pub const ATTR_IDENTIFIER: i64 = 25
+pub const ATTR_IS_ELEMENT: i64 = 26
+pub const ATTR_LABEL_PLAIN: i64 = 33
+pub const ATTR_ROLE: i64 = 45
+pub const ATTR_ROLE_DESCRIPTION: i64 = 46
+pub const ATTR_VALUE: i64 = 53
+pub const ATTR_TRAITS: i64 = 77
+
+// UIAccessibilityTraits bitmasks.
+pub const BUTTON_TRAIT: u64 = 1u64 << 0
+pub const LINK_TRAIT: u64 = 1u64 << 1
+pub const IMAGE_TRAIT: u64 = 1u64 << 2
+pub const SELECTED_TRAIT: u64 = 1u64 << 3
+pub const PLAYS_SOUND_TRAIT: u64 = 1u64 << 4
+pub const KEYBOARD_KEY_TRAIT: u64 = 1u64 << 5
+pub const STATIC_TEXT_TRAIT: u64 = 1u64 << 6
+pub const SUMMARY_TRAIT: u64 = 1u64 << 7
+pub const NOT_ENABLED_TRAIT: u64 = 1u64 << 8
+pub const UPDATES_FREQUENTLY_TRAIT: u64 = 1u64 << 9
+pub const SEARCH_FIELD_TRAIT: u64 = 1u64 << 10
+pub const STARTS_MEDIA_TRAIT: u64 = 1u64 << 11
+pub const ADJUSTABLE_TRAIT: u64 = 1u64 << 12
+pub const DIRECT_INTERACTION_TRAIT: u64 = 1u64 << 13
+pub const CAUSES_PAGE_TURN_TRAIT: u64 = 1u64 << 14
+pub const TAB_BAR_TRAIT: u64 = 1u64 << 15
+pub const HEADER_TRAIT: u64 = 1u64 << 16
+pub const TEXT_ENTRY_TRAIT: u64 = 1u64 << 18
+pub const IS_EDITING_TRAIT: u64 = 1u64 << 21
+pub const SECURE_TEXT_TRAIT: u64 = 1u64 << 24
+pub const BACK_BUTTON_TRAIT: u64 = 1u64 << 27
+pub const TAB_BUTTON_TRAIT: u64 = 1u64 << 28
+pub const TOGGLE_TRAIT: u64 = 1u64 << 53
+
+pub const REQUEST_GLOBAL: i64 = 2
+pub const REQUEST_SINGLE: i64 = 3
+pub const REQUEST_APPLICATION: i64 = 4
+pub const REQUEST_BATCH: i64 = 5
+pub const REQUEST_ACTION: i64 = 7
+pub const REQUEST_SET_ATTRIBUTE: i64 = 8
+
+/// Known UIAccessibilityTrait names set in `bits`, in bit order.
+pub fn trait_names(bits: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if (bits & BUTTON_TRAIT) != 0u64 { out.push("button") }
+    if (bits & LINK_TRAIT) != 0u64 { out.push("link") }
+    if (bits & IMAGE_TRAIT) != 0u64 { out.push("image") }
+    if (bits & SELECTED_TRAIT) != 0u64 { out.push("selected") }
+    if (bits & PLAYS_SOUND_TRAIT) != 0u64 { out.push("plays_sound") }
+    if (bits & KEYBOARD_KEY_TRAIT) != 0u64 { out.push("keyboard_key") }
+    if (bits & STATIC_TEXT_TRAIT) != 0u64 { out.push("static_text") }
+    if (bits & SUMMARY_TRAIT) != 0u64 { out.push("summary") }
+    if (bits & NOT_ENABLED_TRAIT) != 0u64 { out.push("not_enabled") }
+    if (bits & UPDATES_FREQUENTLY_TRAIT) != 0u64 { out.push("updates_frequently") }
+    if (bits & SEARCH_FIELD_TRAIT) != 0u64 { out.push("search_field") }
+    if (bits & STARTS_MEDIA_TRAIT) != 0u64 { out.push("starts_media") }
+    if (bits & ADJUSTABLE_TRAIT) != 0u64 { out.push("adjustable") }
+    if (bits & DIRECT_INTERACTION_TRAIT) != 0u64 { out.push("direct_interaction") }
+    if (bits & CAUSES_PAGE_TURN_TRAIT) != 0u64 { out.push("causes_page_turn") }
+    if (bits & TAB_BAR_TRAIT) != 0u64 { out.push("tab_bar") }
+    if (bits & HEADER_TRAIT) != 0u64 { out.push("header") }
+    if (bits & TEXT_ENTRY_TRAIT) != 0u64 { out.push("text_entry") }
+    if (bits & IS_EDITING_TRAIT) != 0u64 { out.push("editing") }
+    if (bits & SECURE_TEXT_TRAIT) != 0u64 { out.push("secure_text") }
+    if (bits & BACK_BUTTON_TRAIT) != 0u64 { out.push("back_button") }
+    if (bits & TAB_BUTTON_TRAIT) != 0u64 { out.push("tab_button") }
+    if (bits & TOGGLE_TRAIT) != 0u64 { out.push("toggle") }
+    out
+}
+
+/// Canonical role name for an accessibility element.
+pub fn role_name(role: Option<i64>, bits: u64, is_application: bool, has_text: bool) -> str {
+    if is_application || role == .Some(1) { return "application" }
+    if (bits & SECURE_TEXT_TRAIT) != 0u64 { return "secure_text_field" }
+    if (bits & SEARCH_FIELD_TRAIT) != 0u64 { return "search_field" }
+    if (bits & TEXT_ENTRY_TRAIT) != 0u64 { return "text_field" }
+    if (bits & TOGGLE_TRAIT) != 0u64 || role == .Some(3) { return "switch" }
+    if (bits & KEYBOARD_KEY_TRAIT) != 0u64 { return "key" }
+    if (bits & TAB_BUTTON_TRAIT) != 0u64 { return "tab" }
+    if (bits & ADJUSTABLE_TRAIT) != 0u64 { return "adjustable" }
+    if (bits & LINK_TRAIT) != 0u64 { return "link" }
+    if (bits & BUTTON_TRAIT) != 0u64 || role == .Some(2) { return "button" }
+    if (bits & HEADER_TRAIT) != 0u64 { return "header" }
+    if (bits & IMAGE_TRAIT) != 0u64 { return "image" }
+    if (bits & STATIC_TEXT_TRAIT) != 0u64 { return "text" }
+    if (bits & TAB_BAR_TRAIT) != 0u64 { return "tab_bar" }
+    if has_text { "text" } else { "other" }
+}
+
+/// Canonical UIAccessibility actions accepted by `remoteAXService`.
+@derive(Copy, Eq, Show)
+pub enum AxAction {
+    Activate
+    Increment
+    Decrement
+    ScrollToVisible
+    Press
+}
+
+pub fn AxAction.action_type_code(a: AxAction) -> i64 {
+    match a {
+        .Activate => 2000
+        .Increment => 2004
+        .Decrement => 2005
+        .ScrollToVisible => 2003
+        .Press => 2000
+    }
+}
+
+pub fn AxAction.as_str(a: AxAction) -> str {
+    match a {
+        .Activate => "activate"
+        .Increment => "increment"
+        .Decrement => "decrement"
+        .ScrollToVisible => "scroll_to_visible"
+        .Press => "press"
+    }
+}
+
+/// True when `traits` does not contain `"not_enabled"` (`I-P0-7`).
+pub fn traits_is_enabled(traits: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < traits.len {
+        if traits[i] == "not_enabled" {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// True when `traits` contains `"selected"`.
+pub fn traits_is_selected(traits: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < traits.len {
+        if traits[i] == "selected" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// True when `traits` contains `"editing"`.
+pub fn traits_is_focused(traits: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < traits.len {
+        if traits[i] == "editing" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// True when `el` carries `trait_name` in its `traits` list.
+pub fn AxElement.has_trait(el: AxElement, trait_name: str) -> bool {
+    let i: u64 = 0u64
+    while i < el.traits.len() {
+        if el.traits[i] == trait_name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// True when `el` is enabled (`I-P0-7`: disabled elements are preserved in `AxScreen`,
+/// and callers inspect `is_enabled()` / `is_disabled()` instead of losing them).
+pub fn AxElement.is_enabled(el: AxElement) -> bool {
+    el.enabled && !el.has_trait("not_enabled")
+}
+
+/// Convenience standalone helper mirroring `AxElement.is_enabled`.
+pub fn is_element_enabled(el: AxElement) -> bool {
+    el.is_enabled()
+}
+
+/// True when `el` is disabled (`not_enabled` trait or `enabled == false`).
+pub fn AxElement.is_disabled(el: AxElement) -> bool {
+    !el.is_enabled()
+}
+
+/// True when `el` is selected.
+pub fn AxElement.is_selected(el: AxElement) -> bool {
+    el.selected || el.has_trait("selected")
+}
+
+/// True when `el` is focused / currently editing.
+pub fn AxElement.is_focused(el: AxElement) -> bool {
+    el.focused || el.has_trait("editing")
+}
+
+/// True when any trait on `el` indicates an interactive control.
+pub fn AxElement.is_interactive_trait(el: AxElement) -> bool {
+    let i: u64 = 0u64
+    while i < el.traits.len() {
+        let t = el.traits[i]
+        if t == "button"
+            || t == "link"
+            || t == "keyboard_key"
+            || t == "search_field"
+            || t == "adjustable"
+            || t == "tab_button"
+            || t == "text_entry"
+            || t == "secure_text"
+            || t == "back_button"
+            || t == "toggle"
+            || t == "direct_interaction"
+        {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Kind of accessibility tree dump.
+@derive(Copy, Eq, Show)
+pub enum DumpKind {
+    Initial
+    Additional
+    Other
+}
+
+/// Element key `(pid, object_id)` assigned by iOS's accessibility translator.
+@derive(Copy, Eq, Hash, Show)
+pub struct ObjKey {
+    pub pid: i64
+    pub object_id: u64
+}
+
+pub fn ObjKey.from_ka(value: KaValue) -> Option<ObjKey> {
+    let .Object(obj) = value else { return .None }
+    if obj.class_name != "AXPTranslationObject" {
+        return .None
+    }
+    let .Some(pid_v) = obj.get("pid") else { return .None }
+    let .Some(pid) = pid_v.as_i64() else { return .None }
+    let .Some(oid_v) = obj.get("objectID") else { return .None }
+    let .Some(object_id) = oid_v.as_u64() else { return .None }
+    .Some(ObjKey { pid, object_id })
+}
+
+/// Stable 8-hex-digit element handle matching `ax_tree.rs::element_handle`.
+@overflow(wrap)
+pub fn element_handle(key: ObjKey) -> str {
+    let oid = key.object_id
+    let mixed = (oid ^ (oid >> 32)) ^ (key.pid.to_u64() << 17)
+    let h = mixed * 0x9E37_79B9_7F4A_7C15u64
+    let top32 = h >> 32
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_hex(top32, 8u64, .Lower)
+    b.to_str() ?? "00000000"
+}
+
+/// Raw attributes for one element inside a dump.
+pub struct RawAxElement {
+    pub is_application: bool
+    pub attrs: Map<i64, KaValue>
+    pub singles: Map<i64, KaValue>
+}
+
+pub fn RawAxElement.new() -> RawAxElement {
+    RawAxElement {
+        is_application: false,
+        attrs: Map.new<i64, KaValue>(),
+        singles: Map.new<i64, KaValue>(),
+    }
+}
+
+/// Return the raw `ATTR_IS_ELEMENT` (`26`) boolean flag when reported by iOS.
+pub fn RawAxElement.is_accessibility_element(raw: RawAxElement) -> Option<bool> {
+    let .Some(v) = raw.attrs.lookup(ATTR_IS_ELEMENT) else { return .None }
+    match v {
+        .Bool(b) => .Some(b),
+        .Int(n) => .Some(n != 0),
+        .UInt(u) => .Some(u != 0u64),
+        _ => .None,
+    }
+}
+
+/// One parsed accessibility tree dump preserving first-appearance element order.
+pub struct AxDump {
+    pub kind: DumpKind
+    pub dump_type: str
+    pub applications: Vec<ObjKey>
+    pub order: Vec<ObjKey>
+    pub elements: Map<ObjKey, RawAxElement>
+}
+
+pub fn AxDump.new(kind: DumpKind, dump_type: str) -> AxDump {
+    AxDump {
+        kind,
+        dump_type: dump_type.clone(),
+        applications: [],
+        order: [],
+        elements: Map.new<ObjKey, RawAxElement>(),
+    }
+}
+
+priv fn dump_ensure(mut d: AxDump, key: ObjKey) {
+    if !d.elements.contains(key) {
+        d.order.push(key)
+        d.elements.insert(key, RawAxElement.new())
+    }
+}
+
+priv fn dump_mark_app(mut d: AxDump, key: ObjKey) {
+    dump_ensure(mut d, key)
+    if d.elements.remove(key) is .Some(raw) {
+        raw.is_application = true
+        d.elements.insert(key, move raw)
+    }
+    if !d.applications.contains(key) {
+        d.applications.push(key)
+    }
+}
+
+priv fn dump_insert_attrs(mut d: AxDump, key: ObjKey, pairs: Vec<(KaKey, KaValue)>) {
+    dump_ensure(mut d, key)
+    if d.elements.remove(key) is .Some(raw) {
+        let i: u64 = 0
+        while i < pairs.len() {
+            let (k, v) = pairs[i]
+            if k.as_i64() is .Some(n) {
+                raw.attrs.insert(n, v.clone())
+            }
+            i = i + 1
+        }
+        d.elements.insert(key, move raw)
+    }
+}
+
+priv fn dump_insert_single(mut d: AxDump, key: ObjKey, attr: i64, val: KaValue) {
+    dump_ensure(mut d, key)
+    if d.elements.remove(key) is .Some(raw) {
+        raw.singles.insert(attr, val.clone())
+        d.elements.insert(key, move raw)
+    }
+}
+
+/// Merge missing attributes from an `Additional` dump into this dump.
+pub fn AxDump.absorb(mut d: AxDump, other: AxDump) {
+    let i: u64 = 0
+    while i < other.order.len() {
+        let key = other.order[i]
+        if d.elements.contains(key) {
+            if other.elements.lookup(key) is .Some(more) {
+                if d.elements.remove(key) is .Some(raw) {
+                    let ak = more.attrs.keys_view()
+                    let ai: u64 = 0
+                    while ai < ak.len {
+                        let attr_id = ak[ai]
+                        if !raw.attrs.contains(attr_id) {
+                            if more.attrs.lookup(attr_id) is .Some(v) {
+                                raw.attrs.insert(attr_id, move v)
+                            }
+                        }
+                        ai = ai + 1
+                    }
+                    let sk = more.singles.keys_view()
+                    let si: u64 = 0
+                    while si < sk.len {
+                        let s_id = sk[si]
+                        if !raw.singles.contains(s_id) {
+                            if more.singles.lookup(s_id) is .Some(v) {
+                                raw.singles.insert(s_id, move v)
+                            }
+                        }
+                        si = si + 1
+                    }
+                    d.elements.insert(key, move raw)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// True when `other` describes the exact same set of element keys.
+pub fn AxDump.same_elements(d: AxDump, other: AxDump) -> bool {
+    if d.elements.len() != other.elements.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < d.order.len() {
+        if !other.elements.contains(d.order[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// True when at least one element already carries a non-empty `ATTR_IDENTIFIER` (`25`),
+/// allowing `remoteAXService` readers to skip waiting for a redundant `Additional` second pass.
+pub fn AxDump.has_identifiers(d: AxDump) -> bool {
+    let i: u64 = 0u64
+    while i < d.order.len() {
+        if d.elements.lookup(d.order[i]) is .Some(raw) {
+            if trimmed_text(raw.attrs.lookup(ATTR_IDENTIFIER)).is_some() {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Decoded payload from a `remoteAXService` `processDataFromRemoteDevice:` push.
+pub enum AxPayload {
+    Dump { dump: AxDump }
+    Notification { code: i64 }
+    Answer { key: Option<ObjKey>, attribute: i64, value: KaValue }
+}
+
+priv fn ax_err(msg: str) -> ProtocolError {
+    ProtocolError { code: "ax_parse", message: msg.clone() }
+}
+
+priv fn unwrap_archive_layers(data: [u8]) -> KaValue fails { ProtocolError } {
+    let current = decode_archive(data)?
+    let step: u64 = 0
+    while step < 4u64 {
+        if current is .Data(bytes) {
+            if looks_like_archive(bytes.view_of()) {
+                current = decode_archive(bytes.view_of())?
+                step = step + 1
+                continue
+            }
+        }
+        return current
+    }
+    fail ax_err("too many nested archive layers")
+}
+
+/// Parse one `processDataFromRemoteDevice:` binary payload into `AxPayload`
+/// (`Dump`, `Notification`, or `Answer`), matching `crates/agent-iphone-protocol/src/ax_tree.rs`.
+pub fn parse_ax_payload(data: [u8]) -> AxPayload fails { ProtocolError } {
+    let root = unwrap_archive_layers(data)?
+    let .Some(result) = root.get("resultData") else {
+        fail ax_err("payload is not a translator response")
+    }
+    if result.get("treeDump").is_none() {
+        let notif = match root.get("notification") {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        if notif != 0 {
+            return .Notification { code: notif }
+        }
+        let key_opt: Option<ObjKey> = match root.get("associatedTranslationObject") {
+            .Some(v) => ObjKey.from_ka(v),
+            .None => .None,
+        }
+        let attr_n = match root.get("attribute") {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        return .Answer { key: key_opt, attribute: attr_n, value: result }
+    }
+    let dump = parse_ax_dump_from_result(result)?
+    .Dump { dump: move dump }
+}
+
+/// Parse one `processDataFromRemoteDevice:` binary dump payload into an `AxDump`.
+pub fn parse_ax_dump(data: [u8]) -> AxDump fails { ProtocolError } {
+    match parse_ax_payload(data)? {
+        .Dump { dump } => dump,
+        .Notification { code } => fail ax_err("payload is notification ${code}, not a tree dump"),
+        .Answer { .. } => fail ax_err("payload is a translator answer, not a tree dump"),
+    }
+}
+
+priv fn parse_ax_dump_from_result(result: KaValue) -> AxDump fails { ProtocolError } {
+    let .Some(tree_dump_val) = result.get("treeDump") else {
+        fail ax_err("payload has no treeDump")
+    }
+    let .Some(entries) = tree_dump_val.as_array() else {
+        fail ax_err("treeDump is not an array")
+    }
+    let dump_type = match result.get("treeDumpType") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let kind: DumpKind = if dump_type == "AXPTreeDumpTypeInitialDump" {
+        .Initial
+    } else if dump_type == "AXPTreeDumpTypeAdditionalData" {
+        .Additional
+    } else {
+        .Other
+    }
+    let dump = AxDump.new(kind, dump_type)
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let req_opt: Option<i64> = match entry.get("associatedRequestType") {
+            .Some(v) => v.as_i64(),
+            .None => .None,
+        }
+        let attr_num = match entry.get("attribute") {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        let data_opt = entry.get("resultData")
+        let subj_opt: Option<ObjKey> = match entry.get("associatedTranslationObject") {
+            .Some(v) => ObjKey.from_ka(v),
+            .None => .None,
+        }
+
+        if req_opt == .Some(REQUEST_APPLICATION) {
+            if data_opt is .Some(dv) {
+                if ObjKey.from_ka(dv) is .Some(key) {
+                    dump_mark_app(mut dump, key)
+                }
+            }
+        } else if req_opt == .Some(REQUEST_BATCH) {
+            if subj_opt is .Some(subj) {
+                if data_opt is .Some(dv) {
+                    if dv is .Dict(pairs) {
+                        dump_insert_attrs(mut dump, subj, pairs)
+                    }
+                }
+            }
+        } else if req_opt == .Some(REQUEST_SINGLE) {
+            if subj_opt is .Some(subj) {
+                if data_opt is .Some(dv) {
+                    dump_insert_single(mut dump, subj, attr_num, dv)
+                }
+            }
+        }
+        i = i + 1
+    }
+    dump
+}
+
+priv fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Parse `NSStringFromCGRect` `"{{x, y}, {w, h}}"` rounded to 0.1 point.
+pub fn parse_ax_rect(s: str) -> Option<AxRect> {
+    let cleaned = s.replace("{", " ").replace("}", " ").replace(",", " ")
+    let parts = cleaned.split(" ")
+    let nums: Vec<f64> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            let parsed: Option<f64> = try std.num.parse_f64(tok)
+            let .Some(v) = parsed else { return .None }
+            if !v.is_finite() {
+                return .None
+            }
+            nums.push(v)
+        }
+        i = i + 1
+    }
+    if nums.len() != 4u64 {
+        return .None
+    }
+    .Some(AxRect {
+        x: round1(nums[0]),
+        y: round1(nums[1]),
+        width: round1(nums[2]),
+        height: round1(nums[3]),
+    })
+}
+
+/// Parse `NSStringFromCGPoint` `"{x, y}"` rounded to 0.1 point.
+pub fn parse_ax_point(s: str) -> Option<(f64, f64)> {
+    let cleaned = s.replace("{", " ").replace("}", " ").replace(",", " ")
+    let parts = cleaned.split(" ")
+    let nums: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            let parsed: Option<f64> = try std.num.parse_f64(tok)
+            let .Some(v) = parsed else { return .None }
+            if !v.is_finite() {
+                return .None
+            }
+            nums.push(v)
+        }
+        i = i + 1u64
+    }
+    if nums.len() != 2u64 {
+        return .None
+    }
+    .Some((round1(nums[0]), round1(nums[1])))
+}
+
+/// True when `(x, y)` lies within `r` and `r` has positive area.
+pub fn AxRect.contains(r: AxRect, x: f64, y: f64) -> bool {
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return false
+    }
+    x >= r.x && x <= (r.x + r.width) && y >= r.y && y <= (r.y + r.height)
+}
+
+/// Compute the intersection rectangle of `a` and `b`, or `.None` when disjoint.
+pub fn AxRect.intersection(a: AxRect, b: AxRect) -> Option<AxRect> {
+    let x1 = std.f64.max(a.x, b.x)
+    let y1 = std.f64.max(a.y, b.y)
+    let x2 = std.f64.min(a.x + a.width, b.x + b.width)
+    let y2 = std.f64.min(a.y + a.height, b.y + b.height)
+    if x2 > x1 && y2 > y1 {
+        .Some(AxRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
+    } else {
+        .None
+    }
+}
+
+priv fn rect_intersects(a: AxRect, b: AxRect) -> bool {
+    a.intersection(b).is_some()
+}
+
+priv fn value_text(v: Option<KaValue>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    match val {
+        .Str(s) => .Some(s.clone()),
+        .Object(_) => val.plain_text(),
+        .Int(n) => .Some(std.text.show<i64>(n)),
+        .UInt(u) => .Some(std.text.show<u64>(u)),
+        .Float(f) => .Some(std.text.show<f64>(f)),
+        _ => .None,
+    }
+}
+
+priv fn trimmed_text(v: Option<KaValue>) -> Option<str> {
+    let .Some(s) = value_text(v) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn frame_of_raw(raw: RawAxElement) -> Option<AxRect> {
+    let .Some(fv) = raw.attrs.lookup(ATTR_FRAME) else { return .None }
+    let .Some(rv) = fv.get("NS.rectval") else { return .None }
+    let .Some(rect_str) = rv.as_str() else { return .None }
+    parse_ax_rect(rect_str)
+}
+
+priv fn children_of_raw(raw: RawAxElement, include_offscreen: bool) -> Vec<ObjKey> {
+    let first = if include_offscreen { ATTR_CHILDREN } else { ATTR_VISIBLE_CHILDREN }
+    let second = if include_offscreen { ATTR_VISIBLE_CHILDREN } else { ATTR_CHILDREN }
+    let out: Vec<ObjKey> = []
+    if raw.attrs.lookup(first) is .Some(v) {
+        if v.as_array() is .Some(items) {
+            let i: u64 = 0
+            while i < items.len() {
+                if ObjKey.from_ka(items[i]) is .Some(k) {
+                    out.push(k)
+                }
+                i = i + 1
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out
+    }
+    if raw.attrs.lookup(second) is .Some(v) {
+        if v.as_array() is .Some(items) {
+            let i: u64 = 0
+            while i < items.len() {
+                if ObjKey.from_ka(items[i]) is .Some(k) {
+                    out.push(k)
+                }
+                i = i + 1
+            }
+        }
+    }
+    out
+}
+
+/// Compute a stable 16-hex-char SHA-256 fingerprint of an element's sibling context
+/// (siblings sharing the same `parent_index` and `depth`, excluding the element itself),
+/// routed strictly through verified OpenSSL (`ossl_sha256_hex`).
+pub fn compute_sibling_context_hash(screen: AxScreen, element: AxElement) -> str needs { OpenSsl } {
+    let buf = std.bytes.Bytes.new()
+    let sibling_count: u64 = 0
+    if element.parent_index >= 0 {
+        let i: u64 = 0
+        while i < screen.elements.len() {
+            let sib = screen.elements[i]
+            if sib.id != element.id && sib.depth == element.depth && sib.parent_index == element.parent_index {
+                sibling_count = sibling_count + 1
+                buf.push_str(sib.role)
+                buf.push_byte(0x1Fu8)
+                buf.push_str(sib.identifier)
+                buf.push_byte(0x1Fu8)
+                buf.push_str(sib.label)
+                buf.push_byte(0x1Eu8)
+            }
+            i = i + 1
+        }
+    }
+    if sibling_count == 0u64 {
+        buf.push_str("no-siblings:")
+        buf.push_str(element.role)
+    }
+    let hex_res: Result<str, CryptoError> = try ossl_sha256_hex(buf.view_of())
+    match hex_res {
+        .Ok(full_hex) => {
+            if full_hex.len() >= 16u64 {
+                full_hex[0..16].clone()
+            } else {
+                full_hex
+            }
+        }
+        .Err(_) => "0000000000000000",
+    }
+}
+
+priv struct WalkEntry {
+    key: ObjKey
+    parent_index: i64
+    depth: u64
+}
+
+/// Build an ordered `AxScreen` from a parsed `AxDump`, populating `sibling_hash` via OpenSSL SHA-256.
+pub fn build_screen_from_dump(dump: AxDump, include_offscreen: bool) -> AxScreen needs { OpenSsl } {
+    let width = 0.0
+    let height = 0.0
+    let ai: u64 = 0
+    while ai < dump.applications.len() {
+        let key = dump.applications[ai]
+        if dump.elements.lookup(key) is .Some(app_raw) {
+            if frame_of_raw(app_raw) is .Some(f) {
+                width = std.f64.max(width, f.x + f.width)
+                height = std.f64.max(height, f.y + f.height)
+            }
+        }
+        ai = ai + 1
+    }
+    let bounds = AxRect { x: 0.0, y: 0.0, width, height }
+    let has_bounds = bounds.area() > 0.0
+
+    let seen = Set.new<ObjKey>()
+    let used_ids = Set.new<str>()
+    let stack: Vec<WalkEntry> = []
+    let app_i = dump.applications.len()
+    while app_i > 0u64 {
+        app_i = app_i - 1u64
+        stack.push(WalkEntry { key: dump.applications[app_i], parent_index: -1, depth: 0u64 })
+    }
+    let orphans_checked = false
+
+    let primary_app = AxAppInfo {}
+    let has_primary_app = false
+    let elements: Vec<AxElement> = []
+
+    loop {
+        if stack.is_empty() {
+            if orphans_checked {
+                break
+            }
+            orphans_checked = true
+            let orphans: Vec<ObjKey> = []
+            let oi: u64 = 0
+            while oi < dump.order.len() {
+                let k = dump.order[oi]
+                if !seen.contains(k) {
+                    orphans.push(k)
+                }
+                oi = oi + 1
+            }
+            if orphans.is_empty() {
+                break
+            }
+            let ri = orphans.len()
+            while ri > 0u64 {
+                ri = ri - 1u64
+                stack.push(WalkEntry { key: orphans[ri], parent_index: -1, depth: 1u64 })
+            }
+            continue
+        }
+
+        let item_res: Result<WalkEntry, std.NotFound> = try stack.pop()
+        let .Ok(entry) = item_res else { break }
+        if !seen.insert(entry.key) {
+            continue
+        }
+        let .Some(raw) = dump.elements.lookup(entry.key) else { continue }
+
+        let bits = match raw.attrs.lookup(ATTR_TRAITS) {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let role_num: Option<i64> = match raw.attrs.lookup(ATTR_ROLE) {
+            .Some(v) => v.as_i64(),
+            .None => .None,
+        }
+        let frame_opt = frame_of_raw(raw)
+
+        let handle = element_handle(entry.key)
+        while used_ids.contains(handle) {
+            handle.push("x")
+        }
+        let _ = used_ids.insert(handle.clone())
+
+        let label_opt: Option<str> = match trimmed_text(raw.attrs.lookup(ATTR_LABEL)) {
+            .Some(l) => .Some(l),
+            .None => trimmed_text(raw.attrs.lookup(ATTR_LABEL_PLAIN)),
+        }
+        let label_str = label_opt ?? ""
+        if raw.is_application && !has_primary_app {
+            primary_app = AxAppInfo {
+                name: label_str.clone(),
+                bundle_id: "",
+                pid: entry.key.pid,
+            }
+            has_primary_app = true
+        }
+
+        let portrait_bounds = AxRect { x: 0.0, y: 0.0, width: height, height: width }
+        let is_landscape_bounds = has_bounds && width > height
+        let on_screen = match frame_opt {
+            .Some(f) => {
+                if has_bounds {
+                    // Landscape pre-clip fix (v0.5.0): iOS `remoteAXService` can emit child frames
+                    // in portrait coordinates while the application frame is landscape. Keep them
+                    // here so `AxScreen.normalize_orientation_frames` can rotate them cleanly.
+                    rect_intersects(f, bounds)
+                        || (is_landscape_bounds && rect_intersects(f, portrait_bounds))
+                } else {
+                    f.area() > 0.0
+                }
+            }
+            .None => raw.is_application,
+        }
+
+        let my_index: i64 = if !on_screen && !include_offscreen && !raw.is_application {
+            entry.parent_index
+        } else {
+            elements.len().to_i64()
+        }
+
+        let children = children_of_raw(raw, include_offscreen)
+        let ci = children.len()
+        while ci > 0u64 {
+            ci = ci - 1u64
+            stack.push(WalkEntry {
+                key: children[ci],
+                parent_index: my_index,
+                depth: entry.depth + 1u64,
+            })
+        }
+
+        if !on_screen && !include_offscreen && !raw.is_application {
+            continue
+        }
+
+        let value_str = value_text(raw.attrs.lookup(ATTR_VALUE)) ?? ""
+        let has_text = !label_str.is_empty() || !value_str.trim().is_empty()
+        let ident_str = trimmed_text(raw.attrs.lookup(ATTR_IDENTIFIER)) ?? ""
+        let hint_str = trimmed_text(raw.attrs.lookup(ATTR_HINT)) ?? ""
+        let frame_val = frame_opt ?? AxRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+        // I-P0-7: Preserve disabled elements (`NOT_ENABLED_TRAIT`) in `AxScreen` with
+        // `enabled = false` and `"not_enabled"` in `traits` instead of dropping them.
+        elements.push(AxElement {
+            id: handle,
+            role: role_name(role_num, bits, raw.is_application, has_text),
+            label: label_str,
+            value: value_str,
+            hint: hint_str,
+            identifier: ident_str,
+            traits: trait_names(bits),
+            frame: frame_val,
+            enabled: (bits & NOT_ENABLED_TRAIT) == 0u64,
+            focused: (bits & IS_EDITING_TRAIT) != 0u64,
+            selected: (bits & SELECTED_TRAIT) != 0u64,
+            visible: on_screen,
+            depth: entry.depth,
+            parent_index: entry.parent_index,
+            sibling_hash: "",
+        })
+    }
+
+    let screen = AxScreen {
+        app: primary_app,
+        elements: move elements,
+        total_raw_nodes: dump.elements.len(),
+        screen_width: if width > 0.0 { width } else { 390.0 },
+        screen_height: if height > 0.0 { height } else { 844.0 },
+    }
+
+    // Populate sibling_hash for every element via verified OpenSSL SHA-256.
+    let hashes = Vec.with_capacity<str>(screen.elements.len())
+    let hi: u64 = 0
+    while hi < screen.elements.len() {
+        hashes.push(compute_sibling_context_hash(screen, screen.elements[hi]))
+        hi = hi + 1
+    }
+    let si: u64 = 0
+    while si < hashes.len() {
+        screen.elements[si].sibling_hash = hashes[si].clone()
+        si = si + 1
+    }
+    screen
+}
+
+/// Alias for `build_screen_from_dump` matching `ax_tree.rs::build_screen`.
+pub fn build_screen(dump: AxDump, include_offscreen: bool) -> AxScreen needs { OpenSsl } {
+    build_screen_from_dump(dump, include_offscreen)
+}
+
+/// Look up an element in `AxScreen` by its stable handle `id`.
+pub fn AxScreen.by_id(screen: AxScreen, id: str) -> Option<AxElement> {
+    let i: u64 = 0u64
+    while i < screen.elements.len() {
+        if screen.elements[i].id == id {
+            return .Some(screen.elements[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Return the smallest-area non-application element whose positive-area frame contains `(x, y)`.
+/// Skips `0x0` / zero-area frames so hidden or collapsed placeholders never hijack hit-testing.
+pub fn AxScreen.element_at(screen: AxScreen, x: f64, y: f64) -> Option<AxElement> {
+    let best_idx: i64 = -1
+    let best_area = 0.0
+    let i: u64 = 0u64
+    while i < screen.elements.len() {
+        let el = screen.elements[i]
+        if el.role != "application" && el.frame.contains(x, y) {
+            let a = el.frame.area()
+            if a > 0.0 && (best_idx < 0 || a < best_area) {
+                best_idx = i.to_i64()
+                best_area = a
+            }
+        }
+        i = i + 1u64
+    }
+    if best_idx >= 0 {
+        .Some(screen.elements[best_idx.to_u64()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Rotate portrait-space AX element frames into landscape screen coordinates when iOS
+/// `remoteAXService` reports child frames in portrait orientation on a rotated device.
+///
+/// `orientation_deg` is `90` (landscape right), `270` or `-90` (landscape left), or `180`.
+/// Returns `true` when frames were rotated.
+pub fn AxScreen.normalize_orientation_frames(mut screen: AxScreen, orientation_deg: i32) -> bool {
+    let norm_deg = ((orientation_deg % 360) + 360) % 360
+    if norm_deg == 0 {
+        return false
+    }
+    let w = screen.screen_width
+    let h = screen.screen_height
+    if w <= 0.0 || h <= 0.0 {
+        return false
+    }
+    if norm_deg == 180 {
+        let changed = false
+        let i: u64 = 0u64
+        while i < screen.elements.len() {
+            if screen.elements[i].role != "application" && screen.elements[i].frame.area() > 0.0 {
+                let f = screen.elements[i].frame
+                screen.elements[i].frame = AxRect {
+                    x: round1(w - f.x - f.width),
+                    y: round1(h - f.y - f.height),
+                    width: f.width,
+                    height: f.height,
+                }
+                changed = true
+            }
+            i = i + 1u64
+        }
+        return changed
+    }
+    if norm_deg != 90 && norm_deg != 270 {
+        return false
+    }
+
+    // Only rotate when the screen is landscape (`w > h`) AND non-app elements show portrait
+    // overflow (`max_y > h + 2.0 && max_x <= h + 2.0`), or when all non-app elements sit
+    // strictly inside the portrait box while `w < h` is swapped to landscape.
+    let land_w = if w >= h { w } else { h }
+    let land_h = if w >= h { h } else { w }
+    let saw_portrait_overflow = false
+    let max_x = 0.0
+    let max_y = 0.0
+    let non_app_count: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < screen.elements.len() {
+        let el = screen.elements[ci]
+        if el.role != "application" && el.frame.area() > 0.0 {
+            non_app_count = non_app_count + 1u64
+            max_x = std.f64.max(max_x, el.frame.x + el.frame.width)
+            max_y = std.f64.max(max_y, el.frame.y + el.frame.height)
+        }
+        ci = ci + 1u64
+    }
+    if non_app_count == 0u64 {
+        return false
+    }
+    if max_y > land_h + 2.0 && max_x <= land_h + 2.0 {
+        saw_portrait_overflow = true
+    }
+    if w >= h && !saw_portrait_overflow {
+        return false
+    }
+
+    screen.screen_width = land_w
+    screen.screen_height = land_h
+    let i: u64 = 0u64
+    while i < screen.elements.len() {
+        let f = screen.elements[i].frame
+        if screen.elements[i].role == "application" {
+            screen.elements[i].frame = AxRect { x: 0.0, y: 0.0, width: land_w, height: land_h }
+        } else if f.area() > 0.0 {
+            if norm_deg == 90 {
+                // LandscapeRight (90° CW device / portrait -> landscape CCW transform)
+                screen.elements[i].frame = AxRect {
+                    x: round1(f.y),
+                    y: round1(land_h - f.x - f.width),
+                    width: f.height,
+                    height: f.width,
+                }
+            } else {
+                // LandscapeLeft (270° CW device / portrait -> landscape CW transform)
+                screen.elements[i].frame = AxRect {
+                    x: round1(land_w - f.y - f.height),
+                    y: round1(f.x),
+                    width: f.height,
+                    height: f.width,
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Multi-chunk `remoteAXService` dump assembler that combines `Initial` and `Additional`
+/// (and any supplemental) tree dumps into one merged `AxDump` / `AxScreen`.
+pub struct MultiChunkAxAssembler {
+    pub merged: AxDump
+    pub has_dump: bool
+    pub chunk_count: u64
+    pub has_initial: bool
+    pub has_additional: bool
+}
+
+pub fn MultiChunkAxAssembler.new() -> MultiChunkAxAssembler {
+    MultiChunkAxAssembler {
+        merged: AxDump.new(.Other, ""),
+        has_dump: false,
+        chunk_count: 0u64,
+        has_initial: false,
+        has_additional: false,
+    }
+}
+
+/// Feed one decoded `AxDump` chunk into the assembler.
+pub fn MultiChunkAxAssembler.push_dump(mut asm: MultiChunkAxAssembler, move dump: AxDump) {
+    if dump.kind == .Initial {
+        asm.has_initial = true
+    } else if dump.kind == .Additional {
+        asm.has_additional = true
+    }
+    asm.chunk_count = asm.chunk_count + 1u64
+    if !asm.has_dump {
+        asm.merged = move dump
+        asm.has_dump = true
+    } else {
+        asm.merged.absorb(dump)
+    }
+}
+
+/// Parse one raw `remoteAXService` payload and absorb it if it is a tree dump.
+/// Returns `true` when a dump chunk was absorbed, `false` for notifications/answers.
+pub fn MultiChunkAxAssembler.push_payload_bytes(
+    mut asm: MultiChunkAxAssembler,
+    data: [u8],
+) -> bool fails { ProtocolError } {
+    match parse_ax_payload(data)? {
+        .Dump { dump } => {
+            asm.push_dump(move dump)
+            true
+        }
+        .Notification { .. } | .Answer { .. } => false,
+    }
+}
+
+/// True when an initial dump has been received AND either an additional dump arrived
+/// or the initial dump already contains non-empty accessibility identifiers.
+pub fn MultiChunkAxAssembler.is_complete(asm: MultiChunkAxAssembler) -> bool {
+    if !asm.has_initial || !asm.has_dump {
+        return false
+    }
+    if asm.has_additional {
+        return true
+    }
+    asm.merged.has_identifiers()
+}
+
+/// Finalize the assembled dumps into an `AxScreen`.
+pub fn MultiChunkAxAssembler.finalize(
+    asm: MultiChunkAxAssembler,
+    include_offscreen: bool,
+) -> Option<AxScreen> needs { OpenSsl } {
+    if !asm.has_dump {
+        return .None
+    }
+    .Some(build_screen_from_dump(asm.merged, include_offscreen))
+}
+
+/// Row-relative anchor reference for resolving unlabeled controls (e.g. switches, steppers,
+/// chevrons) sitting on the same horizontal row as a known text label (`I-P0` Settings rows).
+@derive(Eq, Show, std.Json)
+pub struct RowAnchorRef {
+    pub anchor_label: str
+    pub target_role: str = ""
+    pub max_dy: f64 = 32.0
+    pub prefer_right: bool = true
+}
+
+priv fn ascii_lower_ax(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Resolve a control on the same horizontal row as `anchor.anchor_label`.
+pub fn resolve_row_anchor(screen: AxScreen, anchor: RowAnchorRef) -> Option<AxElement> {
+    let needle = ascii_lower_ax(anchor.anchor_label.trim())
+    if needle.is_empty() {
+        return .None
+    }
+    let anchor_idx: i64 = -1
+    let i: u64 = 0u64
+    while i < screen.elements.len() {
+        let el = screen.elements[i]
+        if el.role != "application" && el.frame.area() > 0.0 {
+            let lbl = ascii_lower_ax(el.label.trim())
+            if lbl == needle {
+                anchor_idx = i.to_i64()
+                break
+            }
+            if anchor_idx < 0 && lbl.contains(needle) {
+                anchor_idx = i.to_i64()
+            }
+        }
+        i = i + 1u64
+    }
+    if anchor_idx < 0 {
+        return .None
+    }
+    let anchor_el = screen.elements[anchor_idx.to_u64()]
+    let anchor_cy = anchor_el.frame.center_y()
+    let anchor_cx = anchor_el.frame.center_x()
+    let role_filter = ascii_lower_ax(anchor.target_role.trim())
+    let max_dy = if anchor.max_dy > 0.0 { anchor.max_dy } else { 32.0 }
+
+    let best_idx: i64 = -1
+    let best_score = 1_000_000_000.0
+    let j: u64 = 0u64
+    while j < screen.elements.len() {
+        if j.to_i64() != anchor_idx {
+            let cand = screen.elements[j]
+            if cand.role != "application" && cand.frame.area() > 0.0 {
+                let dy = std.f64.abs(cand.frame.center_y() - anchor_cy)
+                if dy <= max_dy {
+                    let role_ok = if role_filter.is_empty() {
+                        cand.role == "switch"
+                            || cand.role == "button"
+                            || cand.role == "adjustable"
+                            || cand.role == "text_field"
+                            || cand.role == "secure_text_field"
+                            || cand.is_interactive_trait()
+                    } else {
+                        ascii_lower_ax(cand.role) == role_filter
+                    }
+                    if role_ok {
+                        let dx = cand.frame.center_x() - anchor_cx
+                        let side_penalty = if anchor.prefer_right && dx < 0.0 {
+                            500.0
+                        } else if !anchor.prefer_right && dx > 0.0 {
+                            500.0
+                        } else {
+                            0.0
+                        }
+                        let score = side_penalty + dy * 4.0 + std.f64.abs(dx) * 0.25
+                        if score < best_score {
+                            best_score = score
+                            best_idx = j.to_i64()
+                        }
+                    }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    if best_idx >= 0 {
+        .Some(screen.elements[best_idx.to_u64()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Parse one or more raw `remoteAXService` dumps (e.g. Initial + Additional), merge them,
+/// and return the resulting `AxScreen`.
+pub fn build_screen_from_dumps(dumps: Vec<Vec<u8>>) -> AxScreen needs { OpenSsl } fails { ProtocolError } {
+    if dumps.is_empty() {
+        fail ax_err("no AX dumps provided")
+    }
+    let merged = parse_ax_dump(dumps[0].view_of())?
+    let i: u64 = 1u64
+    while i < dumps.len() {
+        let extra = parse_ax_dump(dumps[i].view_of())?
+        merged.absorb(extra)
+        i = i + 1
+    }
+    build_screen_from_dump(merged, false)
+}
+
+/// True when two `AxScreen` snapshots have identical element role/label/value/rounded-frame signatures.
+pub fn same_screen(a: AxScreen, b: AxScreen) -> bool {
+    if a.elements.len() != b.elements.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.elements.len() {
+        let ea = a.elements[i]
+        let eb = b.elements[i]
+        if ea.role != eb.role || ea.label != eb.label || ea.value != eb.value {
+            return false
+        }
+        if ea.frame.x.round().to_i64() != eb.frame.x.round().to_i64()
+            || ea.frame.y.round().to_i64() != eb.frame.y.round().to_i64()
+            || ea.frame.width.round().to_i64() != eb.frame.width.round().to_i64()
+            || ea.frame.height.round().to_i64() != eb.frame.height.round().to_i64()
+        {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn read_fixture_file(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../tests/fixtures/"
+    p1.push(rel)
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/"
+    p2.push(rel)
+    std.sys.Fs.read(p2)?
+}
+
+test "proto_ax_tree_real_ios_fixtures" {
+    provide { std.sys.SystemFs, OpenSsl } {
+        // 1. iPhone 16 Pro LockScreen real binary fixtures.
+        let lock_init_bytes = read_fixture_file("ax/iphone16pro-lockscreen-initial.bin")?
+        let lock_add_bytes = read_fixture_file("ax/iphone16pro-lockscreen-additional.bin")?
+        let lock_init = parse_ax_dump(lock_init_bytes.view_of())?
+        let lock_add = parse_ax_dump(lock_add_bytes.view_of())?
+        assert lock_init.kind == .Initial
+        assert lock_add.kind == .Additional
+
+        let lock_screen = build_screen_from_dumps([move lock_init_bytes, move lock_add_bytes])?
+        assert lock_screen.screen_width > 0.0
+        assert lock_screen.screen_height > 0.0
+        assert lock_screen.elements.len() > 0u64
+        assert lock_screen.total_raw_nodes > 0u64
+        assert lock_screen.elements[0].sibling_hash.len() == 16u64
+
+        // 2. Calculator real binary fixtures (initial + additional).
+        let calc_init_bytes = read_fixture_file("iphone_cli/calculator-initial.bin")?
+        let calc_add_bytes = read_fixture_file("iphone_cli/calculator-additional.bin")?
+        let calc_init = parse_ax_dump(calc_init_bytes.view_of())?
+        let calc_add = parse_ax_dump(calc_add_bytes.view_of())?
+        assert calc_init.kind == .Initial
+        assert calc_add.kind == .Additional
+        assert calc_init.same_elements(calc_add)
+
+        let screen_initial = build_screen_from_dump(calc_init, false)
+        assert screen_initial.screen_width > 0.0 && screen_initial.screen_height > 0.0
+        assert screen_initial.elements.len() > 15u64
+        let has_key_or_btn = false
+        let ki: u64 = 0
+        while ki < screen_initial.elements.len() {
+            let r = screen_initial.elements[ki].role
+            if r == "key" || r == "button" {
+                has_key_or_btn = true
+                break
+            }
+            ki = ki + 1
+        }
+        assert has_key_or_btn
+
+        let screen_full = build_screen_from_dumps([move calc_init_bytes, move calc_add_bytes])?
+        let ids_count: u64 = 0
+        let ii: u64 = 0
+        while ii < screen_full.elements.len() {
+            if !screen_full.elements[ii].identifier.is_empty() {
+                ids_count = ids_count + 1
+            }
+            ii = ii + 1
+        }
+        assert ids_count > 0u64
+        assert same_screen(screen_initial, screen_full)
+    }
+}
+
+test "proto_ax_v050_disabled_preservation_orientation_assembler_and_row_anchor" {
+    provide { OpenSsl } {
+        // 1. I-P0-7: Disabled elements (`NOT_ENABLED_TRAIT`) MUST be preserved with `is_enabled() == false`.
+        let dump = AxDump.new(.Initial, "AXPTreeDumpTypeInitialDump")
+        let app_key = ObjKey { pid: 100, object_id: 1u64 }
+        let disabled_btn = ObjKey { pid: 100, object_id: 2u64 }
+        let enabled_sw = ObjKey { pid: 100, object_id: 3u64 }
+        let label_row = ObjKey { pid: 100, object_id: 4u64 }
+
+        dump_mark_app(mut dump, app_key)
+        dump_insert_attrs(mut dump, app_key, [
+            (.Int { value: ATTR_LABEL }, .Str { value: "Settings" }),
+            (.Int { value: ATTR_FRAME }, .Object { obj: KaObject { class_name: "NSValue", fields: [("NS.rectval", .Str { value: "{{0, 0}, {390, 844}}" })] } }),
+            (.Int { value: ATTR_CHILDREN }, .Array {
+                items: [
+                    .Object { obj: KaObject { class_name: "AXPTranslationObject", fields: [("pid", .Int { value: 100 }), ("objectID", .UInt { value: 2u64 })] } },
+                    .Object { obj: KaObject { class_name: "AXPTranslationObject", fields: [("pid", .Int { value: 100 }), ("objectID", .UInt { value: 4u64 })] } },
+                    .Object { obj: KaObject { class_name: "AXPTranslationObject", fields: [("pid", .Int { value: 100 }), ("objectID", .UInt { value: 3u64 })] } },
+                ],
+            }),
+        ])
+        dump_insert_attrs(mut dump, disabled_btn, [
+            (.Int { value: ATTR_LABEL }, .Str { value: "Submit" }),
+            (.Int { value: ATTR_IDENTIFIER }, .Str { value: "submit.btn" }),
+            (.Int { value: ATTR_TRAITS }, .UInt { value: BUTTON_TRAIT | NOT_ENABLED_TRAIT }),
+            (.Int { value: ATTR_IS_ELEMENT }, .Bool { value: true }),
+            (.Int { value: ATTR_FRAME }, .Object { obj: KaObject { class_name: "NSValue", fields: [("NS.rectval", .Str { value: "{{20, 700}, {350, 48}}" })] } }),
+        ])
+        dump_insert_attrs(mut dump, label_row, [
+            (.Int { value: ATTR_LABEL }, .Str { value: "Wi-Fi" }),
+            (.Int { value: ATTR_TRAITS }, .UInt { value: STATIC_TEXT_TRAIT }),
+            (.Int { value: ATTR_FRAME }, .Object { obj: KaObject { class_name: "NSValue", fields: [("NS.rectval", .Str { value: "{{20, 120}, {120, 30}}" })] } }),
+        ])
+        dump_insert_attrs(mut dump, enabled_sw, [
+            (.Int { value: ATTR_LABEL }, .Str { value: "" }),
+            (.Int { value: ATTR_VALUE }, .Str { value: "1" }),
+            (.Int { value: ATTR_TRAITS }, .UInt { value: TOGGLE_TRAIT | SELECTED_TRAIT }),
+            (.Int { value: ATTR_FRAME }, .Object { obj: KaObject { class_name: "NSValue", fields: [("NS.rectval", .Str { value: "{{310, 118}, {52, 32}}" })] } }),
+        ])
+
+        assert dump.has_identifiers()
+        let .Some(raw_dis) = dump.elements.lookup(disabled_btn) else {
+            assert false
+            return
+        }
+        assert raw_dis.is_accessibility_element() == .Some(true)
+
+        let asm = MultiChunkAxAssembler.new()
+        asm.push_dump(move dump)
+        assert asm.is_complete()
+        assert asm.chunk_count == 1u64
+        let .Some(screen) = asm.finalize(false) else {
+            assert false
+            return
+        }
+        assert screen.elements.len() == 4u64
+
+        // Disabled button MUST still exist and report disabled state via helpers.
+        let dis_el = screen.elements[1]
+        assert dis_el.label == "Submit"
+        assert dis_el.role == "button"
+        assert !dis_el.enabled
+        assert !dis_el.is_enabled()
+        assert dis_el.is_disabled()
+        assert !is_element_enabled(dis_el)
+        assert !traits_is_enabled(dis_el.traits.view_of())
+        assert dis_el.is_interactive_trait()
+        assert screen.by_id(dis_el.id).is_some()
+
+        // Hit-testing finds the disabled button and ignores 0x0 frames.
+        let .Some(hit) = screen.element_at(100.0, 720.0) else {
+            assert false
+            return
+        }
+        assert hit.label == "Submit"
+        assert parse_ax_point("{12.34, 56.78}") == .Some((12.3, 56.8))
+        assert AxAction.Activate.action_type_code() == 2000
+        assert AxAction.Increment.action_type_code() == 2004
+
+        // Row anchor resolves the unlabeled switch to the right of "Wi-Fi".
+        let .Some(sw) = resolve_row_anchor(screen, RowAnchorRef { anchor_label: "Wi-Fi" }) else {
+            assert false
+            return
+        }
+        assert sw.role == "switch"
+        assert sw.is_selected()
+        assert traits_is_selected(sw.traits.view_of())
+
+        // Landscape orientation frame rotation rotates portrait-space child coordinates cleanly.
+        let land_screen = AxScreen {
+            app: AxAppInfo { name: "Game", bundle_id: "com.example.game", pid: 7 },
+            elements: [
+                AxElement {
+                    id: "app",
+                    role: "application",
+                    frame: AxRect { x: 0.0, y: 0.0, width: 844.0, height: 390.0 },
+                },
+                AxElement {
+                    id: "btn",
+                    role: "button",
+                    label: "Play",
+                    frame: AxRect { x: 20.0, y: 700.0, width: 100.0, height: 40.0 },
+                },
+            ],
+            total_raw_nodes: 2u64,
+            screen_width: 844.0,
+            screen_height: 390.0,
+        }
+        assert land_screen.normalize_orientation_frames(90)
+        assert land_screen.elements[1].frame.x == 700.0
+        assert land_screen.elements[1].frame.y == 270.0
+        assert land_screen.elements[1].frame.width == 40.0
+        assert land_screen.elements[1].frame.height == 100.0
+    }
+}

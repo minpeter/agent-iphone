@@ -1,0 +1,873 @@
+/// OCR core types, UI elements, observation records, diffing, ref stabilization,
+/// target resolution, and Tesseract TSV parsing.
+namespace agent_iphone_vision
+
+pub const DARK_MODE_LUMA_THRESHOLD: f64 = 100.0
+pub const DEFAULT_TESSERACT_MIN_CONFIDENCE: f64 = 35.0
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bounds {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn Bounds.center_x(b: Bounds) -> i32 {
+    b.x + (b.width / 2)
+}
+
+pub fn Bounds.center_y(b: Bounds) -> i32 {
+    b.y + (b.height / 2)
+}
+
+pub fn Bounds.area(b: Bounds) -> i64 {
+    let w: i64 = if b.width > 0 { b.width.to_i64() } else { 0 }
+    let h: i64 = if b.height > 0 { b.height.to_i64() } else { 0 }
+    w * h
+}
+
+pub fn Bounds.offset(b: Bounds, dx: i32, dy: i32) -> Bounds {
+    Bounds {
+        x: b.x + dx,
+        y: b.y + dy,
+        width: b.width,
+        height: b.height,
+    }
+}
+
+pub fn Bounds.iou(a: Bounds, b: Bounds) -> f64 {
+    let ax1 = a.x.to_i64()
+    let ay1 = a.y.to_i64()
+    let ax2 = ax1 + (if a.width > 0 { a.width.to_i64() } else { 0 })
+    let ay2 = ay1 + (if a.height > 0 { a.height.to_i64() } else { 0 })
+    let bx1 = b.x.to_i64()
+    let by1 = b.y.to_i64()
+    let bx2 = bx1 + (if b.width > 0 { b.width.to_i64() } else { 0 })
+    let by2 = by1 + (if b.height > 0 { b.height.to_i64() } else { 0 })
+
+    let ix1 = std.num.max<i64>(ax1, bx1)
+    let iy1 = std.num.max<i64>(ay1, by1)
+    let ix2 = std.num.min<i64>(ax2, bx2)
+    let iy2 = std.num.min<i64>(ay2, by2)
+    if ix2 <= ix1 || iy2 <= iy1 {
+        return 0.0
+    }
+    let inter = ((ix2 - ix1) * (iy2 - iy1)).to_f64()
+    let area_a = a.area().to_f64()
+    let area_b = b.area().to_f64()
+    let union = area_a + area_b - inter
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UiElement {
+    pub ref_id: str = ""
+    pub text: str = ""
+    pub label: str = ""
+    pub role: str = "element"
+    pub bounds: Bounds = Bounds { x: 0, y: 0, width: 0, height: 0 }
+    pub confidence: f64 = 1.0
+    pub source: str = "ocr"
+    pub enabled: bool = true
+    pub identifier: str = ""
+    pub value: str = ""
+}
+
+pub fn UiElement.new(
+    ref_id: str,
+    label: str,
+    bounds: Bounds,
+    role: str,
+    confidence: f64,
+    source: str,
+) -> UiElement {
+    UiElement {
+        ref_id: ref_id.clone(),
+        text: label.clone(),
+        label: label.clone(),
+        role: role.clone(),
+        bounds: bounds,
+        confidence: confidence,
+        source: source.clone(),
+        enabled: true,
+        identifier: "",
+        value: "",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationGeometry {
+    pub width: u32 = 390u32
+    pub height: u32 = 844u32
+    pub source_width: u32 = 390u32
+    pub source_height: u32 = 844u32
+    pub orientation: str = "portrait"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationRecord {
+    pub observation_id: str = ""
+    pub image_sha256: str = ""
+    pub screenshot_path: str = ""
+    pub geometry: ObservationGeometry = ObservationGeometry {}
+    pub capture_method: str = ""
+    pub captured_at: str = ""
+    pub elements: Vec<UiElement> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ElementDiffItem {
+    pub ref_id: str
+    pub role: str
+    pub label: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ElementChangeItem {
+    pub ref_id: str
+    pub role: str
+    pub label: str
+    pub changes: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationDiff {
+    pub changed: bool = false
+    pub previous_observation_id: Option<str> = .None
+    pub added_labels: Vec<str> = []
+    pub removed_labels: Vec<str> = []
+    pub added: Vec<ElementDiffItem> = []
+    pub removed: Vec<ElementDiffItem> = []
+    pub modified: Vec<ElementChangeItem> = []
+    pub lines: Vec<str> = []
+}
+
+/// Format an observation ID (`obs_<seq>_<sha8>`) from a precomputed SHA-256 hex digest.
+pub fn format_observation_id(sha256_hex: str, seq: u64) -> str {
+    let short_sha = if sha256_hex.len() >= 8u64 { sha256_hex[0u64..8u64].clone() } else { sha256_hex.clone() }
+    "obs_${seq}_${short_sha}"
+}
+
+/// Build an observation ID (`obs_<seq>_<sha8>`) and full 64-hex SHA-256 via OpenSSL.
+pub fn make_observation_id(
+    image_bytes: [u8],
+    seq: u64,
+) -> (str, str) needs { agent_iphone_protocol.OpenSsl } fails { VisionError } {
+    let sha = try { agent_iphone_protocol.ossl_sha256_hex(image_bytes)? } catch {
+        e => fail VisionError.Execution { message: "sha256 failed: ${e.message}" }
+    }
+    (format_observation_id(sha, seq), move sha)
+}
+
+priv fn center_dist_f64(a: Bounds, b: Bounds) -> f64 {
+    let dx = (a.center_x() - b.center_x()).to_f64()
+    let dy = (a.center_y() - b.center_y()).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn parse_ref_number(ref_id: str) -> Option<u64> {
+    let s = ref_id.trim()
+    let start: u64 = 0u64
+    if start < s.len() && s.byte(start) == 64u8 { // '@'
+        start = start + 1u64
+    }
+    if start < s.len() && (s.byte(start) == 101u8 || s.byte(start) == 69u8) { // 'e' or 'E'
+        start = start + 1u64
+    }
+    if start >= s.len() {
+        return Option<u64>.None
+    }
+    let tail = s[start..s.len()].clone()
+    try { Option<u64>.Some(std.num.parse_u64(tail)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None
+    }
+}
+
+@derive(Copy)
+priv struct MatchCand {
+    score: f64
+    ci: u64
+    pi: u64
+}
+
+/// Preserve stable `@eN` refs across consecutive observations on the same screen.
+pub fn stabilize_element_refs(
+    prev: [UiElement],
+    mut curr: Vec<UiElement>,
+    mut next_ref_seq: u64,
+) {
+    if curr.len() == 0u64 {
+        return
+    }
+    if prev.len() == 0u64 {
+        next_ref_seq = 1u64
+        let i: u64 = 0u64
+        while i < curr.len() {
+            curr[i].ref_id = "@e$next_ref_seq"
+            next_ref_seq = next_ref_seq + 1u64
+            i = i + 1u64
+        }
+        return
+    }
+
+    let max_ext: i32 = 0
+    for pel in prev {
+        let ex = pel.bounds.x + pel.bounds.width
+        let ey = pel.bounds.y + pel.bounds.height
+        if ex > max_ext { max_ext = ex }
+        if ey > max_ext { max_ext = ey }
+    }
+    for cel in curr {
+        let ex = cel.bounds.x + cel.bounds.width
+        let ey = cel.bounds.y + cel.bounds.height
+        if ex > max_ext { max_ext = ex }
+        if ey > max_ext { max_ext = ey }
+    }
+    let ext_f = if max_ext > 0 { max_ext.to_f64() } else { 1000.0 }
+    let tol_id = std.f64.clamp(ext_f * 0.09, 60.0, 220.0)
+    let tol_lbl = std.f64.clamp(ext_f * 0.065, 45.0, 160.0)
+
+    let used_prev: Vec<bool> = Vec.filled(prev.len(), false)
+    let matched: Vec<i64> = Vec.filled(curr.len(), -1)
+
+    // Pass 1: exact (identifier, role) + nearest center <= tol_id.
+    let pass1: Vec<MatchCand> = []
+    let ci: u64 = 0u64
+    while ci < curr.len() {
+        let cid = curr[ci].identifier.trim()
+        if !cid.is_empty() {
+            let pi: u64 = 0u64
+            while pi < prev.len() {
+                if prev[pi].role == curr[ci].role && prev[pi].identifier.trim() == cid {
+                    let dist = center_dist_f64(curr[ci].bounds, prev[pi].bounds)
+                    if dist <= tol_id {
+                        pass1.push(MatchCand { score: dist, ci: ci, pi: pi })
+                    }
+                }
+                pi = pi + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    pass1.sort_by { a, b =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.ci != b.ci { a.ci.cmp(b.ci) }
+        else { a.pi.cmp(b.pi) }
+    }
+    for c in pass1 {
+        if matched[c.ci] < 0 && !used_prev[c.pi] {
+            matched[c.ci] = c.pi.to_i64()
+            used_prev[c.pi] = true
+        }
+    }
+
+    // Pass 2: exact (role, label) + spatial proximity (IoU >= 0.25 or dist <= tol_lbl).
+    let pass2: Vec<MatchCand> = []
+    ci = 0u64
+    while ci < curr.len() {
+        if matched[ci] < 0 {
+            let clbl = curr[ci].label.trim()
+            if !clbl.is_empty() {
+                let pi: u64 = 0u64
+                while pi < prev.len() {
+                    if !used_prev[pi]
+                        && prev[pi].role == curr[ci].role
+                        && eq_ignore_ascii_case(prev[pi].label.trim(), clbl)
+                    {
+                        let iou = curr[ci].bounds.iou(prev[pi].bounds)
+                        let dist = center_dist_f64(curr[ci].bounds, prev[pi].bounds)
+                        if iou >= 0.25 || dist <= tol_lbl {
+                            pass2.push(MatchCand { score: dist, ci: ci, pi: pi })
+                        }
+                    }
+                    pi = pi + 1u64
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    pass2.sort_by { a, b =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.ci != b.ci { a.ci.cmp(b.ci) }
+        else { a.pi.cmp(b.pi) }
+    }
+    for c in pass2 {
+        if matched[c.ci] < 0 && !used_prev[c.pi] {
+            matched[c.ci] = c.pi.to_i64()
+            used_prev[c.pi] = true
+        }
+    }
+
+    // Pass 3: same role + IoU >= 0.60 (highest IoU first).
+    let pass3: Vec<MatchCand> = []
+    ci = 0u64
+    while ci < curr.len() {
+        if matched[ci] < 0 {
+            let pi: u64 = 0u64
+            while pi < prev.len() {
+                if !used_prev[pi] && prev[pi].role == curr[ci].role {
+                    let iou = curr[ci].bounds.iou(prev[pi].bounds)
+                    if iou >= 0.60 {
+                        pass3.push(MatchCand { score: iou, ci: ci, pi: pi })
+                    }
+                }
+                pi = pi + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    pass3.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.ci != b.ci { a.ci.cmp(b.ci) }
+        else { a.pi.cmp(b.pi) }
+    }
+    for c in pass3 {
+        if matched[c.ci] < 0 && !used_prev[c.pi] {
+            matched[c.ci] = c.pi.to_i64()
+            used_prev[c.pi] = true
+        }
+    }
+
+    let match_count: u64 = 0u64
+    for m in matched {
+        if m >= 0 { match_count = match_count + 1u64 }
+    }
+    let denom = std.num.max<u64>(1u64, std.num.max<u64>(curr.len(), prev.len()))
+    if (match_count.to_f64() / denom.to_f64()) < 0.20 {
+        next_ref_seq = 1u64
+        let i: u64 = 0u64
+        while i < curr.len() {
+            curr[i].ref_id = "@e$next_ref_seq"
+            next_ref_seq = next_ref_seq + 1u64
+            i = i + 1u64
+        }
+        return
+    }
+
+    let max_seen: u64 = if next_ref_seq > 0u64 { next_ref_seq - 1u64 } else { 0u64 }
+    for pel in prev {
+        if parse_ref_number(pel.ref_id) is .Some(num) {
+            if num > max_seen { max_seen = num }
+        }
+    }
+    if next_ref_seq <= max_seen {
+        next_ref_seq = max_seen + 1u64
+    }
+
+    ci = 0u64
+    while ci < curr.len() {
+        if matched[ci] >= 0 {
+            let pi = matched[ci].to_u64()
+            curr[ci].ref_id = prev[pi].ref_id.clone()
+        } else {
+            curr[ci].ref_id = "@e$next_ref_seq"
+            next_ref_seq = next_ref_seq + 1u64
+        }
+        ci = ci + 1u64
+    }
+}
+
+pub fn diff_observations(
+    prev: Option<ObservationRecord>,
+    curr: ObservationRecord,
+) -> ObservationDiff {
+    let .Some(prev_rec) = prev else {
+        let added: Vec<ElementDiffItem> = []
+        let lines: Vec<str> = []
+        let seen = Set.new<str>()
+        let added_labels: Vec<str> = []
+        for e in curr.elements {
+            added.push(ElementDiffItem {
+                ref_id: e.ref_id.clone(),
+                role: e.role.clone(),
+                label: e.label.clone(),
+            })
+            if lines.len() < 40u64 {
+                lines.push("+ ${e.ref_id} [${e.role}] \"${e.label}\"")
+            }
+            if seen.insert(e.label.clone()) {
+                added_labels.push(e.label.clone())
+            }
+        }
+        if added.len() > 40u64 {
+            let more = added.len() - 40u64
+            lines.push("... (+$more more changes)")
+        }
+        return ObservationDiff {
+            changed: true,
+            previous_observation_id: Option<str>.None,
+            added_labels: move added_labels,
+            removed_labels: [],
+            added: move added,
+            removed: [],
+            modified: [],
+            lines: move lines,
+        }
+    }
+
+    let prev_labels = Set.new<str>()
+    for e in prev_rec.elements {
+        let _ = prev_labels.insert(e.label.clone())
+    }
+    let curr_labels = Set.new<str>()
+    for e in curr.elements {
+        let _ = curr_labels.insert(e.label.clone())
+    }
+
+    let seen_added = Set.new<str>()
+    let added_labels: Vec<str> = []
+    for e in curr.elements {
+        if !prev_labels.contains(e.label) && seen_added.insert(e.label.clone()) {
+            added_labels.push(e.label.clone())
+        }
+    }
+    let seen_removed = Set.new<str>()
+    let removed_labels: Vec<str> = []
+    for e in prev_rec.elements {
+        if !curr_labels.contains(e.label) && seen_removed.insert(e.label.clone()) {
+            removed_labels.push(e.label.clone())
+        }
+    }
+
+    let prev_by_ref = Map.new<str, u64>()
+    let pi: u64 = 0u64
+    while pi < prev_rec.elements.len() {
+        prev_by_ref.insert(prev_rec.elements[pi].ref_id.clone(), pi)
+        pi = pi + 1u64
+    }
+    let curr_by_ref = Set.new<str>()
+    for e in curr.elements {
+        let _ = curr_by_ref.insert(e.ref_id.clone())
+    }
+
+    let added: Vec<ElementDiffItem> = []
+    let removed: Vec<ElementDiffItem> = []
+    let modified: Vec<ElementChangeItem> = []
+    let lines: Vec<str> = []
+
+    for el in curr.elements {
+        match prev_by_ref.lookup(el.ref_id) {
+            .None => {
+                added.push(ElementDiffItem {
+                    ref_id: el.ref_id.clone(),
+                    role: el.role.clone(),
+                    label: el.label.clone(),
+                })
+                if lines.len() < 40u64 {
+                    lines.push("+ ${el.ref_id} [${el.role}] \"${el.label}\"")
+                }
+            }
+            .Some(old_idx) => {
+                let old = prev_rec.elements.get_view(old_idx)
+                if old is .Some(o) {
+                    let changes: Vec<str> = []
+                    if o.label != el.label {
+                        changes.push("label \"${o.label}\" -> \"${el.label}\"")
+                    }
+                    if o.value != el.value {
+                        changes.push("value \"${o.value}\" -> \"${el.value}\"")
+                    }
+                    if o.role != el.role {
+                        changes.push("role ${o.role} -> ${el.role}")
+                    }
+                    let bh = std.num.max<i32>(o.bounds.height, 1)
+                    let move_thresh = std.f64.clamp(bh.to_f64() * 0.4, 16.0, 48.0)
+                    if center_dist_f64(o.bounds, el.bounds) > move_thresh {
+                        changes.push("moved (${o.bounds.center_x()},${o.bounds.center_y()}) -> (${el.bounds.center_x()},${el.bounds.center_y()})")
+                    }
+                    if changes.len() > 0u64 {
+                        if lines.len() < 40u64 {
+                            let joined = std.text.join(changes, ", ")
+                            lines.push("~ ${el.ref_id} [${el.role}] \"${el.label}\": $joined")
+                        }
+                        modified.push(ElementChangeItem {
+                            ref_id: el.ref_id.clone(),
+                            role: el.role.clone(),
+                            label: el.label.clone(),
+                            changes: move changes,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    for old in prev_rec.elements {
+        if !curr_by_ref.contains(old.ref_id) {
+            removed.push(ElementDiffItem {
+                ref_id: old.ref_id.clone(),
+                role: old.role.clone(),
+                label: old.label.clone(),
+            })
+            if lines.len() < 40u64 {
+                lines.push("- ${old.ref_id} [${old.role}] \"${old.label}\"")
+            }
+        }
+    }
+
+    let total_changes = added.len() + removed.len() + modified.len()
+    if total_changes > 40u64 {
+        let more = total_changes - 40u64
+        lines.push("... (+$more more changes)")
+    }
+
+    let changed = prev_rec.image_sha256 != curr.image_sha256 || total_changes > 0u64
+    ObservationDiff {
+        changed: changed,
+        previous_observation_id: Option<str>.Some(prev_rec.observation_id.clone()),
+        added_labels: move added_labels,
+        removed_labels: move removed_labels,
+        added: move added,
+        removed: move removed,
+        modified: move modified,
+        lines: move lines,
+    }
+}
+
+priv struct TsvWord {
+    left: i32
+    top: i32
+    width: i32
+    height: i32
+    conf: f64
+    text: str
+}
+
+priv struct TsvLineGroup {
+    key: str
+    words: Vec<TsvWord>
+}
+
+priv struct TsvLineItem {
+    y1: i32
+    x1: i32
+    bounds: Bounds
+    label: str
+    conf: f64
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    try {
+        let v = std.num.parse_i64(s.trim())?
+        if v < -2_147_483_648 || v > 2_147_483_647 {
+            Option<i32>.None
+        } else {
+            Option<i32>.Some(v.to_i32())
+        }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option<i32>.None
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option<f64>.Some(std.num.parse_f64(s.trim())?) } catch {
+        std.Malformed { .. } => Option<f64>.None
+    }
+}
+
+/// Group Tesseract TSV words by `(block_num, par_num, line_num)` into clickable `@e1..@eN` elements.
+pub fn parse_tesseract_tsv(tsv_text: str, min_confidence: f64) -> Vec<UiElement> {
+    let lines = tsv_text.lines()
+    if lines.len() == 0u64 {
+        return []
+    }
+    let header_parts = lines[0u64].split("\t")
+    let c_blk: i64 = -1
+    let c_par: i64 = -1
+    let c_line: i64 = -1
+    let c_l: i64 = -1
+    let c_t: i64 = -1
+    let c_w: i64 = -1
+    let c_h: i64 = -1
+    let c_conf: i64 = -1
+    let c_txt: i64 = -1
+
+    let hi: u64 = 0u64
+    while hi < header_parts.len() {
+        let name = header_parts[hi].trim()
+        if name == "block_num" { c_blk = hi.to_i64() }
+        else if name == "par_num" { c_par = hi.to_i64() }
+        else if name == "line_num" { c_line = hi.to_i64() }
+        else if name == "left" { c_l = hi.to_i64() }
+        else if name == "top" { c_t = hi.to_i64() }
+        else if name == "width" { c_w = hi.to_i64() }
+        else if name == "height" { c_h = hi.to_i64() }
+        else if name == "conf" { c_conf = hi.to_i64() }
+        else if name == "text" { c_txt = hi.to_i64() }
+        hi = hi + 1u64
+    }
+
+    if c_blk < 0 || c_par < 0 || c_line < 0 || c_l < 0 || c_t < 0 || c_w < 0 || c_h < 0 || c_conf < 0 || c_txt < 0 {
+        return []
+    }
+
+    let u_blk = c_blk.to_u64()
+    let u_par = c_par.to_u64()
+    let u_line = c_line.to_u64()
+    let u_l = c_l.to_u64()
+    let u_t = c_t.to_u64()
+    let u_w = c_w.to_u64()
+    let u_h = c_h.to_u64()
+    let u_conf = c_conf.to_u64()
+    let u_txt = c_txt.to_u64()
+
+    let max_col = std.num.max<u64>(
+        u_txt,
+        std.num.max<u64>(
+            std.num.max<u64>(u_blk, std.num.max<u64>(u_par, u_line)),
+            std.num.max<u64>(std.num.max<u64>(u_l, u_t), std.num.max<u64>(u_w, std.num.max<u64>(u_h, u_conf))),
+        ),
+    )
+
+    let groups: Vec<TsvLineGroup> = []
+    let group_idx = Map.new<str, u64>()
+
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let parts = lines[li].split("\t")
+        if parts.len() > max_col {
+            let text = parts[u_txt].trim()
+            if !text.is_empty() {
+                let maybe_conf = parse_f64_opt(parts[u_conf])
+                if maybe_conf is .Some(conf) && conf >= min_confidence {
+                    let mb = parse_i32_opt(parts[u_blk])
+                    let mp = parse_i32_opt(parts[u_par])
+                    let ml = parse_i32_opt(parts[u_line])
+                    let mlx = parse_i32_opt(parts[u_l])
+                    let mty = parse_i32_opt(parts[u_t])
+                    let mw = parse_i32_opt(parts[u_w])
+                    let mh = parse_i32_opt(parts[u_h])
+                    if mb is .Some(blk) && mp is .Some(par) && ml is .Some(ln)
+                        && mlx is .Some(left) && mty is .Some(top)
+                        && mw is .Some(width) && mh is .Some(height)
+                        && width > 0 && height > 0
+                    {
+                        let key = "${blk}:${par}:${ln}"
+                        let word = TsvWord {
+                            left: left,
+                            top: top,
+                            width: width,
+                            height: height,
+                            conf: conf,
+                            text: text.clone(),
+                        }
+                        match group_idx.lookup(key) {
+                            .Some(idx) => {
+                                groups[idx].words.push(move word)
+                            }
+                            .None => {
+                                let idx = groups.len()
+                                group_idx.insert(key.clone(), idx)
+                                groups.push(TsvLineGroup { key: move key, words: [move word] })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+
+    let raw_items: Vec<TsvLineItem> = []
+    for g in move groups {
+        let words = move g.words
+        if words.len() == 0u64 { continue }
+        words.sort_by { a, b => a.left.cmp(b.left) }
+        let x1 = words[0u64].left
+        let y1 = words[0u64].top
+        let x2 = words[0u64].left + words[0u64].width
+        let y2 = words[0u64].top + words[0u64].height
+        let conf_sum = 0.0
+        let tokens: Vec<str> = []
+        for w in words {
+            if w.left < x1 { x1 = w.left }
+            if w.top < y1 { y1 = w.top }
+            if w.left + w.width > x2 { x2 = w.left + w.width }
+            if w.top + w.height > y2 { y2 = w.top + w.height }
+            conf_sum = conf_sum + w.conf
+            tokens.push(w.text.clone())
+        }
+        let avg_conf = std.f64.round((conf_sum / words.len().to_f64()) * 10.0) / 10.0
+        let label = std.text.join(tokens, " ")
+        raw_items.push(TsvLineItem {
+            y1: y1,
+            x1: x1,
+            bounds: Bounds {
+                x: x1,
+                y: y1,
+                width: std.num.max<i32>(1, x2 - x1),
+                height: std.num.max<i32>(1, y2 - y1),
+            },
+            label: move label,
+            conf: avg_conf,
+        })
+    }
+
+    raw_items.sort_by { a, b =>
+        let ba = div_euclid_i32(a.y1, 16)
+        let bb = div_euclid_i32(b.y1, 16)
+        if ba != bb { ba.cmp(bb) }
+        else if a.x1 != b.x1 { a.x1.cmp(b.x1) }
+        else { a.y1.cmp(b.y1) }
+    }
+
+    let out: Vec<UiElement> = []
+    let idx: u64 = 1u64
+    for item in move raw_items {
+        out.push(UiElement.new(
+            "@e$idx",
+            item.label,
+            item.bounds,
+            "text",
+            item.conf,
+            "ocr",
+        ))
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn normalize_target_label(s: str) -> str {
+    ascii_lower(collapse_ws(s))
+}
+
+priv fn strip_switch_state_suffix(s: str) -> str {
+    if s.ends_with(" (on)") {
+        return s[0u64..s.len() - 5u64].trim()
+    }
+    if s.ends_with(" (off)") {
+        return s[0u64..s.len() - 6u64].trim()
+    }
+    s.clone()
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn role_matches_opt(el: UiElement, role_filter: Option<str>) -> bool {
+    match role_filter {
+        .None => true
+        .Some(rf) => eq_ignore_ascii_case(el.role, rf)
+    }
+}
+
+/// Resolve an element from an observation by `@eN` (or `@eN#gM`) ref, identifier, or label (+ optional role).
+pub fn resolve_element_target(
+    elements: [UiElement],
+    ref_id: Option<str>,
+    label: Option<str>,
+    identifier: Option<str>,
+    role: Option<str>,
+) -> Option<UiElement> {
+    if ref_id is .Some(r_raw) {
+        let trimmed = r_raw.trim()
+        if !trimmed.is_empty() {
+            // Strip optional `#gN` generation suffix (e.g. `@e5#g3` -> `@e5`).
+            let parts = trimmed.split("#")
+            let r = if parts.len() > 0u64 { parts[0u64].trim() } else { trimmed }
+            let normalized = if r.starts_with("@") {
+                r.clone()
+            } else if is_all_ascii_digits(r) {
+                let parsed = try { std.num.parse_u64(r)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return Option<UiElement>.None
+                }
+                "@e$parsed"
+            } else {
+                "@$r"
+            }
+            for e in elements {
+                if eq_ignore_ascii_case(e.ref_id, normalized) {
+                    return Option<UiElement>.Some(e.clone())
+                }
+            }
+        }
+    }
+
+    let role_filter: Option<str> = match role {
+        .Some(r) => {
+            let t = ascii_lower(r.trim())
+            if t.is_empty() { Option<str>.None } else { Option<str>.Some(move t) }
+        }
+        .None => Option<str>.None
+    }
+
+    if identifier is .Some(id_raw) {
+        let id_q = id_raw.trim()
+        if !id_q.is_empty() {
+            for e in elements {
+                if e.identifier == id_q && role_matches_opt(e, role_filter) {
+                    return Option<UiElement>.Some(e.clone())
+                }
+            }
+        }
+    }
+
+    if label is .Some(lbl_raw) {
+        let lbl_q = lbl_raw.trim()
+        if !lbl_q.is_empty() {
+            let q_norm = normalize_target_label(lbl_q)
+            // 1. Exact normalized match.
+            for e in elements {
+                if role_matches_opt(e, role_filter) && normalize_target_label(e.label) == q_norm {
+                    return Option<UiElement>.Some(e.clone())
+                }
+            }
+            // 2. Exact match after stripping trailing ` (ON)` / ` (OFF)` switch state tags.
+            for e in elements {
+                if role_matches_opt(e, role_filter) {
+                    let norm = normalize_target_label(e.label)
+                    if strip_switch_state_suffix(norm) == q_norm {
+                        return Option<UiElement>.Some(e.clone())
+                    }
+                }
+            }
+            // 3. Ranked fallback: prefix > whole-word > shortest substring.
+            let best_idx: i64 = -1
+            let best_tier: u8 = 255u8
+            let best_len: u64 = 18_446_744_073_709_551_615u64
+            let ei: u64 = 0u64
+            while ei < elements.len() {
+                if role_matches_opt(elements[ei], role_filter) {
+                    let norm = normalize_target_label(elements[ei].label)
+                    if norm.contains(q_norm) {
+                        let tier: u8 = if norm.starts_with(q_norm) {
+                            0u8
+                        } else {
+                            let words = norm.split(" ")
+                            let exact_word = for w in words {
+                                if w == q_norm {
+                                    break true
+                                }
+                            } else { false }
+                            if exact_word { 1u8 } else { 2u8 }
+                        }
+                        let nlen = norm.len()
+                        if best_idx < 0 || tier < best_tier || (tier == best_tier && nlen < best_len) {
+                            best_idx = ei.to_i64()
+                            best_tier = tier
+                            best_len = nlen
+                        }
+                    }
+                }
+                ei = ei + 1u64
+            }
+            if best_idx >= 0 {
+                return Option<UiElement>.Some(elements[best_idx.to_u64()].clone())
+            }
+        }
+    }
+
+    Option<UiElement>.None
+}

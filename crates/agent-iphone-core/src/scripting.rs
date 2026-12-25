@@ -19,7 +19,101 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
-use crate::service::{ObserveOptions, PhoneAction, PhoneClient, WaitOptions};
+use crate::service::{ObserveOptions, PhoneAction, PhoneClient, ReadOptions, WaitOptions};
+
+/// Runtime progressive discovery documentation for QuickJS Code Mode (`phone.help([topic])`).
+pub fn quickjs_api_help(topic: Option<&str>) -> String {
+    let key = topic
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("phone.").to_ascii_lowercase());
+    match key.as_deref() {
+        None => [
+            "// agent-iphone QuickJS Code Mode SDK (all methods are SYNCHRONOUS — no async/await)",
+            "interface PhoneSDK {",
+            "  status(): DeviceStatus;",
+            "  read(opts?: { format?: 'json'|'tree'|'diff', query?: string, scope?: string, interactive?: boolean, max_depth?: number, max_age_ms?: number, auto_settle_ms?: number, app_only?: boolean, full?: boolean, fallback?: 'auto'|'vision'|'ocr' }): ReadResult;",
+            "  readTree(opts?: { diff?: boolean, query?: string, scope?: string, interactive?: boolean, max_depth?: number, max_age_ms?: number, include_bounds?: boolean }): TreeReadResult;",
+            "  observe(opts?: { elements_mode?: 'auto'|'ax'|'vision'|'ocr'|'hybrid'|'none', format?: 'json'|'tree'|'diff', query?: string, interactive?: boolean, som?: boolean, point_coords?: boolean, auto_settle_ms?: number }): PhoneObservation;",
+            "  find(selector: string | SelectorObj): FindResult;",
+            "  tap(target: string | Handle | ActReq): ActResult;",
+            "  doubleTap(target, opts?): ActResult;",
+            "  longPress(target, opts?): ActResult;",
+            "  fill(target, text: string, opts?): ActResult;",
+            "  type(text: string, opts?): ActResult;",
+            "  swipe(direction: 'up'|'down'|'left'|'right', opts?): ActResult;",
+            "  scroll(direction, opts?): ActResult;",
+            "  scrollUntil(until: string | Condition, opts?): ActResult;",
+            "  axAction(target, ax_action?: 'activate'|'increment'|'decrement'|'scroll_to_visible', opts?): ActResult;",
+            "  act(req: PhoneAction): ActResult;",
+            "  wait(opts: string | { text?: string, label?: string, timeout?: number }): WaitResult;",
+            "  open(app: string, opts?): ActResult; // alias: launch(bundle_id, opts?)",
+            "  terminate(bundle_id: string, opts?): ActResult;",
+            "  openUrl(uri: string, opts?): ActResult;",
+            "  home(opts?): ActResult; button(btn): ActResult; key(key, count?): ActResult;",
+            "  apps(opts?: string | { query?: string }): AppList;",
+            "  alertStatus(): AlertStatus; handleAlert(opts?): ActResult;",
+            "  clipboardGet(): Clipboard; clipboardSet(text): ActResult;",
+            "  liveActivities(): LiveActivities; sleep(ms: number): boolean; log(...args): null;",
+            "  isValidHandle(el): boolean; isValidRef(refStr: string): boolean;",
+            "  help(topic?: string): string;",
+            "}",
+            "// Tip: call phone.help('readTree'), phone.help('read'), phone.help('tap'), phone.help('fill'), phone.help('observe'), or phone.help('axAction') for focused examples.",
+        ]
+        .join("\n"),
+        Some("read" | "readtree" | "tree" | "diff") => [
+            "phone.read(opts?) / phone.readTree(opts?)",
+            "  Reads the live iOS Accessibility tree. Defaults to fresh (max_age_ms=0) after any mutation.",
+            "  Options: format ('json'|'tree'|'diff'), query, scope, interactive, max_depth, max_age_ms, auto_settle_ms, app_only, full, include_bounds, fallback.",
+            "Example:",
+            "  const initial = phone.readTree({ interactive: true });",
+            "  phone.tap({ label: 'Wi-Fi' });",
+            "  const delta = phone.readTree({ diff: true }); // compact +/-/~ diff, fresh post-mutation",
+        ]
+        .join("\n"),
+        Some("observe") => [
+            "phone.observe(opts?)",
+            "  Captures screen + elements (inline image omitted inside scripts). Supports format: 'tree'|'diff'|'json', query, scope, interactive, auto_settle_ms.",
+            "Example:",
+            "  const obs = phone.observe({ elements_mode: 'auto', format: 'tree', interactive: true });",
+            "  phone.log(obs.tree);",
+        ]
+        .join("\n"),
+        Some("tap" | "doubletap" | "longpress" | "act") => [
+            "phone.tap(target) / phone.act(req)",
+            "  Taps a minted handle, '@eN' ref, selector string, or full PhoneAction object.",
+            "Example:",
+            "  const r = phone.readTree({ query: 'General' });",
+            "  phone.tap({ label: 'General', observe_after: true });",
+        ]
+        .join("\n"),
+        Some("fill" | "type") => [
+            "phone.fill(target, text, opts?) / phone.type(text, opts?)",
+            "  Focuses target field and enters text (with optional clear/verify options).",
+            "Example:",
+            "  phone.fill({ label: 'Search' }, 'Wi-Fi');",
+        ]
+        .join("\n"),
+        Some("axaction") => [
+            "phone.axAction(target, ax_action?, opts?)",
+            "  Invokes native iOS accessibility action directly ('activate', 'increment', 'decrement', 'scroll_to_visible').",
+            "Example:",
+            "  phone.axAction('Wi-Fi', 'activate');",
+        ]
+        .join("\n"),
+        Some("wait" | "scrolluntil") => [
+            "phone.wait(opts) / phone.scrollUntil(until, opts?)",
+            "  Polls until text/label appears or scrolls until a condition matches.",
+            "Example:",
+            "  phone.wait({ label: 'Bluetooth', timeout: 5 });",
+            "  phone.scrollUntil('Privacy', { direction: 'down', max_scrolls: 6 });",
+        ]
+        .join("\n"),
+        Some(other) => format!(
+            "No dedicated help topic for '{other}'. Call phone.help() for the full SDK index or try 'readTree', 'read', 'observe', 'tap', 'fill', 'axAction', or 'wait'."
+        ),
+    }
+}
 
 /// Default QuickJS CPU time slice duration before yielding / checking sandbox invariants.
 pub const DEFAULT_CPU_SLICE_MS: u64 = 60;
@@ -373,7 +467,7 @@ fn run_script_blocking(
             return true;
         }
         if abort_on_taint && client_irq.is_tainted() {
-            *taint_reason_irq.lock().unwrap() =
+            *taint_reason_irq.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some("session is tainted (ActionEffect::Unknown)".to_string());
             taint_aborted_irq.store(true, Ordering::Release);
             return true;
@@ -384,7 +478,7 @@ fn run_script_blocking(
                 let msg = reason
                     .map(|r| format!("session paused for human takeover ({r})"))
                     .unwrap_or_else(|| "session paused for human takeover".to_string());
-                *taint_reason_irq.lock().unwrap() = Some(msg);
+                *taint_reason_irq.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                 taint_aborted_irq.store(true, Ordering::Release);
                 return true;
             }
@@ -394,10 +488,10 @@ fn run_script_blocking(
         }
         // Configurable CPU time-slice check (default 60ms)
         let now = Instant::now();
-        let mut slice_start = slice_started_irq.lock().unwrap();
+        let mut slice_start = slice_started_irq.lock().unwrap_or_else(|e| e.into_inner());
         let slice_elapsed = now.saturating_duration_since(*slice_start);
         if slice_elapsed >= slice_duration {
-            let mut total_cpu = acc_cpu_irq.lock().unwrap();
+            let mut total_cpu = acc_cpu_irq.lock().unwrap_or_else(|e| e.into_inner());
             *total_cpu += slice_elapsed;
             *slice_start = now;
             if let Some(budget_ms) = max_cpu_ms {
@@ -419,6 +513,7 @@ fn run_script_blocking(
 
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_refs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mutated_since_read = Arc::new(AtomicBool::new(false));
     let session_key = opts.session_key.clone();
 
     let eval_result: CoreResult<Value> = ctx.with(|ctx| {
@@ -438,6 +533,7 @@ fn run_script_blocking(
         let client_cb = Arc::clone(&client);
         let logs_cb = Arc::clone(&logs);
         let refs_cb = Arc::clone(&observed_refs);
+        let mutated_cb = Arc::clone(&mutated_since_read);
         let handle_cb = handle.clone();
         let sk_cb = session_key.clone();
         let cancelled_cb = Arc::clone(&cancelled);
@@ -452,7 +548,7 @@ fn run_script_blocking(
                 return serde_json::json!({ "__taint_abort": true, "__err": "script aborted due to taint/pause" }).to_string();
             }
             if abort_on_taint && client_cb.is_tainted() {
-                *taint_reason_cb.lock().unwrap() =
+                *taint_reason_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some("session is tainted (ActionEffect::Unknown)".to_string());
                 taint_aborted_cb.store(true, Ordering::Release);
                 return serde_json::json!({ "__taint_abort": true, "__err": "session is tainted" }).to_string();
@@ -463,7 +559,7 @@ fn run_script_blocking(
                     let msg = reason
                         .map(|r| format!("session paused for human takeover ({r})"))
                         .unwrap_or_else(|| "session paused for human takeover".to_string());
-                    *taint_reason_cb.lock().unwrap() = Some(msg.clone());
+                    *taint_reason_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
                     taint_aborted_cb.store(true, Ordering::Release);
                     return serde_json::json!({ "__taint_abort": true, "__err": msg }).to_string();
                 }
@@ -476,12 +572,16 @@ fn run_script_blocking(
             }
             let parsed: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
             let res: CoreResult<Value> = match method.as_str() {
+                "help" => {
+                    let topic = parsed.as_str().or_else(|| parsed.get("topic").and_then(Value::as_str));
+                    Ok(Value::String(quickjs_api_help(topic)))
+                }
                 "log" => {
                     let msg = parsed
                         .as_str()
                         .map(ToString::to_string)
                         .unwrap_or_else(|| parsed.to_string());
-                    logs_cb.lock().unwrap().push(msg);
+                    logs_cb.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
                     Ok(Value::Null)
                 }
                 "sleep" => {
@@ -525,21 +625,27 @@ fn run_script_blocking(
                         },
                     );
                     if let Ok(ref val) = out {
-                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                        mutated_cb.store(false, Ordering::Release);
+                        collect_observed_refs(
+                            val,
+                            &mut refs_cb.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
                     }
                     out
                 }
                 "read" => {
-                    let full = parsed.get("full").and_then(Value::as_bool).unwrap_or(false);
-                    let app_only = parsed.get("app_only").and_then(Value::as_bool).unwrap_or(false);
-                    let off = parsed
-                        .get("include_offscreen")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let fallback = parsed
-                        .get("fallback")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    let mut read_opts: ReadOptions =
+                        serde_json::from_value(parsed).unwrap_or_default();
+                    // Honor caller-supplied `max_age_ms`. When omitted, force a fresh read
+                    // (`Some(0)`) after any mutation in this script session so post-tap reads
+                    // never return stale cached AX trees (`R17 P1-3`).
+                    if read_opts.max_age_ms.is_none() {
+                        read_opts.max_age_ms = if mutated_cb.load(Ordering::Acquire) {
+                            Some(0)
+                        } else {
+                            Some(1500)
+                        };
+                    }
                     let out = run_host_future(
                         &handle_cb,
                         &cancelled_cb,
@@ -547,17 +653,14 @@ fn run_script_blocking(
                         deadline,
                         force_require_passkey,
                         parent_traj_ctx,
-                        client_cb.read_with_fallback(
-                            app_only,
-                            off,
-                            full,
-                            false,
-                            Some(1500),
-                            fallback.as_deref(),
-                        ),
+                        client_cb.read_with_options(&read_opts),
                     );
                     if let Ok(ref val) = out {
-                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                        mutated_cb.store(false, Ordering::Release);
+                        collect_observed_refs(
+                            val,
+                            &mut refs_cb.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
                     }
                     out
                 }
@@ -573,13 +676,19 @@ fn run_script_blocking(
                         client_cb.find(sel, false, None),
                     );
                     if let Ok(ref val) = out {
-                        collect_observed_refs(val, &mut refs_cb.lock().unwrap());
+                        collect_observed_refs(
+                            val,
+                            &mut refs_cb.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
                     }
                     out
                 }
                 "is_valid_ref" => {
                     let r = parsed.as_str().unwrap_or("").trim();
-                    let valid = refs_cb.lock().unwrap().contains(r);
+                    let valid = refs_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(r);
                     Ok(Value::Bool(valid))
                 }
                 "wait" => {
@@ -658,7 +767,12 @@ fn run_script_blocking(
                     if validate_refs {
                         if let Some(ref el_ref) = act.element_ref {
                             let trimmed = el_ref.trim();
-                            if !trimmed.is_empty() && !refs_cb.lock().unwrap().contains(trimmed) {
+                            if !trimmed.is_empty()
+                                && !refs_cb
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(trimmed)
+                            {
                                 return serde_json::json!({
                                     "__err": format!(
                                         "INVALID_ELEMENT_REF: ref {trimmed:?} was not minted by observe()/read()/find() in this script session."
@@ -668,6 +782,12 @@ fn run_script_blocking(
                             }
                         }
                     }
+                    let is_mutating_act = act
+                        .action
+                        .as_deref()
+                        .or(act.kind.as_deref())
+                        .map(crate::policy::normalize_action_name)
+                        .is_none_or(|name| !crate::policy::READ_ONLY_ACTIONS.contains(&name));
                     act.session_key = sk_cb.clone();
                     let out = run_host_future(
                         &handle_cb,
@@ -678,12 +798,18 @@ fn run_script_blocking(
                         parent_traj_ctx,
                         client_cb.act(&act),
                     );
+                    if out.is_ok() && is_mutating_act {
+                        mutated_cb.store(true, Ordering::Release);
+                    }
                     if abort_on_taint && client_cb.is_tainted() {
                         let reason =
                             "action left session tainted (ActionEffect::Unknown)".to_string();
-                        *taint_reason_cb.lock().unwrap() = Some(reason.clone());
+                        *taint_reason_cb.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(reason.clone());
                         taint_aborted_cb.store(true, Ordering::Release);
-                        *slice_started_cb.lock().unwrap() = Instant::now();
+                        *slice_started_cb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
                         return serde_json::json!({
                             "__taint_abort": true,
                             "__err": reason,
@@ -698,11 +824,13 @@ fn run_script_blocking(
                 )),
             };
             // Reset JS CPU slice timer after returning from host async work
-            *slice_started_cb.lock().unwrap() = Instant::now();
+            *slice_started_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
             if taint_aborted_cb.load(Ordering::Acquire) {
                 let reason = taint_reason_cb
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| "script aborted due to taint/pause".to_string());
                 return serde_json::json!({
@@ -740,6 +868,7 @@ fn run_script_blocking(
                 }
                 if (Array.isArray(obj.elements)) __mintHandles(obj.elements);
                 if (Array.isArray(obj.matches)) __mintHandles(obj.matches);
+                if (Array.isArray(obj.refs)) __mintHandles(obj.refs);
                 return obj;
             }
             function __unwrap(raw) {
@@ -756,8 +885,14 @@ fn run_script_blocking(
             }
             globalThis.phone = {
                 status() { return __unwrap(__hostCall("status", "{}")); },
+                help(topic) { return __unwrap(__hostCall("help", JSON.stringify(topic ?? null))); },
                 observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", JSON.stringify(opts || {})))); },
                 read(opts) { return __mintHandles(__unwrap(__hostCall("read", JSON.stringify(opts || {})))); },
+                readTree(opts) {
+                    const o = Object.assign({}, opts || {});
+                    if (!o.format) o.format = o.diff ? "diff" : "tree";
+                    return this.read(o);
+                },
                 find(selector) { return __mintHandles(__unwrap(__hostCall("find", JSON.stringify({ selector })))); },
                 isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
                 isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", JSON.stringify(String(refStr || "")))); },
@@ -864,7 +999,7 @@ fn run_script_blocking(
             if taint_aborted.load(Ordering::Acquire) {
                 let reason = taint_abort_reason
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| "session tainted or paused".to_string());
                 return CoreError::coded(
@@ -880,7 +1015,7 @@ fn run_script_blocking(
             if taint_aborted.load(Ordering::Acquire) {
                 let reason = taint_abort_reason
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| "session tainted or paused".to_string());
                 return CoreError::coded(
@@ -947,7 +1082,7 @@ fn run_script_blocking(
             "Remove `async`/`await` and Promise callbacks — all `phone.*` APIs execute synchronously.",
         ));
     }
-    let collected_logs = logs.lock().unwrap().clone();
+    let collected_logs = logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(ScriptRunResult {
         ok: true,
         value,
@@ -1293,5 +1428,52 @@ mod tests {
         );
         assert_eq!(res.value["waitOk"], true);
         assert_eq!(res.value["liveOk"], true);
+    }
+
+    #[tokio::test]
+    async fn script_help_read_tree_and_fresh_post_mutation_read_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = crate::policy::ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = Arc::new(
+            PhoneClient::new(
+                Arc::new(crate::backend::MockPhoneBackend::default()),
+                policy,
+            )
+            .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+
+        let code = r#"
+            const indexHelp = phone.help();
+            const treeHelp = phone.help("readTree");
+            const tree1 = phone.readTree({ interactive: true });
+            const filtered = phone.readTree({ query: "General" });
+            phone.tap({ label: "General" });
+            // Post-mutation readTree({ diff: true }) must default fresh (max_age_ms=0)
+            const delta = phone.readTree({ diff: true });
+            const explicitFresh = phone.read({ max_age_ms: 0, format: "tree" });
+            ({
+                hasSdkHeader: indexHelp.includes("interface PhoneSDK"),
+                hasReadTreeDoc: treeHelp.includes("phone.readTree"),
+                tree1Format: tree1.format,
+                tree1HasText: typeof tree1.tree === "string" && tree1.tree.length > 0,
+                filteredHasGeneral: filtered.tree.includes("General"),
+                deltaFormat: delta.format,
+                deltaGen: delta.generation,
+                explicitFreshOk: explicitFresh.ok && explicitFresh.format === "tree",
+            });
+        "#;
+        let res = run_script(client, code.to_string(), ScriptRunOptions::default())
+            .await
+            .expect("help + readTree + fresh read should succeed");
+        assert!(res.ok);
+        assert_eq!(res.value["hasSdkHeader"], true);
+        assert_eq!(res.value["hasReadTreeDoc"], true);
+        assert_eq!(res.value["tree1Format"], "tree");
+        assert_eq!(res.value["tree1HasText"], true);
+        assert_eq!(res.value["filteredHasGeneral"], true);
+        assert_eq!(res.value["deltaFormat"], "diff");
+        assert!(res.value["deltaGen"].as_u64().unwrap_or(0) >= 2);
+        assert_eq!(res.value["explicitFreshOk"], true);
     }
 }

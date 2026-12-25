@@ -11,6 +11,7 @@ pub mod macos_vision;
 pub mod ocr;
 pub mod onnx_vision;
 pub mod otp_redact;
+pub mod quality;
 pub mod som;
 pub mod wireframe;
 
@@ -48,9 +49,9 @@ pub use ocr::{
     BackendProbeStatus, Bounds, ElementChangeItem, ElementDiffItem, ElementsMode, ObservationDiff,
     ObservationGeometry, ObservationRecord, OcrBackendKind, OcrEngine, OcrFallbackDiagnostics,
     OcrOptions, Point2i, TesseractEngine, TesseractInfo, UiElement, choose_ocr_lang,
-    detect_tesseract_info, diagnose_ocr_backends, diff_observations, make_observation_id,
-    merge_ocr_elements, parse_tesseract_tsv, recover_bottom_tab_bar_slots, resolve_element_target,
-    sha256_hex, stabilize_element_refs,
+    detect_tesseract_info, diagnose_ocr_backends, diff_observations, is_interactive_ui_role,
+    make_observation_id, merge_ocr_elements, parse_tesseract_tsv, recover_bottom_tab_bar_slots,
+    resolve_element_target, sha256_hex, stabilize_element_refs,
 };
 pub use onnx_vision::{
     AETHER_DYNAMIC_MIN_SIDE, AETHER_DYNAMIC_STRIDE, AETHER_MAX_SIDE_ENV, AETHER_UI_CONF_ENV,
@@ -92,10 +93,15 @@ pub use otp_redact::{
     find_otp_code_spans, redact_otp_boxes_in_image, redact_otp_boxes_in_rgb,
     redact_otp_boxes_in_rgba, redact_otp_in_png, scrub_otp_text,
 };
+pub use quality::{
+    AxQuality, AxTreeQuality, BLIND_AREA_PARTIAL_RATIO, BLIND_AREA_UNUSABLE_RATIO,
+    assess_ax_tree_quality,
+};
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON, draw_coordinate_grid,
-    draw_coordinate_grid_rgba, draw_som_markup, draw_som_markup_rgba, encode_inline_image,
+    InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON,
+    clamp_mcp_inline_max_dim, draw_coordinate_grid, draw_coordinate_grid_rgba, draw_som_markup,
+    draw_som_markup_rgba, encode_inline_image,
 };
 pub use wireframe::{
     DEFAULT_WIREFRAME_IGNORE_TOP_RATIO, DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS, DrmBlankStatus,

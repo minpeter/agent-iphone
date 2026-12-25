@@ -6,6 +6,8 @@
 
 pub mod anti_self_approval;
 pub mod approval;
+pub mod ax_diff;
+pub mod ax_dsl;
 pub mod backend;
 pub mod canvas;
 pub mod control_lock;
@@ -73,12 +75,25 @@ pub use agent_iphone_protocol::{
     verify_macho_code_signature, verify_signing_materials, wait_for_hid_warmup,
 };
 pub use agent_iphone_vision::{
-    Bounds, CoordinateSpace, ElementsMode, InlineImageBlock, ModelCacheInspection,
-    ModelDownloadOutcome, ModelDownloadSpec, ObservationDiff, ObservationGeometry,
-    ObservationRecord, OcrEngine, OcrOptions, RawAetherBox, RawOcrBox, ScreenGeometry, UiElement,
-    VisionRawSnapshot, VisionRuntimeInfo, appearance_from_luma, compute_mean_luma_rgb,
+    AxQuality, AxTreeQuality, BLIND_AREA_PARTIAL_RATIO, BLIND_AREA_UNUSABLE_RATIO, Bounds,
+    CoordinateSpace, ElementsMode, InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM,
+    ModelCacheInspection, ModelDownloadOutcome, ModelDownloadSpec, ObservationDiff,
+    ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, RawAetherBox, RawOcrBox,
+    ScreenGeometry, UiElement, VisionRawSnapshot, VisionRuntimeInfo, appearance_from_luma,
+    assess_ax_tree_quality, clamp_mcp_inline_max_dim, compute_mean_luma_rgb,
     default_vision_model_specs, detect_aether_ui_raw_only_rgb, detect_vision_info,
-    download_vision_models, inspect_model_cache,
+    download_vision_models, inspect_model_cache, is_interactive_ui_role,
+};
+pub use ax_diff::{
+    AxDiffNodeSummary, AxTreeDiffResult, AxTreeSnapshot, compute_ax_tree_diff,
+    compute_ui_elements_tree_diff, diff_snapshots, is_volatile_status_bar_node,
+    stabilize_dsl_tree_refs,
+};
+pub use ax_dsl::{
+    AxDslNode, AxDslOptions, AxDslRefEntry, AxDslResult, AxOutputFormat, DEFAULT_AX_DSL_MAX_LINES,
+    build_distilled_dsl_tree, build_dsl_tree_from_ui_elements, derive_ax_state_flags,
+    detect_loading_indicators, normalize_dsl_role, render_ax_dsl, render_distilled_nodes,
+    render_ui_elements_dsl, truncate_head_tail,
 };
 
 pub use anti_self_approval::{
@@ -225,8 +240,8 @@ pub use selector::{
 pub use service::{
     ACTIVE_DISPLAY_STREAM_FILENAME, BatchOptions, BottomChromeObstruction, FLOW_MAX_DEPTH,
     FillTargetMeta, FlowCondition, FlowConditionState, ObserveOptions, PhoneAction, PhoneClient,
-    PhoneObservation, RegionCrop, SAFE_BOTTOM_CHROME_MARGIN_PT, StrokePoint, StrokeSpec,
-    WaitAuthOptions, WaitOptions, WaitReadyOptions, detect_bottom_chrome_obstruction,
+    PhoneObservation, ReadOptions, RegionCrop, SAFE_BOTTOM_CHROME_MARGIN_PT, StrokePoint,
+    StrokeSpec, WaitAuthOptions, WaitOptions, WaitReadyOptions, detect_bottom_chrome_obstruction,
     enrich_vision_elements_with_ax, resolve_post_fill_value,
 };
 pub use steering::{

@@ -16,11 +16,12 @@ use agent_iphone_core::{
     CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, ConnectionConfig, CoreError,
     CoreResult, DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
     FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
-    LockPolicy, MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction,
-    PhoneBackend, PhoneClient, PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions,
-    SecretHandle, SyslogFilter, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions,
-    call_ipc, current_process_identity, device_runtime_dir_for, find_script, is_daemon_unreachable,
-    list_scripts, parse_canvas_device_specs, run_script,
+    LockPolicy, MAX_MCP_INLINE_IMAGE_DIM, MacroRecording, MacroReplayer, MockPhoneBackend,
+    ObserveOptions, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
+    ReadOptions, RegionCrop, ScriptRunOptions, SecretHandle, SyslogFilter, WaitAuthOptions,
+    WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc, current_process_identity,
+    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts,
+    parse_canvas_device_specs, run_script,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -3135,12 +3136,19 @@ impl McpServer {
             }
             "phone_observe" => {
                 let p: ObserveParams = serde_json::from_value(args)?;
+                let wants_compact_tree = matches!(
+                    p.format
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("tree" | "diff")
+                );
                 let opts = ObserveOptions {
                     output_path: p.output_path,
                     method: p.method,
                     elements_mode: p.elements_mode,
                     ocr_lang: p.ocr_lang,
-                    max_dim: p.max_dim,
+                    max_dim: p.max_dim.map(|m| m.min(MAX_MCP_INLINE_IMAGE_DIM)),
                     region: p.region.map(|r| RegionCrop {
                         x: r.x,
                         y: r.y,
@@ -3162,10 +3170,23 @@ impl McpServer {
                     stable_threshold: p.stable_threshold,
                     session_key: self.resolve_session_key(p.session_key),
                     skip_icon_detector: false,
+                    format: p.format,
+                    query: p.query,
+                    scope: p.scope,
+                    interactive: p.interactive.unwrap_or(false),
+                    max_depth: p.max_depth,
+                    auto_settle_ms: p.auto_settle_ms,
                 };
                 let mut obs = Box::pin(client.observe(&opts)).await?;
                 let img = obs.inline_image.take();
-                Ok((serde_json::to_value(obs)?, img))
+                let mut val = serde_json::to_value(obs)?;
+                if wants_compact_tree
+                    && val.get("tree").is_some()
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.remove("elements");
+                }
+                Ok((val, img))
             }
             "phone_act" => {
                 reject_allow_while_locked(&args)?;
@@ -3538,14 +3559,22 @@ impl McpServer {
             "phone_read" => {
                 let p: ReadParams = serde_json::from_value(args)?;
                 let res = client
-                    .read_with_fallback(
-                        p.app_only.unwrap_or(false),
-                        p.include_offscreen.unwrap_or(false),
-                        p.full.unwrap_or(false),
-                        p.raw.unwrap_or(false),
-                        p.max_age_ms,
-                        p.fallback.as_deref(),
-                    )
+                    .read_with_options(&ReadOptions {
+                        app_only: p.app_only.unwrap_or(false),
+                        include_offscreen: p.include_offscreen.unwrap_or(false),
+                        full: p.full.unwrap_or(false),
+                        raw: p.raw.unwrap_or(false),
+                        max_age_ms: p.max_age_ms,
+                        fallback: p.fallback,
+                        format: p.format,
+                        query: p.query,
+                        scope: p.scope,
+                        interactive: p.interactive.unwrap_or(false),
+                        max_depth: p.max_depth,
+                        max_chars: p.max_chars,
+                        include_bounds: p.include_bounds.unwrap_or(false),
+                        auto_settle_ms: p.auto_settle_ms,
+                    })
                     .await?;
                 Ok((res, None))
             }
@@ -9707,6 +9736,95 @@ mod tests {
                         .unwrap_or("")
                         .contains("CONTROL_DISABLED")),
             "expected CONTROL_DISABLED refusal from mutating script: {parsed_mut}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_read_dsl_observe_cap_and_stale_ref_fresh_state_stay_single_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        // 1. phone_read(format="tree", interactive=true) returns single-line JSON with compact DSL.
+        let read_tree = server
+            .call_tool(
+                "phone_read",
+                serde_json::json!({ "format": "tree", "interactive": true }),
+            )
+            .await;
+        assert_eq!(
+            read_tree["isError"], false,
+            "phone_read tree failed: {read_tree}"
+        );
+        let raw_text = read_tree["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !raw_text.contains('\n'),
+            "MCP tool JSON must be single-line"
+        );
+        let parsed_tree: Value = serde_json::from_str(raw_text).unwrap();
+        assert_eq!(parsed_tree["format"], "tree");
+        assert!(parsed_tree["tree"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 2. phone_read(format="diff") returns incremental diff metadata.
+        let read_diff = server
+            .call_tool("phone_read", serde_json::json!({ "format": "diff" }))
+            .await;
+        assert_eq!(read_diff["isError"], false);
+        let parsed_diff = parse_tool_json(&read_diff);
+        assert_eq!(parsed_diff["format"], "diff");
+        assert!(parsed_diff["generation"].as_u64().unwrap_or(0) >= 2);
+
+        // 3. phone_observe(format="tree", max_dim=4096) enforces <=1920px cap, includes coord_space,
+        // and omits bulky duplicate `elements` array.
+        let obs = server
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({
+                    "elements_mode": "ax",
+                    "format": "tree",
+                    "max_dim": 4096,
+                    "point_coords": true,
+                    "include_image": true
+                }),
+            )
+            .await;
+        assert_eq!(obs["isError"], false, "phone_observe tree failed: {obs}");
+        let obs_raw = obs["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !obs_raw.contains('\n'),
+            "MCP observe JSON must be single-line"
+        );
+        let parsed_obs: Value = serde_json::from_str(obs_raw).unwrap();
+        assert_eq!(parsed_obs["coord_space"], "point");
+        assert!(parsed_obs["tree"].is_string());
+        assert!(
+            parsed_obs.get("elements").is_none(),
+            "format=tree observe should omit duplicate elements array"
+        );
+
+        // 4. Stale observation_id error attaches fresh_state and stays single-line JSON.
+        let stale = server
+            .call_tool(
+                "phone_act",
+                serde_json::json!({
+                    "action": "tap",
+                    "label": "General",
+                    "observation_id": "obs-stale-123"
+                }),
+            )
+            .await;
+        assert_eq!(stale["isError"], true);
+        let stale_raw = stale["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !stale_raw.contains('\n'),
+            "MCP error JSON must be single-line"
+        );
+        let parsed_stale: Value = serde_json::from_str(stale_raw).unwrap();
+        assert_eq!(parsed_stale["error"], "STALE_OBSERVATION");
+        assert!(
+            parsed_stale["details"]["fresh_state"]["tree"].is_string(),
+            "stale error must carry inline fresh_state: {parsed_stale}"
         );
     }
 }

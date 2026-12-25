@@ -25,7 +25,18 @@ pub const SOM_WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
 pub const DEFAULT_INLINE_IMAGE_FORMAT: &str = "jpeg";
 pub const DEFAULT_INLINE_IMAGE_MAX_DIM: u32 = 1024;
+/// Hard ceiling on the longest edge (in pixels) of MCP inline image responses (`B-P0-4`).
+pub const MAX_MCP_INLINE_IMAGE_DIM: u32 = 1920;
 pub const DEFAULT_INLINE_IMAGE_QUALITY: u8 = 82;
+
+/// Clamp any caller-requested `max_dim` to the strict `<= 1920px` MCP inline image ceiling.
+pub fn clamp_mcp_inline_max_dim(max_dim: Option<u32>, default_dim: u32) -> u32 {
+    let raw = match max_dim {
+        Some(0) | None => default_dim,
+        Some(v) => v,
+    };
+    raw.min(MAX_MCP_INLINE_IMAGE_DIM)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineImageBlock {
@@ -788,15 +799,20 @@ pub fn encode_inline_image(
     if let Some((tw, th)) = target_size
         && tw > 0
         && th > 0
-        && (w, h) != (tw, th)
     {
-        img = img.resize_exact(tw, th, FilterType::Lanczos3);
-    } else if let Some(md) = max_dim
-        && md > 0
-        && w.max(h) > md
-    {
-        let (nw, nh) = fit_dimensions_in_box(w, h, md);
-        img = img.resize_exact(nw, nh, FilterType::Lanczos3);
+        let (capped_w, capped_h) = fit_dimensions_in_box(tw, th, MAX_MCP_INLINE_IMAGE_DIM);
+        if (w, h) != (capped_w, capped_h) {
+            img = img.resize_exact(capped_w, capped_h, FilterType::Lanczos3);
+        }
+    } else {
+        let effective_max_dim = match max_dim {
+            Some(md) if md > 0 => md.min(MAX_MCP_INLINE_IMAGE_DIM),
+            _ => MAX_MCP_INLINE_IMAGE_DIM,
+        };
+        if w.max(h) > effective_max_dim {
+            let (nw, nh) = fit_dimensions_in_box(w, h, effective_max_dim);
+            img = img.resize_exact(nw, nh, FilterType::Lanczos3);
+        }
     }
 
     let cfg = ScreenshotBudgetConfig {
@@ -1040,5 +1056,24 @@ mod tests {
             emerald_px > 30,
             "expected AX switch ON emerald badge, got {emerald_px}"
         );
+    }
+
+    #[test]
+    fn encode_inline_image_enforces_1920px_ceiling() {
+        let oversized = synthetic_png(2400, 1200);
+        let block = encode_inline_image(&oversized, "jpeg", Some(4096), None, 80).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&block.data)
+            .unwrap();
+        let decoded = image::load_from_memory(&raw).unwrap();
+        assert!(
+            decoded.width().max(decoded.height()) <= MAX_MCP_INLINE_IMAGE_DIM,
+            "inline image must not exceed {MAX_MCP_INLINE_IMAGE_DIM}px, got {}x{}",
+            decoded.width(),
+            decoded.height()
+        );
+        assert_eq!(clamp_mcp_inline_max_dim(Some(3000), 1024), 1920);
+        assert_eq!(clamp_mcp_inline_max_dim(Some(720), 1024), 720);
+        assert_eq!(clamp_mcp_inline_max_dim(None, 1024), 1024);
     }
 }

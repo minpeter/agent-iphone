@@ -184,6 +184,14 @@ impl DeviceFleetRouter {
         {
             return Ok(Arc::clone(&self.default_client));
         }
+        // Prevent split-brain ControlLock when `default_client` was initialized without an
+        // explicit `default_udid` (e.g. daemon started without `--udid` or `McpServer`) and
+        // a caller passes that same physical device's explicit UDID.
+        if let Some(known) = self.default_client.known_udid()
+            && trimmed.eq_ignore_ascii_case(&known)
+        {
+            return Ok(Arc::clone(&self.default_client));
+        }
 
         let validated = validate_udid(trimmed)?;
         let key = validated.to_ascii_lowercase();
@@ -727,6 +735,48 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "DEVICE_ESTOPPED"
+        );
+    }
+
+    #[test]
+    fn resolve_matches_default_client_known_udid_preventing_split_brain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().to_path_buf();
+        let default_client = make_mock_client(base_dir.clone());
+        let known = default_client
+            .known_udid()
+            .expect("mock backend exposes known_udid");
+
+        let factory_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&factory_calls);
+        let parent = Arc::clone(&default_client);
+        let base_clone = base_dir.clone();
+        // Router initialized with default_udid = None (the exact MCP server initialization path).
+        let router = DeviceFleetRouter::new(Arc::clone(&default_client), None)
+            .with_base_runtime_dir(base_dir)
+            .with_factory(Arc::new(move |udid: &str| {
+                calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let dev_dir = device_runtime_dir_for(&base_clone, udid)?;
+                Ok(Arc::new(parent.for_fleet_device(
+                    Arc::new(MockPhoneBackend::default()),
+                    dev_dir,
+                )))
+            }));
+
+        let by_none = router.resolve(None).unwrap();
+        let by_exact = router.resolve(Some(&known)).unwrap();
+        let by_lower = router.resolve(Some(&known.to_ascii_lowercase())).unwrap();
+
+        assert!(Arc::ptr_eq(&by_none, &default_client));
+        assert!(
+            Arc::ptr_eq(&by_exact, &default_client),
+            "explicit known UDID must resolve to default_client, never a split-brain sibling"
+        );
+        assert!(Arc::ptr_eq(&by_lower, &default_client));
+        assert_eq!(
+            factory_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "factory must not spawn a duplicate client for the default device's own UDID"
         );
     }
 }

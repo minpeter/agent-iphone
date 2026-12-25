@@ -42,6 +42,14 @@ pub const TRAJECTORY_CAPTURE_ENV: &str = "AGENT_IPHONE_TRAJECTORY_CAPTURE";
 pub const TRAJECTORY_DIR_ENV: &str = "AGENT_IPHONE_TRAJECTORY_DIR";
 pub const TRAJECTORY_TRACE_ID_ENV: &str = "AGENT_IPHONE_TRAJECTORY_TRACE_ID";
 pub const TRAJECTORY_DUAL_CAPTURE_ENV: &str = "AGENT_IPHONE_TRAJECTORY_DUAL_CAPTURE";
+/// Environment variable overriding cross-session total byte budget for `trajectories/` (`0` disables; default 2 GiB).
+pub const TRAJECTORY_MAX_TOTAL_BYTES_ENV: &str = "AGENT_IPHONE_TRAJECTORY_MAX_TOTAL_BYTES";
+/// Environment variable overriding cross-session maximum retained session count (`0` disables; default 50).
+pub const TRAJECTORY_MAX_SESSIONS_ENV: &str = "AGENT_IPHONE_TRAJECTORY_MAX_SESSIONS";
+/// Default cross-session disk retention ceiling (2 GiB).
+pub const DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default cross-session maximum retained session count.
+pub const DEFAULT_TRAJECTORY_MAX_SESSIONS: usize = 50;
 
 /// Strictly opt-in (`"1"` or `"true"`, default `false`) background dual-capture toggle.
 /// When enabled alongside trajectory capture, AX-only `observe()` frames also run AetherUI
@@ -662,6 +670,7 @@ struct ActiveSession {
     pending_artifacts: HashMap<u64, Vec<TrajectoryArtifactRef>>,
     pending_telemetry: HashMap<u64, PendingStepTelemetry>,
     total_artifact_bytes: u64,
+    reserved_artifact_count: u64,
     last_screenshot_sha256: Option<String>,
     last_screenshot_path: Option<String>,
     last_screenshot_dhash: Option<u64>,
@@ -835,6 +844,12 @@ impl TrajectoryCollector {
         let inner = self.inner.as_ref()?;
         let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.active.as_ref().map(|a| a.session_dir.clone())
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        let inner = self.inner.as_ref()?;
+        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active.as_ref().map(|a| a.manifest.session_id.clone())
     }
 
     /// Update device classification and hardware/OS metadata on both the collector and any active
@@ -1233,6 +1248,10 @@ impl TrajectoryCollector {
     }
 
     /// Finalize the active trajectory session unconditionally (e.g. E-STOP or manual pause).
+    ///
+    /// Scoped strictly to this collector's own device pointer (`default.json` when `device_id` is
+    /// `None`, or `<device_id>.json` when set) so ending a default client's lock never finalizes
+    /// active trajectories belonging to other devices in a multi-device fleet.
     pub fn on_lock_ended(&self, end_reason: &str, status: &str) {
         let Some(inner) = &self.inner else {
             return;
@@ -1241,23 +1260,21 @@ impl TrajectoryCollector {
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.active.is_some() {
             finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
-            if guard.device_id.is_some() {
-                return;
-            }
+            return;
         }
-        if guard.device_id.is_none() {
-            for ptr in scan_all_active_pointers(&guard.config.root_dir) {
-                reattach_from_validated_pointer(&mut guard, &ptr);
-                if guard.active.is_some() {
-                    finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
-                }
-                guard.device_id = None;
-            }
-        } else {
-            try_reattach_from_pointer(&mut guard, None);
+        if let Some(ptr) = read_active_pointer(&guard.config.root_dir, &guard.device_id) {
+            let orig_device_id = guard.device_id.clone();
+            let ptr_session_id = ptr.session_id.clone();
+            reattach_from_validated_pointer(&mut guard, &ptr);
             if guard.active.is_some() {
                 finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
+                let _ = remove_active_pointer_if_matching(
+                    &guard.config.root_dir,
+                    &orig_device_id,
+                    &ptr_session_id,
+                );
             }
+            guard.device_id = orig_device_id;
         }
     }
 
@@ -1532,6 +1549,7 @@ impl TrajectoryCollector {
             }
             let bytes_len = bytes.len() as u64;
             if active.total_artifact_bytes.saturating_add(bytes_len) > MAX_SESSION_ARTIFACT_BYTES
+                || active.reserved_artifact_count >= MAX_SESSION_ARTIFACT_COUNT
                 || active.next_artifact_seq > MAX_SESSION_ARTIFACT_COUNT
                 || active.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
             {
@@ -1544,6 +1562,10 @@ impl TrajectoryCollector {
                 }
                 return None;
             }
+            // Atomically reserve byte and count quota BEFORE releasing the lock for disk I/O
+            // to eliminate the concurrent-writer quota TOCTOU race.
+            active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
+            active.reserved_artifact_count = active.reserved_artifact_count.saturating_add(1);
             let art_seq = active.next_artifact_seq;
             active.next_artifact_seq = active.next_artifact_seq.saturating_add(1);
             let safe_label = sanitize_filename_token(label, 24);
@@ -1562,15 +1584,25 @@ impl TrajectoryCollector {
             ensure_private_dir(&artifacts_dir).and_then(|()| write_private_bytes(&full_path, bytes))
         {
             tracing::warn!(error = %err, kind, "failed to write trajectory artifact");
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.active.as_mut()
+                && active.manifest.session_id == session_id
+            {
+                active.total_artifact_bytes = active.total_artifact_bytes.saturating_sub(bytes_len);
+                active.reserved_artifact_count = active.reserved_artifact_count.saturating_sub(1);
+            }
             return None;
         }
 
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.active.as_mut()?;
+        let Some(active) = guard.active.as_mut() else {
+            let _ = fs::remove_file(&full_path);
+            return None;
+        };
         if active.manifest.session_id != session_id {
+            let _ = fs::remove_file(&full_path);
             return None;
         }
-        active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
         if is_screenshot {
             let exact_same = active.last_screenshot_sha256.as_deref() == Some(sha256.as_str());
             if let (Some(prev_h), Some(cur_h)) = (active.last_screenshot_dhash, cur_dhash) {
@@ -1612,8 +1644,77 @@ impl TrajectoryCollector {
         Some(rel_path)
     }
 
+    /// Write an asynchronous `0600` sidecar JSON file into the active session's `artifacts/` dir
+    /// while atomically enforcing session artifact byte and count caps (`I-P0-6`).
+    pub fn write_sidecar_json(
+        &self,
+        expected_session_id: &str,
+        label: &str,
+        value: &Value,
+    ) -> Option<String> {
+        let inner = self.inner.as_ref()?;
+        let redacted = redact_trajectory_value(value);
+        let bytes = serde_json::to_vec_pretty(&redacted).ok()?;
+        let bytes_len = bytes.len() as u64;
+        let safe_label = sanitize_filename_token(label, 48);
+        let rand_tag = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let rel_path = format!("artifacts/sidecar-{safe_label}-{rand_tag}.json");
+
+        let session_dir = {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.active.as_mut()?;
+            if active.manifest.session_id != expected_session_id {
+                return None;
+            }
+            if active.total_artifact_bytes.saturating_add(bytes_len) > MAX_SESSION_ARTIFACT_BYTES
+                || active.reserved_artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+                || active.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+            {
+                if !active.manifest.summary.budget_exceeded {
+                    active.manifest.summary.budget_exceeded = true;
+                    tracing::warn!(
+                        session_id = %active.manifest.session_id,
+                        "trajectory session artifact budget reached; suppressing dual-capture sidecar"
+                    );
+                }
+                return None;
+            }
+            active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
+            active.reserved_artifact_count = active.reserved_artifact_count.saturating_add(1);
+            active.session_dir.clone()
+        };
+
+        let artifacts_dir = session_dir.join("artifacts");
+        let full_path = session_dir.join(&rel_path);
+        if let Err(err) = ensure_private_dir(&artifacts_dir)
+            .and_then(|()| write_private_bytes(&full_path, &bytes))
+        {
+            tracing::warn!(error = %err, label, "failed to write trajectory sidecar JSON");
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.active.as_mut()
+                && active.manifest.session_id == expected_session_id
+            {
+                active.total_artifact_bytes = active.total_artifact_bytes.saturating_sub(bytes_len);
+                active.reserved_artifact_count = active.reserved_artifact_count.saturating_sub(1);
+            }
+            return None;
+        }
+
+        // Verify session did not close/rotate while writing so we don't leave orphaned sidecars.
+        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .active
+            .as_ref()
+            .is_none_or(|a| a.manifest.session_id != expected_session_id)
+        {
+            let _ = fs::remove_file(&full_path);
+            return None;
+        }
+        Some(rel_path)
+    }
+
     /// Write an asynchronous `0600` sidecar JSON file into `<session_dir>/artifacts/` (used by
-    /// opt-in non-blocking dual-capture tasks). Fail-open and symlink-safe.
+    /// opt-in non-blocking dual-capture tasks). Enforces session artifact byte/count caps on disk.
     pub fn write_sidecar_json_to_session_dir(
         session_dir: &Path,
         label: &str,
@@ -1625,6 +1726,20 @@ impl TrajectoryCollector {
         }
         let redacted = redact_trajectory_value(value);
         let bytes = serde_json::to_vec_pretty(&redacted).ok()?;
+        let bytes_len = bytes.len() as u64;
+        let current_bytes = sum_dir_bytes(&artifacts_dir);
+        let current_count = count_files_in_dir(&artifacts_dir);
+        if current_bytes.saturating_add(bytes_len) > MAX_SESSION_ARTIFACT_BYTES
+            || current_count >= MAX_SESSION_ARTIFACT_COUNT
+        {
+            tracing::warn!(
+                session_dir = %session_dir.display(),
+                current_bytes,
+                current_count,
+                "trajectory sidecar suppressed: session artifact byte/count cap reached"
+            );
+            return None;
+        }
         let safe_label = sanitize_filename_token(label, 48);
         let rand_tag = &uuid::Uuid::new_v4().simple().to_string()[..6];
         let rel_path = format!("artifacts/sidecar-{safe_label}-{rand_tag}.json");
@@ -2024,23 +2139,8 @@ fn commit_step_locked(
         .find(|a| a.kind == "ax_tree" || a.kind == "elements")
         .map(|a| a.path.clone());
 
-    let redacted_response = redacted_response.map(|mut resp| {
-        let base = normalize_tool_method(&input.method);
-        let is_clipboard_read = base == "clipboard_get"
-            || (base == "act"
-                && input
-                    .request
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.eq_ignore_ascii_case("clipboard_get")));
-        if is_clipboard_read
-            && let Some(obj) = resp.as_object_mut()
-            && let Some(s) = obj.get("text").and_then(Value::as_str)
-        {
-            let len = s.chars().count();
-            obj.insert("text".into(), Value::String("<redacted:clipboard>".into()));
-            obj.insert("text_len".into(), Value::Number(len.into()));
-        }
+    let redacted_response = redacted_response.map(|resp| {
+        let mut resp = sanitize_response_for_trajectory(&input.method, &input.request, &resp);
         if let Some(ref art_path) = elements_artifact_path {
             strip_duplicate_elements_from_response(&mut resp, art_path);
         }
@@ -2366,20 +2466,141 @@ pub fn take_mcp_meta(params: &mut Value) -> Option<Value> {
         .filter(|v| !v.is_null())
 }
 
-/// Sanitize typed text and raw secrets on action requests BEFORE recording in `trajectory.jsonl`
-/// or storing external agent transcripts.
+/// Sanitize typed text, inline script code, and raw secrets on action requests BEFORE recording
+/// in `trajectory.jsonl` or storing external agent transcripts.
 pub fn sanitize_request_for_trajectory(method: &str, request: &Value) -> Value {
     let base = normalize_tool_method(method);
     let mut cloned = request.clone();
     if matches!(
         base.as_str(),
-        "act" | "type" | "clipboard" | "clipboard_set" | "batch" | "canvas" | "flow" | "run_flow"
+        "act"
+            | "type"
+            | "clipboard"
+            | "clipboard_set"
+            | "batch"
+            | "canvas"
+            | "flow"
+            | "run_flow"
+            | "control"
     ) {
         sanitize_action_object(&mut cloned);
+    } else if matches!(base.as_str(), "script" | "eval") {
+        sanitize_script_object(&mut cloned);
     } else if base == "fill_secret" {
         sanitize_fill_secret_object(&mut cloned);
     }
     cloned
+}
+
+/// Sanitize sensitive response fields (notably `clipboard_get` `"text"` across full, compact
+/// `phone_control`/`phone_describe`, and `phone_act` shapes) before persisting to `trajectory.jsonl`.
+pub fn sanitize_response_for_trajectory(method: &str, request: &Value, response: &Value) -> Value {
+    let mut cloned = response.clone();
+    let base = normalize_tool_method(method);
+    let is_clipboard_req = is_clipboard_get_method(&base) || request_invokes_clipboard_get(request);
+    redact_clipboard_response_value(&mut cloned, is_clipboard_req);
+    cloned
+}
+
+fn is_clipboard_get_method(norm: &str) -> bool {
+    matches!(
+        norm,
+        "clipboard_get" | "clipboard-get" | "get_clipboard" | "pbpaste"
+    )
+}
+
+fn request_invokes_clipboard_get(req: &Value) -> bool {
+    let Some(obj) = req.as_object() else {
+        return false;
+    };
+    for key in ["action", "op", "kind", "operation"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let low = val.trim().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "clipboard" | "clipboard_get" | "clipboard-get" | "get_clipboard" | "pbpaste"
+            ) {
+                return true;
+            }
+        }
+    }
+    for nested in ["params", "args", "input"] {
+        if let Some(child) = obj.get(nested)
+            && request_invokes_clipboard_get(child)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_clipboard_response(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("text")
+        && (obj.contains_key("has_text")
+            || obj.contains_key("change_count")
+            || obj.contains_key("utis")
+            || obj.contains_key("image_uti"))
+}
+
+fn redact_clipboard_response_value(val: &mut Value, force_clipboard: bool) {
+    match val {
+        Value::Object(obj) => {
+            if (force_clipboard || looks_like_clipboard_response(obj))
+                && let Some(s) = obj.get("text").and_then(Value::as_str)
+            {
+                let len = s.chars().count();
+                obj.insert("text".into(), Value::String("<redacted:clipboard>".into()));
+                obj.insert("text_len".into(), Value::Number(len.into()));
+            }
+            if let Some(s) = obj.get("clipboard").and_then(Value::as_str) {
+                let len = s.chars().count();
+                obj.insert(
+                    "clipboard".into(),
+                    Value::String("<redacted:clipboard>".into()),
+                );
+                obj.insert("clipboard_len".into(), Value::Number(len.into()));
+            }
+            if let Some(cb) = obj.get_mut("clipboard")
+                && cb.is_object()
+            {
+                redact_clipboard_response_value(cb, true);
+            }
+            for nested in ["result", "data", "output"] {
+                if let Some(child) = obj.get_mut(nested) {
+                    redact_clipboard_response_value(child, force_clipboard);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_clipboard_response_value(item, force_clipboard);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_script_object(val: &mut Value) {
+    if let Value::Array(items) = val {
+        for item in items {
+            sanitize_script_object(item);
+        }
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for code_key in ["code", "script", "source", "js", "expression"] {
+        if let Some(s) = obj.get(code_key).and_then(Value::as_str) {
+            let len = s.chars().count();
+            obj.insert(
+                code_key.into(),
+                Value::String("<redacted:script_code>".into()),
+            );
+            obj.insert(format!("{code_key}_len"), Value::Number(len.into()));
+        }
+    }
+    sanitize_action_object(val);
 }
 
 fn sanitize_tool_call_arguments(name: &str, raw: &Value) -> Value {
@@ -2418,6 +2639,11 @@ fn sanitize_action_object(val: &mut Value) {
             .and_then(Value::as_str)
             .is_some_and(|a| a.eq_ignore_ascii_case("fill_secret"))
     });
+    let is_script_op = ["action", "op", "kind"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "script" | "eval"))
+    });
     if is_fill_secret {
         for key in ["value", "secret", "text", "clipboard"] {
             if obj.contains_key(key) {
@@ -2434,6 +2660,18 @@ fn sanitize_action_object(val: &mut Value) {
             let len = s.chars().count();
             obj.insert("clipboard".into(), Value::String("<redacted:text>".into()));
             obj.insert("clipboard_len".into(), Value::Number(len.into()));
+        }
+    }
+    for code_key in ["code", "script", "source", "js", "expression"] {
+        if (is_script_op || code_key == "code" || code_key == "js")
+            && let Some(s) = obj.get(code_key).and_then(Value::as_str)
+        {
+            let len = s.chars().count();
+            obj.insert(
+                code_key.into(),
+                Value::String("<redacted:script_code>".into()),
+            );
+            obj.insert(format!("{code_key}_len"), Value::Number(len.into()));
         }
     }
     for nested_key in [
@@ -3001,6 +3239,7 @@ fn open_new_session(
         pending_artifacts: HashMap::new(),
         pending_telemetry: HashMap::new(),
         total_artifact_bytes: 0,
+        reserved_artifact_count: 0,
         last_screenshot_sha256: None,
         last_screenshot_path: None,
         last_screenshot_dhash: None,
@@ -3025,6 +3264,7 @@ fn open_new_session(
     }
     let _ = write_active_pointer(&state.config.root_dir, &state.device_id, &active);
     state.active = Some(active);
+    let _ = gc_trajectory_root_from_env(&state.config.root_dir);
     Ok(())
 }
 
@@ -3101,6 +3341,206 @@ fn finalize_active_session(
         &state.device_id,
         &active.manifest.session_id,
     );
+    let _ = gc_trajectory_root_from_env(&state.config.root_dir);
+}
+
+/// Parse an unsigned integer environment variable, returning `default` if unset/empty/invalid.
+fn env_u64_or(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn sum_dir_bytes_recursive(dir: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(em) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if em.file_type().is_symlink() {
+            continue;
+        }
+        if em.is_file() {
+            total = total.saturating_add(em.len());
+        } else if em.is_dir() {
+            total = total.saturating_add(sum_dir_bytes_recursive(&path));
+        }
+    }
+    total
+}
+
+/// Evict the oldest finalized trajectory session directories under `root_dir` until both
+/// `max_total_bytes` (when `> 0`) and `max_sessions` (when `> 0`) are satisfied (`I-P0-6`).
+///
+/// Active sessions (present in `.active_sessions/*.json` or with `manifest.status == "active"`)
+/// are NEVER deleted. Returns the number of session directories removed.
+pub fn gc_trajectory_root(
+    root_dir: &Path,
+    max_total_bytes: u64,
+    max_sessions: usize,
+) -> CoreResult<usize> {
+    if max_total_bytes == 0 && max_sessions == 0 {
+        return Ok(0);
+    }
+    let root_meta = match fs::symlink_metadata(root_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Refusing to GC trajectory root through symlink: {}",
+                root_dir.display()
+            ),
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Ok(0);
+    }
+
+    let active_ids: std::collections::HashSet<String> = scan_all_active_pointers(root_dir)
+        .into_iter()
+        .map(|p| p.session_id)
+        .collect();
+
+    struct SessionGcCandidate {
+        session_id: String,
+        path: PathBuf,
+        bytes: u64,
+        sort_ts_ms: u64,
+        is_active: bool,
+    }
+
+    let Ok(entries) = fs::read_dir(root_dir) else {
+        return Ok(0);
+    };
+
+    let mut sessions: Vec<SessionGcCandidate> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        let Ok(m_meta) = fs::symlink_metadata(&manifest_path) else {
+            continue;
+        };
+        if m_meta.file_type().is_symlink() || !m_meta.is_file() {
+            continue;
+        }
+        let manifest_opt: Option<TrajectoryManifest> = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let session_id = manifest_opt
+            .as_ref()
+            .map(|m| m.session_id.clone())
+            .unwrap_or_else(|| name_str.to_string());
+        let is_active = active_ids.contains(&session_id)
+            || active_ids.contains(name_str)
+            || manifest_opt
+                .as_ref()
+                .is_some_and(|m| m.status.eq_ignore_ascii_case("active"));
+        let fallback_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let sort_ts_ms = manifest_opt
+            .as_ref()
+            .map(|m| m.lock.ended_at_ms.unwrap_or(m.lock.acquired_at_ms))
+            .unwrap_or(fallback_ms);
+        let bytes = sum_dir_bytes_recursive(&path);
+        sessions.push(SessionGcCandidate {
+            session_id,
+            path,
+            bytes,
+            sort_ts_ms,
+            is_active,
+        });
+    }
+
+    let mut total_bytes: u64 = sessions.iter().map(|s| s.bytes).sum();
+    let mut total_sessions: usize = sessions.len();
+    let mut evictable: Vec<SessionGcCandidate> =
+        sessions.into_iter().filter(|s| !s.is_active).collect();
+    evictable.sort_by(|a, b| {
+        a.sort_ts_ms
+            .cmp(&b.sort_ts_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    let mut evicted = 0usize;
+    for cand in evictable {
+        let over_bytes = max_total_bytes > 0 && total_bytes > max_total_bytes;
+        let over_count = max_sessions > 0 && total_sessions > max_sessions;
+        if !over_bytes && !over_count {
+            break;
+        }
+        // Re-check symlink & active pointer right before deletion.
+        let Ok(meta) = fs::symlink_metadata(&cand.path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if fs::remove_dir_all(&cand.path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(cand.bytes);
+            total_sessions = total_sessions.saturating_sub(1);
+            evicted = evicted.saturating_add(1);
+        }
+    }
+
+    if evicted > 0 {
+        tracing::info!(
+            root_dir = %root_dir.display(),
+            evicted,
+            remaining_sessions = total_sessions,
+            remaining_bytes = total_bytes,
+            "evicted old finalized trajectory sessions to enforce disk cap"
+        );
+    }
+    Ok(evicted)
+}
+
+/// Run [`gc_trajectory_root`] using `AGENT_IPHONE_TRAJECTORY_MAX_TOTAL_BYTES` (default 2 GiB,
+/// `0` disables byte cap) and `AGENT_IPHONE_TRAJECTORY_MAX_SESSIONS` (default 50, `0` disables
+/// count cap).
+pub fn gc_trajectory_root_from_env(root_dir: &Path) -> CoreResult<usize> {
+    let max_bytes = env_u64_or(
+        TRAJECTORY_MAX_TOTAL_BYTES_ENV,
+        DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES,
+    );
+    let max_sessions = env_u64_or(
+        TRAJECTORY_MAX_SESSIONS_ENV,
+        DEFAULT_TRAJECTORY_MAX_SESSIONS as u64,
+    ) as usize;
+    gc_trajectory_root(root_dir, max_bytes, max_sessions)
 }
 
 /// Sync latest manifest counters from disk under `.trajectory.lock`.
@@ -3483,6 +3923,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         pending_artifacts: HashMap::new(),
         pending_telemetry: HashMap::new(),
         total_artifact_bytes,
+        reserved_artifact_count: existing_artifacts,
         last_screenshot_sha256: None,
         last_screenshot_path: None,
         last_screenshot_dhash: None,
@@ -5992,5 +6433,232 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.contains("<redacted:card>"))
         );
+    }
+
+    #[test]
+    fn sanitize_request_redacts_control_script_and_eval_payloads() {
+        let ctrl_req = json!({
+            "op": "type",
+            "params": {
+                "text": "example-typed-input-1234",
+                "clipboard": "example-clip-input"
+            }
+        });
+        let ctrl_sanitized = sanitize_request_for_trajectory("phone_control", &ctrl_req);
+        assert_eq!(
+            ctrl_sanitized
+                .pointer("/params/text")
+                .and_then(Value::as_str),
+            Some("<redacted:text>")
+        );
+        assert_eq!(
+            ctrl_sanitized
+                .pointer("/params/clipboard")
+                .and_then(Value::as_str),
+            Some("<redacted:text>")
+        );
+
+        let script_req = json!({
+            "code": "const x = 'example-test-placeholder';",
+            "params": { "text": "inline-input" }
+        });
+        let script_sanitized = sanitize_request_for_trajectory("phone_script", &script_req);
+        assert_eq!(
+            script_sanitized.get("code").and_then(Value::as_str),
+            Some("<redacted:script_code>")
+        );
+        assert_eq!(
+            script_sanitized
+                .pointer("/params/text")
+                .and_then(Value::as_str),
+            Some("<redacted:text>")
+        );
+
+        let eval_req = json!({
+            "expression": "document.cookie",
+            "js": "return 42;"
+        });
+        let eval_sanitized = sanitize_request_for_trajectory("phone_eval", &eval_req);
+        assert_eq!(
+            eval_sanitized.get("expression").and_then(Value::as_str),
+            Some("<redacted:script_code>")
+        );
+        assert_eq!(
+            eval_sanitized.get("js").and_then(Value::as_str),
+            Some("<redacted:script_code>")
+        );
+    }
+
+    #[test]
+    fn sanitize_response_redacts_clipboard_get_text_across_shapes() {
+        let direct_resp = json!({
+            "ok": true,
+            "text": "example-clipboard-contents",
+            "has_text": true,
+            "change_count": 7
+        });
+        let direct = sanitize_response_for_trajectory("clipboard_get", &json!({}), &direct_resp);
+        assert_eq!(
+            direct.get("text").and_then(Value::as_str),
+            Some("<redacted:clipboard>")
+        );
+        assert_eq!(direct.get("text_len").and_then(Value::as_u64), Some(26));
+
+        let compact_req = json!({ "op": "clipboard" });
+        let compact =
+            sanitize_response_for_trajectory("phone_describe", &compact_req, &direct_resp);
+        assert_eq!(
+            compact.get("text").and_then(Value::as_str),
+            Some("<redacted:clipboard>")
+        );
+
+        let act_req = json!({ "action": "clipboard_get" });
+        let act_resp = json!({ "ok": true, "result": { "text": "nested-clip-data" } });
+        let act_clean = sanitize_response_for_trajectory("phone_act", &act_req, &act_resp);
+        assert_eq!(
+            act_clean.pointer("/result/text").and_then(Value::as_str),
+            Some("<redacted:clipboard>")
+        );
+    }
+
+    #[test]
+    fn on_lock_ended_with_none_device_id_does_not_finalize_other_fleet_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("trajectories");
+        let cfg = TrajectoryConfig::explicit_dir(root.clone()).unwrap();
+
+        let dev_a = TrajectoryCollector::new(
+            Some(cfg.clone()),
+            "agent-iphone",
+            "0.2.2",
+            "ios",
+            Some("00008140-DEV-A".into()),
+            "mcp",
+            true,
+            false,
+            true,
+        );
+        let default_unset = TrajectoryCollector::new(
+            Some(cfg),
+            "agent-iphone",
+            "0.2.2",
+            "ios",
+            None,
+            "mcp",
+            true,
+            false,
+            true,
+        );
+
+        let lease_a = TrajectoryLockSnapshot {
+            owner: "agent-a".into(),
+            owner_hash: "aaaa1111".into(),
+            reason: "work-a".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        dev_a.on_lock_acquired(&lease_a, "mcp");
+        let sess_a_id = dev_a.status().active_session_id.expect("dev_a active");
+
+        // Ending lock on the unscoped default collector MUST NOT hijack/finalize dev_a.
+        default_unset.on_lock_ended("released", "completed");
+
+        let ptr_a = read_active_pointer(&root, &Some("00008140-DEV-A".to_string()))
+            .expect("dev_a pointer must remain intact");
+        assert_eq!(ptr_a.session_id, sess_a_id);
+        let manifest_a: TrajectoryManifest = serde_json::from_str(
+            &fs::read_to_string(root.join(&sess_a_id).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest_a.status, "active");
+    }
+
+    #[test]
+    fn gc_trajectory_root_evicts_oldest_finalized_and_preserves_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("trajectories");
+        let cfg = TrajectoryConfig::explicit_dir(root.clone()).unwrap();
+
+        // Create 3 finalized sessions with distinct timestamps and payloads.
+        let mut finalized_ids = Vec::new();
+        for idx in 1..=3u64 {
+            let collector = TrajectoryCollector::new(
+                Some(cfg.clone()),
+                "agent-iphone",
+                "0.2.2",
+                "ios",
+                Some(format!("DEV-{idx}")),
+                "mcp",
+                true,
+                false,
+                true,
+            );
+            let lease = TrajectoryLockSnapshot {
+                owner: format!("owner-{idx}"),
+                owner_hash: format!("hash{idx:04}"),
+                reason: "gc-test".into(),
+                control_epoch: idx,
+                expires_at_ms: now_epoch_ms() + 60_000,
+            };
+            collector.on_lock_acquired(&lease, "mcp");
+            let sid = collector.status().active_session_id.unwrap();
+            let blob = vec![b'x'; 2048];
+            let _ = collector.stage_artifact_for_step(
+                1,
+                false,
+                "other",
+                "blob",
+                "bin",
+                "application/octet-stream",
+                &blob,
+                None,
+                None,
+            );
+            collector.on_lock_ended("released", "completed");
+            // Stamp deterministic ended_at_ms ordering.
+            let mpath = root.join(&sid).join("manifest.json");
+            let mut manifest: TrajectoryManifest =
+                serde_json::from_str(&fs::read_to_string(&mpath).unwrap()).unwrap();
+            manifest.lock.ended_at_ms = Some(1_700_000_000_000 + idx * 1000);
+            write_manifest_atomic(&root.join(&sid), &manifest).unwrap();
+            finalized_ids.push(sid);
+        }
+
+        // Create 1 active session that must never be evicted even with aggressive caps.
+        let active_col = TrajectoryCollector::new(
+            Some(cfg),
+            "agent-iphone",
+            "0.2.2",
+            "ios",
+            Some("DEV-ACTIVE".into()),
+            "mcp",
+            true,
+            false,
+            true,
+        );
+        let active_lease = TrajectoryLockSnapshot {
+            owner: "active".into(),
+            owner_hash: "actv0001".into(),
+            reason: "still-running".into(),
+            control_epoch: 99,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        active_col.on_lock_acquired(&active_lease, "mcp");
+        let active_id = active_col.status().active_session_id.unwrap();
+
+        // Cap to max 2 sessions total -> must evict the 2 oldest finalized sessions,
+        // preserving newest finalized + active session.
+        let evicted = gc_trajectory_root(&root, 0, 2).unwrap();
+        assert_eq!(evicted, 2);
+        assert!(!root.join(&finalized_ids[0]).exists());
+        assert!(!root.join(&finalized_ids[1]).exists());
+        assert!(root.join(&finalized_ids[2]).exists());
+        assert!(root.join(&active_id).exists());
+
+        // Aggressive byte cap (1 byte) still preserves the active session.
+        let evicted_more = gc_trajectory_root(&root, 1, 0).unwrap();
+        assert_eq!(evicted_more, 1);
+        assert!(!root.join(&finalized_ids[2]).exists());
+        assert!(root.join(&active_id).exists());
     }
 }

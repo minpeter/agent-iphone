@@ -22,7 +22,8 @@ use crate::ipc::{
 /// Default idle timeout before sleeping Display/HID (milliseconds).
 pub const DEFAULT_IDLE_STREAM_TIMEOUT_MS: u64 = (DEFAULT_IDLE_STREAM_TIMEOUT_S as u64) * 1000;
 
-/// Default idle timeout before stopping screen keep-awake (`0` = keep awake until explicit end).
+/// Default idle timeout before stopping screen keep-awake (`1800s` = 30 min finite ceiling;
+/// overridable to `0` via `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT=0` to keep awake indefinitely).
 pub const DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_MS: u64 =
     (DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S as u64) * 1000;
 
@@ -84,9 +85,15 @@ impl Default for IdleLifecycleConfig {
 
 impl IdleLifecycleConfig {
     pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let parse_ms = |key: &str, default_ms: u64| -> u64 {
-            std::env::var(key)
-                .ok()
+            lookup(key)
                 .and_then(|raw| raw.trim().parse::<f64>().ok())
                 .filter(|secs| secs.is_finite() && *secs >= 0.0)
                 .map(|secs| (secs * 1000.0).round() as u64)
@@ -911,18 +918,36 @@ mod tests {
     fn idle_lifecycle_decouples_hid_sleep_from_keep_awake() {
         let cfg = IdleLifecycleConfig::default();
         assert_eq!(cfg.idle_stream_timeout_ms, 45_000);
-        assert_eq!(cfg.idle_keep_awake_timeout_ms, 0);
+        assert_eq!(cfg.idle_keep_awake_timeout_ms, 1_800_000);
 
-        let action = cfg.evaluate_idle(
-            DeviceLifecycleState {
-                hid_display_active: true,
-                keep_awake_active: true,
-                last_activity_ms: 1_000,
-            },
-            47_000,
-        );
-        assert!(action.sleep_hid_display);
-        assert!(!action.stop_keep_awake);
+        let state = DeviceLifecycleState {
+            hid_display_active: true,
+            keep_awake_active: true,
+            last_activity_ms: 1_000,
+        };
+
+        // At 46s idle: HID sleeps, keep-awake stays active until 1800s ceiling.
+        let action_46s = cfg.evaluate_idle(state, 47_000);
+        assert!(action_46s.sleep_hid_display);
+        assert!(!action_46s.stop_keep_awake);
+
+        // At 1800s idle: finite default keep-awake ceiling fires.
+        let action_30m = cfg.evaluate_idle(state, 1_801_000);
+        assert!(action_30m.sleep_hid_display);
+        assert!(action_30m.stop_keep_awake);
+
+        // Overriding AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT=0 disables automatic keep-awake stop.
+        let override_cfg = IdleLifecycleConfig::from_lookup(|k| {
+            if k == IDLE_KEEP_AWAKE_TIMEOUT_ENV {
+                Some("0".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(override_cfg.idle_keep_awake_timeout_ms, 0);
+        let action_disabled = override_cfg.evaluate_idle(state, 10_000_000);
+        assert!(action_disabled.sleep_hid_display);
+        assert!(!action_disabled.stop_keep_awake);
     }
 
     #[test]

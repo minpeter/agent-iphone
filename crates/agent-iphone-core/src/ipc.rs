@@ -41,7 +41,7 @@ pub struct RpcResponse {
 pub const SOCKET_ENV_VAR: &str = "AGENT_IPHONE_SOCKET";
 /// Idle seconds before sleeping DisplayService/virtual HID (`0` disables; default `45`).
 pub const IDLE_STREAM_TIMEOUT_ENV: &str = "AGENT_IPHONE_IDLE_STREAM_TIMEOUT";
-/// Idle seconds before stopping non-intrusive keep-awake (`0` disables / keeps awake; default `0`).
+/// Idle seconds before stopping non-intrusive keep-awake (`0` disables / keeps awake indefinitely; default `1800` = 30 min).
 pub const IDLE_KEEP_AWAKE_TIMEOUT_ENV: &str = "AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT";
 /// Optional Unix UID authorized to perform operator-privileged daemon RPCs (`resume`, `approve`).
 pub const OPERATOR_UID_ENV: &str = "AGENT_IPHONE_OPERATOR_UID";
@@ -55,7 +55,7 @@ pub struct PeerCredentials {
 }
 
 pub const DEFAULT_IDLE_STREAM_TIMEOUT_S: f64 = 45.0;
-pub const DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S: f64 = 0.0;
+pub const DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S: f64 = 1800.0;
 /// Default client-side timeout for standard daemon IPC device RPCs.
 pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 45;
 /// Maximum incoming JSON-RPC line frame size accepted by the IPC daemon (4 MiB).

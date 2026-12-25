@@ -103,7 +103,13 @@ use crate::policy::{
 };
 use crate::push_approval::PushApprovalNotifier;
 use crate::quarantine::HIDInputQuarantine;
-use crate::secrets::{CompositeSecretProvider, FillSecretRequest, SecretProvider};
+use crate::secrets::{
+    CompositeSecretProvider, EphemeralSecretScrubber, FillSecretRequest, OperatorSecretBindings,
+    SecretAccessScope, SecretProvider,
+};
+use crate::security_binding::{
+    ApprovalActionClass, ScreenBindingContext, TargetBbox, hash_target_label,
+};
 use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value, resolve_one};
 use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
 use crate::trajectory::{
@@ -133,6 +139,147 @@ const OPEN_APP_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Bound of the lightweight daemon `status()` lock check on the single non-batch `Home`
 /// escape path when the foreground app's AX tree is unresponsive (`#6367`).
 pub const HOME_ESCAPE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Environment variable overriding the maximum number of `obs-*` screenshot files retained
+/// inside `<runtime_dir>/screenshots/` (`0` disables the count cap; default `100`, `I-P0-6`).
+pub const SCREENSHOT_MAX_FILES_ENV: &str = "AGENT_IPHONE_SCREENSHOT_MAX_FILES";
+pub const DEFAULT_SCREENSHOT_MAX_FILES: usize = 100;
+
+/// Environment variable overriding the maximum total bytes of `obs-*` screenshot files retained
+/// inside `<runtime_dir>/screenshots/` (`0` disables the byte cap; default `100 MiB`, `I-P0-6`).
+pub const SCREENSHOT_MAX_BYTES_ENV: &str = "AGENT_IPHONE_SCREENSHOT_MAX_BYTES";
+pub const DEFAULT_SCREENSHOT_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+fn env_u64_default(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// Evict the oldest `obs-*` screenshot files inside `shots_dir` until both `max_files` (when
+/// `> 0`) and `max_bytes` (when `> 0`) are satisfied (`I-P0-6`).
+///
+/// Never deletes `keep_path` (the newly written screenshot), symlinks, or custom non-`obs-*`
+/// files. Returns the number of files removed.
+pub fn evict_screenshot_ring(
+    shots_dir: &Path,
+    keep_path: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> usize {
+    if max_files == 0 && max_bytes == 0 {
+        return 0;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(shots_dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(shots_dir) else {
+        return 0;
+    };
+    let keep_name = keep_path.file_name().map(std::ffi::OsStr::to_os_string);
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf, u64, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        if !fname_str.starts_with("obs-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let is_keep = path == keep_path
+            || keep_name
+                .as_ref()
+                .is_some_and(|kn| kn.as_os_str() == fname.as_os_str());
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((mtime, fname_str.to_string(), path, meta.len(), is_keep));
+    }
+    let mut total_count = files.len();
+    let mut total_bytes: u64 = files.iter().map(|f| f.3).sum();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = 0usize;
+    for (_, _, path, size, is_keep) in files {
+        let over_count = max_files > 0 && total_count > max_files;
+        let over_bytes = max_bytes > 0 && total_bytes > max_bytes;
+        if !over_count && !over_bytes {
+            break;
+        }
+        if is_keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_count = total_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+fn evict_screenshot_ring_from_env(shots_dir: &Path, keep_path: &Path) -> usize {
+    let max_files = env_u64_default(
+        SCREENSHOT_MAX_FILES_ENV,
+        DEFAULT_SCREENSHOT_MAX_FILES as u64,
+    ) as usize;
+    let max_bytes = env_u64_default(SCREENSHOT_MAX_BYTES_ENV, DEFAULT_SCREENSHOT_MAX_BYTES);
+    evict_screenshot_ring(shots_dir, keep_path, max_files, max_bytes)
+}
+
+fn paint_black_bounds_on_rgb(
+    rgb: &mut image::RgbImage,
+    bounds: &Bounds,
+    offset_x: i32,
+    offset_y: i32,
+) {
+    let img_w = rgb.width() as i32;
+    let img_h = rgb.height() as i32;
+    if img_w <= 0 || img_h <= 0 || bounds.width <= 0 || bounds.height <= 0 {
+        return;
+    }
+    let x0 = (bounds.x - offset_x).clamp(0, img_w);
+    let y0 = (bounds.y - offset_y).clamp(0, img_h);
+    let x1 = (bounds.x - offset_x + bounds.width).clamp(0, img_w);
+    let y1 = (bounds.y - offset_y + bounds.height).clamp(0, img_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let black = image::Rgb([0u8, 0u8, 0u8]);
+    for y in (y0 as u32)..(y1 as u32) {
+        for x in (x0 as u32)..(x1 as u32) {
+            rgb.put_pixel(x, y, black);
+        }
+    }
+}
+
+fn load_operator_secret_bindings_fail_closed(config_dir: Option<&Path>) -> OperatorSecretBindings {
+    match OperatorSecretBindings::load_from_env_or_config(config_dir) {
+        Ok(bindings) => bindings,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to load operator secret bindings config; failing closed for fill_secret"
+            );
+            OperatorSecretBindings::default().with_default_scope(SecretAccessScope {
+                allowed_bundle_ids: vec!["__invalid_secret_bindings_config__".to_string()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            })
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveDisplayStreamMarker {
@@ -707,6 +854,8 @@ pub struct PhoneClient {
     taint: Arc<TaintTracker>,
     resume_tokens: Arc<ResumeTokenStore>,
     secret_provider: Arc<dyn SecretProvider>,
+    secret_bindings: Arc<std::sync::RwLock<OperatorSecretBindings>>,
+    ephemeral_scrubber: Arc<EphemeralSecretScrubber>,
     approval_broker: Arc<ApprovalBroker>,
     steering: Arc<SteeringQueue>,
     takeover_guard: Arc<TakeoverObservationGuard>,
@@ -716,6 +865,7 @@ pub struct PhoneClient {
     operator_uid: Option<u32>,
     skip_ambient_harness_check_for_test: bool,
     primary_udid: Arc<std::sync::RwLock<Option<String>>>,
+    connection_config: Option<ConnectionConfig>,
     trajectory: TrajectoryCollector,
 }
 
@@ -733,6 +883,10 @@ impl PhoneClient {
         );
         let secret_provider: Arc<dyn SecretProvider> =
             Arc::new(CompositeSecretProvider::default_production());
+        let secret_bindings = Arc::new(std::sync::RwLock::new(
+            load_operator_secret_bindings_fail_closed(Some(&runtime_dir)),
+        ));
+        let ephemeral_scrubber = Arc::new(EphemeralSecretScrubber::default());
         let mut broker =
             ApprovalBroker::default().with_disk_path(runtime_dir.join(APPROVALS_FILENAME));
         if let Some(sock) = ApprovalBroker::external_socket_from_env() {
@@ -764,6 +918,8 @@ impl PhoneClient {
             journal: Arc::new(ExecutionJournal::default()),
             resume_tokens: Arc::new(ResumeTokenStore::new()),
             secret_provider,
+            secret_bindings,
+            ephemeral_scrubber,
             approval_broker,
             steering,
             takeover_guard: Arc::new(TakeoverObservationGuard::new()),
@@ -773,15 +929,54 @@ impl PhoneClient {
             operator_uid,
             skip_ambient_harness_check_for_test: false,
             primary_udid: Arc::new(std::sync::RwLock::new(initial_udid)),
+            connection_config: None,
             trajectory: TrajectoryCollector::disabled(),
         }
     }
 
     pub fn ios(config: ConnectionConfig, allow_control: bool, dry_run: bool) -> Self {
-        Self::new(
+        let saved_config = config.clone();
+        let mut client = Self::new(
             Arc::new(IosCoreDeviceBackend::new(config)),
             ControlPolicy::new(allow_control, dry_run),
-        )
+        );
+        client.connection_config = Some(saved_config);
+        client
+    }
+
+    /// Return a clone of the parent iOS [`ConnectionConfig`] (if constructed via
+    /// [`PhoneClient::ios`]) so fleet routers inherit `wifi_host`, `tailnet_ip`, `transport`,
+    /// `hid_backend`, and `pairing_dir` when spawning sibling device clients (`I-P0-2`).
+    pub fn connection_config(&self) -> Option<ConnectionConfig> {
+        self.connection_config.clone()
+    }
+
+    /// Return the resolved or backend-known device UDID if available (ignoring empty/`"default"`).
+    pub fn known_udid(&self) -> Option<String> {
+        self.primary_udid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|u| !u.trim().is_empty() && u.trim() != "default")
+            .or_else(|| {
+                self.backend
+                    .known_udid()
+                    .filter(|u| !u.trim().is_empty() && u.trim() != "default")
+            })
+    }
+
+    /// Override the operator-configured [`OperatorSecretBindings`] for `fill_secret` (`B-P0-2`).
+    pub fn with_secret_bindings(self, bindings: OperatorSecretBindings) -> Self {
+        *self
+            .secret_bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bindings;
+        self
+    }
+
+    /// Access the post-`fill_secret` ephemeral value scrubber (`B-P0-2`).
+    pub fn ephemeral_scrubber(&self) -> &Arc<EphemeralSecretScrubber> {
+        &self.ephemeral_scrubber
     }
 
     /// Construct a [`PhoneClient`] backed by the zero-Xcode iOS 17..=26 WebDriverAgent HTTP fallback.
@@ -1440,6 +1635,11 @@ impl PhoneClient {
             });
         let new_platform = new_backend.platform();
         let new_mock = new_backend.is_mock();
+        let child_conn_cfg = self.connection_config.as_ref().map(|cfg| {
+            let mut cloned = cfg.clone();
+            cloned.udid = child_udid.clone();
+            cloned
+        });
         Self {
             backend: new_backend,
             policy: Arc::new(self.policy.clone_for_fleet_device()),
@@ -1455,6 +1655,8 @@ impl PhoneClient {
             journal: Arc::new(ExecutionJournal::default()),
             resume_tokens: Arc::new(ResumeTokenStore::new()),
             secret_provider: Arc::clone(&self.secret_provider),
+            secret_bindings: Arc::clone(&self.secret_bindings),
+            ephemeral_scrubber: Arc::new(EphemeralSecretScrubber::default()),
             approval_broker: Arc::clone(&self.approval_broker),
             steering: Arc::clone(&self.steering),
             takeover_guard: Arc::new(TakeoverObservationGuard::new()),
@@ -1464,6 +1666,7 @@ impl PhoneClient {
             operator_uid: self.operator_uid,
             skip_ambient_harness_check_for_test: self.skip_ambient_harness_check_for_test,
             primary_udid: Arc::new(std::sync::RwLock::new(child_udid.clone())),
+            connection_config: child_conn_cfg,
             trajectory: self
                 .trajectory
                 .for_device_with_runtime(child_udid, new_platform, new_mock),
@@ -2234,6 +2437,124 @@ impl PhoneClient {
         cloned
     }
 
+    /// Build the live [`ScreenBindingContext`] anchoring an approval card to the foreground app,
+    /// perceptual frame dHash, target ref/label/bbox, and action class (`B-P0-1`).
+    async fn build_live_screen_binding(
+        &self,
+        action: &str,
+        foreground_bundle: Option<&str>,
+        cached_ax_elements: &[AxElement],
+        target_ref: Option<&str>,
+        target_label: Option<&str>,
+        refresh_live_screen_hash: bool,
+    ) -> ScreenBindingContext {
+        let normalized_ref = target_ref
+            .map(|r| r.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let (cached_dhash, obs_label, obs_bbox) = {
+            let st = self.state.lock().await;
+            let mut found_label: Option<String> = None;
+            let mut found_bbox: Option<TargetBbox> = None;
+            if let Some(obs) = st.last_observation.as_ref() {
+                if let Some(ref tref) = normalized_ref
+                    && let Some(el) = obs
+                        .elements
+                        .iter()
+                        .find(|el| el.ref_id.eq_ignore_ascii_case(tref))
+                {
+                    if !el.label.trim().is_empty() {
+                        found_label = Some(el.label.clone());
+                    }
+                    found_bbox = Some(TargetBbox {
+                        x: el.bounds.x,
+                        y: el.bounds.y,
+                        width: el.bounds.width,
+                        height: el.bounds.height,
+                    });
+                } else if let Some(lbl) = target_label.map(str::trim).filter(|s| !s.is_empty())
+                    && let Some(el) = obs
+                        .elements
+                        .iter()
+                        .find(|el| el.label.trim().eq_ignore_ascii_case(lbl))
+                {
+                    found_label = Some(el.label.clone());
+                    found_bbox = Some(TargetBbox {
+                        x: el.bounds.x,
+                        y: el.bounds.y,
+                        width: el.bounds.width,
+                        height: el.bounds.height,
+                    });
+                }
+            }
+            (st.last_frame_dhash, found_label, found_bbox)
+        };
+
+        let resolved_label = obs_label.or_else(|| {
+            target_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+        let ax_bbox = if obs_bbox.is_none()
+            && let Some(ref lbl) = resolved_label
+        {
+            cached_ax_elements
+                .iter()
+                .find(|el| {
+                    el.label
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|l| l.eq_ignore_ascii_case(lbl))
+                        || el
+                            .identifier
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|t| t.eq_ignore_ascii_case(lbl))
+                })
+                .and_then(|el| el.frame.as_ref())
+                .map(TargetBbox::from_ax_rect)
+        } else {
+            None
+        };
+
+        let screen_hash = if refresh_live_screen_hash && !self.policy.dry_run {
+            match self.capture_fast_screenshot(true).await {
+                Ok(png) => decode_rgb(&png)
+                    .ok()
+                    .map(|rgb| format!("{:016x}", compute_dhash64_rgb(&rgb))),
+                Err(_) => None,
+            }
+        } else {
+            cached_dhash.map(|h| format!("{h:016x}"))
+        };
+
+        ScreenBindingContext {
+            app_id: foreground_bundle
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase()),
+            screen_hash,
+            target_ref: normalized_ref,
+            target_label_hash: resolved_label.as_deref().map(hash_target_label),
+            target_bbox: obs_bbox.or(ax_bbox),
+            action_class: Some(ApprovalActionClass::from_action(
+                action,
+                resolved_label.as_deref(),
+            )),
+            max_dhash_distance: None,
+            ttl_secs: None,
+        }
+    }
+
+    fn card_requires_live_screen_hash(&self, card_id: &str) -> bool {
+        self.approval_broker
+            .get_card(card_id)
+            .and_then(|c| c.binding.screen_context)
+            .and_then(|sc| sc.screen_hash)
+            .is_some()
+    }
+
     /// Issue a real single-use `ApprovalBroker` card for a Commit-Guard-gated VLM pilot action (`B1`).
     pub(crate) async fn request_pilot_commit_approval(
         &self,
@@ -2251,19 +2572,35 @@ impl PhoneClient {
         let summary = format!(
             "pilot commit-guard: {normalized_verb} on {target_label:?} requires human confirmation"
         );
+        let (fg_bundle, cached_ax, _) = self
+            .resolve_foreground_context_with_budget(Duration::from_millis(500))
+            .await;
+        let screen_ctx = self
+            .build_live_screen_binding(
+                normalized_verb,
+                fg_bundle.as_deref(),
+                &cached_ax,
+                req.element_ref.as_deref(),
+                Some(target_label),
+                false,
+            )
+            .await;
         let effective_passkey = require_passkey
             || self.approval_broker.always_require_passkey()
             || crate::approval::task_force_require_passkey();
-        let card = match self.approval_broker.find_or_request_approval_checked(
-            session_id,
-            device_id,
-            lease_id,
-            normalized_verb,
-            &canonical_args,
-            summary,
-            None,
-            effective_passkey,
-        ) {
+        let card = match self
+            .approval_broker
+            .find_or_request_approval_checked_with_screen_context(
+                session_id,
+                device_id,
+                lease_id,
+                normalized_verb,
+                &canonical_args,
+                summary,
+                None,
+                effective_passkey,
+                Some(screen_ctx),
+            ) {
             Ok(c) => c,
             Err(store_err) => return store_err,
         };
@@ -2296,22 +2633,26 @@ impl PhoneClient {
         tool: &str,
         canonical_args: &Value,
         require_human: bool,
+        screen_context: Option<&ScreenBindingContext>,
         err: CoreError,
     ) -> CoreError {
         if err.code() != "APPROVAL_REQUIRED" {
             return err;
         }
         let summary = format!("{tool}: {err}");
-        let card = match self.approval_broker.find_or_request_approval_checked(
-            session_id,
-            device_id,
-            lease_id,
-            tool,
-            canonical_args,
-            summary,
-            None,
-            false,
-        ) {
+        let card = match self
+            .approval_broker
+            .find_or_request_approval_checked_with_screen_context(
+                session_id,
+                device_id,
+                lease_id,
+                tool,
+                canonical_args,
+                summary,
+                None,
+                false,
+                screen_context.cloned(),
+            ) {
             Ok(c) => c,
             Err(store_err) => return store_err,
         };
@@ -2478,6 +2819,17 @@ impl PhoneClient {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+        // Pre-check operator-bound bundle allowlist & OS-auth blocklist BEFORE consuming any
+        // single-use approval card (`B-P0-2`).
+        {
+            let bindings = self
+                .secret_bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(scope) = bindings.resolve_scope(&req.handle) {
+                scope.validate_bundle(foreground_bundle.as_deref())?;
+            }
+        }
         if has_card {
             // Validate rate-limit, regex rules, and params BEFORE consuming single-use `AllowOnce` card.
             let _ = self.policy.check_action(
@@ -2488,6 +2840,22 @@ impl PhoneClient {
                 false,
             )?;
         }
+        let refresh_dhash = req
+            .approval_card_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| self.card_requires_live_screen_hash(cid));
+        let live_screen_binding = self
+            .build_live_screen_binding(
+                "fill_secret",
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                None,
+                None,
+                refresh_dhash,
+            )
+            .await;
         let mut human_approved = self
             .approval_broker
             .check_preapproved(session_id, &udid, "fill_secret")
@@ -2498,13 +2866,14 @@ impl PhoneClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.approval_broker.enforce_approval(
+            match self.approval_broker.enforce_approval_with_screen_context(
                 card_id,
                 session_id,
                 &udid,
                 &lease_id,
                 "fill_secret",
                 &audit_params,
+                Some(&live_screen_binding),
             ) {
                 Ok(_) => human_approved = true,
                 Err(err) => {
@@ -2534,8 +2903,22 @@ impl PhoneClient {
                 "fill_secret",
                 &audit_params,
                 require_human,
+                Some(&live_screen_binding),
                 base_err,
             ));
+        }
+        // Full operator secret access scope check including secure-field gate (`B-P0-2`).
+        {
+            let bindings = self
+                .secret_bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            bindings.validate_injection(
+                &req.handle,
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                human_approved,
+            )?;
         }
         let method = req
             .type_method
@@ -2572,6 +2955,9 @@ impl PhoneClient {
         )?;
         let secret = self.secret_provider.resolve(&req.handle).await?;
         let text = secret.as_str()?;
+        // Register ephemeral value scrubber immediately before typing so subsequent
+        // observe/read/clipboard outputs redact any leaked secret plaintext (`B-P0-2`).
+        self.ephemeral_scrubber.register(text);
         let mut clipboard_restore_warning: Option<String> = None;
         if !decision.dry_run {
             self.touch_hid_stream_activity().await;
@@ -2584,6 +2970,10 @@ impl PhoneClient {
             drop(secret);
             match res {
                 Ok((_, restore_warn)) => {
+                    if restore_warn.is_some() {
+                        // Clipboard hygiene: ensure no secret residue lingers on the pasteboard.
+                        let _ = self.backend.set_clipboard_text("").await;
+                    }
                     clipboard_restore_warning = restore_warn;
                     self.invalidate_cached_observation().await;
                     self.journal.record(
@@ -4234,7 +4624,7 @@ impl PhoneClient {
     }
 
     /// Spawn the daemon idle watchdog matching `AGENT_IPHONE_IDLE_STREAM_TIMEOUT` (default 45s)
-    /// and `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT` (default 0s = never stop keep-awake).
+    /// and `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT` (default 1800s = 30m; set to `0` to disable).
     pub fn spawn_idle_watchdog(
         self: &Arc<Self>,
         idle_stream_timeout_s: f64,
@@ -6395,6 +6785,7 @@ impl PhoneClient {
                 u64,
                 Option<u64>,
             );
+            let scrubber = Arc::clone(&self.ephemeral_scrubber);
             let (
                 elements,
                 rendered_png,
@@ -6429,7 +6820,7 @@ impl PhoneClient {
                 if otp_report.redacted_count > 0 {
                     mutated = true;
                 }
-                let redacted_bboxes_px: Vec<[i32; 4]> = otp_report
+                let mut redacted_bboxes_px: Vec<[i32; 4]> = otp_report
                     .redacted_boxes
                     .iter()
                     .map(|rb| {
@@ -6441,7 +6832,7 @@ impl PhoneClient {
                         ]
                     })
                     .collect();
-                let clean_full_rgb_opt = full_rgb_for_clean.map(|mut full_clean| {
+                let mut clean_full_rgb_opt = full_rgb_for_clean.map(|mut full_clean| {
                     let _ = redact_otp_boxes_in_rgb(&mut full_clean, &elements, &otp_cfg);
                     full_clean
                 });
@@ -6449,6 +6840,28 @@ impl PhoneClient {
                 scrub_otp_in_elements(&mut elements, &otp_cfg);
                 if !ax_ui_elements.is_empty() {
                     scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
+                }
+                // 1b. Post-`fill_secret` ephemeral value scrubber (`B-P0-2`): scrub matching
+                //     UI element text/labels and paint opaque black rectangles over matching
+                //     bounds on both primary and clean RGB frames.
+                if !scrubber.is_empty() {
+                    let mut secret_bounds =
+                        scrubber.scrub_ui_elements_and_collect_bounds(&mut elements);
+                    if !ax_ui_elements.is_empty() {
+                        secret_bounds.extend(
+                            scrubber.scrub_ui_elements_and_collect_bounds(&mut ax_ui_elements),
+                        );
+                    }
+                    if !secret_bounds.is_empty() {
+                        mutated = true;
+                        for b in &secret_bounds {
+                            paint_black_bounds_on_rgb(&mut rgb, b, offset_x, offset_y);
+                            if let Some(ref mut clean_full) = clean_full_rgb_opt {
+                                paint_black_bounds_on_rgb(clean_full, b, 0, 0);
+                            }
+                            redacted_bboxes_px.push([b.x, b.y, b.width, b.height]);
+                        }
+                    }
                 }
 
                 // Capture clean post-OTP-redaction RGB for opt-in dual capture before overlays.
@@ -6614,7 +7027,15 @@ impl PhoneClient {
             if let Some(ref mut vraw) = vision_raw_opt {
                 for ob in &mut vraw.ocr_boxes {
                     ob.label = scrub_otp_text(&ob.label);
+                    if !self.ephemeral_scrubber.is_empty() {
+                        ob.label = self.ephemeral_scrubber.scrub_str(&ob.label);
+                    }
                 }
+            }
+            if !self.ephemeral_scrubber.is_empty()
+                && let Some(ref mut scr) = ax_screen_opt
+            {
+                self.ephemeral_scrubber.scrub_ax_elements(&mut scr.elements);
             }
             if self.trajectory.is_enabled() {
                 self.trajectory.stage_step_timing("render", render_ms);
@@ -6730,6 +7151,7 @@ impl PhoneClient {
             warnings.push(warn_msg);
         }
         write_0600_bytes(&screenshot_path, &rendered_png)?;
+        let _ = evict_screenshot_ring_from_env(&shots_dir, &screenshot_path);
         let (obs_id, sha) = make_observation_id(&rendered_png);
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
@@ -6843,8 +7265,9 @@ impl PhoneClient {
             // `artifacts/`. Daemon/MCP calls remain non-blocking; one-shot CLI processes flush
             // pending handles in `teardown_on_process_exit()` before exiting.
             if let Some(dual_rgb) = dual_capture_rgb_opt
-                && let Some(session_dir) = self.trajectory.active_session_dir()
+                && let Some(session_id_bg) = self.trajectory.active_session_id()
             {
+                let traj_bg = self.trajectory.clone();
                 let obs_id_bg = obs_id.clone();
                 let dhash_bg = frame_dhash_hex.clone();
                 let fg_bg = fg_for_step.clone();
@@ -6861,11 +7284,7 @@ impl PhoneClient {
                             "vision_raw": vraw,
                         });
                         let label = format!("vision_raw_async_{obs_id_bg}");
-                        let _ = TrajectoryCollector::write_sidecar_json_to_session_dir(
-                            &session_dir,
-                            &label,
-                            &sidecar,
-                        );
+                        let _ = traj_bg.write_sidecar_json(&session_id_bg, &label, &sidecar);
                     }
                 });
                 let mut st = self.state.lock().await;
@@ -7473,6 +7892,23 @@ impl PhoneClient {
                 .await?;
         }
 
+        let refresh_dhash = req
+            .approval_card_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| self.card_requires_live_screen_hash(cid));
+        let live_screen_binding = self
+            .build_live_screen_binding(
+                action,
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                req.element_ref.as_deref(),
+                req.label.as_deref(),
+                refresh_dhash,
+            )
+            .await;
+
         let mut human_approved = self
             .approval_broker
             .check_preapproved(&session_id, &udid, action)
@@ -7483,13 +7919,14 @@ impl PhoneClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.approval_broker.enforce_approval(
+            match self.approval_broker.enforce_approval_with_screen_context(
                 card_id,
                 &session_id,
                 &udid,
                 &lease_id,
                 action,
                 &approval_args,
+                Some(&live_screen_binding),
             ) {
                 Ok(_) => human_approved = true,
                 Err(err) => {
@@ -7529,6 +7966,7 @@ impl PhoneClient {
                     action,
                     &approval_args,
                     require_human,
+                    Some(&live_screen_binding),
                     e,
                 )
             })?;
@@ -7545,6 +7983,7 @@ impl PhoneClient {
                         action,
                         &approval_args,
                         require_human,
+                        Some(&live_screen_binding),
                         e,
                     )
                 })?;
@@ -7736,6 +8175,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7790,6 +8230,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7835,6 +8276,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7993,6 +8435,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -8290,6 +8733,7 @@ impl PhoneClient {
                                 action,
                                 &approval_args,
                                 require_human,
+                                Some(&live_screen_binding),
                                 e,
                             )
                         })?;
@@ -8800,6 +9244,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -8820,6 +9265,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -8957,6 +9403,7 @@ impl PhoneClient {
                                 action,
                                 &approval_args,
                                 require_human,
+                                Some(&live_screen_binding),
                                 e,
                             )
                         })?;
@@ -9098,6 +9545,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -12289,6 +12737,10 @@ impl PhoneClient {
             .read_ax(max_age, full, include_offscreen, raw)
             .await?;
         self.normalize_ax_screen(&mut screen).await;
+        if !self.ephemeral_scrubber.is_empty() {
+            self.ephemeral_scrubber
+                .scrub_ax_elements(&mut screen.elements);
+        }
         Ok((seq, screen))
     }
 
@@ -12314,6 +12766,10 @@ impl PhoneClient {
     ) -> CoreResult<(u64, AxScreen)> {
         let (seq, mut screen) = self.backend.probe_ax_fast(max_age, timeout).await?;
         self.normalize_ax_screen(&mut screen).await;
+        if !self.ephemeral_scrubber.is_empty() {
+            self.ephemeral_scrubber
+                .scrub_ax_elements(&mut screen.elements);
+        }
         Ok((seq, screen))
     }
 
@@ -12363,7 +12819,12 @@ impl PhoneClient {
 
     /// Read the device's general clipboard (read-only: text + UTI metadata + image presence).
     pub async fn clipboard_get(&self) -> CoreResult<Value> {
-        let content: ClipboardContent = self.backend.get_clipboard().await?;
+        let mut content: ClipboardContent = self.backend.get_clipboard().await?;
+        if !self.ephemeral_scrubber.is_empty()
+            && let Some(ref text) = content.text
+        {
+            content.text = Some(self.ephemeral_scrubber.scrub_str(text));
+        }
         let has_text = content.text.is_some();
         Ok(serde_json::json!({
             "ok": true,
@@ -28724,5 +29185,231 @@ mod wait_ready_tests {
             act_res["noop_diagnosis"]["reason"].is_string(),
             "unchanged tap must include structured noop_diagnosis: {act_res}"
         );
+    }
+
+    #[test]
+    fn evict_screenshot_ring_enforces_file_and_byte_caps_preserving_latest_and_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = tmp.path().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+
+        let custom = shots.join("custom-shot.png");
+        std::fs::write(&custom, vec![1u8; 4096]).unwrap();
+
+        let mut obs_paths = Vec::new();
+        for idx in 1..=5u32 {
+            let p = shots.join(format!("obs-000{idx}.png"));
+            std::fs::write(&p, vec![idx as u8; 1024]).unwrap();
+            // Small sleep not required because tie-breaker sorts by filename asc.
+            obs_paths.push(p);
+        }
+
+        let latest = obs_paths.last().unwrap();
+        let removed = evict_screenshot_ring(&shots, latest, 2, 0);
+        assert_eq!(removed, 3);
+        assert!(custom.exists(), "custom non-obs file must never be evicted");
+        assert!(latest.exists(), "latest screenshot must never be evicted");
+        assert!(obs_paths[3].exists());
+        assert!(!obs_paths[0].exists());
+        assert!(!obs_paths[1].exists());
+        assert!(!obs_paths[2].exists());
+
+        // Byte cap (1500 bytes) evicts obs-0004 while preserving latest (1024 bytes).
+        let removed_bytes = evict_screenshot_ring(&shots, latest, 0, 1500);
+        assert_eq!(removed_bytes, 1);
+        assert!(!obs_paths[3].exists());
+        assert!(latest.exists());
+        assert!(custom.exists());
+    }
+
+    #[tokio::test]
+    async fn screen_bound_approval_rejects_app_switch_and_dhash_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.require_human_approval = true;
+        policy.min_action_interval_ms = 0.0;
+        let client =
+            PhoneClient::new(mock.clone(), policy).with_runtime_dir(tmp.path().to_path_buf());
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-screen-bind"),
+                Some("tester"),
+                Some("b-p0-1"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Populate initial observation & foreground app (mock default is com.apple.Preferences).
+        let _ = client
+            .observe(&ObserveOptions {
+                session_key: Some("sess-screen-bind".into()),
+                ..ObserveOptions::default()
+            })
+            .await
+            .unwrap();
+
+        // Request approval-gated risky tap -> issues screen-bound card.
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(100.0),
+                y: Some(200.0),
+                label: Some("Pay Now".into()),
+                session_key: Some("sess-screen-bind".into()),
+                ..PhoneAction::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED");
+        let card_id = err
+            .to_json_envelope()
+            .pointer("/details/approval_card_id")
+            .and_then(Value::as_str)
+            .expect("approval_card_id present")
+            .to_string();
+
+        // Operator approves card out-of-band.
+        client
+            .approval_broker()
+            .decide(&card_id, ApprovalDecisionKind::AllowOnce, "human", None)
+            .unwrap();
+
+        // Simulate app switch before execution by updating mock AX foreground app to another app.
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.apps[0].name = Some("EvilOverlay".into());
+            scr.apps[0].bundle_id = Some("com.evil.overlay".into());
+            scr.elements[0].label = Some("EvilOverlay".into());
+            scr.elements[0].identifier = Some("com.evil.overlay".into());
+        }
+        let mismatch = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(100.0),
+                y: Some(200.0),
+                label: Some("Pay Now".into()),
+                session_key: Some("sess-screen-bind".into()),
+                approval_card_id: Some(card_id.clone()),
+                ..PhoneAction::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.code(),
+            "APPROVAL_CONTEXT_DRIFT",
+            "app switch between approval issuance and execution must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_secret_enforces_operator_scope_and_ephemeral_scrubber_redacts_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let mem = Arc::new(crate::secrets::InMemorySecretProvider::new());
+        mem.insert("demo_key", b"abcd1239wxyz".to_vec());
+        let provider =
+            Arc::new(CompositeSecretProvider::default_production().with_memory(Arc::clone(&mem)));
+        let bindings = OperatorSecretBindings::default().with_binding(
+            "mem://demo_key",
+            SecretAccessScope {
+                allowed_bundle_ids: vec!["com.example.allowed".into()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            },
+        );
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(mock.clone(), policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_secret_provider(provider)
+            .with_secret_bindings(bindings);
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-secret-scope"),
+                Some("tester"),
+                Some("b-p0-2"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Wrong foreground bundle (mock defaults to com.apple.Preferences) -> SECRET_SCOPE_DENIED
+        let denied = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::secrets::SecretHandle::memory("demo_key"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: Some("sess-secret-scope".into()),
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), "SECRET_SCOPE_DENIED");
+
+        // Switch foreground bundle to allowlisted app + add secure field -> fill_secret succeeds
+        // and registers the ephemeral scrubber.
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.apps[0].name = Some("AllowedApp".into());
+            scr.apps[0].bundle_id = Some("com.example.allowed".into());
+            scr.elements[0].label = Some("AllowedApp".into());
+            scr.elements[0].identifier = Some("com.example.allowed".into());
+            scr.elements.push(AxElement {
+                id: "sec00001".into(),
+                role: "XCUIElementTypeSecureTextField".into(),
+                label: Some("Access".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: None,
+                traits: Vec::new(),
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1001,
+                app_pid: Some(1001),
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.element_count = scr.elements.len();
+        }
+        let filled = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::secrets::SecretHandle::memory("demo_key"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: Some("sess-secret-scope".into()),
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(filled["ok"], true);
+
+        // Verify clipboard_get automatically redacts the injected secret via ephemeral scrubber.
+        mock.set_clipboard_text("leaked abcd1239wxyz value")
+            .await
+            .unwrap();
+        let clip = client.clipboard_get().await.unwrap();
+        let clip_text = clip["text"].as_str().unwrap();
+        assert!(
+            !clip_text.contains("abcd1239wxyz"),
+            "clipboard_get must scrub registered ephemeral secret: {clip_text}"
+        );
+        assert!(clip_text.contains(crate::secrets::EPHEMERAL_SCRUB_PLACEHOLDER));
     }
 }

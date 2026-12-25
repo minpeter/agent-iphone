@@ -151,11 +151,16 @@ impl WorkflowRegistry {
     }
 
     pub fn enabled_groups(&self) -> Vec<WorkflowGroup> {
-        self.enabled.lock().unwrap().iter().copied().collect()
+        self.enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn enable(&self, groups: &[WorkflowGroup]) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+        let mut guard = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for &g in groups {
             if guard.insert(g) {
@@ -166,7 +171,7 @@ impl WorkflowRegistry {
     }
 
     pub fn disable(&self, groups: &[WorkflowGroup]) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+        let mut guard = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for &g in groups {
             if guard.remove(&g) {
@@ -178,7 +183,7 @@ impl WorkflowRegistry {
 
     pub fn set_enabled(&self, groups: &[WorkflowGroup]) -> bool {
         let next: BTreeSet<WorkflowGroup> = groups.iter().copied().collect();
-        let mut guard = self.enabled.lock().unwrap();
+        let mut guard = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         if *guard == next {
             return false;
         }
@@ -191,11 +196,14 @@ impl WorkflowRegistry {
             return true;
         }
         let group = tool_workflow_group(tool_name);
-        self.enabled.lock().unwrap().contains(&group)
+        self.enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&group)
     }
 
     pub fn filter_definitions(&self, all_tools: &[McpToolDefinition]) -> Vec<McpToolDefinition> {
-        let guard = self.enabled.lock().unwrap();
+        let guard = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         all_tools
             .iter()
             .filter(|t| {
@@ -206,7 +214,7 @@ impl WorkflowRegistry {
     }
 
     pub fn summary_json(&self, all_tools: &[McpToolDefinition]) -> Value {
-        let guard = self.enabled.lock().unwrap();
+        let guard = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         let workflows: Vec<Value> = WorkflowGroup::ALL
             .iter()
             .map(|&group| {
@@ -312,13 +320,13 @@ impl FrameLeaseManager {
             granted_at: now,
             expires_at: now + self.lease_duration,
         };
-        *self.current.lock().unwrap() = Some(lease.clone());
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease.clone());
         lease
     }
 
     /// Return the currently active frame lease, or `None` if expired or never acquired.
     pub fn current_lease(&self) -> Option<FrameLease> {
-        let mut guard = self.current.lock().unwrap();
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(lease) if lease.is_active() => Some(lease.clone()),
             _ => {
@@ -333,7 +341,7 @@ impl FrameLeaseManager {
     }
 
     pub fn revoke(&self) {
-        *self.current.lock().unwrap() = None;
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -559,5 +567,28 @@ mod tests {
         let ok = build_live_mirror_resource_read(&lease, Some("UklGRg=="), "image/webp");
         let html_ok = ok["contents"][0]["text"].as_str().unwrap();
         assert!(html_ok.contains("data:image/webp;base64,UklGRg=="));
+    }
+
+    #[test]
+    fn poisoned_workflow_and_lease_mutexes_recover_without_panicking() {
+        let reg = std::sync::Arc::new(WorkflowRegistry::all_enabled());
+        let reg_clone = std::sync::Arc::clone(&reg);
+        let _ = std::thread::spawn(move || {
+            let _g = reg_clone.enabled.lock().unwrap();
+            panic!("intentional workflow poison");
+        })
+        .join();
+        assert!(reg.enabled.is_poisoned());
+        assert!(!reg.enabled_groups().is_empty());
+
+        let mgr = std::sync::Arc::new(FrameLeaseManager::new(Duration::from_secs(5)));
+        let mgr_clone = std::sync::Arc::clone(&mgr);
+        let _ = std::thread::spawn(move || {
+            let _g = mgr_clone.current.lock().unwrap();
+            panic!("intentional frame lease poison");
+        })
+        .join();
+        assert!(mgr.current.is_poisoned());
+        assert!(mgr.acquire_or_renew().is_active());
     }
 }

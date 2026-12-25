@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 - 2026-12-25
+
+### Waves 1–4: Protocol & Safety Hardening, Aside AX-DSL, Vision v2, Interactive Studio, Sticky QuickJS REPL, FIDES-Lite Taint & Trajectory Flywheel
+
+- **Wave 1+2 — Protocol, Safety & Aside AX-DSL (`#47`)**:
+  - Added Wi-Fi/RSD transport hardening, `idevice` 0.1.68 service parity, per-device multi-lock & trajectory disk hygiene/redaction, and screen-bound approval context (`security_binding.rs`, dHash tapjacking defense).
+  - Added Aside-style compact AX-DSL (`ax_dsl.rs`), auto-diff (`ax_diff.rs`), `quality.rs` AX usability scoring, QuickJS SDK fixes, and compact 5-tool MCP profile (`--profile compact`) with single-line JSON responses.
+- **Wave 3 — Distribution, Vision v2, Security Parity, Interactive Studio & SEP-1865 MCP Apps (`#48`)**:
+  - Added Homebrew formula, Scoop manifest, `install.sh` / `install.ps1`, and `add-mcp` support across 6 AI coding clients.
+  - Added Vision v2 (`glimpse.rs` native-resolution crop-and-zoom, Apache-2.0 `siglip.rs` with strict license gate rejecting `apple-amlr`, Adaptive SoM v2, and `<1ms` pure-Rust `widgets.rs` detectors).
+  - Added screenshot PII/NER redaction (`redact.rs`), HMAC-SHA256 sealed `approvals.json`, Streamable HTTP SSE, MCP Elicitation + SEP-1865 `ui://agent-iphone/studio` MCP App, upgraded dark-mode Studio viewer, and PR-gated offline eval CI.
+- **Wave 4 — Sticky QuickJS REPL, FIDES-Lite Taint, Trajectory Flywheel, AppGraph & Offline Evals (`#49`)**:
+  - Added `StickyReplSession` (16 MiB cap, 10m idle TTL, sync-only `SCRIPT_ASYNC_UNSUPPORTED`, fail-closed wipe on taint/pause/yield/unlock), lazy `appGuide()` micro-guides, `--profile code` (2-tool) and `--profile repl` (1-tool) MCP profiles.
+  - Added `LeaseKind::Read` / `Control` split, non-latching cooperative `HumanYieldState` (`HUMAN_YIELDED`, keeping `stop`/`resume` as sole manual halt latch), declarative `capabilities.toml`, and FIDES-Lite `SessionTaintGuard` (`TAINT_BLOCKED`).
+  - Added `trajectory compile` / `diff` / zero-CDN HTML `view`, `SemanticLocatorCache` (`.cache.yaml`) + `flow --heal` 3-tier self-healing, pure-Rust flat-JSONL `AppGraph` & `MemoryStore`, and offline `SafetyBench` / `iOSWorld` / `B-MoCA` eval harnesses.
+
 ## 0.4.33 - 2026-12-24
 
 ### Strict Control-Lock Default (`LockPolicy::Strict`) & Mandatory Lock Reason Guidance

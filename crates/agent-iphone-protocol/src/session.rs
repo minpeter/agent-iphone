@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use idevice::provider::{RsdProvider, UsbmuxdProvider};
@@ -20,6 +20,7 @@ use idevice::remote_pairing::{
 };
 use idevice::rsd::RsdHandshake;
 use idevice::services::afc::{AfcClient, opcode::AfcFopenMode};
+use idevice::services::amfi::AmfiClient;
 use idevice::services::core_device::{
     AppServiceClient, ButtonState, ConfigurationServiceClient, CoreDeviceServiceClient,
     DataInclusionPolicy, DigitizerEdge, DigitizerEventType, DigitizerTarget, DisplayServiceClient,
@@ -30,6 +31,7 @@ use idevice::services::core_device::{
 };
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::crashreportcopymobile::CrashReportCopyMobileClient;
+use idevice::services::diagnostics_relay::DiagnosticsRelayClient;
 use idevice::services::dvt::location_simulation::LocationSimulationClient;
 use idevice::services::dvt::remote_server::RemoteServerClient;
 use idevice::services::heartbeat::HeartbeatClient;
@@ -50,20 +52,29 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};
 
+use crate::amfi::{
+    AMFI_RSD_SERVICE, AMFI_SERVICE, get_developer_mode_status, reveal_developer_mode,
+};
 use crate::app_package::{
     AppInstallSummary, InstallationProxyRsdOrUsb, prepare_ipa_package_async,
     resolve_url_target_app, stage_and_install_ipa, validate_url,
 };
 use crate::ax_archive::KaValue;
 use crate::ax_tree::{AxAction, AxScreen, ObjKey};
+use crate::configuration::{
+    DeviceConfigurationSnapshot, DeviceOrientationState, DeviceRotationDirection,
+    read_device_configuration, rotate_device_orientation, set_device_increase_contrast,
+    set_device_liquid_glass_opacity, set_device_reduce_motion, set_device_reduce_transparency,
+    set_device_show_borders, set_device_text_size,
+};
 use crate::connection_supervisor::{
-    ConnectionSupervisor, EndpointCache, HeartbeatState, LiveHeartbeatMonitor, RouteCandidate,
-    RouteSource, ScopedEndpoint, SessionInvalidationConnector, SupervisorConfig,
+    ConnectionSupervisor, HeartbeatState, LiveHeartbeatMonitor, RouteCandidate, RouteSource,
+    ScopedEndpoint, SessionInvalidationConnector, SupervisorConfig, shared_endpoint_cache,
 };
 use crate::crashes::{
-    CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary, filter_crash_entries,
-    infer_process_name, is_crash_report_filename, list_crash_reports_afc, parse_crash_summary,
-    read_crash_report_afc,
+    BatteryThermalInfo, CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
+    DIAGNOSTICS_RELAY_SERVICE, filter_crash_entries, get_battery_thermal_info, infer_process_name,
+    is_crash_report_filename, list_crash_reports_afc, parse_crash_summary, read_crash_report_afc,
 };
 use crate::ddi::{mount_cryptex1_bundle_rsd, query_installed_cryptexes_rsd};
 use crate::display_stream::{
@@ -72,6 +83,11 @@ use crate::display_stream::{
     is_coredevice_error_9022, normalize_png_16bit_to_8bit_async, plan_media_tap_transition,
     reap_orphaned_display_streams, start_screen_media_stream_with_mode,
     start_screen_media_stream_with_timeout,
+};
+use crate::dvt_services::{
+    ConditionInducerGroupInfo, EnergyMetrics, GraphicsMetrics, SysmonMetrics,
+    disable_condition_inducer, enable_condition_inducer, list_condition_inducers,
+    sample_energy_metrics, sample_graphics_metrics, sample_sysmon_metrics,
 };
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::hid_keys::{
@@ -103,7 +119,7 @@ use crate::push_engine::{
 use crate::remote_ax::{AxReadOptions, REMOTE_AX_SERVICE, RemoteAxConnection};
 use crate::syslog::{SyslogEntry, SyslogFilter, SyslogHandle, SyslogStatus};
 use crate::tailnet::{
-    RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget, probe_remote_pairing_port_concurrent,
+    RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget, probe_remote_pairing_tcp_preflight,
 };
 use crate::traffic::{TrafficCaptureReport, capture_pcapd_traffic};
 use crate::types::{
@@ -120,7 +136,9 @@ use crate::webview_cdp::{
     run_webinspector_eval_over_stream, run_webinspector_inspect_rich_over_stream,
     run_webinspector_list_over_stream,
 };
-use crate::wifi_discovery::{DiscoveredWifiService, probe_ios_wifi_mdns};
+use crate::wifi_discovery::{
+    DiscoveredWifiService, match_remote_pairing_service, probe_ios_wifi_mdns,
+};
 
 const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
 const DEFAULT_TUNNELD_ADDR: &str = "127.0.0.1:49151";
@@ -1634,7 +1652,9 @@ struct RsdPasteboardReader {
 #[async_trait::async_trait]
 impl PasteboardReader for RsdPasteboardReader {
     async fn pull_text(&self) -> ProtocolResult<Option<String>> {
-        let snap = self.pull_snapshot(DataInclusionPolicy::AllResolved).await?;
+        let snap = self
+            .pull_snapshot(DataInclusionPolicy::PromiseSecondary)
+            .await?;
         Ok(snap.text())
     }
 
@@ -1954,7 +1974,219 @@ pub struct ProtocolSession {
     location_sim: Option<ActiveLocationSimulation>,
     geometry_fence: GestureGeometryFence,
     warmup_policy: HidWarmupPolicy,
+    connected_wifi_port: Option<u16>,
     io_timeout: Duration,
+}
+
+/// Derive a deterministic UUIDv3 host identifier for RSD handshakes from the local host name
+/// and a per-device/tunnel seed so reconnects do not accumulate stale RemoteXPC peer records.
+pub fn deterministic_rsd_host_uuid(seed: &str) -> uuid::Uuid {
+    let host = system_hostname_for_pairing();
+    let normalized_seed = seed.trim().to_ascii_lowercase();
+    let material = format!("agent-iphone-rsd:{host}:{normalized_seed}");
+    uuid::Uuid::new_v3(&uuid::Uuid::NAMESPACE_DNS, material.as_bytes())
+}
+
+fn rsd_handshake_lock_for_tunnel(tunnel_key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = tunnel_key.trim().to_ascii_lowercase();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+async fn perform_serialized_rsd_handshake(
+    tunnel_key: &str,
+    socket: impl idevice::ReadWrite,
+    host_uuid: uuid::Uuid,
+) -> ProtocolResult<RsdHandshake> {
+    let gate = rsd_handshake_lock_for_tunnel(tunnel_key);
+    let _guard = gate.lock().await;
+
+    const REMOTE_XPC_VERSION_FLAGS: u64 = 0x0100_0000_0000_0006;
+    let mut xpc_client = RemoteXpcClient::new(socket).await?;
+    xpc_client.do_handshake().await?;
+
+    let mut props = xpc::Dictionary::new();
+    props.insert(
+        "RemoteXPCVersionFlags".to_owned(),
+        xpc::XPCObject::UInt64(REMOTE_XPC_VERSION_FLAGS),
+    );
+    props.insert(
+        "SensitivePropertiesVisible".to_owned(),
+        xpc::XPCObject::Bool(true),
+    );
+
+    let mut msg = xpc::Dictionary::new();
+    msg.insert(
+        "MessageType".to_owned(),
+        xpc::XPCObject::String("Handshake".to_owned()),
+    );
+    msg.insert(
+        "MessagingProtocolVersion".to_owned(),
+        xpc::XPCObject::UInt64(7),
+    );
+    msg.insert("UUID".to_owned(), xpc::XPCObject::Uuid(host_uuid));
+    msg.insert("Properties".to_owned(), xpc::XPCObject::Dictionary(props));
+    msg.insert(
+        "Services".to_owned(),
+        xpc::XPCObject::Dictionary(xpc::Dictionary::new()),
+    );
+    xpc_client
+        .send_object(xpc::XPCObject::Dictionary(msg), false)
+        .await?;
+    let data = xpc_client.recv_root().await?;
+
+    let services_dict = data
+        .as_dictionary()
+        .and_then(|x| x.get("Services"))
+        .and_then(|x| x.as_dictionary())
+        .ok_or_else(|| {
+            ProtocolError::Idevice(idevice::IdeviceError::UnexpectedResponse(
+                "missing Services dictionary in RSD handshake".into(),
+            ))
+        })?;
+
+    let mut services: HashMap<String, idevice::rsd::RsdService> = HashMap::new();
+    for (name, service) in services_dict {
+        let Some(service_dict) = service.as_dictionary() else {
+            continue;
+        };
+        let Some(entitlement) = service_dict.get("Entitlement").and_then(|x| x.as_string()) else {
+            continue;
+        };
+        let Some(port) = service_dict
+            .get("Port")
+            .and_then(|x| x.as_string())
+            .and_then(|x| x.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        let svc_props = service_dict
+            .get("Properties")
+            .and_then(|x| x.as_dictionary());
+        let uses_remote_xpc = svc_props
+            .and_then(|p| p.get("UsesRemoteXPC"))
+            .and_then(|x| x.as_boolean())
+            .unwrap_or(false);
+        let features = svc_props
+            .and_then(|p| p.get("Features"))
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_string().map(ToString::to_string))
+                    .collect::<Vec<String>>()
+            });
+        let service_version = svc_props
+            .and_then(|p| p.get("ServiceVersion"))
+            .and_then(|x| x.as_signed_integer());
+
+        services.insert(
+            name.clone(),
+            idevice::rsd::RsdService {
+                entitlement: entitlement.to_owned(),
+                port,
+                uses_remote_xpc,
+                features,
+                service_version,
+            },
+        );
+    }
+
+    let protocol_version = data
+        .as_dictionary()
+        .and_then(|x| x.get("MessagingProtocolVersion"))
+        .and_then(|x| x.as_signed_integer())
+        .ok_or_else(|| {
+            ProtocolError::Idevice(idevice::IdeviceError::UnexpectedResponse(
+                "missing MessagingProtocolVersion in RSD handshake".into(),
+            ))
+        })? as usize;
+
+    let uuid = data
+        .as_dictionary()
+        .and_then(|x| x.get("UUID"))
+        .and_then(|x| x.as_string())
+        .ok_or_else(|| {
+            ProtocolError::Idevice(idevice::IdeviceError::UnexpectedResponse(
+                "missing UUID in RSD handshake".into(),
+            ))
+        })?
+        .to_owned();
+
+    let properties = data
+        .as_dictionary()
+        .and_then(|x| x.get("Properties"))
+        .and_then(|x| x.as_dictionary())
+        .ok_or_else(|| {
+            ProtocolError::Idevice(idevice::IdeviceError::UnexpectedResponse(
+                "missing Properties dictionary in RSD handshake".into(),
+            ))
+        })?
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<HashMap<String, plist::Value>>();
+
+    Ok(RsdHandshake {
+        services,
+        protocol_version,
+        properties,
+        uuid,
+    })
+}
+
+/// Split an inline `host:port` or bracketed IPv6 `[addr]:port` string into `(clean_host, Option<u16>)`.
+pub fn split_wifi_host_and_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end_bracket) = rest.find(']')
+    {
+        let host = rest[..end_bracket].trim().to_owned();
+        let after = rest[end_bracket + 1..].trim();
+        if let Some(port_str) = after.strip_prefix(':')
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return (host, Some(port));
+        }
+        return (host, None);
+    }
+    // Unbracketed IPv6 literal (contains 2+ colons): never split on `:`.
+    if trimmed.matches(':').count() == 1
+        && let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.trim().is_empty()
+        && let Ok(port) = port_str.trim().parse::<u16>()
+        && port > 0
+    {
+        return (host.trim().to_owned(), Some(port));
+    }
+    (trimmed.to_owned(), None)
+}
+
+fn is_connection_refused_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("os error 111")
+        || lower.contains("os error 61")
+        || lower.contains("os error 10061")
+        || lower.contains("econnrefused")
+}
+
+fn is_connection_refused_error(err: &ProtocolError) -> bool {
+    is_connection_refused_message(&err.to_string())
+}
+
+fn is_connection_refused_or_timed_out_message(msg: &str, timed_out: bool) -> bool {
+    if timed_out || is_connection_refused_message(msg) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("os error 110")
+        || lower.contains("etimedout")
 }
 
 impl Drop for ProtocolSession {
@@ -2028,7 +2260,7 @@ impl ProtocolSession {
         let connector = Arc::new(SessionInvalidationConnector::new(Arc::clone(
             &invalidated_generation,
         )));
-        let cache = Arc::new(EndpointCache::new());
+        let cache = shared_endpoint_cache();
         let supervisor = Arc::new(ConnectionSupervisor::new(
             connector,
             cache,
@@ -2074,6 +2306,7 @@ impl ProtocolSession {
             location_sim: None,
             geometry_fence: GestureGeometryFence::new(),
             warmup_policy: HidWarmupPolicy::default(),
+            connected_wifi_port: None,
             io_timeout,
         }
     }
@@ -2081,6 +2314,11 @@ impl ProtocolSession {
     /// Configured per-RPC I/O timeout for this session.
     pub const fn io_timeout(&self) -> Duration {
         self.io_timeout
+    }
+
+    /// Actual RemotePairing TCP port used to establish this Wi-Fi session, if applicable.
+    pub const fn connected_wifi_port(&self) -> Option<u16> {
+        self.connected_wifi_port
     }
 
     /// Current live [`HeartbeatState`] tracked by the wired [`ConnectionSupervisor`].
@@ -2218,13 +2456,38 @@ impl ProtocolSession {
             }
             "wifi" => {
                 let (ip, port) = resolve_wifi_target(config)?;
-                Box::pin(Self::connect_wifi_with_timeout(
+                let explicit_wifi_only = config
+                    .transport
+                    .as_deref()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("wifi"));
+                match Box::pin(Self::connect_wifi_with_timeout(
                     &ip,
                     port,
                     config.udid.as_deref(),
                     timeout,
                 ))
                 .await
+                {
+                    Ok(sess) => Ok(sess),
+                    Err(wifi_err)
+                        if !explicit_wifi_only && is_connection_refused_error(&wifi_err) =>
+                    {
+                        warn!(
+                            "Wi-Fi RemotePairing to {ip}:{port} failed with ConnectionRefused in auto mode ({wifi_err}); falling back to USB"
+                        );
+                        if let Ok(mut usb_sess) = Box::pin(Self::connect_usb_with_timeout(
+                            config.udid.as_deref(),
+                            timeout.min(Duration::from_secs(10)),
+                        ))
+                        .await
+                        {
+                            usb_sess.io_timeout = timeout;
+                            return Ok(usb_sess);
+                        }
+                        Err(wifi_err)
+                    }
+                    Err(wifi_err) => Err(wifi_err),
+                }
             }
             _ => {
                 // Auto: prefer USB (short bounded attempt so stalled usbmuxd doesn't block Wi-Fi)
@@ -2305,7 +2568,10 @@ impl ProtocolSession {
             adapter.set_mss(USB_TUNNEL_MSS);
             let mut handle = adapter.to_async_handle();
             let rsd_stream = handle.connect_to_service_port(rsd_port).await?;
-            let handshake = RsdHandshake::new(rsd_stream).await?;
+            let host_uuid = deterministic_rsd_host_uuid(&format!("usb:{udid}"));
+            let handshake =
+                perform_serialized_rsd_handshake(&format!("usb:{udid}"), rsd_stream, host_uuid)
+                    .await?;
 
             let mut sess = Self::from_established(
                 udid,
@@ -2361,7 +2627,10 @@ impl ProtocolSession {
                 .parse()
                 .map_err(|e| ProtocolError::Connection(format!("invalid tunneld IP: {e}")))?;
             let rsd_stream = ip.connect_to_service_port(td.tunnel_port).await?;
-            let handshake = RsdHandshake::new(rsd_stream).await?;
+            let host_uuid = deterministic_rsd_host_uuid(&format!("tunneld:{udid}"));
+            let handshake =
+                perform_serialized_rsd_handshake(&format!("tunneld:{udid}"), rsd_stream, host_uuid)
+                    .await?;
 
             let mut sess = Self::from_established(
                 udid,
@@ -2401,6 +2670,9 @@ impl ProtocolSession {
         udid_filter: Option<&str>,
         timeout: Duration,
     ) -> ProtocolResult<Self> {
+        let (clean_ip, inline_port) = split_wifi_host_and_port(ip);
+        let requested_port = inline_port.unwrap_or(port);
+
         let pairings = discover_cached_remote_pairings();
         let candidates: Vec<_> = match udid_filter {
             Some(want) => pairings
@@ -2415,26 +2687,131 @@ impl ProtocolSession {
             )));
         }
 
-        let mut effective_port = port;
-        if port == DEFAULT_WIFI_PAIRING_PORT
-            && let Ok(parsed_ip) = ip.parse::<IpAddr>()
-        {
-            let (probed_port, _source) = probe_remote_pairing_port_concurrent(
-                parsed_ip,
-                udid_filter,
-                Duration::from_millis(250),
-                Duration::from_millis(250),
-            )
-            .await;
-            effective_port = probed_port;
+        let mut loaded_pairings: Vec<(String, RpPairingFile)> = Vec::new();
+        for (candidate_udid, path) in candidates {
+            if let Ok(rp_file) = load_rp_pairing_file_async(path).await {
+                loaded_pairings.push((candidate_udid, rp_file));
+            }
         }
+        if loaded_pairings.is_empty() {
+            return Err(ProtocolError::Pairing(format_missing_remote_pairing_error(
+                udid_filter,
+            )));
+        }
+
+        let parsed_ip = clean_ip.parse::<IpAddr>().ok();
+        let endpoint_cache = shared_endpoint_cache();
+        let mut effective_port = requested_port;
+        let mut used_cached_non_default = false;
+        if requested_port == DEFAULT_WIFI_PAIRING_PORT {
+            if let Some(cached) = endpoint_cache.find_by_ip(&clean_ip, udid_filter)
+                && cached.port > 0
+            {
+                effective_port = cached.port;
+                used_cached_non_default = cached.port != DEFAULT_WIFI_PAIRING_PORT;
+            } else if let Some(addr_ip) = parsed_ip {
+                let (discovered, default_open) = tokio::join!(
+                    probe_ios_wifi_mdns(Duration::from_millis(250)),
+                    probe_remote_pairing_tcp_preflight(
+                        addr_ip,
+                        DEFAULT_WIFI_PAIRING_PORT,
+                        Duration::from_millis(250),
+                    ),
+                );
+                if let Some((mdns_port, _matched_udid)) = match_remote_pairing_service(
+                    &discovered,
+                    Some(addr_ip),
+                    udid_filter,
+                    &loaded_pairings,
+                ) {
+                    effective_port = mdns_port;
+                } else if default_open {
+                    effective_port = DEFAULT_WIFI_PAIRING_PORT;
+                }
+            }
+        } else if requested_port != DEFAULT_WIFI_PAIRING_PORT {
+            used_cached_non_default = true;
+        }
+
+        match Self::try_wifi_connect_on_port(&clean_ip, effective_port, &loaded_pairings, timeout)
+            .await
+        {
+            Ok(sess) => Ok(sess),
+            Err((initial_err, initial_timed_out)) => {
+                if is_connection_refused_or_timed_out_message(&initial_err, initial_timed_out) {
+                    let _ = endpoint_cache.invalidate_by_ip_or_udid(&clean_ip, udid_filter);
+                    let mut fallback_port: Option<u16> = None;
+                    if let Some(addr_ip) = parsed_ip {
+                        debug!(
+                            "Wi-Fi connect to {clean_ip}:{effective_port} failed ({initial_err}); invalidated cache and running 1.5s fresh mDNS discovery"
+                        );
+                        let fresh_services =
+                            probe_ios_wifi_mdns(Duration::from_millis(1_500)).await;
+                        if let Some((mdns_port, _matched_udid)) = match_remote_pairing_service(
+                            &fresh_services,
+                            Some(addr_ip),
+                            udid_filter,
+                            &loaded_pairings,
+                        ) && mdns_port != effective_port
+                        {
+                            fallback_port = Some(mdns_port);
+                        } else if used_cached_non_default
+                            && effective_port != DEFAULT_WIFI_PAIRING_PORT
+                            && probe_remote_pairing_tcp_preflight(
+                                addr_ip,
+                                DEFAULT_WIFI_PAIRING_PORT,
+                                Duration::from_millis(500),
+                            )
+                            .await
+                        {
+                            fallback_port = Some(DEFAULT_WIFI_PAIRING_PORT);
+                        }
+                    }
+
+                    if let Some(retry_port) = fallback_port {
+                        match Self::try_wifi_connect_on_port(
+                            &clean_ip,
+                            retry_port,
+                            &loaded_pairings,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(sess) => return Ok(sess),
+                            Err((retry_err, retry_timed_out)) => {
+                                if retry_timed_out {
+                                    return Err(ProtocolError::Timeout(retry_err));
+                                }
+                                return Err(ProtocolError::Connection(retry_err));
+                            }
+                        }
+                    }
+                }
+
+                if initial_timed_out {
+                    Err(ProtocolError::Timeout(initial_err))
+                } else {
+                    Err(ProtocolError::Connection(if initial_err.is_empty() {
+                        format!("Wi-Fi RemotePairing failed for {clean_ip}:{effective_port}")
+                    } else {
+                        initial_err
+                    }))
+                }
+            }
+        }
+    }
+
+    async fn try_wifi_connect_on_port(
+        ip: &str,
+        effective_port: u16,
+        loaded_pairings: &[(String, RpPairingFile)],
+        timeout: Duration,
+    ) -> Result<Self, (String, bool)> {
         let scoped_ep = ScopedEndpoint::parse(ip, effective_port).ok();
         let mut last_err = String::new();
         let mut timed_out = false;
-        for (candidate_udid, path) in candidates {
-            let Ok(mut rp_file) = load_rp_pairing_file_async(path).await else {
-                continue;
-            };
+        for (candidate_udid, rp_template) in loaded_pairings {
+            let mut rp_file = rp_template.clone();
             let attempt = tokio::time::timeout(timeout, async {
                 let stream = if let Some(ep) = scoped_ep {
                     TcpStream::connect(ep.socket_addr()).await.map_err(|e| {
@@ -2492,9 +2869,12 @@ impl ProtocolSession {
                     .connect_to_service_port(info.server_rsd_port)
                     .await
                     .map_err(|e| format!("RSD port connect failed: {e}"))?;
-                let handshake = RsdHandshake::new(rsd_stream)
-                    .await
-                    .map_err(|e| format!("RSD handshake failed: {e}"))?;
+                let tunnel_key = format!("wifi:{candidate_udid}");
+                let host_uuid = deterministic_rsd_host_uuid(&tunnel_key);
+                let handshake =
+                    perform_serialized_rsd_handshake(&tunnel_key, rsd_stream, host_uuid)
+                        .await
+                        .map_err(|e| format!("RSD handshake failed: {e}"))?;
 
                 let mut sess = Self::from_established(
                     candidate_udid.clone(),
@@ -2504,6 +2884,11 @@ impl ProtocolSession {
                     None,
                     timeout,
                 );
+                sess.connected_wifi_port = Some(effective_port);
+                if let Some(ep) = scoped_ep {
+                    let _ =
+                        shared_endpoint_cache().save_verified(candidate_udid, candidate_udid, ep);
+                }
                 Box::pin(sess.start_darwin_push_listener()).await;
                 Box::pin(sess.start_supervisor_and_heartbeat(scoped_ep)).await;
                 Ok::<Self, String>(sess)
@@ -2518,22 +2903,13 @@ impl ProtocolSession {
                 Err(_) => {
                     timed_out = true;
                     last_err = format!(
-                        "Wi-Fi RemotePairing to {ip}:{port} timed out after {:.1}s",
+                        "Wi-Fi RemotePairing to {ip}:{effective_port} timed out after {:.1}s",
                         timeout.as_secs_f64()
                     );
                 }
             }
         }
-
-        if timed_out {
-            Err(ProtocolError::Timeout(last_err))
-        } else {
-            Err(ProtocolError::Connection(if last_err.is_empty() {
-                format!("Wi-Fi RemotePairing failed for {ip}:{port}")
-            } else {
-                last_err
-            }))
-        }
+        Err((last_err, timed_out))
     }
 
     /// Names of all RSD services currently advertised by the connected iPhone.
@@ -5502,7 +5878,9 @@ impl ProtocolSession {
         };
         match tokio::time::timeout(
             timeout,
-            pool.pull_snapshot(idevice::services::core_device::DataInclusionPolicy::AllResolved),
+            pool.pull_snapshot(
+                idevice::services::core_device::DataInclusionPolicy::PromiseSecondary,
+            ),
         )
         .await
         {
@@ -7807,8 +8185,7 @@ impl ProtocolSession {
                 .tunnel
                 .connect_service_with_timeout(&mut self.handshake, timeout)
                 .await?;
-            cfg.set_reduce_motion(enabled).await?;
-            Ok(())
+            set_device_reduce_motion(&mut cfg, enabled).await
         })
         .await
     }
@@ -7816,20 +8193,265 @@ impl ProtocolSession {
     /// Set iOS Dynamic Type text size (e.g. `"medium"`, `"large"`, `"extraLarge"`) via CoreDevice
     /// `ConfigurationServiceClient`.
     pub async fn set_text_size(&mut self, size: &str) -> ProtocolResult<()> {
-        let trimmed = size.trim();
-        if trimmed.is_empty() {
-            return Err(ProtocolError::InvalidArgument(
-                "text size must not be empty".to_owned(),
-            ));
-        }
         let timeout = self.io_timeout;
         with_io_timeout(timeout, "set_text_size", async {
             let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
                 .tunnel
                 .connect_service_with_timeout(&mut self.handshake, timeout)
                 .await?;
-            cfg.set_device_text_size(trimmed).await?;
-            Ok(())
+            set_device_text_size(&mut cfg, size).await
+        })
+        .await
+    }
+
+    /// Read the active CoreDevice configuration snapshot (appearance, accessibility settings,
+    /// Dynamic Type text size, Liquid Glass opacity) via `ConfigurationServiceClient`.
+    pub async fn read_device_configuration(
+        &mut self,
+    ) -> ProtocolResult<DeviceConfigurationSnapshot> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "read_device_configuration", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            Ok(read_device_configuration(&mut cfg).await)
+        })
+        .await
+    }
+
+    /// Toggle iOS Reduce Transparency accessibility setting via CoreDevice `ConfigurationServiceClient`.
+    pub async fn set_reduce_transparency(&mut self, enabled: bool) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_reduce_transparency", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            set_device_reduce_transparency(&mut cfg, enabled).await
+        })
+        .await
+    }
+
+    /// Toggle iOS Increase Contrast accessibility setting via CoreDevice `ConfigurationServiceClient`.
+    pub async fn set_increase_contrast(&mut self, enabled: bool) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_increase_contrast", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            set_device_increase_contrast(&mut cfg, enabled).await
+        })
+        .await
+    }
+
+    /// Toggle iOS Show Borders accessibility setting via CoreDevice `ConfigurationServiceClient`.
+    pub async fn set_show_borders(&mut self, enabled: bool) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_show_borders", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            set_device_show_borders(&mut cfg, enabled).await
+        })
+        .await
+    }
+
+    /// Set iOS 26+/27+ Liquid Glass opacity (`0.0..=1.0`) via CoreDevice `ConfigurationServiceClient`.
+    pub async fn set_liquid_glass_opacity(&mut self, opacity: f64) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "set_liquid_glass_opacity", async {
+            let mut cfg: ConfigurationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            set_device_liquid_glass_opacity(&mut cfg, opacity).await
+        })
+        .await
+    }
+
+    /// Rotate device orientation via CoreDevice `OrientationServiceClient`.
+    pub async fn rotate_device_orientation(
+        &mut self,
+        direction: DeviceRotationDirection,
+    ) -> ProtocolResult<DeviceOrientationState> {
+        let timeout = self.io_timeout;
+        with_io_timeout(timeout, "rotate_device_orientation", async {
+            let mut client: OrientationServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
+                .tunnel
+                .connect_service_with_timeout(&mut self.handshake, timeout)
+                .await?;
+            rotate_device_orientation(&mut client, direction).await
+        })
+        .await
+    }
+
+    async fn open_amfi_client(&mut self, timeout: Duration) -> ProtocolResult<AmfiClient> {
+        if let Some(svc) = self.handshake.services.get(AMFI_RSD_SERVICE) {
+            let port = svc.port;
+            let raw_stream = self.tunnel.connect_port_with_timeout(port, timeout).await?;
+            let mut idev = idevice::Idevice::new(raw_stream, CLIENT_LABEL);
+            with_io_timeout(timeout, "amfi_rsd_checkin", async {
+                idev.rsd_checkin().await.map_err(ProtocolError::from)
+            })
+            .await?;
+            return Ok(AmfiClient::new(idev));
+        }
+        if let Some(provider) = self.usb_provider.as_ref() {
+            return with_io_timeout(timeout, "amfi_usb_connect", async {
+                AmfiClient::connect(provider)
+                    .await
+                    .map_err(ProtocolError::from)
+            })
+            .await;
+        }
+        Err(ProtocolError::Service {
+            service: AMFI_SERVICE.to_owned(),
+            message: "AMFI service is unavailable on this transport".to_owned(),
+        })
+    }
+
+    /// Query iOS Developer Mode status via `com.apple.amfi.lockdown`.
+    pub async fn amfi_developer_mode_status(&mut self) -> ProtocolResult<bool> {
+        let timeout = self.io_timeout;
+        let mut client = self.open_amfi_client(timeout).await?;
+        with_io_timeout(timeout, "amfi_developer_mode_status", async {
+            get_developer_mode_status(&mut client).await
+        })
+        .await
+    }
+
+    /// Reveal the Developer Mode toggle in iOS Settings via `com.apple.amfi.lockdown`.
+    pub async fn amfi_reveal_developer_mode(&mut self) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        let mut client = self.open_amfi_client(timeout).await?;
+        with_io_timeout(timeout, "amfi_reveal_developer_mode", async {
+            reveal_developer_mode(&mut client).await
+        })
+        .await
+    }
+
+    async fn open_diagnostics_relay_client(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<DiagnosticsRelayClient> {
+        let rsd_shim = format!("{DIAGNOSTICS_RELAY_SERVICE}.shim.remote");
+        if let Some(svc) = self.handshake.services.get(&rsd_shim) {
+            let port = svc.port;
+            let raw_stream = self.tunnel.connect_port_with_timeout(port, timeout).await?;
+            let mut idev = idevice::Idevice::new(raw_stream, CLIENT_LABEL);
+            with_io_timeout(timeout, "diagnostics_relay_rsd_checkin", async {
+                idev.rsd_checkin().await.map_err(ProtocolError::from)
+            })
+            .await?;
+            return Ok(DiagnosticsRelayClient::new(idev));
+        }
+        if let Some(provider) = self.usb_provider.as_ref() {
+            return with_io_timeout(timeout, "diagnostics_relay_usb_connect", async {
+                DiagnosticsRelayClient::connect(provider)
+                    .await
+                    .map_err(ProtocolError::from)
+            })
+            .await;
+        }
+        Err(ProtocolError::Service {
+            service: DIAGNOSTICS_RELAY_SERVICE.to_owned(),
+            message: "DiagnosticsRelay service is unavailable on this transport".to_owned(),
+        })
+    }
+
+    /// Query typed battery & thermal telemetry (with iOS 27.2.1+ `AppleSmartBatteryPack` fallback).
+    pub async fn battery_thermal_info(&mut self) -> ProtocolResult<BatteryThermalInfo> {
+        let timeout = self.io_timeout;
+        let mut client = self.open_diagnostics_relay_client(timeout).await?;
+        with_io_timeout(timeout, "battery_thermal_info", async {
+            get_battery_thermal_info(&mut client).await
+        })
+        .await
+    }
+
+    /// List available DVT Condition Inducer groups & profiles (network/thermal simulation).
+    pub async fn list_condition_inducers(
+        &mut self,
+    ) -> ProtocolResult<Vec<ConditionInducerGroupInfo>> {
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "list_condition_inducers", async {
+            list_condition_inducers(&mut remote).await
+        })
+        .await
+    }
+
+    /// Enable a DVT Condition Inducer profile by `(condition_id, profile_id)`.
+    pub async fn enable_condition_inducer(
+        &mut self,
+        condition_id: &str,
+        profile_id: &str,
+    ) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "enable_condition_inducer", async {
+            enable_condition_inducer(&mut remote, condition_id, profile_id).await
+        })
+        .await
+    }
+
+    /// Disable any active DVT Condition Inducer profile.
+    pub async fn disable_condition_inducer(&mut self) -> ProtocolResult<()> {
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "disable_condition_inducer", async {
+            disable_condition_inducer(&mut remote).await
+        })
+        .await
+    }
+
+    /// Sample one DVT Graphics FPS / GPU frame telemetry snapshot.
+    pub async fn sample_graphics_metrics(
+        &mut self,
+        interval_secs: f64,
+    ) -> ProtocolResult<GraphicsMetrics> {
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "sample_graphics_metrics", async {
+            sample_graphics_metrics(&mut remote, interval_secs, timeout).await
+        })
+        .await
+    }
+
+    /// Sample one DVT Energy Monitor telemetry snapshot for `pids`.
+    pub async fn sample_energy_metrics(
+        &mut self,
+        pids: &[u32],
+        sample_delay: Duration,
+    ) -> ProtocolResult<Vec<EnergyMetrics>> {
+        let timeout = self.io_timeout;
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "sample_energy_metrics", async {
+            sample_energy_metrics(&mut remote, pids, sample_delay).await
+        })
+        .await
+    }
+
+    /// Sample one DVT Sysmontap CPU / process / system snapshot.
+    pub async fn sample_sysmon_metrics(
+        &mut self,
+        interval_ms: u32,
+        process_attributes: Option<&[&str]>,
+        system_attributes: Option<&[&str]>,
+    ) -> ProtocolResult<SysmonMetrics> {
+        let timeout = self.io_timeout;
+        let proc_attrs = process_attributes
+            .map(|attrs| attrs.iter().map(|s| (*s).to_owned()).collect())
+            .unwrap_or_default();
+        let sys_attrs = system_attributes
+            .map(|attrs| attrs.iter().map(|s| (*s).to_owned()).collect())
+            .unwrap_or_default();
+        let mut remote = self.open_dvt_remote_server(timeout).await?;
+        with_io_timeout(timeout, "sample_sysmon_metrics", async {
+            sample_sysmon_metrics(&mut remote, interval_ms, proc_attrs, sys_attrs, timeout).await
         })
         .await
     }
@@ -9380,40 +10002,86 @@ fn sanitize_remote_path(raw: &str) -> ProtocolResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn resolve_wifi_target(config: &ConnectionConfig) -> ProtocolResult<(String, u16)> {
+fn resolve_wifi_target_with_saved(
+    config: &ConnectionConfig,
+    saved: &[SavedWifiEndpoint],
+    cached_port_lookup: impl Fn(&str, Option<&str>) -> Option<u16>,
+) -> ProtocolResult<(String, u16)> {
     if let Some(target) = config.resolved_tailnet_target()? {
-        return Ok((target.ip.to_string(), target.remote_pairing_port));
+        let ip_str = target.ip.to_string();
+        let explicit_port = config.wifi_port.or_else(|| {
+            std::env::var(TAILNET_PORT_ENV)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+        });
+        let port = explicit_port
+            .or_else(|| cached_port_lookup(&ip_str, config.udid.as_deref()))
+            .or_else(|| {
+                saved
+                    .iter()
+                    .find(|e| {
+                        e.ip.eq_ignore_ascii_case(&ip_str)
+                            && config
+                                .udid
+                                .as_deref()
+                                .is_none_or(|u| e.udid.eq_ignore_ascii_case(u))
+                    })
+                    .map(|e| e.port)
+            })
+            .unwrap_or(target.remote_pairing_port);
+        return Ok((ip_str, port));
     }
     if let Some(host) = config
         .wifi_host
         .clone()
         .or_else(|| std::env::var("AGENT_IPHONE_WIFI_HOST").ok())
     {
-        let h = host.trim().to_string();
-        if !h.is_empty() {
-            let port = config
-                .wifi_port
+        let (clean_host, inline_port) = split_wifi_host_and_port(&host);
+        if !clean_host.is_empty() {
+            let port = inline_port
+                .or(config.wifi_port)
                 .or_else(|| {
                     std::env::var("AGENT_IPHONE_WIFI_PORT")
                         .ok()
                         .and_then(|s| s.parse().ok())
                 })
+                .or_else(|| cached_port_lookup(&clean_host, config.udid.as_deref()))
+                .or_else(|| {
+                    saved
+                        .iter()
+                        .find(|e| {
+                            e.ip.eq_ignore_ascii_case(&clean_host)
+                                && config
+                                    .udid
+                                    .as_deref()
+                                    .is_none_or(|u| e.udid.eq_ignore_ascii_case(u))
+                        })
+                        .map(|e| e.port)
+                })
                 .unwrap_or(DEFAULT_WIFI_PAIRING_PORT);
-            return Ok((h, port));
+            return Ok((clean_host, port));
         }
     }
-    let saved = list_saved_wifi_endpoints();
-    if let Some(ep) = saved.into_iter().find(|e| {
+    if let Some(ep) = saved.iter().find(|e| {
         config
             .udid
             .as_deref()
             .is_none_or(|u| e.udid.eq_ignore_ascii_case(u))
     }) {
-        return Ok((ep.ip, ep.port));
+        let port = cached_port_lookup(&ep.ip, Some(&ep.udid)).unwrap_or(ep.port);
+        return Ok((ep.ip.clone(), port));
     }
     Err(ProtocolError::DeviceNotFound(
         "No Wi-Fi host configured or saved".to_string(),
     ))
+}
+
+fn resolve_wifi_target(config: &ConnectionConfig) -> ProtocolResult<(String, u16)> {
+    let saved = list_saved_wifi_endpoints();
+    let cache = shared_endpoint_cache();
+    resolve_wifi_target_with_saved(config, &saved, |ip, udid| {
+        cache.find_by_ip(ip, udid).map(|e| e.port)
+    })
 }
 
 /// Helper to verify a Wi-Fi IP and return its paired UDID + saved endpoint struct.
@@ -9422,14 +10090,26 @@ pub async fn verify_wifi_endpoint(
     port: u16,
     expected_udid: Option<&str>,
 ) -> ProtocolResult<SavedWifiEndpoint> {
-    let sess = Box::pin(ProtocolSession::connect_wifi(ip, port, expected_udid)).await?;
-    let info = {
-        let mut s = sess;
-        Box::pin(s.device_info()).await.ok()
-    };
+    let (clean_ip, inline_port) = split_wifi_host_and_port(ip);
+    let connect_port = inline_port.unwrap_or(port);
+    let mut sess = Box::pin(ProtocolSession::connect_wifi(
+        &clean_ip,
+        connect_port,
+        expected_udid,
+    ))
+    .await?;
+    let effective_port = sess.connected_wifi_port().unwrap_or(connect_port);
+    let info = Box::pin(sess.device_info()).await.ok();
     let udid = info
         .as_ref()
         .map(|i| i.udid.clone())
+        .or_else(|| {
+            if sess.udid.is_empty() {
+                None
+            } else {
+                Some(sess.udid.clone())
+            }
+        })
         .or_else(|| expected_udid.map(ToString::to_string))
         .unwrap_or_default();
     if let Some(want) = expected_udid
@@ -9440,10 +10120,15 @@ pub async fn verify_wifi_endpoint(
             "udid_mismatch: expected '{want}', verified device reported '{udid}'"
         )));
     }
+    if !udid.is_empty()
+        && let Ok(ep) = ScopedEndpoint::parse(&clean_ip, effective_port)
+    {
+        let _ = shared_endpoint_cache().save_verified(&udid, &udid, ep);
+    }
     Ok(SavedWifiEndpoint {
         udid,
-        ip: ip.to_string(),
-        port,
+        ip: clean_ip,
+        port: effective_port,
         name: info.and_then(|i| i.device_name),
         updated_at: Some(chrono::Utc::now().to_rfc3339()),
     })
@@ -9706,6 +10391,86 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(effective_transport_mode(&blank_wifi_host), "auto");
+    }
+
+    #[test]
+    fn split_wifi_host_and_port_handles_ipv4_ipv6_and_inline_ports() {
+        assert_eq!(
+            split_wifi_host_and_port("100.80.140.22:51234"),
+            ("100.80.140.22".to_owned(), Some(51234))
+        );
+        assert_eq!(
+            split_wifi_host_and_port("100.80.140.22"),
+            ("100.80.140.22".to_owned(), None)
+        );
+        assert_eq!(
+            split_wifi_host_and_port("[fe80::1%5]:54321"),
+            ("fe80::1%5".to_owned(), Some(54321))
+        );
+        assert_eq!(split_wifi_host_and_port("[::1]"), ("::1".to_owned(), None));
+        assert_eq!(
+            split_wifi_host_and_port("fd7a:115c:a1e0::42"),
+            ("fd7a:115c:a1e0::42".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn resolve_wifi_target_prefers_inline_port_then_cache_then_saved_endpoint() {
+        let saved = vec![SavedWifiEndpoint {
+            udid: "UDID-1".into(),
+            ip: "100.80.140.22".into(),
+            port: 52001,
+            name: None,
+            updated_at: None,
+        }];
+
+        // Inline ip:port takes precedence over everything.
+        let inline_cfg = ConnectionConfig {
+            wifi_host: Some("100.80.140.22:55555".into()),
+            ..Default::default()
+        };
+        let (ip, port) =
+            resolve_wifi_target_with_saved(&inline_cfg, &saved, |_, _| Some(53000)).unwrap();
+        assert_eq!(ip, "100.80.140.22");
+        assert_eq!(port, 55555);
+
+        // Bare wifi_host consults saved endpoints when cache is empty.
+        let bare_cfg = ConnectionConfig {
+            wifi_host: Some("100.80.140.22".into()),
+            ..Default::default()
+        };
+        let (ip, port) = resolve_wifi_target_with_saved(&bare_cfg, &saved, |_, _| None).unwrap();
+        assert_eq!(ip, "100.80.140.22");
+        assert_eq!(port, 52001);
+
+        // Cache overrides saved port when present.
+        let (ip, port) =
+            resolve_wifi_target_with_saved(&bare_cfg, &saved, |_, _| Some(53000)).unwrap();
+        assert_eq!(ip, "100.80.140.22");
+        assert_eq!(port, 53000);
+    }
+
+    #[test]
+    fn deterministic_rsd_host_uuid_is_stable_per_seed() {
+        let u1 = deterministic_rsd_host_uuid("wifi:00008130-0011223344556677");
+        let u2 = deterministic_rsd_host_uuid("WIFI:00008130-0011223344556677");
+        let u3 = deterministic_rsd_host_uuid("usb:00008130-0011223344556677");
+        assert_eq!(u1, u2);
+        assert_ne!(u1, u3);
+        assert_eq!(u1.get_version_num(), 3);
+    }
+
+    #[test]
+    fn connection_refused_detection_matches_standard_os_errors() {
+        let err = ProtocolError::Connection(
+            "TCP connect to 100.80.140.22:49152 failed: Connection refused (os error 111)".into(),
+        );
+        assert!(is_connection_refused_error(&err));
+        assert!(is_connection_refused_or_timed_out_message(
+            "TCP connect failed: timed out",
+            false
+        ));
+        assert!(!is_connection_refused_message("pair verify failed"));
     }
 
     #[test]

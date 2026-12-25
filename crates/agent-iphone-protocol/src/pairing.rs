@@ -369,23 +369,32 @@ pub fn saved_wifi_devices_path() -> PathBuf {
         .join("devices.json")
 }
 
-/// Read all saved Wi-Fi device endpoints (checks both `addresses.json` and `devices.json`).
+/// Read all saved Wi-Fi device endpoints, giving primary `devices.json` precedence over
+/// legacy `addresses.json` so freshly verified ports are never shadowed by stale entries.
 pub fn list_saved_wifi_endpoints() -> Vec<SavedWifiEndpoint> {
     let mut paths = vec![saved_wifi_devices_path()];
     if let Ok(explicit) = std::env::var("AGENT_IPHONE_ADDRESSES") {
         if !explicit.trim().is_empty() {
-            paths.insert(0, PathBuf::from(explicit));
+            paths.push(PathBuf::from(explicit));
         }
     } else if let Some(cfg) = dirs::config_dir() {
-        paths.insert(0, cfg.join("agent-iphone").join("addresses.json"));
+        paths.push(cfg.join("agent-iphone").join("addresses.json"));
     }
+    list_saved_wifi_endpoints_from_paths(&paths)
+}
+
+/// Read saved Wi-Fi endpoints from an ordered slice of candidate store files.
+/// Earlier paths take precedence when the same UDID appears in multiple files.
+pub fn list_saved_wifi_endpoints_from_paths(paths: &[PathBuf]) -> Vec<SavedWifiEndpoint> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for path in paths {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
-        if let Ok(parsed) = serde_json::from_str::<SavedDevicesFile>(&text) {
+        if let Ok(parsed) = serde_json::from_str::<SavedDevicesFile>(&text)
+            && !parsed.devices.is_empty()
+        {
             for ep in parsed.devices.into_values() {
                 if seen.insert(ep.udid.clone()) {
                     out.push(ep);
@@ -542,5 +551,58 @@ mod tests {
         assert!(msg.contains("remote_00008140-ABCD.plist"));
         assert!(msg.contains("agent-iphone connect pair"));
         assert!(msg.contains("AGENT_IPHONE_PAIRING_DIR"));
+    }
+
+    #[test]
+    fn devices_json_takes_precedence_over_legacy_addresses_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices_path = dir.path().join("devices.json");
+        let legacy_path = dir.path().join("addresses.json");
+
+        std::fs::write(
+            &devices_path,
+            serde_json::json!({
+                "devices": {
+                    "00008140-LIVE": {
+                        "udid": "00008140-LIVE",
+                        "ip": "100.80.140.22",
+                        "port": 59761,
+                        "name": "Fresh Phone"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &legacy_path,
+            serde_json::json!({
+                "00008140-LIVE": {
+                    "ip": "100.80.140.22",
+                    "port": 49152,
+                    "name": "Stale Phone"
+                },
+                "00008140-LEGACY-ONLY": {
+                    "ip": "192.168.1.55",
+                    "port": 51234
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let endpoints = list_saved_wifi_endpoints_from_paths(&[devices_path, legacy_path]);
+        assert_eq!(endpoints.len(), 2);
+        let live = endpoints
+            .iter()
+            .find(|e| e.udid == "00008140-LIVE")
+            .expect("live entry");
+        assert_eq!(live.port, 59761);
+        assert_eq!(live.name.as_deref(), Some("Fresh Phone"));
+        let legacy_only = endpoints
+            .iter()
+            .find(|e| e.udid == "00008140-LEGACY-ONLY")
+            .expect("legacy-only entry");
+        assert_eq!(legacy_only.port, 51234);
     }
 }

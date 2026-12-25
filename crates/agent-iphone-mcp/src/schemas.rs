@@ -125,7 +125,7 @@ pub struct ObserveParams {
     pub elements_mode: Option<String>,
     /// Optional OCR language hint (e.g. `en`, `ko`, `ja`).
     pub ocr_lang: Option<String>,
-    /// Maximum image edge in pixels for the returned/saved screenshot (default: `1280`).
+    /// Maximum image edge in pixels for the returned/saved screenshot (default: `1280`, capped at `1920` for MCP inline images).
     pub max_dim: Option<u32>,
     /// Optional crop region `{x, y, width, height}` in screenshot pixels.
     pub region: Option<RegionParam>,
@@ -160,6 +160,24 @@ pub struct ObserveParams {
     /// Optional target device UDID/serial for multi-device concurrent fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udid: Option<String>,
+    /// Output format for UI elements: `json` (default), `tree` (compact Aside indented AX-DSL), or `diff` (incremental +/-/~ diff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Case-insensitive substring filter over label/value/identifier/role/hint when `format` is `tree` or `diff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Scope filter (`@eN` ref, identifier, or label) rooting the tree output at a matching subtree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Show only interactive controls (plus ancestor context) when `format` is `tree` or `diff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    /// Maximum rendered tree depth when `format` is `tree` or `diff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
+    /// AX-driven loading-indicator auto-settle budget in ms (`0..=4000`; 0ms overhead when idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -459,6 +477,30 @@ pub struct ReadParams {
     /// Optional fallback when RemoteAX is unavailable (`"vision"`, `"auto"`, or `"ocr"`): captures a screenshot and returns Vision/OCR elements in the same schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Output format: `json` (default), `tree` (compact Aside indented AX-DSL), or `diff` (incremental +/-/~ diff preserving stable `@eN` refs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Case-insensitive substring filter over label/value/identifier/role/hint (preserves active `@eN` IDs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Scope filter (`@eN` ref, identifier, or label) rooting the rendered tree at the matching subtree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Restrict rendered nodes to interactive controls (plus ancestor context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    /// Maximum rendered tree depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
+    /// Maximum output characters before 80/20 head-tail truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+    /// Append `@[x,y,w,h]` bounds annotations to rendered DSL lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_bounds: Option<bool>,
+    /// AX-driven loading-indicator auto-settle budget in ms (`0..=4000`; 0ms overhead when idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_settle_ms: Option<u64>,
     pub session_key: Option<String>,
     /// Optional target device UDID/serial for multi-device concurrent fleet routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1163,7 +1205,9 @@ fn apply_semantic_constraints(tool_name: &str, schema: &mut Value) {
                 &["auto", "ax", "hybrid", "vision", "ocr", "none"],
             );
             set_prop_enum(schema, "image_format", &["jpeg", "png"]);
+            set_prop_enum(schema, "format", &["json", "tree", "diff"]);
             set_prop_bounds(schema, "image_quality", Some(json!(1)), Some(json!(100)));
+            set_prop_bounds(schema, "auto_settle_ms", Some(json!(0)), Some(json!(4000)));
         }
         "phone_act" => {
             set_prop_schema(schema, "selector", string_or_object());
@@ -1217,6 +1261,8 @@ fn apply_semantic_constraints(tool_name: &str, schema: &mut Value) {
         }
         "phone_read" => {
             set_prop_enum(schema, "fallback", &["vision", "auto", "ocr"]);
+            set_prop_enum(schema, "format", &["json", "tree", "diff"]);
+            set_prop_bounds(schema, "auto_settle_ms", Some(json!(0)), Some(json!(4000)));
         }
         "phone_audio" => {
             set_prop_enum(

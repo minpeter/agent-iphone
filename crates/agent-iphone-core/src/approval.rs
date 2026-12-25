@@ -35,6 +35,7 @@ use zeroize::Zeroizing;
 use crate::error::{CoreError, CoreResult};
 use crate::lifecycle::now_epoch_ms;
 use crate::push_approval::PushApprovalNotifier;
+use crate::security_binding::{ScreenBindingContext, verify_screen_binding_with_ttl};
 
 /// Environment variable pointing an agent process at an out-of-process, read/request-only
 /// approval broker socket (Unix domain socket path or `tcp://127.0.0.1:<port>`).
@@ -381,6 +382,11 @@ pub struct ApprovalBinding {
     pub lease_id: String,
     pub tool: String,
     pub args_sha256: String,
+    /// Optional screen-bound context (`B-P0-1`) anchoring app_id, screen_hash, target ref/bbox,
+    /// action class, and TTL against TOCTOU/tapjacking. Omitted when `None` so pre-upgrade
+    /// v1 HMAC-signed `approvals.json` stores preserve exact canonical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_context: Option<ScreenBindingContext>,
 }
 
 impl ApprovalBinding {
@@ -397,13 +403,38 @@ impl ApprovalBinding {
             lease_id: lease_id.into(),
             tool: tool.into(),
             args_sha256: sha256_canonical_args(args),
+            screen_context: None,
         }
     }
 
+    /// Attach a screen-bound context (`B-P0-1`) to this approval binding.
+    /// Empty contexts are normalized to `None`.
+    pub fn with_screen_context(mut self, ctx: ScreenBindingContext) -> Self {
+        self.screen_context = if ctx.is_empty() { None } else { Some(ctx) };
+        self
+    }
+
+    /// Compare base execution-context fields (`session_id`, `device_id`, `lease_id`, `tool`,
+    /// `args_sha256`), excluding `screen_context` which is verified with bounded dHash/bbox tolerance.
+    pub fn matches_base(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.device_id == other.device_id
+            && self.lease_id == other.lease_id
+            && self.tool == other.tool
+            && self.args_sha256 == other.args_sha256
+    }
+
     /// Compute the SHA-256 hex digest over the full binding tuple.
+    ///
+    /// Preserves exact `agent-iphone.approval.v1` digest bytes when `screen_context` is `None`,
+    /// and binds all screen-context fields under `agent-iphone.approval.v2` when present.
     pub fn compute_digest(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"agent-iphone.approval.v1\0");
+        if self.screen_context.is_some() {
+            hasher.update(b"agent-iphone.approval.v2\0");
+        } else {
+            hasher.update(b"agent-iphone.approval.v1\0");
+        }
         for field in [
             self.session_id.as_str(),
             self.device_id.as_str(),
@@ -414,6 +445,9 @@ impl ApprovalBinding {
             let len = (field.len() as u64).to_be_bytes();
             hasher.update(len);
             hasher.update(field.as_bytes());
+        }
+        if let Some(ref ctx) = self.screen_context {
+            ctx.update_hasher(&mut hasher);
         }
         hex_encode(&hasher.finalize())
     }
@@ -3285,6 +3319,64 @@ impl ApprovalBroker {
         requires_passkey: bool,
         now_ms: u64,
     ) -> CoreResult<ApprovalCard> {
+        self.find_or_request_approval_checked_with_screen_context_at(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Fallible variant of [`Self::find_or_request_approval_checked`] that cryptographically binds
+    /// a [`ScreenBindingContext`] (`app_id`, `screen_hash`, target ref/bbox, action class, TTL)
+    /// into the approval card against TOCTOU / overlay tapjacking (`B-P0-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_or_request_approval_checked_with_screen_context(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        screen_context: Option<ScreenBindingContext>,
+    ) -> CoreResult<ApprovalCard> {
+        self.find_or_request_approval_checked_with_screen_context_at(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            screen_context,
+            now_epoch_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_or_request_approval_checked_with_screen_context_at(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        screen_context: Option<ScreenBindingContext>,
+        now_ms: u64,
+    ) -> CoreResult<ApprovalCard> {
         let session_s = session_id.into();
         let device_s = device_id.into();
         let lease_s = lease_id.into();
@@ -3308,13 +3400,16 @@ impl ApprovalBroker {
             );
         }
 
-        let binding = ApprovalBinding::new(
+        let mut binding = ApprovalBinding::new(
             session_s.clone(),
             device_s.clone(),
             lease_s.clone(),
             tool_s.clone(),
             args,
         );
+        if let Some(ctx) = screen_context {
+            binding = binding.with_screen_context(ctx);
+        }
         let want_digest = binding.compute_digest();
 
         let (card, created_new) = {
@@ -3837,6 +3932,34 @@ impl ApprovalBroker {
         now_ms: u64,
         caller_require_passkey: bool,
     ) -> CoreResult<ApprovalOutcome> {
+        self.consume_decision_at_with_policy_and_screen(
+            card_id,
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            now_ms,
+            caller_require_passkey,
+            None,
+        )
+    }
+
+    /// Atomically verify base binding, digest integrity, TTL, passkey policy, AND screen-bound
+    /// context (`B-P0-1`) under the broker's disk+mutex lock before consuming the single-use card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_decision_at_with_policy_and_screen(
+        &self,
+        card_id: &str,
+        session_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        tool: &str,
+        args: &Value,
+        now_ms: u64,
+        caller_require_passkey: bool,
+        live_screen: Option<&ScreenBindingContext>,
+    ) -> CoreResult<ApprovalOutcome> {
         let strict_passkey_now = caller_require_passkey
             || self.always_require_passkey.load(Ordering::Relaxed)
             || task_force_require_passkey();
@@ -3878,7 +4001,13 @@ impl ApprovalBroker {
             )
         })?;
 
-        if card.binding_digest != expected_digest || card.binding != expected_binding {
+        let binding_ok = if card.binding.screen_context.is_some() {
+            card.binding.matches_base(&expected_binding)
+                && card.binding_digest == card.binding.compute_digest()
+        } else {
+            card.binding_digest == expected_digest && card.binding == expected_binding
+        };
+        if !binding_ok {
             return Err(CoreError::with_details(
                 "APPROVAL_BINDING_MISMATCH",
                 "Approval card cryptographic binding does not match execution context/args.",
@@ -3965,6 +4094,24 @@ impl ApprovalBroker {
             ));
         }
 
+        // B-P0-1: Atomically verify live screen context against bound screen context BEFORE
+        // consuming the approval card and executing the approved action (anti-TOCTOU/tapjacking).
+        if decision.is_allow()
+            && let Some(ref bound_ctx) = card.binding.screen_context
+        {
+            let Some(live_ctx) = live_screen else {
+                return Err(CoreError::with_details(
+                    "APPROVAL_CONTEXT_DRIFT",
+                    format!(
+                        "Screen-bound approval card {card_id:?} requires live screen context for verification (fail-closed)."
+                    ),
+                    Some("Re-observe the screen and retry with a live screen snapshot.".into()),
+                    serde_json::json!({ "card_id": card_id, "drift_field": "screen_context_missing" }),
+                ));
+            };
+            verify_screen_binding_with_ttl(bound_ctx, live_ctx, card.created_at_ms, now_ms)?;
+        }
+
         card.status = ApprovalCardStatus::Consumed;
         let out = ApprovalOutcome {
             card_id: card.card_id.clone(),
@@ -3976,6 +4123,31 @@ impl ApprovalBroker {
         };
         self.persist_to_disk_locked(&st)?;
         Ok(out)
+    }
+
+    /// Enforce single-use approval with live screen-context verification (`B-P0-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enforce_approval_with_screen_context(
+        &self,
+        card_id: &str,
+        session_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        tool: &str,
+        args: &Value,
+        live_screen: Option<&ScreenBindingContext>,
+    ) -> CoreResult<ApprovalOutcome> {
+        self.enforce_approval_at_with_policy_and_screen(
+            card_id,
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            now_epoch_ms(),
+            false,
+            live_screen,
+        )
     }
 
     /// Enforce single-use approval: consumes the card and returns `Err` unless the human
@@ -4030,6 +4202,32 @@ impl ApprovalBroker {
         now_ms: u64,
         caller_require_passkey: bool,
     ) -> CoreResult<ApprovalOutcome> {
+        self.enforce_approval_at_with_policy_and_screen(
+            card_id,
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            now_ms,
+            caller_require_passkey,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enforce_approval_at_with_policy_and_screen(
+        &self,
+        card_id: &str,
+        session_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        tool: &str,
+        args: &Value,
+        now_ms: u64,
+        caller_require_passkey: bool,
+        live_screen: Option<&ScreenBindingContext>,
+    ) -> CoreResult<ApprovalOutcome> {
         let strict_passkey_now = caller_require_passkey
             || self.always_require_passkey.load(Ordering::Relaxed)
             || task_force_require_passkey();
@@ -4056,7 +4254,7 @@ impl ApprovalBroker {
             }
             return Ok(outcome);
         }
-        let outcome = self.consume_decision_at_with_policy(
+        let outcome = self.consume_decision_at_with_policy_and_screen(
             card_id,
             session_id,
             device_id,
@@ -4065,6 +4263,7 @@ impl ApprovalBroker {
             args,
             now_ms,
             caller_require_passkey,
+            live_screen,
         )?;
         match outcome.decision {
             ApprovalDecisionKind::AllowOnce

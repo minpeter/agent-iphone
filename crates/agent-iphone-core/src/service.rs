@@ -32,19 +32,20 @@ use agent_iphone_protocol::{
     transcode_dynamic_rtp_to_wav_0600, validate_url, verify_wifi_endpoint,
 };
 use agent_iphone_vision::{
-    AppleVisionEngine, Bounds, CoordinateSpace, DEFAULT_INLINE_IMAGE_FORMAT,
+    AppleVisionEngine, AxTreeQuality, Bounds, CoordinateSpace, DEFAULT_INLINE_IMAGE_FORMAT,
     DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY, DEFAULT_WAIT_AUTH_IGNORE_TOP_RATIO,
     DEFAULT_WAIT_AUTH_SETTLE, DEFAULT_WAIT_AUTH_THRESHOLD, DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO,
     DEFAULT_WAIT_STABLE_POLL_INTERVAL, DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD,
-    DEFAULT_WAIT_STABLE_TIMEOUT, ElementsMode, InlineImageBlock, ObservationDiff,
-    ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry, UiElement,
-    VisionRawSnapshot, active_ocr_engine_name, appearance_from_luma,
+    DEFAULT_WAIT_STABLE_TIMEOUT, ElementsMode, InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM,
+    ObservationDiff, ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry,
+    UiElement, VisionRawSnapshot, active_ocr_engine_name, appearance_from_luma,
+    assess_ax_tree_quality,
     budget::{
         MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat, enforce_image_budget,
     },
-    compute_mean_luma_rgb, compute_visual_diff, crop_region, decode_rgb, detect_incoming_call,
-    detect_tesseract_info, detect_top_push_banner, detect_vision_info, diff_observations,
-    draw_coordinate_grid_rgba, draw_som_markup_rgba, extract_elements,
+    clamp_mcp_inline_max_dim, compute_mean_luma_rgb, compute_visual_diff, crop_region, decode_rgb,
+    detect_incoming_call, detect_tesseract_info, detect_top_push_banner, detect_vision_info,
+    diff_observations, draw_coordinate_grid_rgba, draw_som_markup_rgba, extract_elements,
     fusion::{FusionOptions, fuse_ax_and_ocr},
     is_high_bit_depth_image, make_observation_id, ocr_degraded_warning, ocr_unavailable_hint,
     otp_redact::{
@@ -67,6 +68,13 @@ use crate::anti_self_approval::{
 };
 use crate::approval::{
     APPROVALS_FILENAME, ApprovalBroker, ApprovalCard, ApprovalDecisionKind, PasskeyAssertion,
+};
+use crate::ax_diff::{
+    AxTreeDiffResult, AxTreeSnapshot, compute_ax_tree_diff, compute_ui_elements_tree_diff,
+};
+use crate::ax_dsl::{
+    AxDslOptions, AxDslRefEntry, AxOutputFormat, derive_ax_state_flags, detect_loading_indicators,
+    render_ax_dsl, render_ui_elements_dsl,
 };
 use crate::backend::{IosCoreDeviceBackend, MockPhoneBackend, PhoneBackend, WdaHttpBackend};
 use crate::control_lock::{
@@ -95,7 +103,13 @@ use crate::policy::{
 };
 use crate::push_approval::PushApprovalNotifier;
 use crate::quarantine::HIDInputQuarantine;
-use crate::secrets::{CompositeSecretProvider, FillSecretRequest, SecretProvider};
+use crate::secrets::{
+    CompositeSecretProvider, EphemeralSecretScrubber, FillSecretRequest, OperatorSecretBindings,
+    SecretAccessScope, SecretProvider,
+};
+use crate::security_binding::{
+    ApprovalActionClass, ScreenBindingContext, TargetBbox, hash_target_label,
+};
 use crate::selector::{Selector, TextMatch, parse_selector, parse_selector_value, resolve_one};
 use crate::steering::{STEERING_QUEUE_FILENAME, SteeringQueue, TakeoverObservationGuard};
 use crate::trajectory::{
@@ -125,6 +139,147 @@ const OPEN_APP_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Bound of the lightweight daemon `status()` lock check on the single non-batch `Home`
 /// escape path when the foreground app's AX tree is unresponsive (`#6367`).
 pub const HOME_ESCAPE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Environment variable overriding the maximum number of `obs-*` screenshot files retained
+/// inside `<runtime_dir>/screenshots/` (`0` disables the count cap; default `100`, `I-P0-6`).
+pub const SCREENSHOT_MAX_FILES_ENV: &str = "AGENT_IPHONE_SCREENSHOT_MAX_FILES";
+pub const DEFAULT_SCREENSHOT_MAX_FILES: usize = 100;
+
+/// Environment variable overriding the maximum total bytes of `obs-*` screenshot files retained
+/// inside `<runtime_dir>/screenshots/` (`0` disables the byte cap; default `100 MiB`, `I-P0-6`).
+pub const SCREENSHOT_MAX_BYTES_ENV: &str = "AGENT_IPHONE_SCREENSHOT_MAX_BYTES";
+pub const DEFAULT_SCREENSHOT_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+fn env_u64_default(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// Evict the oldest `obs-*` screenshot files inside `shots_dir` until both `max_files` (when
+/// `> 0`) and `max_bytes` (when `> 0`) are satisfied (`I-P0-6`).
+///
+/// Never deletes `keep_path` (the newly written screenshot), symlinks, or custom non-`obs-*`
+/// files. Returns the number of files removed.
+pub fn evict_screenshot_ring(
+    shots_dir: &Path,
+    keep_path: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> usize {
+    if max_files == 0 && max_bytes == 0 {
+        return 0;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(shots_dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(shots_dir) else {
+        return 0;
+    };
+    let keep_name = keep_path.file_name().map(std::ffi::OsStr::to_os_string);
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf, u64, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        if !fname_str.starts_with("obs-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let is_keep = path == keep_path
+            || keep_name
+                .as_ref()
+                .is_some_and(|kn| kn.as_os_str() == fname.as_os_str());
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((mtime, fname_str.to_string(), path, meta.len(), is_keep));
+    }
+    let mut total_count = files.len();
+    let mut total_bytes: u64 = files.iter().map(|f| f.3).sum();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = 0usize;
+    for (_, _, path, size, is_keep) in files {
+        let over_count = max_files > 0 && total_count > max_files;
+        let over_bytes = max_bytes > 0 && total_bytes > max_bytes;
+        if !over_count && !over_bytes {
+            break;
+        }
+        if is_keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_count = total_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+fn evict_screenshot_ring_from_env(shots_dir: &Path, keep_path: &Path) -> usize {
+    let max_files = env_u64_default(
+        SCREENSHOT_MAX_FILES_ENV,
+        DEFAULT_SCREENSHOT_MAX_FILES as u64,
+    ) as usize;
+    let max_bytes = env_u64_default(SCREENSHOT_MAX_BYTES_ENV, DEFAULT_SCREENSHOT_MAX_BYTES);
+    evict_screenshot_ring(shots_dir, keep_path, max_files, max_bytes)
+}
+
+fn paint_black_bounds_on_rgb(
+    rgb: &mut image::RgbImage,
+    bounds: &Bounds,
+    offset_x: i32,
+    offset_y: i32,
+) {
+    let img_w = rgb.width() as i32;
+    let img_h = rgb.height() as i32;
+    if img_w <= 0 || img_h <= 0 || bounds.width <= 0 || bounds.height <= 0 {
+        return;
+    }
+    let x0 = (bounds.x - offset_x).clamp(0, img_w);
+    let y0 = (bounds.y - offset_y).clamp(0, img_h);
+    let x1 = (bounds.x - offset_x + bounds.width).clamp(0, img_w);
+    let y1 = (bounds.y - offset_y + bounds.height).clamp(0, img_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let black = image::Rgb([0u8, 0u8, 0u8]);
+    for y in (y0 as u32)..(y1 as u32) {
+        for x in (x0 as u32)..(x1 as u32) {
+            rgb.put_pixel(x, y, black);
+        }
+    }
+}
+
+fn load_operator_secret_bindings_fail_closed(config_dir: Option<&Path>) -> OperatorSecretBindings {
+    match OperatorSecretBindings::load_from_env_or_config(config_dir) {
+        Ok(bindings) => bindings,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to load operator secret bindings config; failing closed for fill_secret"
+            );
+            OperatorSecretBindings::default().with_default_scope(SecretAccessScope {
+                allowed_bundle_ids: vec!["__invalid_secret_bindings_config__".to_string()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            })
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveDisplayStreamMarker {
@@ -162,6 +317,42 @@ fn is_stream_owner_pid_alive(pid: u32, started_at_ms: u64, now_ms: u64) -> bool 
     }
 }
 
+/// Maximum AX-driven loading-indicator auto-settle budget (4 seconds; 0ms overhead when idle).
+pub const MAX_AUTO_SETTLE_MS: u64 = 4_000;
+
+/// Options for `PhoneClient::read_with_options`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadOptions {
+    #[serde(default)]
+    pub app_only: bool,
+    #[serde(default)]
+    pub include_offscreen: bool,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub raw: bool,
+    pub max_age_ms: Option<u64>,
+    pub fallback: Option<String>,
+    /// Output format: `"json"` (default), `"tree"` (Aside compact AX-DSL), or `"diff"` (incremental structural diff).
+    pub format: Option<String>,
+    /// Case-insensitive substring filter over label/value/identifier/role/hint (preserves active `@eN` refs).
+    pub query: Option<String>,
+    /// Root the rendered tree at the first node matching this `@eN` ref, identifier, or label.
+    pub scope: Option<String>,
+    /// Restrict rendered nodes to interactive controls (plus ancestor context).
+    #[serde(default)]
+    pub interactive: bool,
+    /// Maximum rendered tree depth.
+    pub max_depth: Option<usize>,
+    /// Maximum output characters before 80/20 head-tail truncation.
+    pub max_chars: Option<usize>,
+    /// Append `@[x,y,w,h]` coordinate annotations to rendered DSL lines.
+    #[serde(default)]
+    pub include_bounds: bool,
+    /// Optional AX-driven loading-indicator auto-settle budget in milliseconds (capped at 4000ms; 0ms when idle).
+    pub auto_settle_ms: Option<u64>,
+}
+
 /// Options for `PhoneClient::observe`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObserveOptions {
@@ -193,6 +384,24 @@ pub struct ObserveOptions {
     #[serde(default)]
     pub skip_icon_detector: bool,
     pub session_key: Option<String>,
+    /// Optional AX tree output format (`"json"`, `"tree"`, `"diff"`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Case-insensitive substring filter when `format` is `"tree"` or `"diff"`.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Subtree scope (`@eN`, identifier, or label) when `format` is `"tree"` or `"diff"`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Show only interactive controls when `format` is `"tree"` or `"diff"`.
+    #[serde(default)]
+    pub interactive: bool,
+    /// Max tree depth when `format` is `"tree"` or `"diff"`.
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    /// Optional AX-driven loading-indicator auto-settle budget in ms (capped at 4000ms; 0ms overhead when idle).
+    #[serde(default)]
+    pub auto_settle_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -232,6 +441,21 @@ pub struct PhoneObservation {
     pub ax_screenshot_skew_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_alert: Option<ActiveAlertInfo>,
+    /// Explicit coordinate space of returned `elements` (`"point"` or `"pixel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_space: Option<String>,
+    /// Compact Aside-style AX-DSL tree or incremental diff when `format` is `"tree"` or `"diff"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    /// Structured tree-diff metadata when `format` is `"diff"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_diff: Option<AxTreeDiffResult>,
+    /// Coverage-based AX tree quality assessment (`adequate` / `partial` / `unusable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_quality: Option<AxTreeQuality>,
+    /// Milliseconds spent auto-settling active loading indicators (omitted when 0ms / idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_settled_ms: Option<u64>,
 }
 
 /// Single step inside `action="strokes"` — supports continuous polylines (`[[x, y], ...]` or
@@ -586,6 +810,9 @@ struct ClientState {
     app_name_bundle_cache: HashMap<String, String>,
     app_name_cache_at: Option<Instant>,
     next_ref_seq: u64,
+    last_ax_tree_snapshot: Option<AxTreeSnapshot>,
+    ax_tree_generation: u64,
+    ax_dsl_ref_seq: u64,
     active_mitm_proxy: Option<MitmProxyHandle>,
     dual_capture_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -627,6 +854,8 @@ pub struct PhoneClient {
     taint: Arc<TaintTracker>,
     resume_tokens: Arc<ResumeTokenStore>,
     secret_provider: Arc<dyn SecretProvider>,
+    secret_bindings: Arc<std::sync::RwLock<OperatorSecretBindings>>,
+    ephemeral_scrubber: Arc<EphemeralSecretScrubber>,
     approval_broker: Arc<ApprovalBroker>,
     steering: Arc<SteeringQueue>,
     takeover_guard: Arc<TakeoverObservationGuard>,
@@ -636,6 +865,7 @@ pub struct PhoneClient {
     operator_uid: Option<u32>,
     skip_ambient_harness_check_for_test: bool,
     primary_udid: Arc<std::sync::RwLock<Option<String>>>,
+    connection_config: Option<ConnectionConfig>,
     trajectory: TrajectoryCollector,
 }
 
@@ -653,6 +883,10 @@ impl PhoneClient {
         );
         let secret_provider: Arc<dyn SecretProvider> =
             Arc::new(CompositeSecretProvider::default_production());
+        let secret_bindings = Arc::new(std::sync::RwLock::new(
+            load_operator_secret_bindings_fail_closed(Some(&runtime_dir)),
+        ));
+        let ephemeral_scrubber = Arc::new(EphemeralSecretScrubber::default());
         let mut broker =
             ApprovalBroker::default().with_disk_path(runtime_dir.join(APPROVALS_FILENAME));
         if let Some(sock) = ApprovalBroker::external_socket_from_env() {
@@ -684,6 +918,8 @@ impl PhoneClient {
             journal: Arc::new(ExecutionJournal::default()),
             resume_tokens: Arc::new(ResumeTokenStore::new()),
             secret_provider,
+            secret_bindings,
+            ephemeral_scrubber,
             approval_broker,
             steering,
             takeover_guard: Arc::new(TakeoverObservationGuard::new()),
@@ -693,15 +929,54 @@ impl PhoneClient {
             operator_uid,
             skip_ambient_harness_check_for_test: false,
             primary_udid: Arc::new(std::sync::RwLock::new(initial_udid)),
+            connection_config: None,
             trajectory: TrajectoryCollector::disabled(),
         }
     }
 
     pub fn ios(config: ConnectionConfig, allow_control: bool, dry_run: bool) -> Self {
-        Self::new(
+        let saved_config = config.clone();
+        let mut client = Self::new(
             Arc::new(IosCoreDeviceBackend::new(config)),
             ControlPolicy::new(allow_control, dry_run),
-        )
+        );
+        client.connection_config = Some(saved_config);
+        client
+    }
+
+    /// Return a clone of the parent iOS [`ConnectionConfig`] (if constructed via
+    /// [`PhoneClient::ios`]) so fleet routers inherit `wifi_host`, `tailnet_ip`, `transport`,
+    /// `hid_backend`, and `pairing_dir` when spawning sibling device clients (`I-P0-2`).
+    pub fn connection_config(&self) -> Option<ConnectionConfig> {
+        self.connection_config.clone()
+    }
+
+    /// Return the resolved or backend-known device UDID if available (ignoring empty/`"default"`).
+    pub fn known_udid(&self) -> Option<String> {
+        self.primary_udid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|u| !u.trim().is_empty() && u.trim() != "default")
+            .or_else(|| {
+                self.backend
+                    .known_udid()
+                    .filter(|u| !u.trim().is_empty() && u.trim() != "default")
+            })
+    }
+
+    /// Override the operator-configured [`OperatorSecretBindings`] for `fill_secret` (`B-P0-2`).
+    pub fn with_secret_bindings(self, bindings: OperatorSecretBindings) -> Self {
+        *self
+            .secret_bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bindings;
+        self
+    }
+
+    /// Access the post-`fill_secret` ephemeral value scrubber (`B-P0-2`).
+    pub fn ephemeral_scrubber(&self) -> &Arc<EphemeralSecretScrubber> {
+        &self.ephemeral_scrubber
     }
 
     /// Construct a [`PhoneClient`] backed by the zero-Xcode iOS 17..=26 WebDriverAgent HTTP fallback.
@@ -1360,6 +1635,11 @@ impl PhoneClient {
             });
         let new_platform = new_backend.platform();
         let new_mock = new_backend.is_mock();
+        let child_conn_cfg = self.connection_config.as_ref().map(|cfg| {
+            let mut cloned = cfg.clone();
+            cloned.udid = child_udid.clone();
+            cloned
+        });
         Self {
             backend: new_backend,
             policy: Arc::new(self.policy.clone_for_fleet_device()),
@@ -1375,6 +1655,8 @@ impl PhoneClient {
             journal: Arc::new(ExecutionJournal::default()),
             resume_tokens: Arc::new(ResumeTokenStore::new()),
             secret_provider: Arc::clone(&self.secret_provider),
+            secret_bindings: Arc::clone(&self.secret_bindings),
+            ephemeral_scrubber: Arc::new(EphemeralSecretScrubber::default()),
             approval_broker: Arc::clone(&self.approval_broker),
             steering: Arc::clone(&self.steering),
             takeover_guard: Arc::new(TakeoverObservationGuard::new()),
@@ -1384,6 +1666,7 @@ impl PhoneClient {
             operator_uid: self.operator_uid,
             skip_ambient_harness_check_for_test: self.skip_ambient_harness_check_for_test,
             primary_udid: Arc::new(std::sync::RwLock::new(child_udid.clone())),
+            connection_config: child_conn_cfg,
             trajectory: self
                 .trajectory
                 .for_device_with_runtime(child_udid, new_platform, new_mock),
@@ -2154,6 +2437,124 @@ impl PhoneClient {
         cloned
     }
 
+    /// Build the live [`ScreenBindingContext`] anchoring an approval card to the foreground app,
+    /// perceptual frame dHash, target ref/label/bbox, and action class (`B-P0-1`).
+    async fn build_live_screen_binding(
+        &self,
+        action: &str,
+        foreground_bundle: Option<&str>,
+        cached_ax_elements: &[AxElement],
+        target_ref: Option<&str>,
+        target_label: Option<&str>,
+        refresh_live_screen_hash: bool,
+    ) -> ScreenBindingContext {
+        let normalized_ref = target_ref
+            .map(|r| r.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let (cached_dhash, obs_label, obs_bbox) = {
+            let st = self.state.lock().await;
+            let mut found_label: Option<String> = None;
+            let mut found_bbox: Option<TargetBbox> = None;
+            if let Some(obs) = st.last_observation.as_ref() {
+                if let Some(ref tref) = normalized_ref
+                    && let Some(el) = obs
+                        .elements
+                        .iter()
+                        .find(|el| el.ref_id.eq_ignore_ascii_case(tref))
+                {
+                    if !el.label.trim().is_empty() {
+                        found_label = Some(el.label.clone());
+                    }
+                    found_bbox = Some(TargetBbox {
+                        x: el.bounds.x,
+                        y: el.bounds.y,
+                        width: el.bounds.width,
+                        height: el.bounds.height,
+                    });
+                } else if let Some(lbl) = target_label.map(str::trim).filter(|s| !s.is_empty())
+                    && let Some(el) = obs
+                        .elements
+                        .iter()
+                        .find(|el| el.label.trim().eq_ignore_ascii_case(lbl))
+                {
+                    found_label = Some(el.label.clone());
+                    found_bbox = Some(TargetBbox {
+                        x: el.bounds.x,
+                        y: el.bounds.y,
+                        width: el.bounds.width,
+                        height: el.bounds.height,
+                    });
+                }
+            }
+            (st.last_frame_dhash, found_label, found_bbox)
+        };
+
+        let resolved_label = obs_label.or_else(|| {
+            target_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+        let ax_bbox = if obs_bbox.is_none()
+            && let Some(ref lbl) = resolved_label
+        {
+            cached_ax_elements
+                .iter()
+                .find(|el| {
+                    el.label
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|l| l.eq_ignore_ascii_case(lbl))
+                        || el
+                            .identifier
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|t| t.eq_ignore_ascii_case(lbl))
+                })
+                .and_then(|el| el.frame.as_ref())
+                .map(TargetBbox::from_ax_rect)
+        } else {
+            None
+        };
+
+        let screen_hash = if refresh_live_screen_hash && !self.policy.dry_run {
+            match self.capture_fast_screenshot(true).await {
+                Ok(png) => decode_rgb(&png)
+                    .ok()
+                    .map(|rgb| format!("{:016x}", compute_dhash64_rgb(&rgb))),
+                Err(_) => None,
+            }
+        } else {
+            cached_dhash.map(|h| format!("{h:016x}"))
+        };
+
+        ScreenBindingContext {
+            app_id: foreground_bundle
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase()),
+            screen_hash,
+            target_ref: normalized_ref,
+            target_label_hash: resolved_label.as_deref().map(hash_target_label),
+            target_bbox: obs_bbox.or(ax_bbox),
+            action_class: Some(ApprovalActionClass::from_action(
+                action,
+                resolved_label.as_deref(),
+            )),
+            max_dhash_distance: None,
+            ttl_secs: None,
+        }
+    }
+
+    fn card_requires_live_screen_hash(&self, card_id: &str) -> bool {
+        self.approval_broker
+            .get_card(card_id)
+            .and_then(|c| c.binding.screen_context)
+            .and_then(|sc| sc.screen_hash)
+            .is_some()
+    }
+
     /// Issue a real single-use `ApprovalBroker` card for a Commit-Guard-gated VLM pilot action (`B1`).
     pub(crate) async fn request_pilot_commit_approval(
         &self,
@@ -2171,19 +2572,35 @@ impl PhoneClient {
         let summary = format!(
             "pilot commit-guard: {normalized_verb} on {target_label:?} requires human confirmation"
         );
+        let (fg_bundle, cached_ax, _) = self
+            .resolve_foreground_context_with_budget(Duration::from_millis(500))
+            .await;
+        let screen_ctx = self
+            .build_live_screen_binding(
+                normalized_verb,
+                fg_bundle.as_deref(),
+                &cached_ax,
+                req.element_ref.as_deref(),
+                Some(target_label),
+                false,
+            )
+            .await;
         let effective_passkey = require_passkey
             || self.approval_broker.always_require_passkey()
             || crate::approval::task_force_require_passkey();
-        let card = match self.approval_broker.find_or_request_approval_checked(
-            session_id,
-            device_id,
-            lease_id,
-            normalized_verb,
-            &canonical_args,
-            summary,
-            None,
-            effective_passkey,
-        ) {
+        let card = match self
+            .approval_broker
+            .find_or_request_approval_checked_with_screen_context(
+                session_id,
+                device_id,
+                lease_id,
+                normalized_verb,
+                &canonical_args,
+                summary,
+                None,
+                effective_passkey,
+                Some(screen_ctx),
+            ) {
             Ok(c) => c,
             Err(store_err) => return store_err,
         };
@@ -2216,22 +2633,26 @@ impl PhoneClient {
         tool: &str,
         canonical_args: &Value,
         require_human: bool,
+        screen_context: Option<&ScreenBindingContext>,
         err: CoreError,
     ) -> CoreError {
         if err.code() != "APPROVAL_REQUIRED" {
             return err;
         }
         let summary = format!("{tool}: {err}");
-        let card = match self.approval_broker.find_or_request_approval_checked(
-            session_id,
-            device_id,
-            lease_id,
-            tool,
-            canonical_args,
-            summary,
-            None,
-            false,
-        ) {
+        let card = match self
+            .approval_broker
+            .find_or_request_approval_checked_with_screen_context(
+                session_id,
+                device_id,
+                lease_id,
+                tool,
+                canonical_args,
+                summary,
+                None,
+                false,
+                screen_context.cloned(),
+            ) {
             Ok(c) => c,
             Err(store_err) => return store_err,
         };
@@ -2398,6 +2819,17 @@ impl PhoneClient {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+        // Pre-check operator-bound bundle allowlist & OS-auth blocklist BEFORE consuming any
+        // single-use approval card (`B-P0-2`).
+        {
+            let bindings = self
+                .secret_bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(scope) = bindings.resolve_scope(&req.handle) {
+                scope.validate_bundle(foreground_bundle.as_deref())?;
+            }
+        }
         if has_card {
             // Validate rate-limit, regex rules, and params BEFORE consuming single-use `AllowOnce` card.
             let _ = self.policy.check_action(
@@ -2408,6 +2840,22 @@ impl PhoneClient {
                 false,
             )?;
         }
+        let refresh_dhash = req
+            .approval_card_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| self.card_requires_live_screen_hash(cid));
+        let live_screen_binding = self
+            .build_live_screen_binding(
+                "fill_secret",
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                None,
+                None,
+                refresh_dhash,
+            )
+            .await;
         let mut human_approved = self
             .approval_broker
             .check_preapproved(session_id, &udid, "fill_secret")
@@ -2418,13 +2866,14 @@ impl PhoneClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.approval_broker.enforce_approval(
+            match self.approval_broker.enforce_approval_with_screen_context(
                 card_id,
                 session_id,
                 &udid,
                 &lease_id,
                 "fill_secret",
                 &audit_params,
+                Some(&live_screen_binding),
             ) {
                 Ok(_) => human_approved = true,
                 Err(err) => {
@@ -2454,8 +2903,22 @@ impl PhoneClient {
                 "fill_secret",
                 &audit_params,
                 require_human,
+                Some(&live_screen_binding),
                 base_err,
             ));
+        }
+        // Full operator secret access scope check including secure-field gate (`B-P0-2`).
+        {
+            let bindings = self
+                .secret_bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            bindings.validate_injection(
+                &req.handle,
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                human_approved,
+            )?;
         }
         let method = req
             .type_method
@@ -2492,6 +2955,9 @@ impl PhoneClient {
         )?;
         let secret = self.secret_provider.resolve(&req.handle).await?;
         let text = secret.as_str()?;
+        // Register ephemeral value scrubber immediately before typing so subsequent
+        // observe/read/clipboard outputs redact any leaked secret plaintext (`B-P0-2`).
+        self.ephemeral_scrubber.register(text);
         let mut clipboard_restore_warning: Option<String> = None;
         if !decision.dry_run {
             self.touch_hid_stream_activity().await;
@@ -2504,6 +2970,10 @@ impl PhoneClient {
             drop(secret);
             match res {
                 Ok((_, restore_warn)) => {
+                    if restore_warn.is_some() {
+                        // Clipboard hygiene: ensure no secret residue lingers on the pasteboard.
+                        let _ = self.backend.set_clipboard_text("").await;
+                    }
                     clipboard_restore_warning = restore_warn;
                     self.invalidate_cached_observation().await;
                     self.journal.record(
@@ -4154,7 +4624,7 @@ impl PhoneClient {
     }
 
     /// Spawn the daemon idle watchdog matching `AGENT_IPHONE_IDLE_STREAM_TIMEOUT` (default 45s)
-    /// and `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT` (default 0s = never stop keep-awake).
+    /// and `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT` (default 1800s = 30m; set to `0` to disable).
     pub fn spawn_idle_watchdog(
         self: &Arc<Self>,
         idle_stream_timeout_s: f64,
@@ -4507,19 +4977,93 @@ impl PhoneClient {
         max_age_ms: Option<u64>,
         fallback: Option<&str>,
     ) -> CoreResult<Value> {
+        self.read_with_options(&ReadOptions {
+            app_only,
+            include_offscreen,
+            full,
+            raw,
+            max_age_ms,
+            fallback: fallback.map(str::to_string),
+            ..ReadOptions::default()
+        })
+        .await
+    }
+
+    /// AX-driven loading indicator auto-settle (`<= 4s` cap; **0ms overhead when idle**).
+    ///
+    /// Immediately returns `(seq, screen, 0, [])` if no loading indicator is present or
+    /// `max_settle_ms == 0`. Otherwise polls AX every 200ms until all loading indicators clear
+    /// or the budget expires.
+    async fn auto_settle_loading_ax(
+        &self,
+        mut seq: u64,
+        mut screen: AxScreen,
+        max_settle_ms: u64,
+        full: bool,
+        include_offscreen: bool,
+        raw: bool,
+    ) -> (u64, AxScreen, u64, Vec<String>) {
+        let mut indicators = detect_loading_indicators(&screen);
+        if indicators.is_empty() || max_settle_ms == 0 {
+            return (seq, screen, 0, indicators);
+        }
+        let budget = Duration::from_millis(max_settle_ms.min(MAX_AUTO_SETTLE_MS));
+        let started = Instant::now();
+        let poll_interval = Duration::from_millis(200);
+        while started.elapsed() < budget {
+            let rem = budget.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                break;
+            }
+            tokio::time::sleep(poll_interval.min(rem)).await;
+            match self
+                .read_ax_normalized(Some(Duration::ZERO), full, include_offscreen, raw)
+                .await
+            {
+                Ok((next_seq, next_screen)) => {
+                    seq = next_seq;
+                    screen = next_screen;
+                    indicators = detect_loading_indicators(&screen);
+                    if indicators.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let waited_ms = started.elapsed().as_millis() as u64;
+        (seq, screen, waited_ms, indicators)
+    }
+
+    /// Read accessibility tree with extended formatting (`json` / `tree` / `diff`),
+    /// query/scope/interactive/depth filtering, quality assessment, and loading auto-settle.
+    pub async fn read_with_options(&self, opts: &ReadOptions) -> CoreResult<Value> {
+        let output_format = AxOutputFormat::parse(opts.format.as_deref().unwrap_or("json"))?;
         self.heal_orphaned_display_stream_if_needed().await;
-        let max_age = max_age_ms.map(Duration::from_millis);
+        let max_age = opts.max_age_ms.map(Duration::from_millis);
+        let fallback_str = opts.fallback.as_deref();
         let allow_vision_fallback = matches!(
-            fallback.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            fallback_str
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
             Some("vision" | "vision+ocr" | "auto" | "ocr")
         );
+        let dsl_opts = AxDslOptions {
+            query: opts.query.clone(),
+            scope: opts.scope.clone(),
+            interactive: opts.interactive,
+            max_depth: opts.max_depth,
+            max_lines: opts.max_chars.map(|c| (c / 48).max(8)),
+            include_bounds: opts.include_bounds,
+            include_offscreen: opts.include_offscreen,
+        };
         let read_res = self
-            .read_ax_normalized(max_age, full, include_offscreen, raw)
+            .read_ax_normalized(max_age, opts.full, opts.include_offscreen, opts.raw)
             .await;
         let (seq, mut screen) = match read_res {
             Ok(pair) => pair,
             Err(err) if is_ax_unavailable_error(&err) && allow_vision_fallback => {
-                let elements_mode = if fallback.is_some_and(|s| s.eq_ignore_ascii_case("ocr")) {
+                let elements_mode = if fallback_str.is_some_and(|s| s.eq_ignore_ascii_case("ocr")) {
                     "ocr"
                 } else {
                     "vision+ocr"
@@ -4533,6 +5077,81 @@ impl PhoneClient {
                 .await?;
                 let mut vision_screen = vision_elements_to_ax_screen(&obs.elements, &obs.geometry);
                 scrub_otp_in_ax_elements(&mut vision_screen.elements);
+                if output_format == AxOutputFormat::Tree {
+                    let rendered = render_ui_elements_dsl(
+                        &obs.elements,
+                        None,
+                        obs.geometry.width,
+                        obs.geometry.height,
+                        &dsl_opts,
+                    );
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "source": "vision_fallback",
+                        "format": "tree",
+                        "elements_engine": obs.elements_engine,
+                        "seq": 0,
+                        "width": vision_screen.width,
+                        "height": vision_screen.height,
+                        "element_count": rendered.total_nodes,
+                        "rendered_count": rendered.emitted_nodes,
+                        "truncated": rendered.truncated_lines > 0,
+                        "truncated_lines": rendered.truncated_lines,
+                        "tree": rendered.text,
+                        "refs": rendered.ref_map,
+                    }));
+                }
+                if output_format == AxOutputFormat::Diff {
+                    let (diff_res, diff_refs) = {
+                        let mut st = self.state.lock().await;
+                        let next_gen = st.ax_tree_generation.wrapping_add(1);
+                        let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+                        let (snap, diff) = compute_ui_elements_tree_diff(
+                            st.last_ax_tree_snapshot.as_ref(),
+                            &obs.elements,
+                            None,
+                            obs.geometry.width,
+                            obs.geometry.height,
+                            &dsl_opts,
+                            next_gen,
+                            &mut ref_seq,
+                        );
+                        let refs: Vec<AxDslRefEntry> = snap
+                            .nodes
+                            .iter()
+                            .map(|n| AxDslRefEntry {
+                                ref_id: n.ref_id.clone(),
+                                ax_id: n.ax_id.clone(),
+                                role: n.role.clone(),
+                                label: n.label.clone().unwrap_or_default(),
+                                value: n.value.clone(),
+                                identifier: n.identifier.clone(),
+                                enabled: n.enabled,
+                                frame: n.frame,
+                            })
+                            .collect();
+                        st.last_ax_tree_snapshot = Some(snap);
+                        st.ax_tree_generation = next_gen;
+                        st.ax_dsl_ref_seq = ref_seq;
+                        (diff, refs)
+                    };
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "source": "vision_fallback",
+                        "format": "diff",
+                        "elements_engine": obs.elements_engine,
+                        "diff_mode": diff_res.mode,
+                        "fallback_reason": diff_res.fallback_reason,
+                        "generation": diff_res.generation,
+                        "prev_generation": diff_res.previous_generation,
+                        "added_count": diff_res.added_count,
+                        "removed_count": diff_res.removed_count,
+                        "changed_count": diff_res.modified_count,
+                        "unchanged_count": diff_res.unchanged_count,
+                        "tree": diff_res.text,
+                        "refs": diff_refs,
+                    }));
+                }
                 return Ok(serde_json::json!({
                     "ok": true,
                     "source": "vision_fallback",
@@ -4553,8 +5172,32 @@ impl PhoneClient {
                 });
             }
         };
+
+        // AX-driven loading indicator auto-settle (0ms overhead when idle).
+        let settle_budget_ms = match opts.auto_settle_ms {
+            Some(ms) => ms.min(MAX_AUTO_SETTLE_MS),
+            None => {
+                if self.backend.is_mock() {
+                    0
+                } else {
+                    MAX_AUTO_SETTLE_MS
+                }
+            }
+        };
+        let (seq, settled_screen, auto_settled_ms, remaining_loading) = self
+            .auto_settle_loading_ax(
+                seq,
+                screen,
+                settle_budget_ms,
+                opts.full,
+                opts.include_offscreen,
+                opts.raw,
+            )
+            .await;
+        screen = settled_screen;
+
         let active_alert = detect_active_alert(&screen);
-        if app_only {
+        if opts.app_only {
             if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
                 screen
                     .elements
@@ -4563,20 +5206,133 @@ impl PhoneClient {
             }
         }
         scrub_otp_in_ax_elements(&mut screen.elements);
-        let mut out = serde_json::json!({
-            "ok": true,
-            "source": "ax",
-            "seq": seq,
-            "width": screen.width,
-            "height": screen.height,
-            "apps": screen.apps,
-            "elements": screen.elements,
-            "element_count": screen.element_count,
-        });
-        if let Some(alert) = active_alert
-            && let Some(obj) = out.as_object_mut()
-        {
-            obj.insert("active_alert".into(), serde_json::to_value(alert)?);
+
+        let screen_w_u32 = screen.width.round().max(1.0) as u32;
+        let screen_h_u32 = screen.height.round().max(1.0) as u32;
+        let projected_ui = ax_screen_to_ui_elements(&screen, screen_w_u32, screen_h_u32);
+        let ax_quality = (!projected_ui.is_empty())
+            .then(|| assess_ax_tree_quality(&projected_ui, screen_w_u32, screen_h_u32));
+
+        let mut out = match output_format {
+            AxOutputFormat::Json => serde_json::json!({
+                "ok": true,
+                "source": "ax",
+                "seq": seq,
+                "width": screen.width,
+                "height": screen.height,
+                "apps": screen.apps,
+                "elements": screen.elements,
+                "element_count": screen.element_count,
+            }),
+            AxOutputFormat::Tree => {
+                let (rendered, gen_id, fg_app) = {
+                    let mut st = self.state.lock().await;
+                    let active_els = st.last_observation.as_ref().map(|o| o.elements.clone());
+                    let next_gen = st.ax_tree_generation.wrapping_add(1);
+                    let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+                    let (snap, _diff) = compute_ax_tree_diff(
+                        st.last_ax_tree_snapshot.as_ref(),
+                        &screen,
+                        active_els.as_deref(),
+                        &dsl_opts,
+                        next_gen,
+                        &mut ref_seq,
+                    );
+                    let fg = snap.foreground_app.clone();
+                    st.last_ax_tree_snapshot = Some(snap);
+                    st.ax_tree_generation = next_gen;
+                    st.ax_dsl_ref_seq = ref_seq;
+                    let dsl = render_ax_dsl(&screen, active_els.as_deref(), &dsl_opts);
+                    (dsl, next_gen, fg)
+                };
+                serde_json::json!({
+                    "ok": true,
+                    "source": "ax",
+                    "format": "tree",
+                    "seq": seq,
+                    "generation": gen_id,
+                    "foreground_app": fg_app,
+                    "width": screen.width,
+                    "height": screen.height,
+                    "element_count": rendered.total_nodes,
+                    "rendered_count": rendered.emitted_nodes,
+                    "truncated": rendered.truncated_lines > 0,
+                    "truncated_lines": rendered.truncated_lines,
+                    "tree": rendered.text,
+                    "refs": rendered.ref_map,
+                })
+            }
+            AxOutputFormat::Diff => {
+                let (diff_res, diff_refs) = {
+                    let mut st = self.state.lock().await;
+                    let active_els = st.last_observation.as_ref().map(|o| o.elements.clone());
+                    let next_gen = st.ax_tree_generation.wrapping_add(1);
+                    let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+                    let (snap, diff) = compute_ax_tree_diff(
+                        st.last_ax_tree_snapshot.as_ref(),
+                        &screen,
+                        active_els.as_deref(),
+                        &dsl_opts,
+                        next_gen,
+                        &mut ref_seq,
+                    );
+                    let refs: Vec<AxDslRefEntry> = snap
+                        .nodes
+                        .iter()
+                        .map(|n| AxDslRefEntry {
+                            ref_id: n.ref_id.clone(),
+                            ax_id: n.ax_id.clone(),
+                            role: n.role.clone(),
+                            label: n.label.clone().unwrap_or_default(),
+                            value: n.value.clone(),
+                            identifier: n.identifier.clone(),
+                            enabled: n.enabled,
+                            frame: n.frame,
+                        })
+                        .collect();
+                    st.last_ax_tree_snapshot = Some(snap);
+                    st.ax_tree_generation = next_gen;
+                    st.ax_dsl_ref_seq = ref_seq;
+                    (diff, refs)
+                };
+                serde_json::json!({
+                    "ok": true,
+                    "source": "ax",
+                    "format": "diff",
+                    "seq": seq,
+                    "diff_mode": diff_res.mode,
+                    "fallback_reason": diff_res.fallback_reason,
+                    "generation": diff_res.generation,
+                    "prev_generation": diff_res.previous_generation,
+                    "foreground_app": diff_res.foreground_app,
+                    "width": screen.width,
+                    "height": screen.height,
+                    "added_count": diff_res.added_count,
+                    "removed_count": diff_res.removed_count,
+                    "changed_count": diff_res.modified_count,
+                    "unchanged_count": diff_res.unchanged_count,
+                    "tree": diff_res.text,
+                    "refs": diff_refs,
+                })
+            }
+        };
+
+        if let Some(obj) = out.as_object_mut() {
+            if let Some(alert) = active_alert {
+                obj.insert("active_alert".into(), serde_json::to_value(alert)?);
+            }
+            if let Some(q) = ax_quality {
+                obj.insert("ax_quality".into(), serde_json::to_value(q)?);
+            }
+            if auto_settled_ms > 0 {
+                obj.insert("auto_settled_ms".into(), serde_json::json!(auto_settled_ms));
+            }
+            if !remaining_loading.is_empty() && settle_budget_ms > 0 {
+                obj.insert(
+                    "loading_indicators_remaining".into(),
+                    serde_json::to_value(remaining_loading)?,
+                );
+            }
         }
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
@@ -5348,6 +6104,8 @@ impl PhoneClient {
             wireframe_synthesized,
             som_drawn,
             vision_raw_opt,
+            ax_quality_opt,
+            auto_settled_ms_opt,
         ) = if let Some((iw, ih)) = fast_none_ihdr {
             (
                 iw,
@@ -5372,6 +6130,8 @@ impl PhoneClient {
                 0usize,
                 false,
                 false,
+                None,
+                None,
                 None,
             )
         } else {
@@ -5635,6 +6395,31 @@ impl PhoneClient {
             }
             let mut ax_screen_opt = ax_pair_opt.map(|(scr, _)| scr);
 
+            // Optional AX-driven loading auto-settle (0ms overhead when idle).
+            let mut auto_settled_ms_opt: Option<u64> = None;
+            let observe_settle_budget_ms = opts
+                .auto_settle_ms
+                .map(|ms| ms.min(MAX_AUTO_SETTLE_MS))
+                .unwrap_or(0);
+            if observe_settle_budget_ms > 0
+                && let Some(ax_scr) = ax_screen_opt.take()
+            {
+                let (_, settled_scr, waited_ms, _) = self
+                    .auto_settle_loading_ax(
+                        0,
+                        ax_scr,
+                        observe_settle_budget_ms,
+                        false,
+                        false,
+                        false,
+                    )
+                    .await;
+                if waited_ms > 0 {
+                    auto_settled_ms_opt = Some(waited_ms);
+                }
+                ax_screen_opt = Some(settled_scr);
+            }
+
             // Phase 1.5: Convert AX tree into pixel-space `UiElement`s first (so Phase 3 can locate
             // OTP bounding boxes for pixel black-boxing), then scrub OTPs in-place before caching
             // `last_ax_elements` or staging `ax_screen` into trajectory artifacts.
@@ -5705,6 +6490,9 @@ impl PhoneClient {
             // - `Hybrid` / `Vision` / `Ocr` (or `Auto` with sparse AX `< 3` on a non-blank frame):
             //   run `extract_elements_nonblocking_local_rgb_with_raw` directly on the decoded `RgbImage`
             //   (and fuse with AX only for `Auto`/`Hybrid`).
+            let ax_quality_opt = (!ax_ui_elements.is_empty())
+                .then(|| assess_ax_tree_quality(&ax_ui_elements, full_w, full_h));
+
             let status_bar_cutoff = if region_opt.is_none() {
                 (f64::from(full_h) * 0.045) as i32
             } else {
@@ -5956,11 +6744,16 @@ impl PhoneClient {
                     let pt_longest = ((f64::from(full_w) / scale_est).round() as u32)
                         .max((f64::from(full_h) / scale_est).round() as u32)
                         .max(1);
-                    opts.max_dim
-                        .map(|m| m.min(pt_longest))
-                        .unwrap_or(pt_longest)
+                    clamp_mcp_inline_max_dim(
+                        Some(
+                            opts.max_dim
+                                .map(|m| m.min(pt_longest))
+                                .unwrap_or(pt_longest),
+                        ),
+                        pt_longest.min(MAX_MCP_INLINE_IMAGE_DIM),
+                    )
                 } else {
-                    opts.max_dim.unwrap_or(DEFAULT_INLINE_IMAGE_MAX_DIM)
+                    clamp_mcp_inline_max_dim(opts.max_dim, DEFAULT_INLINE_IMAGE_MAX_DIM)
                 };
                 Some(ScreenshotBudgetConfig {
                     max_bytes: MAX_RAW_SCREENSHOT_BYTES,
@@ -5992,6 +6785,7 @@ impl PhoneClient {
                 u64,
                 Option<u64>,
             );
+            let scrubber = Arc::clone(&self.ephemeral_scrubber);
             let (
                 elements,
                 rendered_png,
@@ -6026,7 +6820,7 @@ impl PhoneClient {
                 if otp_report.redacted_count > 0 {
                     mutated = true;
                 }
-                let redacted_bboxes_px: Vec<[i32; 4]> = otp_report
+                let mut redacted_bboxes_px: Vec<[i32; 4]> = otp_report
                     .redacted_boxes
                     .iter()
                     .map(|rb| {
@@ -6038,7 +6832,7 @@ impl PhoneClient {
                         ]
                     })
                     .collect();
-                let clean_full_rgb_opt = full_rgb_for_clean.map(|mut full_clean| {
+                let mut clean_full_rgb_opt = full_rgb_for_clean.map(|mut full_clean| {
                     let _ = redact_otp_boxes_in_rgb(&mut full_clean, &elements, &otp_cfg);
                     full_clean
                 });
@@ -6046,6 +6840,28 @@ impl PhoneClient {
                 scrub_otp_in_elements(&mut elements, &otp_cfg);
                 if !ax_ui_elements.is_empty() {
                     scrub_otp_in_elements(&mut ax_ui_elements, &otp_cfg);
+                }
+                // 1b. Post-`fill_secret` ephemeral value scrubber (`B-P0-2`): scrub matching
+                //     UI element text/labels and paint opaque black rectangles over matching
+                //     bounds on both primary and clean RGB frames.
+                if !scrubber.is_empty() {
+                    let mut secret_bounds =
+                        scrubber.scrub_ui_elements_and_collect_bounds(&mut elements);
+                    if !ax_ui_elements.is_empty() {
+                        secret_bounds.extend(
+                            scrubber.scrub_ui_elements_and_collect_bounds(&mut ax_ui_elements),
+                        );
+                    }
+                    if !secret_bounds.is_empty() {
+                        mutated = true;
+                        for b in &secret_bounds {
+                            paint_black_bounds_on_rgb(&mut rgb, b, offset_x, offset_y);
+                            if let Some(ref mut clean_full) = clean_full_rgb_opt {
+                                paint_black_bounds_on_rgb(clean_full, b, 0, 0);
+                            }
+                            redacted_bboxes_px.push([b.x, b.y, b.width, b.height]);
+                        }
+                    }
                 }
 
                 // Capture clean post-OTP-redaction RGB for opt-in dual capture before overlays.
@@ -6211,7 +7027,15 @@ impl PhoneClient {
             if let Some(ref mut vraw) = vision_raw_opt {
                 for ob in &mut vraw.ocr_boxes {
                     ob.label = scrub_otp_text(&ob.label);
+                    if !self.ephemeral_scrubber.is_empty() {
+                        ob.label = self.ephemeral_scrubber.scrub_str(&ob.label);
+                    }
                 }
+            }
+            if !self.ephemeral_scrubber.is_empty()
+                && let Some(ref mut scr) = ax_screen_opt
+            {
+                self.ephemeral_scrubber.scrub_ax_elements(&mut scr.elements);
             }
             if self.trajectory.is_enabled() {
                 self.trajectory.stage_step_timing("render", render_ms);
@@ -6252,6 +7076,8 @@ impl PhoneClient {
                 wireframe_synthesized,
                 som_drawn,
                 vision_raw_opt,
+                ax_quality_opt,
+                auto_settled_ms_opt,
             )
         };
 
@@ -6325,6 +7151,7 @@ impl PhoneClient {
             warnings.push(warn_msg);
         }
         write_0600_bytes(&screenshot_path, &rendered_png)?;
+        let _ = evict_screenshot_ring_from_env(&shots_dir, &screenshot_path);
         let (obs_id, sha) = make_observation_id(&rendered_png);
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
@@ -6438,8 +7265,9 @@ impl PhoneClient {
             // `artifacts/`. Daemon/MCP calls remain non-blocking; one-shot CLI processes flush
             // pending handles in `teardown_on_process_exit()` before exiting.
             if let Some(dual_rgb) = dual_capture_rgb_opt
-                && let Some(session_dir) = self.trajectory.active_session_dir()
+                && let Some(session_id_bg) = self.trajectory.active_session_id()
             {
+                let traj_bg = self.trajectory.clone();
                 let obs_id_bg = obs_id.clone();
                 let dhash_bg = frame_dhash_hex.clone();
                 let fg_bg = fg_for_step.clone();
@@ -6456,11 +7284,7 @@ impl PhoneClient {
                             "vision_raw": vraw,
                         });
                         let label = format!("vision_raw_async_{obs_id_bg}");
-                        let _ = TrajectoryCollector::write_sidecar_json_to_session_dir(
-                            &session_dir,
-                            &label,
-                            &sidecar,
-                        );
+                        let _ = traj_bg.write_sidecar_json(&session_id_bg, &label, &sidecar);
                     }
                 });
                 let mut st = self.state.lock().await;
@@ -6493,12 +7317,95 @@ impl PhoneClient {
             HashMap::new()
         };
 
-        let diff = {
+        let output_format = AxOutputFormat::parse(opts.format.as_deref().unwrap_or("json"))?;
+        let dsl_opts = AxDslOptions {
+            query: opts.query.clone(),
+            scope: opts.scope.clone(),
+            interactive: opts.interactive,
+            max_depth: opts.max_depth,
+            max_lines: None,
+            include_bounds: false,
+            include_offscreen: false,
+        };
+        let (diff, tree_opt, tree_diff_opt) = {
             let mut st = self.state.lock().await;
             let d = if opts.include_diff {
                 Some(diff_observations(st.last_observation.as_ref(), &record))
             } else {
                 None
+            };
+            let (t_opt, td_opt) = match output_format {
+                AxOutputFormat::Json => (None, None),
+                AxOutputFormat::Tree => {
+                    let next_gen = st.ax_tree_generation.wrapping_add(1);
+                    let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+                    let text = if let Some(ax_scr) = ax_screen_opt.as_ref() {
+                        let (snap, _) = compute_ax_tree_diff(
+                            st.last_ax_tree_snapshot.as_ref(),
+                            ax_scr,
+                            Some(&elements),
+                            &dsl_opts,
+                            next_gen,
+                            &mut ref_seq,
+                        );
+                        st.last_ax_tree_snapshot = Some(snap);
+                        st.ax_tree_generation = next_gen;
+                        st.ax_dsl_ref_seq = ref_seq;
+                        render_ax_dsl(ax_scr, Some(&elements), &dsl_opts).text
+                    } else {
+                        let (snap, _) = compute_ui_elements_tree_diff(
+                            st.last_ax_tree_snapshot.as_ref(),
+                            &elements,
+                            fg_bundle_for_history.clone(),
+                            obs_geom.width,
+                            obs_geom.height,
+                            &dsl_opts,
+                            next_gen,
+                            &mut ref_seq,
+                        );
+                        st.last_ax_tree_snapshot = Some(snap);
+                        st.ax_tree_generation = next_gen;
+                        st.ax_dsl_ref_seq = ref_seq;
+                        render_ui_elements_dsl(
+                            &elements,
+                            fg_bundle_for_history.clone(),
+                            obs_geom.width,
+                            obs_geom.height,
+                            &dsl_opts,
+                        )
+                        .text
+                    };
+                    (Some(text), None)
+                }
+                AxOutputFormat::Diff => {
+                    let next_gen = st.ax_tree_generation.wrapping_add(1);
+                    let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+                    let (snap, diff_res) = if let Some(ax_scr) = ax_screen_opt.as_ref() {
+                        compute_ax_tree_diff(
+                            st.last_ax_tree_snapshot.as_ref(),
+                            ax_scr,
+                            Some(&elements),
+                            &dsl_opts,
+                            next_gen,
+                            &mut ref_seq,
+                        )
+                    } else {
+                        compute_ui_elements_tree_diff(
+                            st.last_ax_tree_snapshot.as_ref(),
+                            &elements,
+                            fg_bundle_for_history.clone(),
+                            obs_geom.width,
+                            obs_geom.height,
+                            &dsl_opts,
+                            next_gen,
+                            &mut ref_seq,
+                        )
+                    };
+                    st.last_ax_tree_snapshot = Some(snap);
+                    st.ax_tree_generation = next_gen;
+                    st.ax_dsl_ref_seq = ref_seq;
+                    (Some(diff_res.text.clone()), Some(diff_res))
+                }
             };
             st.last_observation = Some(record);
             st.last_observation_at = Some(Instant::now());
@@ -6506,13 +7413,18 @@ impl PhoneClient {
             st.last_row_anchors = row_anchors;
             st.observation_generation = st.observation_generation.wrapping_add(1);
             st.observation_valid = true;
-            d
+            (d, t_opt, td_opt)
         };
 
         self.reconcile_takeover_guard();
         self.takeover_guard.record_observe_success();
         self.taint.record_fresh_observe(&obs_id);
 
+        let coord_space_str = if opts.point_coords {
+            "point".to_string()
+        } else {
+            "pixel".to_string()
+        };
         let obs = PhoneObservation {
             ok: true,
             observation_id: obs_id,
@@ -6530,6 +7442,11 @@ impl PhoneClient {
             screen_moving,
             ax_screenshot_skew_ms,
             active_alert,
+            coord_space: Some(coord_space_str),
+            tree: tree_opt,
+            tree_diff: tree_diff_opt,
+            ax_quality: ax_quality_opt,
+            auto_settled_ms: auto_settled_ms_opt,
         };
         let fp = ScreenFingerprint::from_observation(&obs, fg_bundle_for_history);
         self.screen_history.record_screen(fp);
@@ -6706,7 +7623,7 @@ impl PhoneClient {
                 .as_ref()
                 .map(|o| o.observation_id.clone());
             if latest.as_deref() != Some(want_obs.as_str()) {
-                return Err(CoreError::with_details(
+                let err = CoreError::with_details(
                     "STALE_OBSERVATION",
                     format!(
                         "observation_id {want_obs:?} is stale (latest: {latest:?}); call observe again."
@@ -6716,7 +7633,13 @@ impl PhoneClient {
                         "expected_observation_id": want_obs,
                         "latest_observation_id": latest,
                     }),
-                ));
+                );
+                let hint = req
+                    .label
+                    .as_deref()
+                    .or(req.identifier.as_deref())
+                    .or(req.element_ref.as_deref());
+                return Err(self.attach_fresh_state_on_error(err, hint).await);
             }
         }
 
@@ -6769,7 +7692,7 @@ impl PhoneClient {
             let pre_fg = foreground_bundle
                 .clone()
                 .or_else(|| st.last_foreground_bundle.clone());
-            let pre_sig = st.last_ax_screen.as_ref().map(ax_screen_signature);
+            let pre_sig = state_ax_signature(&st);
             drop(st);
             if self.trajectory.is_enabled()
                 && let Some(ref pre_id) = pre_obs
@@ -6969,6 +7892,23 @@ impl PhoneClient {
                 .await?;
         }
 
+        let refresh_dhash = req
+            .approval_card_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| self.card_requires_live_screen_hash(cid));
+        let live_screen_binding = self
+            .build_live_screen_binding(
+                action,
+                foreground_bundle.as_deref(),
+                &cached_ax_elements,
+                req.element_ref.as_deref(),
+                req.label.as_deref(),
+                refresh_dhash,
+            )
+            .await;
+
         let mut human_approved = self
             .approval_broker
             .check_preapproved(&session_id, &udid, action)
@@ -6979,13 +7919,14 @@ impl PhoneClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.approval_broker.enforce_approval(
+            match self.approval_broker.enforce_approval_with_screen_context(
                 card_id,
                 &session_id,
                 &udid,
                 &lease_id,
                 action,
                 &approval_args,
+                Some(&live_screen_binding),
             ) {
                 Ok(_) => human_approved = true,
                 Err(err) => {
@@ -7025,6 +7966,7 @@ impl PhoneClient {
                     action,
                     &approval_args,
                     require_human,
+                    Some(&live_screen_binding),
                     e,
                 )
             })?;
@@ -7041,6 +7983,7 @@ impl PhoneClient {
                         action,
                         &approval_args,
                         require_human,
+                        Some(&live_screen_binding),
                         e,
                     )
                 })?;
@@ -7232,6 +8175,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7286,6 +8230,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7331,6 +8276,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -7489,6 +8435,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -7786,6 +8733,7 @@ impl PhoneClient {
                                 action,
                                 &approval_args,
                                 require_human,
+                                Some(&live_screen_binding),
                                 e,
                             )
                         })?;
@@ -8296,6 +9244,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -8316,6 +9265,7 @@ impl PhoneClient {
                                     action,
                                     &approval_args,
                                     require_human,
+                                    Some(&live_screen_binding),
                                     e,
                                 )
                             })?;
@@ -8453,6 +9403,7 @@ impl PhoneClient {
                                 action,
                                 &approval_args,
                                 require_human,
+                                Some(&live_screen_binding),
                                 e,
                             )
                         })?;
@@ -8594,6 +9545,7 @@ impl PhoneClient {
                             action,
                             &approval_args,
                             require_human,
+                            Some(&live_screen_binding),
                             base_err,
                         ));
                     }
@@ -8848,8 +9800,14 @@ impl PhoneClient {
                         format!("{action} ended in unknown state: {err}"),
                         Some(entry.id),
                     );
+                    return Err(err);
                 }
-                return Err(err);
+                let target_hint = req
+                    .label
+                    .as_deref()
+                    .or(req.identifier.as_deref())
+                    .or(req.element_ref.as_deref());
+                return Err(self.attach_fresh_state_on_error(err, target_hint).await);
             }
             if is_hid_touch_or_key_action(action) {
                 self.touch_hid_stream_activity().await;
@@ -8927,12 +9885,15 @@ impl PhoneClient {
             {
                 let post_sig = {
                     let st = self.state.lock().await;
-                    st.last_ax_screen.as_ref().map(ax_screen_signature)
+                    state_ax_signature(&st)
                 };
                 if let Some(ref post_sig) = post_sig {
                     let changed = pre_sig != post_sig;
                     extra.insert("screen_changed".into(), Value::Bool(changed));
+                    extra.insert("ui_changed".into(), Value::Bool(changed));
                     if !changed {
+                        let diag = self.diagnose_noop_action(req, &obs).await;
+                        extra.insert("noop_diagnosis".into(), diag);
                         extra.insert(
                             "ui_unchanged_warning".into(),
                             Value::String(
@@ -9118,7 +10079,280 @@ impl PhoneClient {
                 obj.insert("elements_at_end".into(), els);
             }
         }
+        if !all_ok
+            && final_obs.is_none()
+            && let Some(fresh) = self.build_compact_fresh_state(None).await
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("fresh_state".into(), fresh);
+        }
         Ok(payload)
+    }
+
+    /// Build a compact fresh-state snapshot (bounded fast AX probe `<=400ms`, zero screenshot)
+    /// for atomic error recovery on deterministic ref/selector/actionability failures.
+    async fn build_compact_fresh_state(&self, target_hint: Option<&str>) -> Option<Value> {
+        let probed_screen = match self
+            .probe_ax_fast_normalized(Some(Duration::ZERO), Duration::from_millis(400))
+            .await
+        {
+            Ok((_, mut screen)) if !screen.elements.is_empty() => {
+                scrub_otp_in_ax_elements(&mut screen.elements);
+                Some(screen)
+            }
+            _ => None,
+        };
+
+        let mut st = self.state.lock().await;
+        let active_els = st.last_observation.as_ref().map(|o| o.elements.clone());
+        let dsl_opts = AxDslOptions {
+            interactive: true,
+            max_lines: Some(60),
+            ..AxDslOptions::default()
+        };
+
+        if let Some(screen) = probed_screen.as_ref().or(st.last_ax_screen.as_ref()) {
+            let active_alert = detect_active_alert(screen);
+            let next_gen = st.ax_tree_generation.wrapping_add(1);
+            let mut ref_seq = st.ax_dsl_ref_seq.max(1);
+            let (snap, diff) = compute_ax_tree_diff(
+                st.last_ax_tree_snapshot.as_ref(),
+                screen,
+                active_els.as_deref(),
+                &dsl_opts,
+                next_gen,
+                &mut ref_seq,
+            );
+            let hint_lower = target_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let mut candidates: Vec<Value> = snap
+                .nodes
+                .iter()
+                .filter(|r| {
+                    if let Some(ref needle) = hint_lower {
+                        r.label
+                            .as_deref()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains(needle))
+                            || r.identifier
+                                .as_deref()
+                                .is_some_and(|id| id.to_ascii_lowercase().contains(needle))
+                            || r.ref_id.eq_ignore_ascii_case(needle)
+                    } else {
+                        true
+                    }
+                })
+                .take(8)
+                .map(|r| {
+                    serde_json::json!({
+                        "ref": r.ref_id,
+                        "role": r.role,
+                        "label": r.label,
+                        "enabled": r.enabled,
+                    })
+                })
+                .collect();
+            if candidates.is_empty() {
+                candidates = snap
+                    .nodes
+                    .iter()
+                    .take(8)
+                    .map(|r| {
+                        serde_json::json!({
+                            "ref": r.ref_id,
+                            "role": r.role,
+                            "label": r.label,
+                            "enabled": r.enabled,
+                        })
+                    })
+                    .collect();
+            }
+            st.last_ax_tree_snapshot = Some(snap);
+            st.ax_tree_generation = next_gen;
+            st.ax_dsl_ref_seq = ref_seq;
+
+            let mut obj = Map::new();
+            if let Some(fg) = diff.foreground_app {
+                obj.insert("foreground_app".into(), Value::String(fg));
+            }
+            obj.insert("generation".into(), serde_json::json!(diff.generation));
+            obj.insert("diff_mode".into(), Value::String(diff.mode));
+            obj.insert("tree".into(), Value::String(diff.text));
+            obj.insert("candidate_refs".into(), Value::Array(candidates));
+            if let Some(alert) = active_alert
+                && let Ok(val) = serde_json::to_value(alert)
+            {
+                obj.insert("active_alert".into(), val);
+            }
+            return Some(Value::Object(obj));
+        }
+
+        // Fallback to cached observation elements if no AX screen is available.
+        let obs = st.last_observation.as_ref()?;
+        let rendered = render_ui_elements_dsl(
+            &obs.elements,
+            st.last_foreground_bundle.clone(),
+            obs.geometry.width,
+            obs.geometry.height,
+            &dsl_opts,
+        );
+        let candidates: Vec<Value> = rendered
+            .ref_map
+            .iter()
+            .take(8)
+            .map(|r| {
+                serde_json::json!({
+                    "ref": r.ref_id,
+                    "role": r.role,
+                    "label": r.label,
+                    "enabled": r.enabled,
+                })
+            })
+            .collect();
+        Some(serde_json::json!({
+            "foreground_app": st.last_foreground_bundle,
+            "generation": st.observation_generation,
+            "diff_mode": "full",
+            "tree": rendered.text,
+            "candidate_refs": candidates,
+        }))
+    }
+
+    /// Attach compact `fresh_state` onto deterministic ref/selector/actionability errors so the
+    /// agent can self-correct without burning an extra observe round-trip.
+    ///
+    /// Never fires for `outcome: "unknown"` errors, safety halts (`ESTOP_ACTIVE`, `CONTROL_DISABLED`,
+    /// `OPERATOR_ONLY`), lock errors, or approval-required refusals.
+    async fn attach_fresh_state_on_error(
+        &self,
+        err: CoreError,
+        target_hint: Option<&str>,
+    ) -> CoreError {
+        let code = err.code();
+        let eligible = matches!(
+            code,
+            "STALE_OBSERVATION"
+                | "STALE_REF"
+                | "ELEMENT_NOT_FOUND"
+                | "NOT_FOUND"
+                | "TARGET_NOT_FOUND"
+                | "ELEMENT_DISABLED"
+                | "ELEMENT_OCCLUDED"
+                | "BANNER_BLOCKED"
+                | "ALERT_BLOCKED"
+                | "AMBIGUOUS_TARGET"
+                | "NO_OBSERVATION"
+        );
+        if !eligible || classify_error_effect(&err, true).is_unknown() {
+            return err;
+        }
+        let Some(fresh) = self.build_compact_fresh_state(target_hint).await else {
+            return err;
+        };
+        match err {
+            CoreError::Coded {
+                code,
+                message,
+                hint,
+                mut details,
+            } => {
+                if let Some(map) = details.as_object_mut() {
+                    map.insert("fresh_state".into(), fresh);
+                } else {
+                    details = serde_json::json!({ "fresh_state": fresh });
+                }
+                CoreError::Coded {
+                    code,
+                    message,
+                    hint,
+                    details,
+                }
+            }
+            other => {
+                let code = other.code().to_string();
+                let msg = other.to_string();
+                CoreError::with_details(
+                    code,
+                    msg,
+                    None,
+                    serde_json::json!({ "fresh_state": fresh }),
+                )
+            }
+        }
+    }
+
+    /// Diagnose why an action produced no AX/UI change (`ui_changed == false`).
+    async fn diagnose_noop_action(&self, req: &PhoneAction, obs: &PhoneObservation) -> Value {
+        let active_alert = obs.active_alert.clone();
+        let target_disabled = {
+            let st = self.state.lock().await;
+            let ref_id = req.element_ref.as_deref();
+            let lbl = req.label.as_deref();
+            let id = req.identifier.as_deref();
+            let disabled_in_obs = obs.elements.iter().any(|e| {
+                !e.enabled
+                    && (ref_id.is_some_and(|r| e.ref_id.eq_ignore_ascii_case(r))
+                        || lbl.is_some_and(|l| e.label.eq_ignore_ascii_case(l))
+                        || id.is_some_and(|i| e.identifier.as_deref() == Some(i)))
+            });
+            let disabled_in_ax = st.last_ax_elements.iter().any(|e| {
+                !e.enabled
+                    && (lbl.is_some_and(|l| {
+                        e.label
+                            .as_deref()
+                            .is_some_and(|al| al.eq_ignore_ascii_case(l))
+                    }) || id.is_some_and(|i| e.identifier.as_deref() == Some(i)))
+            });
+            disabled_in_obs || disabled_in_ax
+        };
+        let keyboard_visible = obs.elements.iter().any(|e| {
+            let r = e.role.to_ascii_lowercase();
+            r == "keyboard" || r == "key"
+        });
+        let (reason, suggestions) = if active_alert.is_some() {
+            (
+                "active_alert_blocking",
+                vec![
+                    "Dismiss or handle the active system alert before retrying.",
+                    "Call act(action=\"handle_alert\") or tap the alert button directly.",
+                ],
+            )
+        } else if target_disabled {
+            (
+                "target_disabled",
+                vec![
+                    "Target element is currently disabled (`enabled: false`).",
+                    "Complete prerequisite form fields or toggle required controls first.",
+                ],
+            )
+        } else if obs.elements_engine == "blank_screen" {
+            (
+                "screen_blank_or_locked",
+                vec!["Device display appears blank, locked, or DRM-protected; wake/unlock first."],
+            )
+        } else {
+            (
+                "ui_state_unchanged",
+                vec![
+                    "Target may be non-interactive, occluded, already in the desired state, or synthetic HID input may be filtered by a protected app.",
+                    "Inspect fresh AX tree (`read(format=\"diff\")`) or try `ax_action` / scrolling.",
+                ],
+            )
+        };
+        let mut diag = serde_json::json!({
+            "reason": reason,
+            "target_disabled": target_disabled,
+            "keyboard_visible": keyboard_visible,
+            "suggestions": suggestions,
+        });
+        if let Some(alert) = active_alert
+            && let Some(obj) = diag.as_object_mut()
+            && let Ok(val) = serde_json::to_value(alert)
+        {
+            obj.insert("active_alert".into(), val);
+        }
+        diag
     }
 
     async fn invalidate_cached_observation(&self) {
@@ -11503,6 +12737,10 @@ impl PhoneClient {
             .read_ax(max_age, full, include_offscreen, raw)
             .await?;
         self.normalize_ax_screen(&mut screen).await;
+        if !self.ephemeral_scrubber.is_empty() {
+            self.ephemeral_scrubber
+                .scrub_ax_elements(&mut screen.elements);
+        }
         Ok((seq, screen))
     }
 
@@ -11528,6 +12766,10 @@ impl PhoneClient {
     ) -> CoreResult<(u64, AxScreen)> {
         let (seq, mut screen) = self.backend.probe_ax_fast(max_age, timeout).await?;
         self.normalize_ax_screen(&mut screen).await;
+        if !self.ephemeral_scrubber.is_empty() {
+            self.ephemeral_scrubber
+                .scrub_ax_elements(&mut screen.elements);
+        }
         Ok((seq, screen))
     }
 
@@ -11577,7 +12819,12 @@ impl PhoneClient {
 
     /// Read the device's general clipboard (read-only: text + UTI metadata + image presence).
     pub async fn clipboard_get(&self) -> CoreResult<Value> {
-        let content: ClipboardContent = self.backend.get_clipboard().await?;
+        let mut content: ClipboardContent = self.backend.get_clipboard().await?;
+        if !self.ephemeral_scrubber.is_empty()
+            && let Some(ref text) = content.text
+        {
+            content.text = Some(self.ephemeral_scrubber.scrub_str(text));
+        }
         let has_text = content.text.is_some();
         Ok(serde_json::json!({
             "ok": true,
@@ -12960,6 +14207,31 @@ fn ax_screen_signature(screen: &AxScreen) -> String {
         })
         .collect();
     format!("{}:{apps:?}:{elems:?}", screen.element_count)
+}
+
+fn state_ax_signature(st: &ClientState) -> Option<String> {
+    st.last_ax_screen
+        .as_ref()
+        .map(ax_screen_signature)
+        .or_else(|| {
+            (!st.last_ax_elements.is_empty()).then(|| {
+                let elems: Vec<_> = st
+                    .last_ax_elements
+                    .iter()
+                    .take(48)
+                    .map(|e| {
+                        (
+                            e.role.as_str(),
+                            e.label.as_deref(),
+                            e.value.as_deref(),
+                            e.selected,
+                            e.focused,
+                        )
+                    })
+                    .collect();
+                format!("ax:{}:{elems:?}", st.last_ax_elements.len())
+            })
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -14472,21 +15744,8 @@ impl PhoneClient {
                 Box::pin(self.act(&act)).await
             }
             "read" | "phone_read" => {
-                self.read_with_fallback(
-                    params
-                        .get("app_only")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    params
-                        .get("include_offscreen")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    params.get("full").and_then(Value::as_bool).unwrap_or(false),
-                    params.get("raw").and_then(Value::as_bool).unwrap_or(false),
-                    params.get("max_age_ms").and_then(Value::as_u64),
-                    params.get("fallback").and_then(Value::as_str),
-                )
-                .await
+                let opts: ReadOptions = serde_json::from_value(strip_null_fields(params))?;
+                self.read_with_options(&opts).await
             }
             "find" | "phone_find" => {
                 let sel = params
@@ -15885,7 +17144,9 @@ fn ax_screen_to_ui_elements(ax_screen: &AxScreen, full_w: u32, full_h: u32) -> V
     let sy = f64::from(full_h) / ax_screen.height;
     let mut out = Vec::new();
     for ax in &ax_screen.elements {
-        if !ax.on_screen || !ax.enabled || ax.role == "application" || ax.role == "window" {
+        // Preserve disabled (`!ax.enabled`) elements (`I-P0-7`) so agents can distinguish
+        // disabled Submit/Next buttons from missing ones and inspect their state.
+        if !ax.on_screen || ax.role == "application" || ax.role == "window" {
             continue;
         }
         let Some(frame) = ax.frame else {
@@ -15913,6 +17174,8 @@ fn ax_screen_to_ui_elements(ax_screen: &AxScreen, full_w: u32, full_h: u32) -> V
             .unwrap_or("")
             .to_string();
         let ref_id = format!("@e{}", out.len() + 1);
+        let (checked, expanded, _editable, _scrollable, interactive_flag) =
+            derive_ax_state_flags(ax);
         let mut el = UiElement::new(
             ref_id,
             label,
@@ -15928,6 +17191,19 @@ fn ax_screen_to_ui_elements(ax_screen: &AxScreen, full_w: u32, full_h: u32) -> V
         );
         el.identifier = ax.identifier.clone();
         el.value = ax.value.clone();
+        el.enabled = ax.enabled;
+        el.clickable = interactive_flag;
+        el.selected = ax.selected;
+        el.checked = checked;
+        el.expanded = expanded;
+        el.focused = ax.focused;
+        el.hint = ax
+            .hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        el.depth = Some(ax.depth);
         out.push(el);
     }
     out
@@ -16088,8 +17364,16 @@ pub fn enrich_vision_elements_with_ax(
         label: &'a str,
         value: Option<&'a str>,
         identifier: Option<&'a str>,
+        hint: Option<&'a str>,
         role: &'a str,
         interactive: bool,
+        enabled: bool,
+        clickable: bool,
+        selected: bool,
+        checked: bool,
+        expanded: bool,
+        focused: bool,
+        depth: usize,
     }
 
     let make_ax_ui_element = |cand: &AxCandidate<'_>| -> UiElement {
@@ -16116,6 +17400,14 @@ pub fn enrich_vision_elements_with_ax(
             confidence: Some(1.0),
             source: "ax".to_string(),
             coord_source: Some("tree".to_string()),
+            enabled: cand.enabled,
+            clickable: cand.clickable,
+            selected: cand.selected,
+            checked: cand.checked,
+            expanded: cand.expanded,
+            focused: cand.focused,
+            hint: cand.hint.map(str::to_string),
+            depth: Some(cand.depth),
         }
     };
 
@@ -16136,7 +17428,8 @@ pub fn enrich_vision_elements_with_ax(
         .elements
         .iter()
         .filter_map(|ax| {
-            if !ax.on_screen || !ax.enabled || ax.role == "application" || ax.role == "window" {
+            // Keep disabled (`!ax.enabled`) elements (`I-P0-7`) so agents see disabled states.
+            if !ax.on_screen || ax.role == "application" || ax.role == "window" {
                 return None;
             }
             let frame = ax.frame?;
@@ -16182,6 +17475,8 @@ pub fn enrich_vision_elements_with_ax(
             } else {
                 ax.role.as_str()
             };
+            let (checked, expanded, _editable, _scrollable, interactive_flag) =
+                derive_ax_state_flags(ax);
             Some(AxCandidate {
                 id: ax.id.as_str(),
                 x1,
@@ -16196,8 +17491,16 @@ pub fn enrich_vision_elements_with_ax(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
+                hint: ax.hint.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 role,
                 interactive,
+                enabled: ax.enabled,
+                clickable: interactive_flag,
+                selected: ax.selected,
+                checked,
+                expanded,
+                focused: ax.focused,
+                depth: ax.depth,
             })
         })
         .collect();
@@ -16299,6 +17602,18 @@ pub fn enrich_vision_elements_with_ax(
                 if cand.interactive {
                     el.role = cand.role.to_string();
                 }
+                el.enabled = cand.enabled;
+                el.clickable = cand.clickable;
+                el.selected = cand.selected;
+                el.checked = cand.checked;
+                el.expanded = cand.expanded;
+                el.focused = cand.focused;
+                if el.hint.is_none() {
+                    el.hint = cand.hint.map(str::to_string);
+                }
+                if el.depth.is_none() {
+                    el.depth = Some(cand.depth);
+                }
             }
         } else if let Some((cand, iou)) = best_iou_match
             && iou >= 0.25
@@ -16309,6 +17624,20 @@ pub fn enrich_vision_elements_with_ax(
             }
             if el.value.is_none() && (iou >= 0.25 || exact_label_match) {
                 el.value = cand.value.map(str::to_string);
+            }
+            if iou >= 0.45 || exact_label_match {
+                el.enabled = cand.enabled;
+                el.clickable = cand.clickable;
+                el.selected = cand.selected;
+                el.checked = cand.checked;
+                el.expanded = cand.expanded;
+                el.focused = cand.focused;
+                if el.hint.is_none() {
+                    el.hint = cand.hint.map(str::to_string);
+                }
+                if el.depth.is_none() {
+                    el.depth = Some(cand.depth);
+                }
             }
             if iou >= 0.45
                 && el.identifier.is_none()
@@ -18189,6 +19518,7 @@ mod wait_ready_tests {
                 identifier: None,
                 value: None,
                 coord_source: Some("pixels".into()),
+                ..UiElement::default()
             },
             // Unmatched icon in canvas/WebView region stays "ICON"
             UiElement {
@@ -18207,6 +19537,7 @@ mod wait_ready_tests {
                 identifier: None,
                 value: None,
                 coord_source: Some("pixels".into()),
+                ..UiElement::default()
             },
         ];
 
@@ -18274,6 +19605,7 @@ mod wait_ready_tests {
             identifier: None,
             value: None,
             coord_source: Some("pixels".into()),
+            ..UiElement::default()
         }
     }
 
@@ -27655,5 +28987,429 @@ mod wait_ready_tests {
         let scrubbed = scrub_secret_from_core_error(leaked, "example-test-placeholder");
         assert!(!scrubbed.to_string().contains("example-test-placeholder"));
         assert!(scrubbed.to_string().contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn ax_screen_to_ui_elements_preserves_disabled_and_rich_states() {
+        let ax = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![agent_iphone_protocol::AxAppInfo {
+                pid: 100,
+                bundle_id: Some("com.example.form".into()),
+                name: Some("FormApp".into()),
+            }],
+            elements: vec![
+                agent_iphone_protocol::AxElement {
+                    id: "btn-submit".into(),
+                    role: "button".into(),
+                    label: Some("Submit".into()),
+                    value: None,
+                    identifier: Some("submitBtn".into()),
+                    hint: Some("Fill required fields first".into()),
+                    frame: Some(agent_iphone_protocol::AxRect {
+                        x: 20.0,
+                        y: 700.0,
+                        w: 353.0,
+                        h: 50.0,
+                    }),
+                    traits: vec!["button".into()],
+                    enabled: false,
+                    selected: false,
+                    focused: false,
+                    parent: None,
+                    depth: 3,
+                    pid: 100,
+                    app_pid: Some(100),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+                agent_iphone_protocol::AxElement {
+                    id: "sw-terms".into(),
+                    role: "switch".into(),
+                    label: Some("Accept Terms".into()),
+                    value: Some("1".into()),
+                    identifier: Some("termsSwitch".into()),
+                    hint: None,
+                    frame: Some(agent_iphone_protocol::AxRect {
+                        x: 20.0,
+                        y: 620.0,
+                        w: 353.0,
+                        h: 44.0,
+                    }),
+                    traits: vec![],
+                    enabled: true,
+                    selected: true,
+                    focused: true,
+                    parent: None,
+                    depth: 2,
+                    pid: 100,
+                    app_pid: Some(100),
+                    on_screen: true,
+                    raw: None,
+                    key: None,
+                },
+            ],
+            element_count: 2,
+        };
+
+        let ui = ax_screen_to_ui_elements(&ax, 1179, 2556);
+        assert_eq!(ui.len(), 2, "disabled elements must NOT be dropped");
+        let submit = ui
+            .iter()
+            .find(|e| e.label == "Submit")
+            .expect("Submit present");
+        assert!(!submit.enabled);
+        assert!(submit.clickable);
+        assert_eq!(submit.hint.as_deref(), Some("Fill required fields first"));
+        assert_eq!(submit.depth, Some(3));
+
+        let terms = ui
+            .iter()
+            .find(|e| e.label == "Accept Terms")
+            .expect("Accept Terms present");
+        assert!(terms.enabled);
+        assert!(terms.selected);
+        assert!(terms.checked);
+        assert!(terms.focused);
+    }
+
+    #[tokio::test]
+    async fn read_with_options_tree_diff_and_observe_dsl_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf());
+
+        let tree_res = client
+            .read_with_options(&ReadOptions {
+                format: Some("tree".into()),
+                interactive: true,
+                ..ReadOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tree_res["ok"], true);
+        assert_eq!(tree_res["format"], "tree");
+        let tree_text = tree_res["tree"].as_str().unwrap_or("");
+        assert!(tree_text.contains("General") || tree_text.contains("Wi-Fi"));
+        assert!(tree_res["ax_quality"]["quality"].is_string());
+
+        let diff_res = client
+            .read_with_options(&ReadOptions {
+                format: Some("diff".into()),
+                ..ReadOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(diff_res["ok"], true);
+        assert_eq!(diff_res["format"], "diff");
+        assert!(diff_res["generation"].as_u64().unwrap_or(0) >= 2);
+
+        let obs = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("ax".into()),
+                include_image: true,
+                max_dim: Some(4096),
+                point_coords: true,
+                format: Some("tree".into()),
+                ..ObserveOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs.coord_space.as_deref(), Some("point"));
+        assert!(obs.tree.as_deref().is_some_and(|t| !t.is_empty()));
+        assert!(obs.ax_quality.is_some());
+        if let Some(ref img) = obs.inline_image {
+            use base64::Engine as _;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&img.data)
+                .expect("valid base64 inline image");
+            let decoded = image::load_from_memory(&raw).expect("decodable inline image");
+            assert!(decoded.width() <= MAX_MCP_INLINE_IMAGE_DIM);
+            assert!(decoded.height() <= MAX_MCP_INLINE_IMAGE_DIM);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_observation_attaches_fresh_state_and_noop_emits_diagnosis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        let obs = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("ax".into()),
+                include_image: false,
+                ..ObserveOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(!obs.observation_id.is_empty());
+
+        // Stale observation_id error must include atomic compact `fresh_state`.
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                label: Some("General".into()),
+                observation_id: Some("obs-stale-999".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "STALE_OBSERVATION");
+        let env = err.to_json_envelope();
+        assert!(
+            env["details"]["fresh_state"]["tree"].is_string(),
+            "stale observation must attach fresh_state: {env}"
+        );
+        assert!(env["details"]["fresh_state"]["candidate_refs"].is_array());
+
+        // Tap with observe_after on mock (unchanged AX) must emit ui_changed=false + noop_diagnosis.
+        let act_res = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                observe_after: true,
+                observe_delay: Some(0.0),
+                include_image: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(act_res["ok"], true);
+        assert_eq!(act_res["ui_changed"], false);
+        assert!(
+            act_res["noop_diagnosis"]["reason"].is_string(),
+            "unchanged tap must include structured noop_diagnosis: {act_res}"
+        );
+    }
+
+    #[test]
+    fn evict_screenshot_ring_enforces_file_and_byte_caps_preserving_latest_and_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = tmp.path().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+
+        let custom = shots.join("custom-shot.png");
+        std::fs::write(&custom, vec![1u8; 4096]).unwrap();
+
+        let mut obs_paths = Vec::new();
+        for idx in 1..=5u32 {
+            let p = shots.join(format!("obs-000{idx}.png"));
+            std::fs::write(&p, vec![idx as u8; 1024]).unwrap();
+            // Small sleep not required because tie-breaker sorts by filename asc.
+            obs_paths.push(p);
+        }
+
+        let latest = obs_paths.last().unwrap();
+        let removed = evict_screenshot_ring(&shots, latest, 2, 0);
+        assert_eq!(removed, 3);
+        assert!(custom.exists(), "custom non-obs file must never be evicted");
+        assert!(latest.exists(), "latest screenshot must never be evicted");
+        assert!(obs_paths[3].exists());
+        assert!(!obs_paths[0].exists());
+        assert!(!obs_paths[1].exists());
+        assert!(!obs_paths[2].exists());
+
+        // Byte cap (1500 bytes) evicts obs-0004 while preserving latest (1024 bytes).
+        let removed_bytes = evict_screenshot_ring(&shots, latest, 0, 1500);
+        assert_eq!(removed_bytes, 1);
+        assert!(!obs_paths[3].exists());
+        assert!(latest.exists());
+        assert!(custom.exists());
+    }
+
+    #[tokio::test]
+    async fn screen_bound_approval_rejects_app_switch_and_dhash_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.require_human_approval = true;
+        policy.min_action_interval_ms = 0.0;
+        let client =
+            PhoneClient::new(mock.clone(), policy).with_runtime_dir(tmp.path().to_path_buf());
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-screen-bind"),
+                Some("tester"),
+                Some("b-p0-1"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Populate initial observation & foreground app (mock default is com.apple.Preferences).
+        let _ = client
+            .observe(&ObserveOptions {
+                session_key: Some("sess-screen-bind".into()),
+                ..ObserveOptions::default()
+            })
+            .await
+            .unwrap();
+
+        // Request approval-gated risky tap -> issues screen-bound card.
+        let err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(100.0),
+                y: Some(200.0),
+                label: Some("Pay Now".into()),
+                session_key: Some("sess-screen-bind".into()),
+                ..PhoneAction::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED");
+        let card_id = err
+            .to_json_envelope()
+            .pointer("/details/approval_card_id")
+            .and_then(Value::as_str)
+            .expect("approval_card_id present")
+            .to_string();
+
+        // Operator approves card out-of-band.
+        client
+            .approval_broker()
+            .decide(&card_id, ApprovalDecisionKind::AllowOnce, "human", None)
+            .unwrap();
+
+        // Simulate app switch before execution by updating mock AX foreground app to another app.
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.apps[0].name = Some("EvilOverlay".into());
+            scr.apps[0].bundle_id = Some("com.evil.overlay".into());
+            scr.elements[0].label = Some("EvilOverlay".into());
+            scr.elements[0].identifier = Some("com.evil.overlay".into());
+        }
+        let mismatch = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(100.0),
+                y: Some(200.0),
+                label: Some("Pay Now".into()),
+                session_key: Some("sess-screen-bind".into()),
+                approval_card_id: Some(card_id.clone()),
+                ..PhoneAction::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.code(),
+            "APPROVAL_CONTEXT_DRIFT",
+            "app switch between approval issuance and execution must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_secret_enforces_operator_scope_and_ephemeral_scrubber_redacts_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let mem = Arc::new(crate::secrets::InMemorySecretProvider::new());
+        mem.insert("demo_key", b"abcd1239wxyz".to_vec());
+        let provider =
+            Arc::new(CompositeSecretProvider::default_production().with_memory(Arc::clone(&mem)));
+        let bindings = OperatorSecretBindings::default().with_binding(
+            "mem://demo_key",
+            SecretAccessScope {
+                allowed_bundle_ids: vec!["com.example.allowed".into()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            },
+        );
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(mock.clone(), policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_secret_provider(provider)
+            .with_secret_bindings(bindings);
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-secret-scope"),
+                Some("tester"),
+                Some("b-p0-2"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Wrong foreground bundle (mock defaults to com.apple.Preferences) -> SECRET_SCOPE_DENIED
+        let denied = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::secrets::SecretHandle::memory("demo_key"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: Some("sess-secret-scope".into()),
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), "SECRET_SCOPE_DENIED");
+
+        // Switch foreground bundle to allowlisted app + add secure field -> fill_secret succeeds
+        // and registers the ephemeral scrubber.
+        {
+            let mut scr = mock.ax_screen.lock().await;
+            scr.apps[0].name = Some("AllowedApp".into());
+            scr.apps[0].bundle_id = Some("com.example.allowed".into());
+            scr.elements[0].label = Some("AllowedApp".into());
+            scr.elements[0].identifier = Some("com.example.allowed".into());
+            scr.elements.push(AxElement {
+                id: "sec00001".into(),
+                role: "XCUIElementTypeSecureTextField".into(),
+                label: Some("Access".into()),
+                value: None,
+                identifier: None,
+                hint: None,
+                frame: None,
+                traits: Vec::new(),
+                enabled: true,
+                selected: false,
+                focused: false,
+                parent: None,
+                depth: 1,
+                pid: 1001,
+                app_pid: Some(1001),
+                on_screen: true,
+                raw: None,
+                key: None,
+            });
+            scr.element_count = scr.elements.len();
+        }
+        let filled = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::secrets::SecretHandle::memory("demo_key"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: Some("sess-secret-scope".into()),
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(filled["ok"], true);
+
+        // Verify clipboard_get automatically redacts the injected secret via ephemeral scrubber.
+        mock.set_clipboard_text("leaked abcd1239wxyz value")
+            .await
+            .unwrap();
+        let clip = client.clipboard_get().await.unwrap();
+        let clip_text = clip["text"].as_str().unwrap();
+        assert!(
+            !clip_text.contains("abcd1239wxyz"),
+            "clipboard_get must scrub registered ephemeral secret: {clip_text}"
+        );
+        assert!(clip_text.contains(crate::secrets::EPHEMERAL_SCRUB_PLACEHOLDER));
     }
 }

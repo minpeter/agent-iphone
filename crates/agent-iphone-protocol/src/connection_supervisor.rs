@@ -8,7 +8,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -329,6 +329,87 @@ impl EndpointCache {
         }
         Ok(())
     }
+
+    /// Look up the most recently verified cached endpoint matching `ip` (and optional `udid_filter`).
+    pub fn find_by_ip(&self, ip: &str, udid_filter: Option<&str>) -> Option<PersistedEndpoint> {
+        let norm_ip = normalize_ip_lookup_key(ip);
+        if norm_ip.is_empty() {
+            return None;
+        }
+        let guard = self.entries.lock().ok()?;
+        guard
+            .values()
+            .filter(|ep| {
+                normalize_ip_lookup_key(&ep.ip).eq_ignore_ascii_case(&norm_ip)
+                    && udid_filter.is_none_or(|want| udids_match(&ep.udid, want))
+            })
+            .max_by_key(|ep| ep.verified_at_ms)
+            .cloned()
+    }
+
+    /// Evict cached endpoints matching `ip` (and optional `udid_filter`), persisting the updated
+    /// cache atomically if any entry was removed.
+    pub fn invalidate_by_ip_or_udid(
+        &self,
+        ip: &str,
+        udid_filter: Option<&str>,
+    ) -> ProtocolResult<usize> {
+        let norm_ip = normalize_ip_lookup_key(ip);
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| ProtocolError::Connection("endpoint cache lock poisoned".to_owned()))?;
+        let before = guard.len();
+        guard.retain(|key, ep| {
+            let ip_matches = !norm_ip.is_empty()
+                && normalize_ip_lookup_key(&ep.ip).eq_ignore_ascii_case(&norm_ip);
+            let udid_matches = udid_filter
+                .is_some_and(|want| udids_match(key, want) || udids_match(&ep.udid, want));
+            match udid_filter {
+                Some(_) => !(ip_matches || udid_matches),
+                None => !ip_matches,
+            }
+        });
+        let removed = before.saturating_sub(guard.len());
+        if removed > 0
+            && let Some(ref path) = self.storage_path
+        {
+            write_json_atomic(path, &*guard)?;
+        }
+        Ok(removed)
+    }
+}
+
+fn normalize_ip_lookup_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .split('%')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned()
+}
+
+/// Default on-disk path for the atomic UDID-verified Wi-Fi [`EndpointCache`].
+pub fn default_endpoint_cache_path() -> PathBuf {
+    if let Ok(override_path) = std::env::var("AGENT_IPHONE_ENDPOINT_CACHE_PATH")
+        && !override_path.trim().is_empty()
+    {
+        return PathBuf::from(override_path.trim());
+    }
+    let base = dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("agent-iphone").join("endpoints.json")
+}
+
+/// Process-wide persistent [`EndpointCache`] shared across reconnects and sessions.
+pub fn shared_endpoint_cache() -> Arc<EndpointCache> {
+    static SHARED_CACHE: OnceLock<Arc<EndpointCache>> = OnceLock::new();
+    Arc::clone(
+        SHARED_CACHE
+            .get_or_init(|| Arc::new(EndpointCache::with_path(default_endpoint_cache_path()))),
+    )
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> ProtocolResult<()> {
@@ -1239,5 +1320,32 @@ mod tests {
             let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn endpoint_cache_finds_by_ip_and_invalidates_stale_entries() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let cache_path = tmp_dir.path().join("endpoints.json");
+        let cache = EndpointCache::with_path(&cache_path);
+
+        let ep1 = ScopedEndpoint::v4(Ipv4Addr::new(100, 80, 140, 22), 51234);
+        cache.save_verified("UDID-1", "UDID-1", ep1).unwrap();
+        let found = cache.find_by_ip("100.80.140.22", None).unwrap();
+        assert_eq!(found.port, 51234);
+        assert_eq!(found.udid, "UDID-1");
+        assert!(
+            cache
+                .find_by_ip("100.80.140.22", Some("UDID-OTHER"))
+                .is_none()
+        );
+
+        let removed = cache
+            .invalidate_by_ip_or_udid("100.80.140.22", Some("UDID-1"))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(cache.find_by_ip("100.80.140.22", None).is_none());
+
+        let reloaded = EndpointCache::with_path(&cache_path);
+        assert!(reloaded.find_by_ip("100.80.140.22", None).is_none());
     }
 }

@@ -6,10 +6,11 @@
 //! lockdown Marco/Polo heartbeat state per device.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use idevice::remote_pairing::{PeerDevice, RpPairingFile};
 use serde::{Deserialize, Serialize};
 
 use crate::connection_supervisor::HeartbeatState;
@@ -511,58 +512,270 @@ pub fn discover_local_ipv4_interfaces() -> Vec<Ipv4Addr> {
     addrs
 }
 
+/// Returns `true` when an mDNS `_remotepairing._tcp` service's `authTag` TXT value matches
+/// the cached [`RpPairingFile`]'s 16-byte `alt_irk` via `SipHash-2-4`.
+///
+/// iOS 17+ omits UDID from `_remotepairing._tcp` TXT records and rotates ephemeral ports;
+/// matching `authTag` against cached `alt_irk` allows unambiguous discovery even when the
+/// target connects over a Tailscale CGNAT IP (`100.x.y.z`) that differs from the LAN `A` record.
+pub fn mdns_service_matches_pairing(svc: &DiscoveredWifiService, rp: &RpPairingFile) -> bool {
+    if svc.service_kind != WifiServiceKind::RemotePairing {
+        return false;
+    }
+    let Some(alt_irk) = rp.alt_irk() else {
+        return false;
+    };
+    let Some(auth_tag) = svc
+        .auth_tag
+        .as_deref()
+        .or_else(|| {
+            svc.txt.iter().find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case("authTag") {
+                    v.as_deref()
+                } else {
+                    None
+                }
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+
+    let mut id_candidates: Vec<String> = Vec::new();
+    for (k, v) in &svc.txt {
+        if (k.eq_ignore_ascii_case("identifier")
+            || k.eq_ignore_ascii_case("serviceIdentifier")
+            || k.eq_ignore_ascii_case("id"))
+            && let Some(val) = v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            id_candidates.push(val.to_owned());
+        }
+    }
+    let rp_id = rp.identifier().trim();
+    if !rp_id.is_empty() {
+        id_candidates.push(rp_id.to_owned());
+    }
+    if let Some(label) = svc
+        .instance_name
+        .split('.')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        id_candidates.push(label.to_owned());
+        let upper = label.to_ascii_uppercase();
+        if upper != label {
+            id_candidates.push(upper);
+        }
+    }
+    if let Some(dev_id) = svc
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        id_candidates.push(dev_id.to_owned());
+        let upper = dev_id.to_ascii_uppercase();
+        if upper != dev_id {
+            id_candidates.push(upper);
+        }
+    }
+
+    id_candidates
+        .iter()
+        .any(|candidate| PeerDevice::validate_auth_tag(alt_irk, candidate, auth_tag))
+}
+
+/// Find the best matching `_remotepairing._tcp` service port from discovered mDNS services.
+///
+/// Priority:
+/// 1. Exact IPv4/IPv6 address match against `target_ip`
+/// 2. Cryptographic `authTag` + `alt_irk` match against cached `RpPairingFile`s (works for
+///    iOS 17+ where UDID is omitted from TXT and across Tailscale/multi-homed interfaces)
+/// 3. Exact `device_id` / UDID match against `udid_filter`
+///
+/// Returns `(port, matched_udid)`.
+pub fn match_remote_pairing_service(
+    services: &[DiscoveredWifiService],
+    target_ip: Option<IpAddr>,
+    udid_filter: Option<&str>,
+    pairings: &[(String, RpPairingFile)],
+) -> Option<(u16, Option<String>)> {
+    if let Some(ip) = target_ip
+        && let Some(svc) = services.iter().find(|svc| {
+            svc.service_kind == WifiServiceKind::RemotePairing
+                && svc.port.is_some_and(|p| p > 0)
+                && (svc.ipv4_addrs.iter().any(|a| IpAddr::V4(*a) == ip)
+                    || svc.ipv6_addrs.iter().any(|a| IpAddr::V6(*a) == ip))
+        })
+        && let Some(port) = svc.port
+    {
+        let matched_udid = pairings
+            .iter()
+            .find(|(_, rp)| mdns_service_matches_pairing(svc, rp))
+            .map(|(u, _)| u.clone())
+            .or_else(|| svc.device_id.clone());
+        return Some((port, matched_udid));
+    }
+
+    // Cryptographic authTag match against cached RpPairingFile alt_irk
+    for svc in services {
+        if svc.service_kind != WifiServiceKind::RemotePairing {
+            continue;
+        }
+        let Some(port) = svc.port.filter(|&p| p > 0) else {
+            continue;
+        };
+        for (pair_udid, rp) in pairings {
+            if let Some(want) = udid_filter
+                && !pair_udid.eq_ignore_ascii_case(want)
+            {
+                continue;
+            }
+            if mdns_service_matches_pairing(svc, rp) {
+                return Some((port, Some(pair_udid.clone())));
+            }
+        }
+    }
+
+    // Fallback: explicit UDID / device_id match in TXT or instance label
+    if let Some(want_udid) = udid_filter
+        && let Some(svc) = services.iter().find(|svc| {
+            svc.service_kind == WifiServiceKind::RemotePairing
+                && svc.port.is_some_and(|p| p > 0)
+                && svc
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(want_udid))
+        })
+        && let Some(port) = svc.port
+    {
+        return Some((port, Some(want_udid.to_owned())));
+    }
+
+    None
+}
+
 /// Actively probe for Apple Wi-Fi iOS devices (`_apple-mobdev2._tcp.local.` and
 /// `_remotepairing._tcp.local.`) via pure-Rust UDP mDNS to `target_addr` (normally
 /// `224.0.0.251:5353`), collecting and correlating responses until `timeout` elapses.
+///
+/// Always sets the RFC 6762 `QU` (unicast-response) bit when bound to an ephemeral port,
+/// and for IPv4 multicast probes binds one ephemeral socket per active local IPv4 interface
+/// so multi-NIC / Tailscale hosts egress mDNS queries onto every LAN interface.
 pub async fn probe_ios_wifi_mdns_at(
     target_addr: SocketAddr,
     timeout: Duration,
 ) -> Vec<DiscoveredWifiService> {
     let budget = timeout.clamp(Duration::from_millis(50), Duration::from_secs(10));
-    let bind_addr = if target_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
-        return Vec::new();
-    };
-    if target_addr.ip() == std::net::IpAddr::V4(MDNS_MULTICAST_V4) {
-        for iface in discover_local_ipv4_interfaces() {
-            let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, iface);
+    let mut sockets: Vec<tokio::net::UdpSocket> = Vec::new();
+
+    if target_addr.ip() == IpAddr::V4(MDNS_MULTICAST_V4) {
+        let ifaces = discover_local_ipv4_interfaces();
+        // Bind one ephemeral UDP socket per active non-loopback IPv4 interface in pure safe Rust
+        // so outbound mDNS queries egress from each LAN interface (preventing Tailscale/Docker
+        // default routes from swallowing queries) and unicast QU replies return directly.
+        for iface in &ifaces {
+            if let Ok(sock) = tokio::net::UdpSocket::bind(SocketAddrV4::new(*iface, 0)).await {
+                let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, *iface);
+                sockets.push(sock);
+            }
         }
-        // Also attempt default-route membership so single-homed hosts or fallback
-        // environments where interface enumeration is empty still receive replies.
-        let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, Ipv4Addr::UNSPECIFIED);
+        // Keep a wildcard socket joined on all interfaces + UNSPECIFIED as fallback.
+        if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            for iface in &ifaces {
+                let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, *iface);
+            }
+            let _ = sock.join_multicast_v4(MDNS_MULTICAST_V4, Ipv4Addr::UNSPECIFIED);
+            sockets.push(sock);
+        }
+    } else {
+        let bind_addr = if target_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        if let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await {
+            sockets.push(sock);
+        }
     }
 
-    // Send QU (unicast-response requested) query so responders reply directly to our ephemeral
-    // UDP port even when port 5353 is owned by Avahi/systemd-resolved, followed by QM fallback.
+    if sockets.is_empty() {
+        return Vec::new();
+    }
+
+    // RFC 6762 §5.4: ephemeral-port queriers MUST set the QU (unicast-response) bit so
+    // responders reply directly to our ephemeral UDP port instead of multicast port 5353.
     let qu_query = build_ios_wifi_discovery_query(true);
-    let _ = sock.send_to(&qu_query, target_addr).await;
-    if target_addr.port() == MDNS_PORT {
-        let qm_query = build_ios_wifi_discovery_query(false);
-        let _ = sock.send_to(&qm_query, target_addr).await;
+    for sock in &sockets {
+        let _ = sock.send_to(&qu_query, target_addr).await;
     }
 
     let deadline = tokio::time::Instant::now() + budget;
-    let mut buf = vec![0u8; 9000];
     let mut merged: BTreeMap<(WifiServiceKind, String), DiscoveredWifiService> = BTreeMap::new();
     let mut v4_by_host: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
     let mut v6_by_host: BTreeMap<String, Vec<Ipv6Addr>> = BTreeMap::new();
 
-    loop {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _peer))) => {
-                if let Ok(pkt) = parse_mdns_packet(&buf[..n]) {
-                    ingest_mdns_packet(&pkt, &mut merged, &mut v4_by_host, &mut v6_by_host);
-                }
+    if sockets.len() == 1 {
+        let sock = &sockets[0];
+        let mut buf = vec![0u8; 9000];
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
             }
-            Ok(Err(_)) | Err(_) => break,
+            match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, _peer))) => {
+                    if let Ok(pkt) = parse_mdns_packet(&buf[..n]) {
+                        ingest_mdns_packet(&pkt, &mut merged, &mut v4_by_host, &mut v6_by_host);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    } else {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let mut handles = Vec::with_capacity(sockets.len());
+        for sock in sockets {
+            let tx_sock = tx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 9000];
+                loop {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                        Ok(Ok((n, _peer))) => {
+                            if tx_sock.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+            }));
+        }
+        drop(tx);
+
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some(raw)) => {
+                    if let Ok(pkt) = parse_mdns_packet(&raw) {
+                        ingest_mdns_packet(&pkt, &mut merged, &mut v4_by_host, &mut v6_by_host);
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        for handle in handles {
+            handle.abort();
         }
     }
 
@@ -1502,5 +1715,56 @@ Local:
                 Ipv4Addr::new(192, 168, 1, 42)
             ]
         );
+    }
+
+    #[test]
+    fn matches_remotepairing_mdns_service_via_auth_tag_and_alt_irk() {
+        use base64::Engine as _;
+
+        // Vector from idevice::remote_pairing::peer_device tests
+        let alt_irk = base64::engine::general_purpose::STANDARD
+            .decode("Mgp6ZGPzXM2ku9br46vsiw==")
+            .unwrap();
+        let mut dict = plist::Dictionary::new();
+        dict.insert("public_key".into(), plist::Value::Data(vec![1u8; 32]));
+        dict.insert("private_key".into(), plist::Value::Data(vec![2u8; 32]));
+        dict.insert("alt_irk".into(), plist::Value::Data(alt_irk));
+        dict.insert(
+            "identifier".into(),
+            plist::Value::String("7A1A9344-4619-3121-9C30-9C38ECD5A746".into()),
+        );
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &plist::Value::Dictionary(dict)).unwrap();
+        let rp = RpPairingFile::from_bytes(&bytes).unwrap();
+
+        let mut txt = BTreeMap::new();
+        txt.insert(
+            "identifier".to_string(),
+            Some("2BE6E510-0325-4365-923E-B14C6F57DB3A".to_string()),
+        );
+        txt.insert("authTag".to_string(), Some("kXjlTr2l".to_string()));
+
+        // LAN IP differs from Tailscale IP (100.80.140.22) and UDID is absent from TXT
+        let svc = DiscoveredWifiService {
+            service_kind: WifiServiceKind::RemotePairing,
+            instance_name: "opaque-instance._remotepairing._tcp.local".to_string(),
+            host_target: Some("iphone.local".to_string()),
+            port: Some(59761),
+            ipv4_addrs: vec![Ipv4Addr::new(192, 168, 1, 88)],
+            ipv6_addrs: Vec::new(),
+            txt,
+            auth_tag: Some("kXjlTr2l".to_string()),
+            mac_address: None,
+            device_id: Some("opaque-instance".to_string()),
+        };
+
+        assert!(mdns_service_matches_pairing(&svc, &rp));
+        let matched = match_remote_pairing_service(
+            &[svc],
+            Some(IpAddr::V4(Ipv4Addr::new(100, 80, 140, 22))),
+            Some("00008140-TARGET"),
+            &[("00008140-TARGET".to_string(), rp)],
+        );
+        assert_eq!(matched, Some((59761, Some("00008140-TARGET".to_string()))));
     }
 }

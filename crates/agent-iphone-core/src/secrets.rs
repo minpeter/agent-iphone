@@ -3,20 +3,51 @@
 //! Ensures credentials, OTP codes, and API tokens can be filled into mobile UI
 //! fields without ever appearing in LLM prompts, tool arguments, or audit logs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use agent_iphone_protocol::AxElement;
+use agent_iphone_vision::{Bounds, UiElement};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::error::{CoreError, CoreResult};
 
 /// Environment variable specifying an optional vault CLI binary for `vault://` handles.
 pub const VAULT_BIN_ENV: &str = "AGENT_IPHONE_VAULT_BIN";
+/// Environment variable pointing to an operator-owned secret binding policy file (TOML or JSON).
+pub const SECRET_BINDINGS_ENV: &str = "AGENT_IPHONE_SECRET_BINDINGS";
+/// Default filename for operator-owned handle-to-bundle secret bindings inside `<config_dir>`.
+pub const SECRET_BINDINGS_FILENAME: &str = "secret_bindings.toml";
+/// Default TTL for post-`fill_secret` ephemeral value scrubbing (300 seconds).
+pub const DEFAULT_EPHEMERAL_SCRUB_TTL: Duration = Duration::from_secs(300);
+/// Replacement marker used when scrubbing recently filled ephemeral secrets from outputs/logs.
+pub const EPHEMERAL_SCRUB_PLACEHOLDER: &str = "<redacted:ephemeral_secret>";
+/// Maximum bytes read from an `fd://<N>` ephemeral secret handle (64 KiB).
+const MAX_FD_SECRET_BYTES: usize = 64 * 1024;
+/// Maximum active entries tracked simultaneously by [`EphemeralSecretScrubber`].
+const MAX_EPHEMERAL_SCRUB_ENTRIES: usize = 32;
+/// Minimum character length for sliding-window partial-echo scrubbing (avoids false positives).
+const EPHEMERAL_SLIDING_WINDOW_MIN_CHARS: usize = 6;
+/// Minimum secret length before generating sliding windows in addition to the exact value.
+const EPHEMERAL_SLIDING_WINDOW_TRIGGER_CHARS: usize = 8;
+
+/// OS authentication / system credential surfaces where agent secret injection is always refused
+/// (zero hardcoded financial-app blocklists; commercial/personal apps are opt-in via config only).
+const ALWAYS_BLOCKED_IOS_AUTH_BUNDLES: &[&str] = &[
+    "com.apple.localauthentication",
+    "com.apple.authkitui",
+    "com.apple.credentialproviderextension",
+    "com.apple.springboard",
+];
 
 /// Opaque reference to a secret managed by a [`SecretProvider`].
 ///
@@ -70,6 +101,19 @@ impl SecretHandle {
 
     pub fn memory(key: impl Into<String>) -> Self {
         Self::new("mem", key)
+    }
+
+    pub fn fd(fd_num: u32) -> Self {
+        Self::new("fd", fd_num.to_string())
+    }
+
+    /// Canonical normalized URI representation (`"<provider>://<key>"`).
+    pub fn canonical_uri(&self) -> String {
+        format!(
+            "{}://{}",
+            self.provider.trim().to_ascii_lowercase(),
+            self.key.trim()
+        )
     }
 
     /// Alias for [`SecretHandle::parse_uri`].
@@ -839,13 +883,1064 @@ impl SecretProvider for KeychainSecretProvider {
     }
 }
 
+/// Injectable reader for `fd://<N>` secret handles (zero `unsafe` code; supports cross-OS tests).
+pub trait FdSecretReader: Send + Sync + fmt::Debug {
+    fn read_fd(&self, fd: u32) -> Result<Vec<u8>, std::io::Error>;
+}
+
+/// Safe pure-Rust OS file-descriptor reader using `/dev/fd/<N>` (macOS/Linux) with
+/// `/proc/self/fd/<N>` fallback on Linux. Uses zero `unsafe` code and bounds reads to 64 KiB.
+#[derive(Debug, Default, Clone)]
+pub struct OsFdSecretReader;
+
+impl FdSecretReader for OsFdSecretReader {
+    fn read_fd(&self, fd: u32) -> Result<Vec<u8>, std::io::Error> {
+        #[cfg(unix)]
+        {
+            let candidates = [format!("/dev/fd/{fd}"), format!("/proc/self/fd/{fd}")];
+            let mut last_err: Option<std::io::Error> = None;
+            for path in &candidates {
+                match std::fs::OpenOptions::new().read(true).open(path) {
+                    Ok(file) => {
+                        let mut buf = Vec::new();
+                        file.take((MAX_FD_SECRET_BYTES + 1) as u64)
+                            .read_to_end(&mut buf)?;
+                        if buf.len() > MAX_FD_SECRET_BYTES {
+                            buf.zeroize();
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "fd://{fd} secret exceeds maximum {MAX_FD_SECRET_BYTES} bytes"
+                                ),
+                            ));
+                        }
+                        return Ok(buf);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("file descriptor {fd} unavailable"),
+                )
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "fd:// secret handles are only supported on Unix platforms",
+            ))
+        }
+    }
+}
+
+/// Read-once `fd://<N>` ephemeral secret provider (zero `/proc/<pid>/environ` exposure).
+///
+/// Rejects standard descriptors (`0`, `1`, `2`) and refuses replay once an FD has been read.
+#[derive(Debug, Clone)]
+pub struct FdSecretProvider {
+    reader: Arc<dyn FdSecretReader>,
+    consumed_fds: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl Default for FdSecretProvider {
+    fn default() -> Self {
+        Self {
+            reader: Arc::new(OsFdSecretReader),
+            consumed_fds: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+}
+
+impl FdSecretProvider {
+    pub fn with_reader(reader: Arc<dyn FdSecretReader>) -> Self {
+        Self {
+            reader,
+            consumed_fds: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn parse_fd_number(raw: &str) -> CoreResult<u32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CoreError::coded(
+                "INVALID_SECRET_HANDLE",
+                format!("Invalid fd:// secret handle {raw:?}: expected positive integer >= 3."),
+            ));
+        }
+        let fd: u32 = trimmed.parse().map_err(|_| {
+            CoreError::coded(
+                "INVALID_SECRET_HANDLE",
+                format!("Invalid fd:// secret handle {raw:?}: integer overflow."),
+            )
+        })?;
+        if fd < 3 {
+            return Err(CoreError::coded(
+                "INVALID_SECRET_HANDLE",
+                format!(
+                    "Refusing fd://{fd}: standard descriptors 0/1/2 cannot be used as secret handles."
+                ),
+            ));
+        }
+        Ok(fd)
+    }
+}
+
+#[async_trait]
+impl SecretProvider for FdSecretProvider {
+    fn name(&self) -> &'static str {
+        "fd"
+    }
+
+    async fn resolve(&self, handle: &SecretHandle) -> CoreResult<ZeroizingSecret> {
+        if handle.provider != "fd" {
+            return Err(CoreError::coded(
+                "SECRET_PROVIDER_MISMATCH",
+                format!(
+                    "FdSecretProvider cannot resolve provider {:?}",
+                    handle.provider
+                ),
+            ));
+        }
+        let fd = Self::parse_fd_number(&handle.key)?;
+        {
+            let mut consumed = self.consumed_fds.lock().unwrap_or_else(|e| e.into_inner());
+            if !consumed.insert(fd) {
+                return Err(CoreError::coded(
+                    "SECRET_FD_ALREADY_CONSUMED",
+                    format!(
+                        "Ephemeral secret handle fd://{fd} has already been consumed (read-once)."
+                    ),
+                ));
+            }
+        }
+        let reader = Arc::clone(&self.reader);
+        let read_res = tokio::task::spawn_blocking(move || reader.read_fd(fd))
+            .await
+            .map_err(|e| {
+                CoreError::coded("SECRET_FD_READ_FAILED", format!("fd task failed: {e}"))
+            })?;
+        let raw = match read_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let code = match err.kind() {
+                    std::io::ErrorKind::NotFound => "SECRET_NOT_FOUND",
+                    std::io::ErrorKind::Unsupported => "SECRET_PROVIDER_UNSUPPORTED",
+                    _ => "SECRET_FD_READ_FAILED",
+                };
+                return Err(CoreError::coded(
+                    code,
+                    format!("Failed to read ephemeral secret from fd://{fd}: {err}"),
+                ));
+            }
+        };
+        let secret = trim_trailing_newlines(raw);
+        if secret.is_empty() || secret.as_bytes().iter().all(u8::is_ascii_whitespace) {
+            return Err(CoreError::coded(
+                "SECRET_EMPTY",
+                format!("Ephemeral secret handle fd://{fd} returned empty data."),
+            ));
+        }
+        Ok(secret)
+    }
+}
+
+/// Returns `true` if `el` represents an iOS secure/password/OTP text input element.
+pub fn is_secure_or_otp_ax_element(el: &AxElement) -> bool {
+    let role_lower = el.role.trim().to_ascii_lowercase();
+    if role_lower.contains("secure")
+        || role_lower == "axsecuretextfield"
+        || role_lower == "secure_text_field"
+        || role_lower == "securetextfield"
+    {
+        return true;
+    }
+    if el.traits.iter().any(|t| {
+        let tl = t.trim().to_ascii_lowercase();
+        tl.contains("secure") || tl.contains("password") || tl.contains("onetimecode")
+    }) {
+        return true;
+    }
+    let text_field_like = role_lower.contains("text")
+        || role_lower.contains("field")
+        || role_lower.contains("input")
+        || role_lower.contains("search");
+    if text_field_like {
+        let meta_match = [
+            el.identifier.as_deref(),
+            el.label.as_deref(),
+            el.hint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            let low = s.to_ascii_lowercase();
+            [
+                "password",
+                "passcode",
+                "passwd",
+                "onetimecode",
+                "one-time-code",
+                "otp",
+                "2fa",
+                "mfa",
+                "verification",
+                "security code",
+                "pin",
+                "비밀번호",
+                "암호",
+                "인증번호",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw))
+        });
+        if meta_match {
+            return true;
+        }
+    }
+    if let Some(ref obj) = el.raw {
+        if obj
+            .get("secure")
+            .or_else(|| obj.get("isSecure"))
+            .or_else(|| obj.get("is_secure"))
+            .or_else(|| obj.get("password"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if obj
+            .get("textContentType")
+            .or_else(|| obj.get("text_content_type"))
+            .and_then(Value::as_str)
+            .is_some_and(|ct| {
+                let low = ct.to_ascii_lowercase();
+                low.contains("password") || low.contains("onetimecode")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Operator-owned scope constraining which iOS bundle IDs and UI fields may receive a secret (`B-P0-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAccessScope {
+    /// Allowed iOS bundle IDs (exact match or trailing `.` / `*` prefix, case-insensitive).
+    #[serde(default)]
+    pub allowed_bundle_ids: Vec<String>,
+    /// When `true` and `allowed_bundle_ids` is empty, permits any non-blocked bundle ID.
+    #[serde(default)]
+    pub allow_any_non_sensitive: bool,
+    /// Require the focused/visible target AX element to be a secure/password/OTP field unless
+    /// an out-of-band operator approval card explicitly overrides it.
+    #[serde(default = "default_true")]
+    pub require_secure_field: bool,
+    /// Opt-in operator-configured blocked bundle ID prefixes (zero hardcoded financial blocklists).
+    #[serde(default)]
+    pub blocked_bundle_prefixes: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for SecretAccessScope {
+    fn default() -> Self {
+        Self {
+            allowed_bundle_ids: Vec::new(),
+            allow_any_non_sensitive: false,
+            require_secure_field: true,
+            blocked_bundle_prefixes: Vec::new(),
+        }
+    }
+}
+
+impl SecretAccessScope {
+    fn match_blocked_bundle(&self, fg_lower: &str) -> Option<String> {
+        self.blocked_bundle_prefixes
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .find(|p| !p.is_empty() && fg_lower.starts_with(p.as_str()))
+            .or_else(|| {
+                ALWAYS_BLOCKED_IOS_AUTH_BUNDLES
+                    .iter()
+                    .find(|p| fg_lower.starts_with(*p))
+                    .map(|p| (*p).to_string())
+            })
+    }
+
+    pub fn is_bundle_allowlisted(&self, fg_bundle: &str) -> bool {
+        let fg = fg_bundle.trim().to_ascii_lowercase();
+        if fg.is_empty() {
+            return false;
+        }
+        self.allowed_bundle_ids.iter().any(|allowed| {
+            let pat = allowed.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat == "*" {
+                return true;
+            }
+            if let Some(prefix) = pat.strip_suffix('*') {
+                fg.starts_with(prefix)
+            } else if pat.ends_with('.') {
+                fg.starts_with(&pat)
+            } else {
+                fg == pat
+            }
+        })
+    }
+
+    /// Validate that `foreground_bundle` is permitted for secret injection under this scope.
+    pub fn validate_bundle(&self, foreground_bundle: Option<&str>) -> CoreResult<()> {
+        let fg_raw = foreground_bundle.map(str::trim).unwrap_or("");
+        let fg = fg_raw.to_ascii_lowercase();
+        if fg.is_empty() {
+            return Err(CoreError::with_details(
+                "SECRET_SCOPE_DENIED",
+                "Cannot inject secret when foreground bundle ID is unknown.",
+                Some("Focus the target app and re-observe before calling fill_secret.".into()),
+                serde_json::json!({ "foreground_bundle": foreground_bundle }),
+            ));
+        }
+        if let Some(matched) = self.match_blocked_bundle(&fg) {
+            return Err(CoreError::with_details(
+                "BLOCKED_SENSITIVE_APP",
+                format!(
+                    "Secret injection is refused inside blocked/OS-auth bundle {fg_raw:?} (matched {matched:?})."
+                ),
+                None,
+                serde_json::json!({
+                    "foreground_bundle": fg_raw,
+                    "matched_prefix": matched,
+                }),
+            ));
+        }
+        if !self.allowed_bundle_ids.is_empty() {
+            if !self.is_bundle_allowlisted(&fg) {
+                return Err(CoreError::with_details(
+                    "SECRET_SCOPE_DENIED",
+                    format!(
+                        "Foreground bundle {fg_raw:?} is outside operator-bound SecretAccessScope.allowed_bundle_ids."
+                    ),
+                    Some(
+                        "Update operator secret_bindings.toml to authorize this bundle ID.".into(),
+                    ),
+                    serde_json::json!({
+                        "foreground_bundle": fg_raw,
+                        "allowed_bundle_ids": self.allowed_bundle_ids,
+                    }),
+                ));
+            }
+            return Ok(());
+        }
+        if !self.allow_any_non_sensitive {
+            return Err(CoreError::with_details(
+                "SECRET_SCOPE_DENIED",
+                format!(
+                    "SecretAccessScope denies {fg_raw:?}: configure allowed_bundle_ids or allow_any_non_sensitive=true."
+                ),
+                None,
+                serde_json::json!({ "foreground_bundle": fg_raw }),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify the focused (or visible) AX element is a secure/password/OTP field when
+    /// `require_secure_field` is enabled and no operator approval card overrides it.
+    pub fn validate_secure_field(
+        &self,
+        ax_elements: &[AxElement],
+        human_approved: bool,
+    ) -> CoreResult<()> {
+        if !self.require_secure_field || human_approved {
+            return Ok(());
+        }
+        let focused: Vec<&AxElement> = ax_elements.iter().filter(|e| e.focused).collect();
+        if !focused.is_empty() {
+            if focused.iter().any(|e| is_secure_or_otp_ax_element(e)) {
+                return Ok(());
+            }
+            let roles: Vec<&str> = focused.iter().map(|e| e.role.as_str()).collect();
+            return Err(CoreError::with_details(
+                "SECRET_FIELD_NOT_SECURE",
+                format!(
+                    "Focused element (roles={roles:?}) is not a secure/password/OTP text field; refusing fill_secret."
+                ),
+                Some(
+                    "Focus an AXSecureTextField/password/OTP field or provide an operator approval card."
+                        .into(),
+                ),
+                serde_json::json!({ "focused_roles": roles }),
+            ));
+        }
+        if ax_elements.iter().any(is_secure_or_otp_ax_element) {
+            return Ok(());
+        }
+        Err(CoreError::with_details(
+            "SECRET_FIELD_NOT_SECURE",
+            "No secure/password/OTP AX text field detected on screen; refusing fill_secret under SecretAccessScope.",
+            Some(
+                "Focus an AXSecureTextField/password/OTP field or provide an operator approval card."
+                    .into(),
+            ),
+            serde_json::json!({ "ax_element_count": ax_elements.len() }),
+        ))
+    }
+}
+
+/// Operator-owned handle-to-app secret binding policy (`<config_dir>/secret_bindings.toml` or JSON).
+///
+/// Always loaded from host operator config (never supplied by untrusted agent tool args) so a
+/// prompt-injected agent cannot redirect `op://Vault/Bank/password` into Messages or Notes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OperatorSecretBindings {
+    /// Handle pattern (`"op://Vault/Bank/password"`, `"op://Vault/Bank/*"`, or `"*"`) -> scope.
+    #[serde(default)]
+    pub bindings: HashMap<String, SecretAccessScope>,
+    /// Optional fallback scope when no handle pattern matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scope: Option<SecretAccessScope>,
+    /// When `true`, any handle lacking an explicit rule in `bindings` is denied fail-closed.
+    #[serde(default)]
+    pub fail_closed_unlisted: bool,
+}
+
+impl OperatorSecretBindings {
+    pub fn is_enforced(&self) -> bool {
+        !self.bindings.is_empty() || self.default_scope.is_some() || self.fail_closed_unlisted
+    }
+
+    pub fn with_binding(
+        mut self,
+        handle_pattern: impl Into<String>,
+        scope: SecretAccessScope,
+    ) -> Self {
+        self.bindings.insert(handle_pattern.into(), scope);
+        self
+    }
+
+    pub fn with_default_scope(mut self, scope: SecretAccessScope) -> Self {
+        self.default_scope = Some(scope);
+        self
+    }
+
+    /// Resolve the most specific [`SecretAccessScope`] matching `handle` (exact URI > longest
+    /// wildcard prefix > `"*"` > `default_scope`).
+    pub fn resolve_scope(&self, handle: &SecretHandle) -> Option<&SecretAccessScope> {
+        let uri = handle.canonical_uri();
+        let mut best: Option<(usize, &SecretAccessScope)> = None;
+        for (pattern, scope) in &self.bindings {
+            let pat = pattern.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                continue;
+            }
+            if pat == uri {
+                return Some(scope);
+            }
+            if pat == "*" {
+                if best.is_none() {
+                    best = Some((0, scope));
+                }
+            } else if let Some(prefix) = pat.strip_suffix('*')
+                && uri.starts_with(prefix)
+            {
+                let specificity = prefix.len().saturating_add(1);
+                if best.is_none_or(|(prev, _)| specificity > prev) {
+                    best = Some((specificity, scope));
+                }
+            }
+        }
+        best.map(|(_, s)| s).or(self.default_scope.as_ref())
+    }
+
+    /// Enforce OS auth-surface protection and operator-bound [`SecretAccessScope`] rules.
+    pub fn validate_injection(
+        &self,
+        handle: &SecretHandle,
+        foreground_bundle: Option<&str>,
+        ax_elements: &[AxElement],
+        human_approved: bool,
+    ) -> CoreResult<()> {
+        // Always refuse OS auth surfaces (LocalAuthentication, AuthKitUI, SpringBoard) even when
+        // no custom bindings file is configured.
+        if let Some(fg) = foreground_bundle.map(str::trim).filter(|s| !s.is_empty()) {
+            let fg_low = fg.to_ascii_lowercase();
+            if let Some(matched) = ALWAYS_BLOCKED_IOS_AUTH_BUNDLES
+                .iter()
+                .find(|p| fg_low.starts_with(*p))
+            {
+                return Err(CoreError::with_details(
+                    "BLOCKED_SENSITIVE_APP",
+                    format!(
+                        "Secret injection is strictly refused inside OS authentication surface {fg:?} (matched {matched:?})."
+                    ),
+                    None,
+                    serde_json::json!({
+                        "foreground_bundle": fg,
+                        "matched_prefix": matched,
+                    }),
+                ));
+            }
+        }
+
+        if !self.is_enforced() {
+            return Ok(());
+        }
+
+        let Some(scope) = self.resolve_scope(handle) else {
+            return Err(CoreError::with_details(
+                "SECRET_SCOPE_DENIED",
+                format!(
+                    "No operator SecretAccessScope binding authorizes handle {} (fail-closed).",
+                    handle.redacted_tag()
+                ),
+                Some("Add a binding entry in operator secret_bindings.toml.".into()),
+                serde_json::json!({ "handle": handle.redacted_tag() }),
+            ));
+        };
+
+        scope.validate_bundle(foreground_bundle)?;
+        scope.validate_secure_field(ax_elements, human_approved)?;
+        Ok(())
+    }
+
+    /// Load operator-owned secret bindings from `AGENT_IPHONE_SECRET_BINDINGS` (if set) or
+    /// `<config_dir>/secret_bindings.toml` (if present). Refuses symlinks and world-writable files.
+    pub fn load_from_env_or_config(config_dir: Option<&Path>) -> CoreResult<Self> {
+        let path_opt: Option<PathBuf> = std::env::var(SECRET_BINDINGS_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                config_dir
+                    .map(|d| d.join(SECRET_BINDINGS_FILENAME))
+                    .filter(|p| p.exists() || std::fs::symlink_metadata(p).is_ok())
+            });
+        let Some(path) = path_opt else {
+            return Ok(Self::default());
+        };
+        Self::load_from_path(&path)
+    }
+
+    /// Load operator-owned secret bindings from a JSON or simple TOML file, rejecting symlinks
+    /// and world-writable permissions on Unix.
+    pub fn load_from_path(path: &Path) -> CoreResult<Self> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            CoreError::coded(
+                "SECRET_BINDINGS_INVALID",
+                format!(
+                    "Failed to stat secret bindings file {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(CoreError::coded(
+                "SECRET_BINDINGS_INVALID",
+                format!(
+                    "Refusing secret bindings path {}: must be a regular non-symlink file.",
+                    path.display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o002 != 0 {
+                return Err(CoreError::coded(
+                    "SECRET_BINDINGS_INVALID",
+                    format!(
+                        "Refusing world-writable secret bindings file {} (mode {:04o}); chmod 0600.",
+                        path.display(),
+                        mode & 0o777
+                    ),
+                ));
+            }
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            CoreError::coded(
+                "SECRET_BINDINGS_INVALID",
+                format!(
+                    "Failed to read secret bindings file {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            serde_json::from_str::<Self>(trimmed).map_err(|e| {
+                CoreError::coded(
+                    "SECRET_BINDINGS_INVALID",
+                    format!(
+                        "Invalid JSON in secret bindings file {}: {e}",
+                        path.display()
+                    ),
+                )
+            })
+        } else {
+            Self::parse_toml(trimmed)
+        }
+    }
+
+    /// Zero-dependency parser for operator `secret_bindings.toml` supporting:
+    /// - top-level `fail_closed_unlisted = true|false`
+    /// - `[default_scope]` section
+    /// - `[bindings."<handle-uri>"]` sections with `allowed_bundle_ids = [...]`,
+    ///   `blocked_bundle_prefixes = [...]`, `require_secure_field = true|false`,
+    ///   `allow_any_non_sensitive = true|false`.
+    pub fn parse_toml(input: &str) -> CoreResult<Self> {
+        enum Section {
+            Root,
+            DefaultScope,
+            Binding(String),
+        }
+
+        let mut out = Self::default();
+        let mut section = Section::Root;
+
+        let parse_bool = |raw: &str, key: &str| -> CoreResult<bool> {
+            match raw.trim() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(CoreError::coded(
+                    "SECRET_BINDINGS_INVALID",
+                    format!("Expected boolean for {key:?}, got {other:?}"),
+                )),
+            }
+        };
+
+        let parse_str_array = |raw: &str, key: &str| -> CoreResult<Vec<String>> {
+            serde_json::from_str::<Vec<String>>(raw.trim()).map_err(|e| {
+                CoreError::coded(
+                    "SECRET_BINDINGS_INVALID",
+                    format!("Expected string array for {key:?}: {e}"),
+                )
+            })
+        };
+
+        for (idx, raw_line) in input.lines().enumerate() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let header = line[1..line.len() - 1].trim();
+                if header == "default_scope" {
+                    out.default_scope
+                        .get_or_insert_with(SecretAccessScope::default);
+                    section = Section::DefaultScope;
+                } else if let Some(rest) = header.strip_prefix("bindings.") {
+                    let pat = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if pat.is_empty() {
+                        return Err(CoreError::coded(
+                            "SECRET_BINDINGS_INVALID",
+                            format!("Empty handle binding pattern at line {}", idx + 1),
+                        ));
+                    }
+                    out.bindings.entry(pat.clone()).or_default();
+                    section = Section::Binding(pat);
+                } else {
+                    return Err(CoreError::coded(
+                        "SECRET_BINDINGS_INVALID",
+                        format!("Unknown section [{header}] at line {}", idx + 1),
+                    ));
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(CoreError::coded(
+                    "SECRET_BINDINGS_INVALID",
+                    format!("Expected key = value at line {}", idx + 1),
+                ));
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match &section {
+                Section::Root => match key {
+                    "fail_closed_unlisted" => {
+                        out.fail_closed_unlisted = parse_bool(val, key)?;
+                    }
+                    other => {
+                        return Err(CoreError::coded(
+                            "SECRET_BINDINGS_INVALID",
+                            format!("Unknown root key {other:?} at line {}", idx + 1),
+                        ));
+                    }
+                },
+                Section::DefaultScope => {
+                    let scope = out
+                        .default_scope
+                        .get_or_insert_with(SecretAccessScope::default);
+                    match key {
+                        "allowed_bundle_ids" => {
+                            scope.allowed_bundle_ids = parse_str_array(val, key)?;
+                        }
+                        "blocked_bundle_prefixes" => {
+                            scope.blocked_bundle_prefixes = parse_str_array(val, key)?;
+                        }
+                        "require_secure_field" => {
+                            scope.require_secure_field = parse_bool(val, key)?;
+                        }
+                        "allow_any_non_sensitive" => {
+                            scope.allow_any_non_sensitive = parse_bool(val, key)?;
+                        }
+                        other => {
+                            return Err(CoreError::coded(
+                                "SECRET_BINDINGS_INVALID",
+                                format!("Unknown default_scope key {other:?} at line {}", idx + 1),
+                            ));
+                        }
+                    }
+                }
+                Section::Binding(pat) => {
+                    let scope = out.bindings.entry(pat.clone()).or_default();
+                    match key {
+                        "allowed_bundle_ids" => {
+                            scope.allowed_bundle_ids = parse_str_array(val, key)?;
+                        }
+                        "blocked_bundle_prefixes" => {
+                            scope.blocked_bundle_prefixes = parse_str_array(val, key)?;
+                        }
+                        "require_secure_field" => {
+                            scope.require_secure_field = parse_bool(val, key)?;
+                        }
+                        "allow_any_non_sensitive" => {
+                            scope.allow_any_non_sensitive = parse_bool(val, key)?;
+                        }
+                        other => {
+                            return Err(CoreError::coded(
+                                "SECRET_BINDINGS_INVALID",
+                                format!("Unknown binding key {other:?} at line {}", idx + 1),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+struct EphemeralScrubEntry {
+    exact: ZeroizingSecret,
+    windows: Vec<ZeroizingSecret>,
+    expires_at: Instant,
+}
+
+impl Drop for EphemeralScrubEntry {
+    fn drop(&mut self) {
+        self.exact.zeroize();
+        for w in &mut self.windows {
+            w.zeroize();
+        }
+    }
+}
+
+/// Bounded, daemon-memory-only post-`fill_secret` ephemeral value scrubber (`B-P0-2` / R15 #7).
+///
+/// Tracks exact recently filled secrets (plus 6-character sliding windows for secrets >= 8 chars)
+/// in zeroizing memory for a short TTL (default 300s), scrubbing any accidental echo from follow-up
+/// `observe()`, AX trees, OCR elements, syslog lines, and trajectory JSON — never persisted to disk.
+pub struct EphemeralSecretScrubber {
+    default_ttl: Duration,
+    entries: Mutex<Vec<EphemeralScrubEntry>>,
+    active_count: AtomicUsize,
+}
+
+impl Default for EphemeralSecretScrubber {
+    fn default() -> Self {
+        Self::new(DEFAULT_EPHEMERAL_SCRUB_TTL)
+    }
+}
+
+impl fmt::Debug for EphemeralSecretScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "EphemeralSecretScrubber(active_entries={})",
+            self.active_count.load(Ordering::Relaxed)
+        )
+    }
+}
+
+impl EphemeralSecretScrubber {
+    pub fn new(default_ttl: Duration) -> Self {
+        Self {
+            default_ttl,
+            entries: Mutex::new(Vec::new()),
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    /// O(1) lock-free fast check returning `true` when no ephemeral secrets are active.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) == 0
+    }
+
+    pub fn register(&self, secret: &str) {
+        self.register_with_ttl(secret, self.default_ttl);
+    }
+
+    pub fn register_with_ttl(&self, secret: &str, ttl: Duration) {
+        if secret.len() < 3 || ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let chars: Vec<char> = secret.chars().collect();
+        let mut windows = Vec::new();
+        if chars.len() >= EPHEMERAL_SLIDING_WINDOW_TRIGGER_CHARS {
+            // Bounded non-overlapping + tail 6-char windows to catch partial reveal / split OCR
+            // while keeping matching fast and avoiding excessive allocations.
+            let win_len = EPHEMERAL_SLIDING_WINDOW_MIN_CHARS;
+            let step = (win_len / 2).max(1);
+            let mut i = 0usize;
+            while i + win_len <= chars.len() && windows.len() < 16 {
+                let slice: String = chars[i..i + win_len].iter().collect();
+                if slice.trim().len() >= win_len {
+                    windows.push(ZeroizingSecret::from_string(slice));
+                }
+                i += step;
+            }
+            if chars.len() > win_len && windows.len() < 16 {
+                let tail: String = chars[chars.len() - win_len..].iter().collect();
+                if tail.trim().len() >= win_len {
+                    windows.push(ZeroizingSecret::from_string(tail));
+                }
+            }
+        }
+        let entry = EphemeralScrubEntry {
+            exact: ZeroizingSecret::from_string(secret.to_string()),
+            windows,
+            expires_at,
+        };
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.expires_at > now);
+        if guard.len() >= MAX_EPHEMERAL_SCRUB_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(entry);
+        self.active_count.store(guard.len(), Ordering::Release);
+    }
+
+    /// Immediately zeroize and clear all tracked ephemeral secrets (e.g. on session end).
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        self.active_count.store(0, Ordering::Release);
+    }
+
+    fn contains_match_locked(entries: &[EphemeralScrubEntry], input: &str) -> bool {
+        if input.is_empty() {
+            return false;
+        }
+        for entry in entries {
+            if let Ok(exact) = entry.exact.as_str()
+                && !exact.is_empty()
+                && input.contains(exact)
+            {
+                return true;
+            }
+            for win in &entry.windows {
+                if let Ok(w) = win.as_str()
+                    && !w.is_empty()
+                    && input.contains(w)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn scrub_str_locked(entries: &[EphemeralScrubEntry], input: &str) -> Option<String> {
+        if !Self::contains_match_locked(entries, input) {
+            return None;
+        }
+        let mut out = input.to_string();
+        for entry in entries {
+            if let Ok(exact) = entry.exact.as_str()
+                && !exact.is_empty()
+                && out.contains(exact)
+            {
+                out = out.replace(exact, EPHEMERAL_SCRUB_PLACEHOLDER);
+            }
+        }
+        for entry in entries {
+            for win in &entry.windows {
+                if let Ok(w) = win.as_str()
+                    && !w.is_empty()
+                    && out.contains(w)
+                {
+                    out = out.replace(w, EPHEMERAL_SCRUB_PLACEHOLDER);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Scrub any active ephemeral secret (or partial sliding window) from `input`.
+    pub fn scrub_str(&self, input: &str) -> String {
+        if self.is_empty() || input.is_empty() {
+            return input.to_string();
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.expires_at > now);
+        self.active_count.store(guard.len(), Ordering::Release);
+        if guard.is_empty() {
+            return input.to_string();
+        }
+        Self::scrub_str_locked(&guard, input).unwrap_or_else(|| input.to_string())
+    }
+
+    /// Recursively scrub any active ephemeral secrets from string values inside a JSON payload.
+    pub fn scrub_json(&self, val: &mut Value) {
+        if self.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.expires_at > now);
+        self.active_count.store(guard.len(), Ordering::Release);
+        if guard.is_empty() {
+            return;
+        }
+        Self::scrub_json_locked(&guard, val);
+    }
+
+    fn scrub_json_locked(entries: &[EphemeralScrubEntry], val: &mut Value) {
+        match val {
+            Value::String(s) => {
+                if let Some(redacted) = Self::scrub_str_locked(entries, s) {
+                    *s = redacted;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    Self::scrub_json_locked(entries, item);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    Self::scrub_json_locked(entries, v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrub any active ephemeral secret from live AX elements (`label`, `value`, `hint`).
+    pub fn scrub_ax_elements(&self, elements: &mut [AxElement]) -> usize {
+        if self.is_empty() || elements.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.expires_at > now);
+        self.active_count.store(guard.len(), Ordering::Release);
+        if guard.is_empty() {
+            return 0;
+        }
+        let mut scrubbed = 0usize;
+        for el in elements {
+            for field in [&mut el.label, &mut el.value, &mut el.hint] {
+                if let Some(s) = field
+                    && let Some(redacted) = Self::scrub_str_locked(&guard, s)
+                {
+                    *s = redacted;
+                    scrubbed += 1;
+                }
+            }
+            if let Some(ref mut raw) = el.raw {
+                for v in raw.values_mut() {
+                    Self::scrub_json_locked(&guard, v);
+                }
+            }
+        }
+        scrubbed
+    }
+
+    /// Collect bounding boxes of UI/OCR elements containing an active ephemeral secret
+    /// (for painting opaque masks on screenshots) and scrub their `text`/`value` in place.
+    pub fn scrub_ui_elements_and_collect_bounds(&self, elements: &mut [UiElement]) -> Vec<Bounds> {
+        if self.is_empty() || elements.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.expires_at > now);
+        self.active_count.store(guard.len(), Ordering::Release);
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let mut matched_bounds = Vec::new();
+        for el in elements {
+            let mut hit = false;
+            if let Some(redacted) = Self::scrub_str_locked(&guard, &el.label) {
+                el.label = redacted;
+                hit = true;
+            }
+            if let Some(ref mut v) = el.value
+                && let Some(redacted) = Self::scrub_str_locked(&guard, v)
+            {
+                *v = redacted;
+                hit = true;
+            }
+            if hit {
+                matched_bounds.push(el.bounds);
+            }
+        }
+        matched_bounds
+    }
+}
+
 /// Unified multi-scheme secret provider routing `env://`, `keychain://`, `op://`,
-/// `bw://`, `bw-totp://`, `vault://`, and optional `mem://` / `memory://`.
+/// `bw://`, `bw-totp://`, `vault://`, `fd://`, and optional `mem://` / `memory://`.
 #[derive(Debug, Clone)]
 pub struct CompositeSecretProvider {
     env: EnvSecretProvider,
     keychain: KeychainSecretProvider,
     vault: CliVaultSecretProvider,
+    fd: FdSecretProvider,
     memory: Option<Arc<InMemorySecretProvider>>,
 }
 
@@ -857,12 +1952,13 @@ impl Default for CompositeSecretProvider {
 
 impl CompositeSecretProvider {
     /// Production default composite secret provider supporting `env://`, cross-OS `keychain://`,
-    /// 1Password `op://`, Bitwarden `bw://` / `bw://totp/` / `bw-totp://`, and `vault://`.
+    /// 1Password `op://`, Bitwarden `bw://` / `bw://totp/` / `bw-totp://`, `vault://`, and `fd://`.
     pub fn default_production() -> Self {
         Self {
             env: EnvSecretProvider::default(),
             keychain: KeychainSecretProvider::enabled_default("agent-iphone"),
             vault: CliVaultSecretProvider::auto_detect(),
+            fd: FdSecretProvider::default(),
             memory: None,
         }
     }
@@ -879,6 +1975,11 @@ impl CompositeSecretProvider {
 
     pub fn with_vault(mut self, vault: CliVaultSecretProvider) -> Self {
         self.vault = vault;
+        self
+    }
+
+    pub fn with_fd(mut self, fd: FdSecretProvider) -> Self {
+        self.fd = fd;
         self
     }
 
@@ -899,6 +2000,7 @@ impl SecretProvider for CompositeSecretProvider {
             "env" => self.env.resolve(handle).await,
             "keychain" => self.keychain.resolve(handle).await,
             "op" | "bw" | "bw-totp" | "vault" => self.vault.resolve(handle).await,
+            "fd" => self.fd.resolve(handle).await,
             "mem" | "memory" => {
                 let Some(ref mem) = self.memory else {
                     return Err(CoreError::coded(
@@ -1391,6 +2493,235 @@ mod tests {
         assert_eq!(
             spec.args,
             vec!["kv", "get", "-field=value", "--", "kv/apps/token"]
+        );
+    }
+
+    fn make_test_ax_element(role: &str, label: Option<&str>, value: Option<&str>) -> AxElement {
+        AxElement {
+            id: "test-el".into(),
+            role: role.into(),
+            label: label.map(ToString::to_string),
+            value: value.map(ToString::to_string),
+            identifier: None,
+            hint: None,
+            frame: None,
+            traits: Vec::new(),
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 1001,
+            app_pid: Some(1001),
+            on_screen: true,
+            raw: None,
+            key: None,
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockFdReader {
+        entries: Mutex<HashMap<u32, Vec<u8>>>,
+    }
+
+    impl FdSecretReader for MockFdReader {
+        fn read_fd(&self, fd: u32) -> Result<Vec<u8>, std::io::Error> {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = guard.get(&fd) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("fd://{fd} is not open"),
+                ));
+            };
+            if bytes.len() > MAX_FD_SECRET_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("fd://{fd} exceeds max bytes"),
+                ));
+            }
+            Ok(bytes.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn fd_secret_provider_read_once_and_rejects_stdio_oversize_and_missing() {
+        let mut map = HashMap::new();
+        map.insert(7, b"example-test-placeholder\n".to_vec());
+        map.insert(8, vec![b'a'; 70 * 1024]);
+        let reader = Arc::new(MockFdReader {
+            entries: Mutex::new(map),
+        });
+        let provider = FdSecretProvider::with_reader(reader);
+
+        // Reject stdio fds 0, 1, 2
+        for bad in ["fd://0", "fd://1", "fd://2", "fd://notanumber"] {
+            let h = SecretHandle::parse_uri(bad).unwrap();
+            assert_eq!(
+                provider.resolve(&h).await.unwrap_err().code(),
+                "INVALID_SECRET_HANDLE",
+                "expected rejection for {bad}"
+            );
+        }
+
+        // First read succeeds and trims trailing newline; second read fails (read-once)
+        let h7 = SecretHandle::fd(7);
+        let first = provider.resolve(&h7).await.unwrap();
+        assert_eq!(first.as_str().unwrap(), "example-test-placeholder");
+        assert_eq!(
+            provider.resolve(&h7).await.unwrap_err().code(),
+            "SECRET_FD_ALREADY_CONSUMED"
+        );
+
+        // Oversized payload rejected
+        let h8 = SecretHandle::fd(8);
+        assert_eq!(
+            provider.resolve(&h8).await.unwrap_err().code(),
+            "SECRET_FD_READ_FAILED"
+        );
+
+        // Missing fd rejected
+        let h9 = SecretHandle::fd(9);
+        assert_eq!(
+            provider.resolve(&h9).await.unwrap_err().code(),
+            "SECRET_NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn secret_access_scope_and_operator_bindings_toml_and_injection_gates() {
+        let toml = r#"
+            [default_scope]
+            allowed_bundle_ids = ["com.example.default"]
+            require_secure_field = true
+
+            [bindings."mem://demo_login"]
+            allowed_bundle_ids = ["com.example.app", "com.example.staging.*"]
+            require_secure_field = true
+        "#;
+        let bindings = OperatorSecretBindings::parse_toml(toml).unwrap();
+        assert!(bindings.is_enforced());
+
+        let handle = SecretHandle::memory("demo_login");
+        let secure_el = make_test_ax_element("XCUIElementTypeSecureTextField", Some("Input"), None);
+        let plain_el = make_test_ax_element("XCUIElementTypeTextField", Some("Search"), None);
+
+        // Allowed bundle + secure field -> allowed
+        bindings
+            .validate_injection(
+                &handle,
+                Some("com.example.app"),
+                std::slice::from_ref(&secure_el),
+                false,
+            )
+            .unwrap();
+        // Wildcard bundle + secure field -> allowed
+        bindings
+            .validate_injection(
+                &handle,
+                Some("com.example.staging.beta"),
+                std::slice::from_ref(&secure_el),
+                false,
+            )
+            .unwrap();
+        // Wrong bundle -> SECRET_SCOPE_DENIED even with human_approved=true
+        assert_eq!(
+            bindings
+                .validate_injection(
+                    &handle,
+                    Some("com.other.evil"),
+                    std::slice::from_ref(&secure_el),
+                    true,
+                )
+                .unwrap_err()
+                .code(),
+            "SECRET_SCOPE_DENIED"
+        );
+        // OS auth surface -> always blocked
+        assert_eq!(
+            bindings
+                .validate_injection(
+                    &handle,
+                    Some("com.apple.springboard"),
+                    std::slice::from_ref(&secure_el),
+                    true,
+                )
+                .unwrap_err()
+                .code(),
+            "BLOCKED_SENSITIVE_APP"
+        );
+        // Missing secure field -> SECRET_FIELD_NOT_SECURE without human approval
+        assert_eq!(
+            bindings
+                .validate_injection(
+                    &handle,
+                    Some("com.example.app"),
+                    std::slice::from_ref(&plain_el),
+                    false,
+                )
+                .unwrap_err()
+                .code(),
+            "SECRET_FIELD_NOT_SECURE"
+        );
+        // Human approval overrides secure-field gate
+        bindings
+            .validate_injection(&handle, Some("com.example.app"), &[plain_el], true)
+            .unwrap();
+    }
+
+    #[test]
+    fn ephemeral_secret_scrubber_redacts_exact_substrings_json_ax_and_ui_bounds() {
+        let scrubber = EphemeralSecretScrubber::new(Duration::from_secs(60));
+        scrubber.register("abcd1239wxyz");
+
+        // Exact & 6-char sliding-window substring redaction
+        let s1 = scrubber.scrub_str("typed abcd1239wxyz here");
+        assert!(!s1.contains("abcd1239wxyz"));
+        assert!(s1.contains(EPHEMERAL_SCRUB_PLACEHOLDER));
+        let s2 = scrubber.scrub_str("partial window cd1239wx visible");
+        assert!(!s2.contains("cd1239wx"));
+        assert!(s2.contains(EPHEMERAL_SCRUB_PLACEHOLDER));
+
+        // JSON redaction
+        let mut val = serde_json::json!({ "text": "echo abcd1239wxyz", "nested": ["cd1239wx"] });
+        scrubber.scrub_json(&mut val);
+        assert!(!val.to_string().contains("abcd1239"));
+        assert!(!val.to_string().contains("cd1239"));
+
+        // AX element redaction
+        let mut ax = vec![make_test_ax_element(
+            "TextField",
+            Some("Field abcd1239wxyz"),
+            Some("abcd1239wxyz"),
+        )];
+        assert_eq!(scrubber.scrub_ax_elements(&mut ax), 2);
+        assert!(!ax[0].value.as_deref().unwrap().contains("abcd1239"));
+
+        // UI element bounds collection
+        let mut ui = vec![UiElement::new(
+            "e1",
+            "abcd1239wxyz",
+            Bounds {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 30,
+            },
+            "textfield",
+            Some(1.0),
+            "ax",
+        )];
+        let bounds = scrubber.scrub_ui_elements_and_collect_bounds(&mut ui);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].x, 10);
+        assert!(!ui[0].label.contains("abcd1239"));
+
+        // Short TTL expiry purges entry
+        let short = EphemeralSecretScrubber::new(Duration::from_millis(5));
+        short.register("example-test-placeholder");
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(
+            short.scrub_str("example-test-placeholder"),
+            "example-test-placeholder"
         );
     }
 }

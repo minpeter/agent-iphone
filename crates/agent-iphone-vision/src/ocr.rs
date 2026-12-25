@@ -94,21 +94,139 @@ pub struct Point2i {
     pub y: i32,
 }
 
+fn serde_default_true() -> bool {
+    true
+}
+
+fn serde_is_true(v: &bool) -> bool {
+    *v
+}
+
+fn serde_is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Returns `true` when an element role represents an interactive iOS/UI control.
+pub fn is_interactive_ui_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    let stripped = r.strip_prefix("xcuielementtype").unwrap_or(&r);
+    matches!(
+        stripped,
+        "button"
+            | "link"
+            | "switch"
+            | "toggle"
+            | "checkbox"
+            | "check_box"
+            | "radio"
+            | "radio_button"
+            | "slider"
+            | "stepper"
+            | "tab"
+            | "tab_item"
+            | "cell"
+            | "row"
+            | "search"
+            | "search_field"
+            | "searchfield"
+            | "text_field"
+            | "textfield"
+            | "secure_text_field"
+            | "securetextfield"
+            | "text_view"
+            | "textview"
+            | "input"
+            | "edit_text"
+            | "menu_item"
+            | "menuitem"
+            | "segmented_control"
+            | "segmentedcontrol"
+            | "picker"
+            | "picker_wheel"
+            | "date_picker"
+            | "page_indicator"
+            | "keyboard_key"
+            | "key"
+            | "disclosure_triangle"
+            | "pop_up_button"
+            | "combobox"
+            | "icon"
+            | "clickable"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiElement {
     #[serde(rename = "ref")]
     pub ref_id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub bounds: Bounds,
     pub center: Point2i,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
     pub source: String,
     /// Origin of `(bounds, center)`: `"tree"` (OS accessibility tree) or `"pixels"` (Vision/OCR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coord_source: Option<String>,
+    /// Whether the element is enabled (defaults to `true`; omitted when `true` to keep JSON compact).
+    #[serde(default = "serde_default_true", skip_serializing_if = "serde_is_true")]
+    pub enabled: bool,
+    /// Whether the element is clickable/interactive (omitted when `false`).
+    #[serde(default, skip_serializing_if = "serde_is_false")]
+    pub clickable: bool,
+    /// Whether the element is selected (omitted when `false`).
+    #[serde(default, skip_serializing_if = "serde_is_false")]
+    pub selected: bool,
+    /// Whether the element is checked/on (omitted when `false`).
+    #[serde(default, skip_serializing_if = "serde_is_false")]
+    pub checked: bool,
+    /// Whether the element is expanded (omitted when `false`).
+    #[serde(default, skip_serializing_if = "serde_is_false")]
+    pub expanded: bool,
+    /// Whether the element currently has keyboard/accessibility focus (omitted when `false`).
+    #[serde(default, skip_serializing_if = "serde_is_false")]
+    pub focused: bool,
+    /// Optional accessibility hint (omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Optional AX tree depth (omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+}
+
+impl Default for UiElement {
+    fn default() -> Self {
+        Self {
+            ref_id: String::new(),
+            role: String::new(),
+            identifier: None,
+            label: String::new(),
+            value: None,
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            center: Point2i { x: 0, y: 0 },
+            confidence: None,
+            source: String::new(),
+            coord_source: None,
+            enabled: true,
+            clickable: false,
+            selected: false,
+            checked: false,
+            expanded: false,
+            focused: false,
+            hint: None,
+            depth: None,
+        }
+    }
 }
 
 impl UiElement {
@@ -122,10 +240,12 @@ impl UiElement {
     ) -> Self {
         let (cx, cy) = bounds.center();
         let src = source.into();
+        let role_str = role.into();
+        let clickable = is_interactive_ui_role(&role_str);
         let coord_source = Some(if src == "ax" { "tree" } else { "pixels" }.to_string());
         Self {
             ref_id: ref_id.into(),
-            role: role.into(),
+            role: role_str,
             identifier: None,
             label: label.into(),
             value: None,
@@ -134,7 +254,19 @@ impl UiElement {
             confidence,
             source: src,
             coord_source,
+            enabled: true,
+            clickable,
+            selected: false,
+            checked: false,
+            expanded: false,
+            focused: false,
+            hint: None,
+            depth: None,
         }
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.clickable || is_interactive_ui_role(&self.role)
     }
 
     pub fn with_offset(mut self, dx: i32, dy: i32) -> Self {
@@ -687,6 +819,21 @@ pub fn diff_observations(
                 }
                 if old.role != el.role {
                     changes.push(format!("role {} -> {}", old.role, el.role));
+                }
+                if old.enabled != el.enabled {
+                    changes.push(format!("enabled {} -> {}", old.enabled, el.enabled));
+                }
+                if old.selected != el.selected {
+                    changes.push(format!("selected {} -> {}", old.selected, el.selected));
+                }
+                if old.checked != el.checked {
+                    changes.push(format!("checked {} -> {}", old.checked, el.checked));
+                }
+                if old.expanded != el.expanded {
+                    changes.push(format!("expanded {} -> {}", old.expanded, el.expanded));
+                }
+                if old.focused != el.focused {
+                    changes.push(format!("focused {} -> {}", old.focused, el.focused));
                 }
                 let move_thresh = (f64::from(old.bounds.height.max(1)) * 0.4).clamp(16.0, 48.0);
                 if center_dist_f64(&old.center, &el.center) > move_thresh {
@@ -2239,5 +2386,66 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             d.lines.last().map(String::as_str),
             Some("... (+10 more changes)")
         );
+    }
+
+    #[test]
+    fn ui_element_compact_serde_omits_defaults_and_preserves_rich_states() {
+        let plain = UiElement::new(
+            "@e1",
+            "OK",
+            Bounds {
+                x: 10,
+                y: 20,
+                width: 80,
+                height: 44,
+            },
+            "static_text",
+            None,
+            "ax",
+        );
+        let v = serde_json::to_value(&plain).unwrap();
+        let obj = v.as_object().unwrap();
+        for omitted in [
+            "identifier",
+            "value",
+            "confidence",
+            "enabled",
+            "clickable",
+            "selected",
+            "checked",
+            "expanded",
+            "focused",
+            "hint",
+            "depth",
+        ] {
+            assert!(
+                !obj.contains_key(omitted),
+                "default UiElement should omit {omitted}, got {v}"
+            );
+        }
+        let rt: UiElement = serde_json::from_value(v).unwrap();
+        assert_eq!(rt, plain);
+
+        let mut disabled = plain.clone();
+        disabled.role = "button".into();
+        disabled.enabled = false;
+        disabled.selected = true;
+        disabled.checked = true;
+        disabled.expanded = true;
+        disabled.focused = true;
+        disabled.clickable = true;
+        disabled.hint = Some("Disabled until form valid".into());
+        disabled.depth = Some(3);
+        let v2 = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(v2["enabled"], false);
+        assert_eq!(v2["selected"], true);
+        assert_eq!(v2["checked"], true);
+        assert_eq!(v2["expanded"], true);
+        assert_eq!(v2["focused"], true);
+        assert_eq!(v2["clickable"], true);
+        assert_eq!(v2["hint"], "Disabled until form valid");
+        assert_eq!(v2["depth"], 3);
+        let rt2: UiElement = serde_json::from_value(v2).unwrap();
+        assert_eq!(rt2, disabled);
     }
 }

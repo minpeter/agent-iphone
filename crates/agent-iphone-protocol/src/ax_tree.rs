@@ -501,30 +501,55 @@ pub fn element_handle(key: ObjKey) -> String {
     format!("{:08x}", h >> 32)
 }
 
+fn serde_default_true() -> bool {
+    true
+}
+
+fn serde_is_true(v: &bool) -> bool {
+    *v
+}
+
+fn serde_is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One accessibility element in a built screen reading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AxElement {
     pub id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<AxRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traits: Vec<String>,
+    #[serde(default = "serde_default_true", skip_serializing_if = "serde_is_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "serde_is_false")]
     pub selected: bool,
+    #[serde(default, skip_serializing_if = "serde_is_false")]
     pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default)]
     pub depth: usize,
+    #[serde(default)]
     pub pid: i64,
     /// Owning application PID propagated from the enclosing `application` ancestor across
     /// frameless/offscreen containers so out-of-process `WKWebView` (`WebContent`) elements
     /// stay associated with the foreground app under `app_only` filtering.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub app_pid: Option<i64>,
+    #[serde(default = "serde_default_true", skip_serializing_if = "serde_is_true")]
     pub on_screen: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Map<String, JsonValue>>,
     #[serde(skip)]
     pub key: Option<ObjKey>,
@@ -2249,5 +2274,71 @@ mod tests {
 
         // Must be strictly idempotent on a second call.
         assert!(!screen.normalize_orientation_frames("landscape_left"));
+    }
+
+    #[test]
+    fn ax_element_compact_serde_omits_defaults_and_round_trips() {
+        let default_el = AxElement {
+            id: "a1".into(),
+            role: "button".into(),
+            label: None,
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: None,
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 42,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        };
+        let v = serde_json::to_value(&default_el).unwrap();
+        let obj = v.as_object().unwrap();
+        for omitted in [
+            "label",
+            "value",
+            "identifier",
+            "hint",
+            "frame",
+            "traits",
+            "enabled",
+            "selected",
+            "focused",
+            "parent",
+            "app_pid",
+            "on_screen",
+            "raw",
+        ] {
+            assert!(
+                !obj.contains_key(omitted),
+                "default AxElement should omit {omitted}, got {v}"
+            );
+        }
+        let round_trip: AxElement = serde_json::from_value(v).unwrap();
+        assert_eq!(round_trip, default_el);
+
+        let disabled_el = AxElement {
+            enabled: false,
+            selected: true,
+            focused: true,
+            on_screen: false,
+            label: Some("Submit".into()),
+            traits: vec!["button".into()],
+            ..default_el
+        };
+        let v2 = serde_json::to_value(&disabled_el).unwrap();
+        assert_eq!(v2["enabled"], false);
+        assert_eq!(v2["selected"], true);
+        assert_eq!(v2["focused"], true);
+        assert_eq!(v2["on_screen"], false);
+        assert_eq!(v2["label"], "Submit");
+        let rt2: AxElement = serde_json::from_value(v2).unwrap();
+        assert_eq!(rt2, disabled_el);
     }
 }

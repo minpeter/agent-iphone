@@ -684,14 +684,14 @@ impl LockCoordinator {
 
     fn register(&self, dir: &Path, waiter: Arc<LockWaiter>) {
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key).or_default().push_back(waiter);
     }
 
     fn unregister(&self, dir: &Path, waiter: &Arc<LockWaiter>) {
         waiter.active.store(false, Ordering::Release);
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = map.get_mut(&key) {
             q.retain(|w| !Arc::ptr_eq(w, waiter) && w.active.load(Ordering::Acquire));
             if q.is_empty() {
@@ -702,7 +702,7 @@ impl LockCoordinator {
 
     fn is_head(&self, dir: &Path, waiter: &Arc<LockWaiter>) -> bool {
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let Some(q) = map.get_mut(&key) else {
             return true;
         };
@@ -725,7 +725,7 @@ impl LockCoordinator {
     fn notify_next(&self, dir: &Path) {
         let key = Self::norm(dir);
         let target = {
-            let mut map = self.waiters.lock().unwrap();
+            let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             let Some(q) = map.get_mut(&key) else {
                 return;
             };
@@ -749,7 +749,7 @@ impl LockCoordinator {
 
     fn has_waiters(&self, dir: &Path) -> bool {
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let Some(q) = map.get_mut(&key) else {
             return false;
         };
@@ -931,7 +931,7 @@ impl ControlLock {
             Err(e) => return Err(CoreError::Io(e)),
         };
         let key = canonical_lock_key(&self.directory);
-        let mut cache = monotonic_cache().lock().unwrap();
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
         let floor = cache.epoch_floors.entry(key).or_insert(0);
         if on_disk > *floor {
             *floor = on_disk;
@@ -952,7 +952,7 @@ impl ControlLock {
                 self.write_atomic_0600(&self.epoch_path, &payload)?;
             }
             let key = canonical_lock_key(&self.directory);
-            let mut cache = monotonic_cache().lock().unwrap();
+            let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
             let floor = cache.epoch_floors.entry(key).or_insert(0);
             *floor = (*floor).max(effective);
             Ok(*floor)
@@ -967,7 +967,7 @@ impl ControlLock {
         let payload = serde_json::to_vec(&StoredEpoch { epoch: next })?;
         self.write_atomic_0600(&self.epoch_path, &payload)?;
         let key = canonical_lock_key(&self.directory);
-        let mut cache = monotonic_cache().lock().unwrap();
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
         let floor = cache.epoch_floors.entry(key).or_insert(0);
         *floor = (*floor).max(next);
         Ok(next)
@@ -976,7 +976,7 @@ impl ControlLock {
     fn record_monotonic_deadline(&self, lease: &StoredLease, ttl_secs: u64) {
         let key = canonical_lock_key(&self.directory);
         let deadline = Instant::now() + Duration::from_secs(ttl_secs);
-        let mut cache = monotonic_cache().lock().unwrap();
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.leases.insert(
             key,
             MonotonicLeaseDeadline {
@@ -989,7 +989,7 @@ impl ControlLock {
 
     fn clear_monotonic_deadline(&self) {
         let key = canonical_lock_key(&self.directory);
-        let mut cache = monotonic_cache().lock().unwrap();
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.leases.remove(&key);
     }
 
@@ -1002,7 +1002,7 @@ impl ControlLock {
     fn lease_remaining_monotonic(&self, lease: &StoredLease) -> Duration {
         let now_mono = Instant::now();
         let key = canonical_lock_key(&self.directory);
-        let mut cache = monotonic_cache().lock().unwrap();
+        let mut cache = monotonic_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.leases.get(&key)
             && entry.control_epoch == lease.control_epoch
             && (entry.expires_at_wall - lease.expires_at).abs() < 1e-3
@@ -2857,5 +2857,28 @@ mod tests {
                 Some(self_anchor)
             );
         }
+    }
+
+    #[test]
+    fn poisoned_waiter_mutex_recovers_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = Arc::new(LockCoordinator {
+            waiters: Mutex::new(HashMap::new()),
+        });
+        let coord_clone = Arc::clone(&coord);
+        let _ = std::thread::spawn(move || {
+            let _guard = coord_clone.waiters.lock().unwrap();
+            panic!("intentional mutex poison for I-P0-5 test");
+        })
+        .join();
+        assert!(coord.waiters.is_poisoned());
+        // Must recover via into_inner() rather than panicking across all coordinator ops.
+        let waiter = Arc::new(LockWaiter::new());
+        coord.register(tmp.path(), Arc::clone(&waiter));
+        assert!(coord.has_waiters(tmp.path()));
+        assert!(coord.is_head(tmp.path(), &waiter));
+        coord.notify_next(tmp.path());
+        coord.unregister(tmp.path(), &waiter);
+        assert!(!coord.has_waiters(tmp.path()));
     }
 }

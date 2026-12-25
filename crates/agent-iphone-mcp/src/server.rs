@@ -13,8 +13,8 @@ tokio::task_local! {
 
 use agent_iphone_core::{
     AndroidAdbDriver, BatchOptions, CanvasActRequest, CanvasActionItem, CanvasLayoutMode,
-    CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, ConnectionConfig, CoreError,
-    CoreResult, DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
+    CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, CoreError, CoreResult,
+    DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
     FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
     LockPolicy, MacroRecording, MacroReplayer, MockPhoneBackend, ObserveOptions, PhoneAction,
     PhoneBackend, PhoneClient, PilotConfig, PilotProvider, RegionCrop, ScriptRunOptions,
@@ -218,10 +218,11 @@ impl McpServer {
                     "x86sim" => Arc::new(agent_iphone_core::X86SimDriver::new(Some(
                         requested_udid.to_string(),
                     ))),
-                    _ => Arc::new(IosCoreDeviceBackend::new(ConnectionConfig {
-                        udid: Some(requested_udid.to_string()),
-                        ..Default::default()
-                    })),
+                    _ => {
+                        let mut cfg = factory_parent.connection_config().unwrap_or_default();
+                        cfg.udid = Some(requested_udid.to_string());
+                        Arc::new(IosCoreDeviceBackend::new(cfg))
+                    }
                 }
             };
             Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
@@ -9708,5 +9709,38 @@ mod tests {
                         .contains("CONTROL_DISABLED")),
             "expected CONTROL_DISABLED refusal from mutating script: {parsed_mut}"
         );
+    }
+
+    #[test]
+    fn mcp_fleet_factory_inherits_parent_connection_config_and_avoids_split_brain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent_cfg = agent_iphone_core::ConnectionConfig {
+            udid: Some("00008140-PARENT0001".into()),
+            wifi_host: Some("100.64.0.42".into()),
+            wifi_port: Some(49152),
+            tailnet_ip: Some("100.64.0.42".into()),
+            tunneld_addr: Some("127.0.0.1:49151".into()),
+            ..agent_iphone_core::ConnectionConfig::default()
+        };
+        let parent = Arc::new(
+            PhoneClient::ios(parent_cfg, true, false).with_runtime_dir(tmp.path().to_path_buf()),
+        );
+        let server = McpServer::new(Arc::clone(&parent), None);
+
+        // Resolving the default device's own UDID MUST return the exact same PhoneClient (no split-brain).
+        let same = server.fleet().resolve(Some("00008140-PARENT0001")).unwrap();
+        assert!(Arc::ptr_eq(&same, &parent));
+
+        // Resolving a sibling UDID MUST inherit parent's wifi_host/wifi_port/tailnet_ip/tunneld_addr while updating udid.
+        let sibling = server.fleet().resolve(Some("00008140-SIBLING002")).unwrap();
+        assert!(!Arc::ptr_eq(&sibling, &parent));
+        let sib_cfg = sibling
+            .connection_config()
+            .expect("sibling must inherit parent ConnectionConfig");
+        assert_eq!(sib_cfg.udid.as_deref(), Some("00008140-SIBLING002"));
+        assert_eq!(sib_cfg.wifi_host.as_deref(), Some("100.64.0.42"));
+        assert_eq!(sib_cfg.wifi_port, Some(49152));
+        assert_eq!(sib_cfg.tailnet_ip.as_deref(), Some("100.64.0.42"));
+        assert_eq!(sib_cfg.tunneld_addr.as_deref(), Some("127.0.0.1:49151"));
     }
 }

@@ -739,12 +739,26 @@ where
             .await
     }
 
-    /// Capture a lossless multi-item [`PasteboardBackup`] bounded by an explicit `max_bytes` cap.
+    /// Capture a multi-item [`PasteboardBackup`] bounded by an explicit `max_bytes` cap.
+    ///
+    /// Defaults to [`DataInclusionPolicy::PromiseSecondary`] so `dtpasteboardd` resolves only
+    /// primary UTI representations inline and avoids the 64-second main-actor stall triggered by
+    /// non-convertible secondary UTIs (e.g., Apple Notes `public.rtf`) under `AllResolved`.
     pub async fn read_full_backup_with_limit(
         &self,
         max_bytes: usize,
     ) -> ProtocolResult<PasteboardBackup> {
-        let snap = self.pull_snapshot(DataInclusionPolicy::AllResolved).await?;
+        self.read_full_backup_with_policy(DataInclusionPolicy::PromiseSecondary, max_bytes)
+            .await
+    }
+
+    /// Capture a [`PasteboardBackup`] using an explicit [`DataInclusionPolicy`] and `max_bytes` cap.
+    pub async fn read_full_backup_with_policy(
+        &self,
+        policy: DataInclusionPolicy,
+        max_bytes: usize,
+    ) -> ProtocolResult<PasteboardBackup> {
+        let snap = self.pull_snapshot(policy).await?;
         Ok(PasteboardBackup::from_snapshot(&snap, max_bytes))
     }
 
@@ -904,13 +918,15 @@ where
                 break;
             }
 
+            let verify_policy = if items.iter().all(|it| it.types.len() <= 1) {
+                DataInclusionPolicy::PromiseSecondary
+            } else {
+                DataInclusionPolicy::AllResolved
+            };
             let pull_res = tokio::time::timeout(remaining, async {
                 let mut slot = self.read_slot.lock().await;
                 let seq = slot.begin_op(PasteboardOpKind::Pull);
-                let res = slot
-                    .channel
-                    .pull_snapshot(DataInclusionPolicy::AllResolved)
-                    .await;
+                let res = slot.channel.pull_snapshot(verify_policy).await;
                 slot.record_result(&res);
                 (seq, res)
             })

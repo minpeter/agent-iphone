@@ -385,6 +385,225 @@ pub async fn fetch_diagnostics_mobilegestalt(
         .unwrap_or(Value::Null))
 }
 
+/// Source IORegistry entry that supplied the battery temperature reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperatureSource {
+    /// Direct `IOPMPowerSource.Temperature` (iOS <= 27.2).
+    IoPmPowerSource,
+    /// Nested `IOPMPowerSource.BatteryData.Temperature`.
+    IoPmBatteryData,
+    /// Fallback `AppleSmartBatteryPack.BatteryData.Temperature` (iOS 27.2.1+).
+    AppleSmartBatteryPack,
+}
+
+/// Coarse thermal bucket derived from normalized battery temperature in Celsius.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryThermalLevel {
+    Normal,
+    Warm,
+    Hot,
+    Critical,
+    #[default]
+    Unknown,
+}
+
+/// Typed battery & thermal telemetry from `com.apple.mobile.diagnostics_relay`
+/// (`IOPMPowerSource` with iOS 27.2.1+ fallback to `AppleSmartBatteryPack -> BatteryData.Temperature`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryThermalInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_capacity: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_capacity: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_capacity: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_charging: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_connected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fully_charged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_mv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant_amperage_ma: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_raw: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_source: Option<TemperatureSource>,
+    pub thermal_level: BatteryThermalLevel,
+}
+
+/// Normalize an Apple IORegistry battery temperature value to degrees Celsius.
+///
+/// Apple reports `IOPMPowerSource.Temperature` and `AppleSmartBatteryPack.BatteryData.Temperature`
+/// in hundredths of a degree Celsius (e.g. `3145` -> `31.45 °C`). Values already in plausible
+/// Celsius range (`-100.0..=100.0`) are preserved directly.
+pub fn normalize_battery_temperature_celsius(raw: f64) -> Option<f64> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let celsius = if raw.abs() > 100.0 { raw / 100.0 } else { raw };
+    Some((celsius * 100.0).round() / 100.0)
+}
+
+/// Classify a Celsius battery temperature into a coarse thermal level for 24/7 fleet diagnostics.
+pub fn classify_battery_thermal_level(temp_c: Option<f64>) -> BatteryThermalLevel {
+    let Some(c) = temp_c.filter(|v| v.is_finite()) else {
+        return BatteryThermalLevel::Unknown;
+    };
+    if c >= 45.0 {
+        BatteryThermalLevel::Critical
+    } else if c >= 41.0 {
+        BatteryThermalLevel::Hot
+    } else if c >= 37.0 {
+        BatteryThermalLevel::Warm
+    } else {
+        BatteryThermalLevel::Normal
+    }
+}
+
+fn plist_i64(dict: &plist::Dictionary, key: &str) -> Option<i64> {
+    dict.get(key).and_then(|v| match v {
+        plist::Value::Integer(i) => i.as_signed(),
+        plist::Value::Real(f) => Some(*f as i64),
+        _ => None,
+    })
+}
+
+fn plist_f64(dict: &plist::Dictionary, key: &str) -> Option<f64> {
+    dict.get(key).and_then(|v| match v {
+        plist::Value::Real(f) => Some(*f),
+        plist::Value::Integer(i) => i.as_signed().map(|n| n as f64),
+        _ => None,
+    })
+}
+
+fn plist_bool(dict: &plist::Dictionary, key: &str) -> Option<bool> {
+    dict.get(key).and_then(plist::Value::as_boolean)
+}
+
+/// Pure parser turning `IOPMPowerSource` (and optional iOS 27.2.1+ `AppleSmartBatteryPack`)
+/// IORegistry dictionaries into a typed [`BatteryThermalInfo`].
+pub fn parse_battery_thermal_info(
+    iopm: Option<&plist::Dictionary>,
+    smart_battery_pack: Option<&plist::Dictionary>,
+) -> BatteryThermalInfo {
+    let mut info = BatteryThermalInfo::default();
+    if let Some(d) = iopm {
+        info.current_capacity = plist_i64(d, "CurrentCapacity");
+        info.max_capacity = plist_i64(d, "MaxCapacity");
+        info.design_capacity = plist_i64(d, "DesignCapacity");
+        info.is_charging = plist_bool(d, "IsCharging");
+        info.external_connected = plist_bool(d, "ExternalConnected");
+        info.fully_charged = plist_bool(d, "FullyCharged");
+        info.cycle_count = plist_i64(d, "CycleCount").or_else(|| {
+            d.get("BatteryData")
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|bd| plist_i64(bd, "CycleCount"))
+        });
+        info.voltage_mv = plist_i64(d, "Voltage");
+        info.instant_amperage_ma = plist_i64(d, "InstantAmperage");
+
+        if let Some(raw_temp) = plist_f64(d, "Temperature") {
+            info.temperature_raw = Some(raw_temp);
+            info.temperature_source = Some(TemperatureSource::IoPmPowerSource);
+        } else if let Some(raw_temp) = d
+            .get("BatteryData")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|bd| plist_f64(bd, "Temperature"))
+        {
+            info.temperature_raw = Some(raw_temp);
+            info.temperature_source = Some(TemperatureSource::IoPmBatteryData);
+        }
+    }
+
+    if info.temperature_raw.is_none()
+        && let Some(pack) = smart_battery_pack
+    {
+        if let Some(raw_temp) = pack
+            .get("BatteryData")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|bd| plist_f64(bd, "Temperature"))
+            .or_else(|| plist_f64(pack, "Temperature"))
+        {
+            info.temperature_raw = Some(raw_temp);
+            info.temperature_source = Some(TemperatureSource::AppleSmartBatteryPack);
+        }
+        if info.cycle_count.is_none() {
+            info.cycle_count = pack
+                .get("BatteryData")
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|bd| plist_i64(bd, "CycleCount"))
+                .or_else(|| plist_i64(pack, "CycleCount"));
+        }
+    }
+
+    info.temperature_celsius = info
+        .temperature_raw
+        .and_then(normalize_battery_temperature_celsius);
+    info.thermal_level = classify_battery_thermal_level(info.temperature_celsius);
+    info
+}
+
+/// Query typed battery and thermal telemetry via `com.apple.mobile.diagnostics_relay`.
+///
+/// Queries `IOPMPowerSource` first; when `Temperature` is absent (iOS 27.2.1+ regression fixed in
+/// `pymobiledevice3` #2206), automatically falls back to `AppleSmartBatteryPack -> BatteryData.Temperature`.
+pub async fn get_battery_thermal_info(
+    client: &mut DiagnosticsRelayClient,
+) -> ProtocolResult<BatteryThermalInfo> {
+    let iopm = client
+        .ioregistry(None, Some("IOPMPowerSource"), None)
+        .await?;
+    let initial = parse_battery_thermal_info(iopm.as_ref(), None);
+    if initial.temperature_raw.is_some() {
+        return Ok(initial);
+    }
+    let smart_pack = client
+        .ioregistry(None, Some("AppleSmartBatteryPack"), None)
+        .await
+        .ok()
+        .flatten();
+    Ok(parse_battery_thermal_info(
+        iopm.as_ref(),
+        smart_pack.as_ref(),
+    ))
+}
+
+/// Connect to a USB-attached iOS device via `diagnostics_relay` and fetch [`BatteryThermalInfo`].
+pub async fn fetch_usb_battery_thermal_info(
+    udid_filter: Option<&str>,
+) -> ProtocolResult<(String, BatteryThermalInfo)> {
+    let mut mux = crate::muxd::connection().await?;
+    let devs = mux.get_devices().await?;
+    let dev = devs
+        .into_iter()
+        .find(|d| {
+            d.connection_type == UsbmuxConnection::Usb
+                && udid_filter.is_none_or(|want| d.udid.eq_ignore_ascii_case(want))
+        })
+        .ok_or_else(|| {
+            ProtocolError::DeviceNotFound(
+                udid_filter
+                    .map(|u| format!("no USB device matching UDID {u}"))
+                    .unwrap_or_else(|| "no USB iOS device connected".to_owned()),
+            )
+        })?;
+    let udid = dev.udid.clone();
+    let provider = dev.to_provider(crate::muxd::addr().await, "agent-iphone-battery");
+    let mut client = DiagnosticsRelayClient::connect(&provider).await?;
+    let info = get_battery_thermal_info(&mut client).await?;
+    Ok((udid, info))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +706,45 @@ mod tests {
         assert_eq!(filtered.len(), 5);
         assert_eq!(filtered[0].name, "MyApp-2026-04-49-100000.ips");
         assert_eq!(filtered[4].name, "MyApp-2026-04-45-100000.ips");
+    }
+
+    #[test]
+    fn battery_thermal_info_reads_iopm_and_falls_back_to_smart_battery_pack_on_ios27_2_1() {
+        // Pre-27.2.1: Temperature directly in IOPMPowerSource (hundredths of °C)
+        let mut iopm = plist::Dictionary::new();
+        iopm.insert("CurrentCapacity".into(), plist::Value::Integer(82.into()));
+        iopm.insert("MaxCapacity".into(), plist::Value::Integer(100.into()));
+        iopm.insert("IsCharging".into(), plist::Value::Boolean(true));
+        iopm.insert("ExternalConnected".into(), plist::Value::Boolean(true));
+        iopm.insert("CycleCount".into(), plist::Value::Integer(142.into()));
+        iopm.insert("Voltage".into(), plist::Value::Integer(4120.into()));
+        iopm.insert("Temperature".into(), plist::Value::Integer(3245.into()));
+
+        let direct = parse_battery_thermal_info(Some(&iopm), None);
+        assert_eq!(direct.current_capacity, Some(82));
+        assert_eq!(direct.is_charging, Some(true));
+        assert_eq!(direct.temperature_celsius, Some(32.45));
+        assert_eq!(
+            direct.temperature_source,
+            Some(TemperatureSource::IoPmPowerSource)
+        );
+        assert_eq!(direct.thermal_level, BatteryThermalLevel::Normal);
+
+        // iOS 27.2.1+: IOPMPowerSource omits Temperature -> fallback to AppleSmartBatteryPack.BatteryData.Temperature
+        iopm.remove("Temperature");
+        let mut battery_data = plist::Dictionary::new();
+        battery_data.insert("Temperature".into(), plist::Value::Integer(4180.into()));
+        let mut smart_pack = plist::Dictionary::new();
+        smart_pack.insert("BatteryData".into(), plist::Value::Dictionary(battery_data));
+
+        let fallback = parse_battery_thermal_info(Some(&iopm), Some(&smart_pack));
+        assert_eq!(fallback.current_capacity, Some(82));
+        assert_eq!(fallback.temperature_raw, Some(4180.0));
+        assert_eq!(fallback.temperature_celsius, Some(41.8));
+        assert_eq!(
+            fallback.temperature_source,
+            Some(TemperatureSource::AppleSmartBatteryPack)
+        );
+        assert_eq!(fallback.thermal_level, BatteryThermalLevel::Hot);
     }
 }

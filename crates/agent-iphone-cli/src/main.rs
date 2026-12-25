@@ -13,7 +13,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_iphone_core::{
     AgentCallerDetection, AndroidAdbDriver, ApprovalBroker, ApprovalDecisionKind, CanvasActRequest,
@@ -410,6 +410,9 @@ enum Commands {
         /// Optional path to a Cryptex DDI manifest JSON file (defaults to cached manifest.json).
         #[arg(long)]
         ddi_manifest: Option<PathBuf>,
+        /// Reveal the Developer Mode toggle in iOS Settings via AMFI (`com.apple.amfi.lockdown`).
+        #[arg(long)]
+        reveal_developer_mode: bool,
     },
     /// Collect a self-contained redacted diagnostic JSON report with optional HTML replay & OTel trace.
     Diagnose {
@@ -533,9 +536,9 @@ enum Commands {
     Macro(Box<MacroArgs>),
     /// Multi-device `--canvas` orchestrator (`observe` | `act` | `status`) with auto-tiling and failure isolation.
     Canvas(Box<CanvasArgs>),
-    /// Register `agent-iphone-mcp` in Claude, Cursor, Codex, or Antigravity config JSON.
+    /// Register `agent-iphone-mcp` in Claude Code, Claude Desktop, Cursor, Codex, Antigravity, or OpenClaw config.
     AddMcp {
-        /// Target client: `claude`, `cursor`, `codex`, `antigravity`, or `all`.
+        /// Target client: `claude`, `claude-code`, `claude-desktop`, `cursor`, `codex`, `antigravity`, `openclaw`, or `all`.
         #[arg(long, default_value = "all")]
         client: String,
         /// Register a Streamable HTTP endpoint URL instead of stdio (e.g. `http://127.0.0.1:8787`).
@@ -559,12 +562,15 @@ enum Commands {
         /// Skip downloading ONNX OCR + AetherUI models during setup.
         #[arg(long)]
         skip_models: bool,
-        /// Optional MCP client target (`claude`, `cursor`, `codex`, `antigravity`, or `all`) to register.
+        /// Optional MCP client target (`claude`, `claude-desktop`, `cursor`, `codex`, `antigravity`, `openclaw`, or `all`) to register.
         #[arg(long)]
         add_mcp: Option<String>,
         /// Optional model cache directory override.
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Reveal the Developer Mode toggle in iOS Settings via AMFI (`com.apple.amfi.lockdown`).
+        #[arg(long)]
+        reveal_developer_mode: bool,
     },
     /// Inspect or edit persistent user defaults in `$XDG_CONFIG_HOME/agent-iphone/config.toml` (`0600`).
     Config {
@@ -2583,6 +2589,7 @@ async fn async_main() -> Result<()> {
                 allow_control: cli.allow_control,
                 dry_run: cli.dry_run,
                 home_override: None,
+                project_dir: None,
                 binary_override: binary,
                 bearer_token,
             })?;
@@ -2661,8 +2668,47 @@ async fn async_main() -> Result<()> {
             skip_models,
             add_mcp: mcp_target,
             dir,
+            reveal_developer_mode,
         } => {
             let doctor_res = client.doctor(false, device).await?;
+            let dev_mode_step = if reveal_developer_mode && !cli.mock {
+                Some(
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        agent_iphone_protocol::reveal_developer_mode_usb(cli.udid.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(report)) => serde_json::to_value(report).unwrap_or_else(|_| {
+                            serde_json::json!({ "ok": true, "action": "reveal_developer_mode" })
+                        }),
+                        Ok(Err(err)) => serde_json::json!({
+                            "ok": false,
+                            "action": "reveal_developer_mode",
+                            "error": err.to_string(),
+                        }),
+                        Err(_) => serde_json::json!({
+                            "ok": false,
+                            "action": "reveal_developer_mode",
+                            "error": "AMFI reveal_developer_mode timed out after 5s",
+                        }),
+                    },
+                )
+            } else {
+                None
+            };
+            let battery_thermal_step = if device && !cli.mock {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    agent_iphone_protocol::fetch_usb_battery_thermal_info(cli.udid.as_deref()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|info| serde_json::to_value(info).ok())
+            } else {
+                None
+            };
             let models_step = if skip_models || cli.mock {
                 serde_json::json!({
                     "skipped": true,
@@ -2709,6 +2755,7 @@ async fn async_main() -> Result<()> {
                     allow_control: cli.allow_control,
                     dry_run: cli.dry_run,
                     home_override: None,
+                    project_dir: None,
                     binary_override: None,
                     bearer_token: None,
                 })?)
@@ -2727,13 +2774,21 @@ async fn async_main() -> Result<()> {
                     .get("ok")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            let out = serde_json::json!({
+            let mut out = serde_json::json!({
                 "ok": doctor_ok && models_ok,
                 "action": "setup",
                 "doctor": doctor_res,
                 "models": models_step,
                 "mcp": mcp_step,
             });
+            if let Some(obj) = out.as_object_mut() {
+                if let Some(dev_mode) = dev_mode_step {
+                    obj.insert("developer_mode".into(), dev_mode);
+                }
+                if let Some(bt) = battery_thermal_step {
+                    obj.insert("battery_thermal".into(), bt);
+                }
+            }
             client.teardown_on_process_exit().await;
             print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
             let code = exit_code_for_payload(&out);
@@ -4994,8 +5049,47 @@ async fn run_subcommand_inner(
             reset_stream,
             install_ddi,
             ddi_manifest,
+            reveal_developer_mode,
         } => {
             let mut res = client.doctor(reset_stream, device || install_ddi).await?;
+            let is_mock = client.backend().is_mock();
+            if reveal_developer_mode && !is_mock {
+                let dev_report = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    agent_iphone_protocol::reveal_developer_mode_usb(udid.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok(report)) => serde_json::to_value(report).unwrap_or_else(
+                        |_| serde_json::json!({ "ok": true, "action": "reveal_developer_mode" }),
+                    ),
+                    Ok(Err(err)) => serde_json::json!({
+                        "ok": false,
+                        "action": "reveal_developer_mode",
+                        "error": err.to_string(),
+                    }),
+                    Err(_) => serde_json::json!({
+                        "ok": false,
+                        "action": "reveal_developer_mode",
+                        "error": "AMFI reveal_developer_mode timed out after 5s",
+                    }),
+                };
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("developer_mode".into(), dev_report);
+                }
+            }
+            if (device || install_ddi)
+                && !is_mock
+                && let Ok(Ok(bt)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    agent_iphone_protocol::fetch_usb_battery_thermal_info(udid.as_deref()),
+                )
+                .await
+                && let Ok(bt_val) = serde_json::to_value(bt)
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("battery_thermal".into(), bt_val);
+            }
             if install_ddi {
                 let ddi_report =
                     run_live_ddi_install(client.clone(), &res, ddi_manifest.as_deref()).await;
@@ -7796,8 +7890,9 @@ async fn try_dispatch_via_daemon_at(
             reset_stream,
             install_ddi,
             ddi_manifest,
+            reveal_developer_mode,
         } => {
-            if *install_ddi || ddi_manifest.is_some() {
+            if *install_ddi || ddi_manifest.is_some() || *reveal_developer_mode {
                 return None;
             }
             (

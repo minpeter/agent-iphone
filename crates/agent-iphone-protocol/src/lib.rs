@@ -3,14 +3,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod amfi;
 pub mod app_package;
 pub mod audio_codec;
 pub mod ax_archive;
 pub mod ax_tree;
+pub mod configuration;
 pub mod connection_supervisor;
 pub mod crashes;
 pub mod ddi;
 pub mod display_stream;
+pub mod dvt_services;
 pub mod error;
 pub mod hid_keys;
 pub mod live_activity;
@@ -38,6 +41,11 @@ pub mod wda_signer;
 pub mod webview_cdp;
 pub mod wifi_discovery;
 
+pub use amfi::{
+    AMFI_RSD_SERVICE, AMFI_SERVICE, DeveloperModeActionResult, DeveloperModeStatus,
+    accept_developer_mode, enable_developer_mode, get_developer_mode_status,
+    get_developer_mode_status_usb, reveal_developer_mode, reveal_developer_mode_usb,
+};
 pub use app_package::{
     AppInstallSummary, AppPackageMetadata, INSTALLATION_PROXY_RSD_SERVICE,
     INSTALLATION_PROXY_SERVICE, InstallationProxyRsdOrUsb, PUBLIC_STAGING_DIR, ResolvedUrlTarget,
@@ -64,19 +72,30 @@ pub use ax_tree::{
     compute_sibling_context_hash, element_handle, parse_dump, parse_payload, resolve_row_anchor,
     role_name, same_screen, set_attribute_request, trait_names,
 };
+pub use configuration::{
+    CONFIGURATION_RSD_SERVICE, DEVICECONTROL_RSD_SERVICE, DeviceAppearance, DeviceColorFilter,
+    DeviceConfigurationSnapshot, DeviceOrientationState, DeviceRotationDirection,
+    read_device_configuration, rotate_device_orientation, sanitize_coredevice_unit_float,
+    set_device_appearance, set_device_increase_contrast, set_device_liquid_glass_opacity,
+    set_device_reduce_motion, set_device_reduce_transparency, set_device_show_borders,
+    set_device_text_size,
+};
 pub use connection_supervisor::{
     ConnectionSupervisor, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_LOCKDOWN_PORT,
     DEFAULT_RESCAN_THROTTLE, EndpointCache, HeartbeatState, HeartbeatTerminationReason,
     LiveHeartbeatMonitor, PersistedEndpoint, RouteCandidate, RouteConnector, RoutePolicy,
     RouteSource, RouteTransport, ScopedEndpoint, SessionInvalidationConnector,
     SupervisedMutationOutcome, SupervisedSession, SupervisorConfig, TunnelEndEvent,
-    order_candidates,
+    default_endpoint_cache_path, order_candidates, shared_endpoint_cache,
 };
 pub use crashes::{
-    AFC_CRASH_REPORTS_DIR, CrashFilter, CrashReportContent, CrashReportEntry, CrashReportSummary,
-    DIAGNOSTICS_RELAY_SERVICE, fetch_diagnostics_ioregistry, fetch_diagnostics_mobilegestalt,
-    fetch_usb_crash_reports_afc, filter_crash_entries, infer_process_name,
-    is_crash_report_filename, list_crash_reports_afc, parse_crash_summary, read_crash_report_afc,
+    AFC_CRASH_REPORTS_DIR, BatteryThermalInfo, BatteryThermalLevel, CrashFilter,
+    CrashReportContent, CrashReportEntry, CrashReportSummary, DIAGNOSTICS_RELAY_SERVICE,
+    TemperatureSource, classify_battery_thermal_level, fetch_diagnostics_ioregistry,
+    fetch_diagnostics_mobilegestalt, fetch_usb_battery_thermal_info, fetch_usb_crash_reports_afc,
+    filter_crash_entries, get_battery_thermal_info, infer_process_name, is_crash_report_filename,
+    list_crash_reports_afc, normalize_battery_temperature_celsius, parse_battery_thermal_info,
+    parse_crash_summary, read_crash_report_afc,
 };
 pub use ddi::{
     AutoDdiBundle, CRYPTEX_DDI_FILES, CryptexDdiArtifact, CryptexDdiManifest, CryptexDdiStore,
@@ -94,19 +113,26 @@ pub use ddi::{
 pub use display_stream::{
     ActiveRecording, DEFAULT_DISPLAY_STREAM_TIMEOUT, DEFAULT_KEYFRAME_STALL_TIMEOUT,
     DEFAULT_ORPHAN_MARKER_TTL_MS, DEFAULT_RCTL_BWE_KBPS, DISCONTINUITY_FIR_COOLDOWN,
-    DISPLAY_SERVICE_NAME, DisplayStreamMarker, DisplayStreamMode, HID_VIDEO_GATE_ENV, HidAuthGate,
-    KeyframeStallWatchdog, LiveAudioPacket, LiveHevcFrame, MediaTapAction,
-    RCTL_FREEZE_PACKET_THRESHOLD, RctlFreezeWatchdog, RecordingStatus, RtcpReceiverStats,
-    RtpPacketLossStats, RtpPacketLossTracker, ScreenMediaStream, StreamHealth, StreamStallKind,
+    DISPLAY_SERVICE_HEVC_SLICE_FOOTER, DISPLAY_SERVICE_NAME, DisplayServiceErrorKind,
+    DisplayStreamMarker, DisplayStreamMode, HID_VIDEO_GATE_ENV, HidAuthGate, KeyframeStallWatchdog,
+    LiveAudioPacket, LiveHevcFrame, MediaTapAction, RCTL_FREEZE_PACKET_THRESHOLD,
+    RctlFreezeWatchdog, RecordingStatus, RtcpReceiverStats, RtpPacketLossStats,
+    RtpPacketLossTracker, ScreenMediaStream, StreamHealth, StreamStallKind,
     VIDEO_LIVENESS_INTERVAL, VIDEO_RCTL_INTERVAL, VIDEO_STALL_RECOVERY_INTERVAL,
-    build_avconference_rctl, build_selective_stop_media_stream_xpc, collect_orphan_stream_ssrcs,
-    default_display_stream_markers_path, default_hid_gate_stream_mode,
+    build_avconference_rctl, build_selective_stop_media_stream_xpc, classify_display_service_error,
+    collect_orphan_stream_ssrcs, default_display_stream_markers_path, default_hid_gate_stream_mode,
     display_server_status_is_inactive, extract_remote_ssrc_from_answer_blob,
     extract_remote_ssrc_from_start_response, hid_gate_mode_from_env_value, is_16bit_png,
     is_coredevice_error_9022, normalize_png_16bit_to_8bit, normalize_png_16bit_to_8bit_async,
     plan_media_tap_transition, rctl_clock_1024hz, reap_orphaned_display_streams,
     start_screen_media_stream, start_screen_media_stream_with_mode,
     start_screen_media_stream_with_timeout, stop_media_streams_by_ssrc,
+    strip_display_service_hevc_footer,
+};
+pub use dvt_services::{
+    ConditionInducerGroupInfo, ConditionInducerProfileInfo, EnergyMetrics, GraphicsMetrics,
+    SysmonMetrics, disable_condition_inducer, enable_condition_inducer, list_condition_inducers,
+    sample_energy_metrics, sample_graphics_metrics, sample_sysmon_metrics,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use hid_keys::{
@@ -145,8 +171,8 @@ pub use mp4::{
 pub use pairing::{
     DEFAULT_WIFI_PAIRING_PORT, PairingSearchDirStatus, SavedWifiEndpoint,
     discover_cached_remote_pairings, format_missing_remote_pairing_error, inspect_pairing_dir_path,
-    inspect_remote_pairing_dirs, list_saved_wifi_endpoints, load_rp_pairing_bytes,
-    load_rp_pairing_file, load_rp_pairing_file_async, primary_pairing_dir,
+    inspect_remote_pairing_dirs, list_saved_wifi_endpoints, list_saved_wifi_endpoints_from_paths,
+    load_rp_pairing_bytes, load_rp_pairing_file, load_rp_pairing_file_async, primary_pairing_dir,
     remote_pairing_file_path, remote_pairing_search_dirs, remove_wifi_endpoint,
     save_rp_pairing_file, save_rp_pairing_file_async, save_rp_pairing_file_in_dir,
     save_wifi_endpoint, saved_wifi_devices_path, system_hostname_for_pairing,
@@ -186,15 +212,16 @@ pub use session::{
     SharedProtocolSession, StrokeSegment, TAILNET_IP_ENV, TAILSCALE_TUNNEL_MSS, TOUCH_PRIMER_COORD,
     TOUCH_TRANSPORT_ENV, TouchTransport, TunnelTransport, USB_TUNNEL_MSS, WIFI_LAN_TUNNEL_MSS,
     compute_wifi_tunnel_mss, darwin_notification_invalidates_ax, default_stroke_samples,
-    default_touch_transport, discover_devices, discover_devices_with_options, ease_out_cubic,
-    effective_stroke_duration, effective_transport_mode, estimate_stroke_batch_frames,
-    extract_coredevice_error_code, hid_u16_to_indigo_normalized, is_coredevice_error_10004_message,
+    default_touch_transport, deterministic_rsd_host_uuid, discover_devices,
+    discover_devices_with_options, ease_out_cubic, effective_stroke_duration,
+    effective_transport_mode, estimate_stroke_batch_frames, extract_coredevice_error_code,
+    hid_u16_to_indigo_normalized, is_coredevice_error_10004_message,
     is_coredevice_launch_pid_error, is_getlockstate_unimplemented_error, is_micro_stroke,
     is_pair_verify_failed_error, is_screenshot_format_rejected_error,
     is_transient_screenshot_error, micro_loop_seam_extension, pair_remote_over_usb,
     parse_touch_transport, plan_drag_trajectory, plan_pinch_contacts, resample_stroke_path,
     resample_stroke_path_with_corners, resolve_touch_transport_with_indigo_available, smoothstep,
-    stroke_batch_timeout_extra, verify_wifi_endpoint,
+    split_wifi_host_and_port, stroke_batch_timeout_extra, verify_wifi_endpoint,
 };
 pub use slider::{
     DEFAULT_SLIDER_DAMPING, DEFAULT_SLIDER_KP, DEFAULT_SLIDER_MAX_ITERATIONS,
@@ -293,7 +320,7 @@ pub use wifi_discovery::{
     LockdownHeartbeatEntry, LockdownHeartbeatTracker, MDNS_MULTICAST_V4, MDNS_MULTICAST_V6,
     MDNS_PORT, MdnsPacket, MdnsRdata, MdnsRecord, SERVICE_APPLE_MOBDEV2, SERVICE_REMOTE_PAIRING,
     WifiServiceKind, build_ios_wifi_discovery_query, build_mdns_ptr_query,
-    discover_local_ipv4_interfaces, extract_ios_wifi_services, merge_discovered_wifi_service,
-    parse_auth_tag, parse_mdns_packet, parse_txt_records, probe_ios_wifi_mdns,
-    probe_ios_wifi_mdns_at,
+    discover_local_ipv4_interfaces, extract_ios_wifi_services, match_remote_pairing_service,
+    mdns_service_matches_pairing, merge_discovered_wifi_service, parse_auth_tag, parse_mdns_packet,
+    parse_txt_records, probe_ios_wifi_mdns, probe_ios_wifi_mdns_at,
 };

@@ -899,9 +899,64 @@ pub fn default_hid_gate_stream_mode() -> DisplayStreamMode {
     hid_gate_mode_from_env_value(val.as_deref())
 }
 
+/// Constant 14-byte malformed trailing footer appended by iOS `DisplayService` after the final
+/// fragment of every coded-slice HEVC VCL NAL (`04f00ac0000003000004ec0ab003`).
+///
+/// Apple's `avconferenced` strips this footer before feeding VideoToolbox; stripping it here
+/// prevents decoder errors and motion-smear artifacts on strict HEVC decoders.
+pub const DISPLAY_SERVICE_HEVC_SLICE_FOOTER: [u8; 14] = [
+    0x04, 0xf0, 0x0a, 0xc0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x04, 0xec, 0x0a, 0xb0, 0x03,
+];
+
+/// Strip [`DISPLAY_SERVICE_HEVC_SLICE_FOOTER`] from the end of a depacketized HEVC coded-slice
+/// VCL NAL (`nal_type <= 31`) when present. Non-VCL NALs (VPS/SPS/PPS/SEI/AUD) and slices without
+/// the footer are returned unchanged.
+pub fn strip_display_service_hevc_footer(nal: &[u8]) -> &[u8] {
+    if nal.len() > 2 + DISPLAY_SERVICE_HEVC_SLICE_FOOTER.len()
+        && nal_type(nal) <= 31
+        && nal.ends_with(&DISPLAY_SERVICE_HEVC_SLICE_FOOTER)
+    {
+        &nal[..nal.len() - DISPLAY_SERVICE_HEVC_SLICE_FOOTER.len()]
+    } else {
+        nal
+    }
+}
+
+/// Structured classification for CoreDevice `DisplayService` / `dtremotedisplayd` errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayServiceErrorKind {
+    /// CoreDevice error `9022` (`MEDIA_IN_USE`): a foreground app (e.g. Camera, Voice Memos)
+    /// holds the camera/microphone sensor and blocks `dtremotedisplayd` mirroring.
+    MediaSensorInUse,
+    /// Media stream server reported inactive or no active session.
+    StreamInactive,
+    /// Stream negotiation or frame read timed out.
+    Timeout,
+    /// Unclassified DisplayService error.
+    Other,
+}
+
+/// Classify a `DisplayService` error message into a structured [`DisplayServiceErrorKind`].
+pub fn classify_display_service_error(msg: &str) -> DisplayServiceErrorKind {
+    if is_coredevice_error_9022(msg) {
+        return DisplayServiceErrorKind::MediaSensorInUse;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return DisplayServiceErrorKind::Timeout;
+    }
+    if lower.contains("not active") || lower.contains("inactive") || lower.contains("no active") {
+        return DisplayServiceErrorKind::StreamInactive;
+    }
+    DisplayServiceErrorKind::Other
+}
+
 /// Returns `true` if a CoreDevice error string represents media-in-use conflict `9022`.
 pub fn is_coredevice_error_9022(msg: &str) -> bool {
     msg.contains("9022")
+        || msg.to_ascii_lowercase().contains("media_in_use")
+        || msg.to_ascii_lowercase().contains("media in use")
 }
 
 /// Conservatively detect whether a `DisplayService::get_media_stream_server_status` response
@@ -1541,7 +1596,10 @@ impl HidAuthGate {
                             if annex_b.is_empty() {
                                 continue;
                             }
-                            let nals = split_annex_b_nals(&annex_b);
+                            let nals: Vec<&[u8]> = split_annex_b_nals(&annex_b)
+                                .into_iter()
+                                .map(strip_display_service_hevc_footer)
+                                .collect();
                             let _ = refresh_parameter_sets(&mut params, &nals);
                             let is_key = nals
                                 .iter()
@@ -2417,7 +2475,10 @@ impl ActiveRecording {
                         if annex_b.is_empty() {
                             continue;
                         }
-                        let nals = split_annex_b_nals(&annex_b);
+                        let nals: Vec<&[u8]> = split_annex_b_nals(&annex_b)
+                            .into_iter()
+                            .map(strip_display_service_hevc_footer)
+                            .collect();
                         if refresh_parameter_sets(&mut params, &nals) {
                             if let Some(ref ps) = params {
                                 let mut st = status_bg.lock().await;
@@ -3309,6 +3370,43 @@ mod tests {
         assert_eq!(
             receipt.source,
             crate::verified_input::HidWarmupSource::FirstRtpPacket
+        );
+    }
+
+    #[test]
+    fn strips_display_service_14_byte_hevc_vcl_footer_and_classifies_9022() {
+        // Coded-slice IDR NAL (type 19 -> header byte0 = 19 << 1 = 0x26) + payload + 14-byte footer
+        let mut idr_with_footer = vec![0x26, 0x01, 0xaa, 0xbb, 0xcc];
+        idr_with_footer.extend_from_slice(&DISPLAY_SERVICE_HEVC_SLICE_FOOTER);
+        assert_eq!(
+            strip_display_service_hevc_footer(&idr_with_footer),
+            &[0x26, 0x01, 0xaa, 0xbb, 0xcc]
+        );
+
+        // Non-VCL SPS NAL (type 33 -> header byte0 = 33 << 1 = 0x42) is never stripped
+        let mut sps_with_same_bytes = vec![0x42, 0x01, 0x11];
+        sps_with_same_bytes.extend_from_slice(&DISPLAY_SERVICE_HEVC_SLICE_FOOTER);
+        assert_eq!(
+            strip_display_service_hevc_footer(&sps_with_same_bytes),
+            sps_with_same_bytes.as_slice()
+        );
+
+        // Classification of CoreDevice 9022 media-in-use errors
+        assert_eq!(
+            classify_display_service_error("CoreDevice error 9022: media in use"),
+            DisplayServiceErrorKind::MediaSensorInUse
+        );
+        assert_eq!(
+            classify_display_service_error("DisplayService start timed out"),
+            DisplayServiceErrorKind::Timeout
+        );
+        assert_eq!(
+            classify_display_service_error("media stream server is not active"),
+            DisplayServiceErrorKind::StreamInactive
+        );
+        assert_eq!(
+            classify_display_service_error("unexpected XPC EOF"),
+            DisplayServiceErrorKind::Other
         );
     }
 }

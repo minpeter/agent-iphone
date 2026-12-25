@@ -1593,3 +1593,685 @@ pub fn filter_tools(
         .filter(|t| allowed.iter().any(|a| a.eq_ignore_ascii_case(&t.name)))
         .collect()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 3 Schema Contracts: `phone_glimpse`, `privacy_curtain`, & SEP-1865 MCP Apps Metadata
+// ---------------------------------------------------------------------------------------------
+
+/// SEP-1865 MCP Apps UI extension protocol version.
+pub const SEP_1865_UI_PROTOCOL_VERSION: &str = "2026-01-26";
+
+/// Parameters for `phone_glimpse` (fast visual + AX delta/glimpse capture contract).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PhoneGlimpseParams {
+    /// Capture mode: `delta` (default), `full`, or `thumbnail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Maximum image edge in pixels for the glimpse frame (default: `768`, capped at `1280`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dim: Option<u32>,
+    /// Include inline base64 image in the response (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_image: Option<bool>,
+    /// Include compact AX tree diff against the previous glimpse (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_diff: Option<bool>,
+    /// Optional natural-language SigLIP / semantic query to rank visible UI targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Apply PII/NER screenshot + text redaction before returning the glimpse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_redact: Option<bool>,
+    /// Wrap untrusted on-screen text in `<untrusted>...</untrusted>` fences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_untrusted: Option<bool>,
+    /// Private per-worker key when several workers share this MCP connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Optional target device UDID/serial for multi-device fleet routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+}
+
+/// Parameters for `privacy_curtain` (fail-closed live mirror & capture masking control).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PrivacyCurtainParams {
+    /// Curtain operation: `status` (default), `enable`, or `disable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Optional human-readable reason recorded when enabling the privacy curtain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Redaction mode for sensitive pixels: `curtain` (default), `solid`, or `blur`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_style: Option<String>,
+    /// Private per-worker key when several workers share this MCP connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Optional target device UDID/serial for multi-device fleet routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+}
+
+/// Return the compiled JSON Schema for [`PhoneGlimpseParams`].
+pub fn phone_glimpse_schema() -> Value {
+    let mut schema = schema_json::<PhoneGlimpseParams>();
+    set_prop_enum(&mut schema, "mode", &["delta", "full", "thumbnail"]);
+    schema
+}
+
+/// Return the compiled JSON Schema for [`PrivacyCurtainParams`].
+pub fn privacy_curtain_schema() -> Value {
+    let mut schema = schema_json::<PrivacyCurtainParams>();
+    set_prop_enum(&mut schema, "action", &["status", "enable", "disable"]);
+    set_prop_enum(&mut schema, "mask_style", &["curtain", "solid", "blur"]);
+    schema
+}
+
+/// Return SEP-1865 `_meta.ui` metadata for tools bound to the live-mirror MCP App.
+pub fn tool_ui_meta(tool_name: &str) -> Option<Value> {
+    match tool_name {
+        "phone_observe" | "phone_canvas" => Some(json!({
+            "ui": {
+                "resourceUri": crate::workflows::LIVE_MIRROR_RESOURCE_URI,
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// Serialize an [`McpToolDefinition`] for `tools/list`, attaching SEP-1865 `_meta.ui.resourceUri`
+/// for interactive visual tools while keeping deterministic field ordering.
+pub fn tool_definition_to_json(def: &McpToolDefinition) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".into(), Value::String(def.name.clone()));
+    obj.insert("description".into(), Value::String(def.description.clone()));
+    obj.insert("inputSchema".into(), def.input_schema.clone());
+    if let Some(meta) = tool_ui_meta(&def.name) {
+        obj.insert("_meta".into(), meta);
+    }
+    Value::Object(obj)
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP 2025-11-25 Elicitation (`elicitation/create`, form + url modes)
+// ---------------------------------------------------------------------------------------------
+
+/// Client-declared elicitation support (`initialize.params.capabilities.elicitation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientElicitationCaps {
+    pub form: bool,
+    pub url: bool,
+}
+
+impl ClientElicitationCaps {
+    /// Parse client capabilities. `"elicitation": {}` means form mode only (spec back-compat).
+    pub fn from_client_capabilities(caps: &Value) -> Self {
+        let Some(e) = caps.get("elicitation").and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let form = e.contains_key("form") || e.is_empty();
+        let url = e.contains_key("url");
+        Self { form, url }
+    }
+
+    pub const fn any(self) -> bool {
+        self.form || self.url
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationError {
+    /// Client did not declare the needed elicitation mode.
+    Unsupported(&'static str),
+    /// Form mode MUST NOT collect secrets (PIN / OTP / passcode ...): hand off via URL / `phone_wait_auth`.
+    SensitiveField(String),
+    InvalidSchema(String),
+    InvalidUrl(String),
+    InvalidResponse(String),
+}
+
+impl ElicitationError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unsupported(m) => format!("Client does not support elicitation mode '{m}'"),
+            Self::SensitiveField(f) => format!(
+                "Refusing to request sensitive field '{f}' via form elicitation; use phone_wait_auth / URL mode"
+            ),
+            Self::InvalidSchema(m) => format!("Invalid elicitation schema: {m}"),
+            Self::InvalidUrl(m) => format!("Invalid elicitation URL: {m}"),
+            Self::InvalidResponse(m) => format!("Invalid elicitation response: {m}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationFieldKind {
+    String {
+        min_length: Option<u64>,
+        max_length: Option<u64>,
+    },
+    Number {
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+    },
+    Integer {
+        minimum: Option<i64>,
+        maximum: Option<i64>,
+    },
+    Boolean {
+        default: Option<bool>,
+    },
+    Enum {
+        values: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElicitationField {
+    pub name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub kind: ElicitationFieldKind,
+}
+
+/// Flat primitive-only `requestedSchema` (the only shape MCP form elicitation permits).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElicitationSchema {
+    pub fields: Vec<ElicitationField>,
+}
+
+fn is_sensitive_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let segments: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    const EXACT: &[&str] = &["pin", "otp", "cvv", "cvc", "ssn", "2fa", "mfa", "totp"];
+    const SUBSTR: &[&str] = &[
+        "password",
+        "passwd",
+        "passcode",
+        "secret",
+        "token",
+        "credential",
+        "apikey",
+        "seed",
+        "mnemonic",
+        "privatekey",
+    ];
+    segments.iter().any(|s| EXACT.contains(s))
+        || SUBSTR
+            .iter()
+            .any(|w| lower.replace(['_', '-'], "").contains(w))
+}
+
+impl ElicitationSchema {
+    /// Canonical risky-action confirmation form: required boolean `confirm` + optional note.
+    pub fn confirmation() -> Self {
+        Self {
+            fields: vec![
+                ElicitationField {
+                    name: "confirm".into(),
+                    title: Some("Confirm".into()),
+                    description: Some("Allow this action to proceed?".into()),
+                    required: true,
+                    kind: ElicitationFieldKind::Boolean {
+                        default: Some(false),
+                    },
+                },
+                ElicitationField {
+                    name: "note".into(),
+                    title: Some("Note".into()),
+                    description: Some("Optional comment for the audit log".into()),
+                    required: false,
+                    kind: ElicitationFieldKind::String {
+                        min_length: None,
+                        max_length: Some(280),
+                    },
+                },
+            ],
+        }
+    }
+
+    /// Non-sensitive human disambiguation form (`ask_human`) with a free-text `answer` field.
+    pub fn ask_human(description: &str) -> Self {
+        Self {
+            fields: vec![ElicitationField {
+                name: "answer".into(),
+                title: Some("Answer".into()),
+                description: Some(description.to_string()),
+                required: true,
+                kind: ElicitationFieldKind::String {
+                    min_length: Some(1),
+                    max_length: Some(500),
+                },
+            }],
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ElicitationError> {
+        if self.fields.is_empty() || self.fields.len() > 16 {
+            return Err(ElicitationError::InvalidSchema(
+                "form must have 1..=16 fields".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for f in &self.fields {
+            if f.name.is_empty() || !seen.insert(f.name.as_str()) {
+                return Err(ElicitationError::InvalidSchema(format!(
+                    "empty or duplicate field '{}'",
+                    f.name
+                )));
+            }
+            if is_sensitive_field_name(&f.name) {
+                return Err(ElicitationError::SensitiveField(f.name.clone()));
+            }
+            if let ElicitationFieldKind::Enum { values } = &f.kind {
+                if values.is_empty() {
+                    return Err(ElicitationError::InvalidSchema(format!(
+                        "enum field '{}' has no values",
+                        f.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut props = Map::new();
+        let mut required = Vec::new();
+        for f in &self.fields {
+            let mut p = Map::new();
+            match &f.kind {
+                ElicitationFieldKind::String {
+                    min_length,
+                    max_length,
+                } => {
+                    p.insert("type".into(), "string".into());
+                    if let Some(v) = min_length {
+                        p.insert("minLength".into(), (*v).into());
+                    }
+                    if let Some(v) = max_length {
+                        p.insert("maxLength".into(), (*v).into());
+                    }
+                }
+                ElicitationFieldKind::Number { minimum, maximum } => {
+                    p.insert("type".into(), "number".into());
+                    if let Some(v) = minimum {
+                        p.insert("minimum".into(), (*v).into());
+                    }
+                    if let Some(v) = maximum {
+                        p.insert("maximum".into(), (*v).into());
+                    }
+                }
+                ElicitationFieldKind::Integer { minimum, maximum } => {
+                    p.insert("type".into(), "integer".into());
+                    if let Some(v) = minimum {
+                        p.insert("minimum".into(), (*v).into());
+                    }
+                    if let Some(v) = maximum {
+                        p.insert("maximum".into(), (*v).into());
+                    }
+                }
+                ElicitationFieldKind::Boolean { default } => {
+                    p.insert("type".into(), "boolean".into());
+                    if let Some(v) = default {
+                        p.insert("default".into(), (*v).into());
+                    }
+                }
+                ElicitationFieldKind::Enum { values } => {
+                    p.insert("type".into(), "string".into());
+                    p.insert("enum".into(), Value::from(values.clone()));
+                }
+            }
+            if let Some(t) = &f.title {
+                p.insert("title".into(), t.clone().into());
+            }
+            if let Some(d) = &f.description {
+                p.insert("description".into(), d.clone().into());
+            }
+            if f.required {
+                required.push(Value::String(f.name.clone()));
+            }
+            props.insert(f.name.clone(), Value::Object(p));
+        }
+        let mut schema = json!({ "type": "object", "properties": props });
+        if !required.is_empty() {
+            schema["required"] = Value::Array(required);
+        }
+        schema
+    }
+}
+
+/// Build an `elicitation/create` form-mode JSON-RPC request.
+pub fn build_form_elicitation_request(
+    id: Value,
+    message: &str,
+    schema: &ElicitationSchema,
+    caps: ClientElicitationCaps,
+) -> Result<Value, ElicitationError> {
+    if !caps.form {
+        return Err(ElicitationError::Unsupported("form"));
+    }
+    schema.validate()?;
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": message,
+            "requestedSchema": schema.to_json(),
+        }
+    }))
+}
+
+/// Build an `elicitation/create` URL-mode request (auth / sensitive-interaction handoff).
+/// Only `https://` URLs and loopback `http://` URLs without userinfo are accepted.
+pub fn build_url_elicitation_request(
+    id: Value,
+    message: &str,
+    url: &str,
+    elicitation_id: &str,
+    caps: ClientElicitationCaps,
+) -> Result<Value, ElicitationError> {
+    if !caps.url {
+        return Err(ElicitationError::Unsupported("url"));
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .map(|r| (true, r))
+        .or_else(|| url.strip_prefix("http://").map(|r| (false, r)))
+        .ok_or_else(|| {
+            ElicitationError::InvalidUrl("scheme must be https or loopback http".into())
+        })?;
+    let authority = rest.1.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || url.chars().any(char::is_control) {
+        return Err(ElicitationError::InvalidUrl(
+            "empty host, userinfo, or control characters".into(),
+        ));
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|r| r.split(']').next())
+        .unwrap_or_else(|| authority.rsplit_once(':').map_or(authority, |(h, _)| h));
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if !rest.0 && !loopback {
+        return Err(ElicitationError::InvalidUrl(
+            "plain http is only allowed for loopback hosts".into(),
+        ));
+    }
+    if elicitation_id.is_empty() {
+        return Err(ElicitationError::InvalidSchema(
+            "elicitationId is empty".into(),
+        ));
+    }
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "url",
+            "message": message,
+            "url": url,
+            "elicitationId": elicitation_id,
+        }
+    }))
+}
+
+/// Build `notifications/elicitation/complete` for a URL-mode elicitation.
+pub fn build_elicitation_complete_notification(elicitation_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/elicitation/complete",
+        "params": { "elicitationId": elicitation_id }
+    })
+}
+
+/// Build a structured fallback directive when the connected MCP client does not advertise
+/// `elicitation` capability (falls back cleanly to `phone_wait_auth` / `ApprovalCard`).
+pub fn build_elicitation_fallback_guidance(mode: &str, message: &str, action_hint: &str) -> Value {
+    json!({
+        "elicitation_supported": false,
+        "requested_mode": mode,
+        "fallback_tool": action_hint,
+        "message": message,
+        "approval_flow": "approval_card_or_wait_auth",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationOutcome {
+    Accepted(Map<String, Value>),
+    Declined,
+    Cancelled,
+}
+
+impl ElicitationOutcome {
+    /// `true` only for an accepted form whose boolean `confirm` field is `true`.
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Accepted(c) if c.get("confirm").and_then(Value::as_bool) == Some(true))
+    }
+}
+
+/// Parse and validate a client's `ElicitResult` (`action` + `content`) against `schema`.
+/// Pass `None` for URL-mode responses (no content expected).
+pub fn parse_elicitation_result(
+    schema: Option<&ElicitationSchema>,
+    result: &Value,
+) -> Result<ElicitationOutcome, ElicitationError> {
+    let action = result
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ElicitationError::InvalidResponse("missing action".into()))?;
+    match action {
+        "decline" => return Ok(ElicitationOutcome::Declined),
+        "cancel" => return Ok(ElicitationOutcome::Cancelled),
+        "accept" => {}
+        other => {
+            return Err(ElicitationError::InvalidResponse(format!(
+                "unknown action '{other}'"
+            )));
+        }
+    }
+    let Some(schema) = schema else {
+        return Ok(ElicitationOutcome::Accepted(Map::new()));
+    };
+    let content = result
+        .get("content")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ElicitationError::InvalidResponse("accept without content object".into()))?;
+    for key in content.keys() {
+        if !schema.fields.iter().any(|f| &f.name == key) {
+            return Err(ElicitationError::InvalidResponse(format!(
+                "unexpected field '{key}'"
+            )));
+        }
+    }
+    for f in &schema.fields {
+        let Some(v) = content.get(&f.name) else {
+            if f.required {
+                return Err(ElicitationError::InvalidResponse(format!(
+                    "missing required field '{}'",
+                    f.name
+                )));
+            }
+            continue;
+        };
+        let bad =
+            |why: &str| ElicitationError::InvalidResponse(format!("field '{}' {why}", f.name));
+        match &f.kind {
+            ElicitationFieldKind::String {
+                min_length,
+                max_length,
+            } => {
+                let s = v.as_str().ok_or_else(|| bad("must be a string"))?;
+                let n = s.chars().count() as u64;
+                if min_length.is_some_and(|m| n < m) || max_length.is_some_and(|m| n > m) {
+                    return Err(bad("violates length bounds"));
+                }
+            }
+            ElicitationFieldKind::Number { minimum, maximum } => {
+                let n = v.as_f64().ok_or_else(|| bad("must be a number"))?;
+                if minimum.is_some_and(|m| n < m) || maximum.is_some_and(|m| n > m) {
+                    return Err(bad("out of range"));
+                }
+            }
+            ElicitationFieldKind::Integer { minimum, maximum } => {
+                let n = v.as_i64().ok_or_else(|| bad("must be an integer"))?;
+                if minimum.is_some_and(|m| n < m) || maximum.is_some_and(|m| n > m) {
+                    return Err(bad("out of range"));
+                }
+            }
+            ElicitationFieldKind::Boolean { .. } => {
+                v.as_bool().ok_or_else(|| bad("must be a boolean"))?;
+            }
+            ElicitationFieldKind::Enum { values } => {
+                let s = v.as_str().ok_or_else(|| bad("must be a string"))?;
+                if !values.iter().any(|x| x == s) {
+                    return Err(bad("is not an allowed value"));
+                }
+            }
+        }
+    }
+    Ok(ElicitationOutcome::Accepted(content.clone()))
+}
+
+#[cfg(test)]
+mod wave3_schema_tests {
+    use super::*;
+
+    #[test]
+    fn phone_glimpse_and_privacy_curtain_schemas_are_valid() {
+        let glimpse = phone_glimpse_schema();
+        assert_eq!(glimpse["type"], "object");
+        assert!(glimpse["properties"]["mode"]["enum"].is_array());
+        assert!(glimpse["properties"]["privacy_redact"].is_object());
+        assert!(glimpse["properties"]["fence_untrusted"].is_object());
+
+        let curtain = privacy_curtain_schema();
+        assert_eq!(curtain["type"], "object");
+        assert!(curtain["properties"]["action"]["enum"].is_array());
+        assert!(curtain["properties"]["mask_style"]["enum"].is_array());
+    }
+
+    #[test]
+    fn sep_1865_tool_meta_binds_observe_and_canvas_to_live_mirror() {
+        let defs = build_tool_definitions(false);
+        let obs = defs.iter().find(|d| d.name == "phone_observe").unwrap();
+        let obs_json = tool_definition_to_json(obs);
+        assert_eq!(
+            obs_json["_meta"]["ui"]["resourceUri"],
+            crate::workflows::LIVE_MIRROR_RESOURCE_URI
+        );
+
+        let canvas = defs.iter().find(|d| d.name == "phone_canvas").unwrap();
+        let canvas_json = tool_definition_to_json(canvas);
+        assert_eq!(
+            canvas_json["_meta"]["ui"]["resourceUri"],
+            crate::workflows::LIVE_MIRROR_RESOURCE_URI
+        );
+
+        let status = defs.iter().find(|d| d.name == "phone_status").unwrap();
+        let status_json = tool_definition_to_json(status);
+        assert!(status_json.get("_meta").is_none());
+    }
+
+    #[test]
+    fn elicitation_form_and_url_builders_and_parsers_enforce_safety() {
+        let caps = ClientElicitationCaps::from_client_capabilities(&json!({"elicitation": {}}));
+        assert!(caps.form && !caps.url);
+
+        let confirm = ElicitationSchema::confirmation();
+        let req = build_form_elicitation_request(json!("e1"), "Confirm transfer?", &confirm, caps)
+            .unwrap();
+        assert_eq!(req["method"], "elicitation/create");
+        assert_eq!(req["params"]["mode"], "form");
+        assert_eq!(req["params"]["requestedSchema"]["required"][0], "confirm");
+
+        let ask = ElicitationSchema::ask_human("Which item should be selected?");
+        assert!(build_form_elicitation_request(json!("e2"), "Choose", &ask, caps).is_ok());
+
+        // Sensitive fields are strictly refused in form mode
+        for forbidden in ["pin", "otp_code", "user_passcode", "api_token", "cvv"] {
+            let s = ElicitationSchema {
+                fields: vec![ElicitationField {
+                    name: forbidden.into(),
+                    title: None,
+                    description: None,
+                    required: true,
+                    kind: ElicitationFieldKind::String {
+                        min_length: None,
+                        max_length: None,
+                    },
+                }],
+            };
+            assert!(
+                matches!(s.validate(), Err(ElicitationError::SensitiveField(_))),
+                "expected sensitive field refusal for {forbidden}"
+            );
+        }
+
+        // URL mode accepts https and loopback http only
+        let full_caps = ClientElicitationCaps {
+            form: true,
+            url: true,
+        };
+        assert!(
+            build_url_elicitation_request(
+                json!("u1"),
+                "Approve on host",
+                "http://127.0.0.1:8787/approve",
+                "el-1",
+                full_caps
+            )
+            .is_ok()
+        );
+        assert!(
+            build_url_elicitation_request(
+                json!("u2"),
+                "External",
+                "http://example.com/auth",
+                "el-2",
+                full_caps
+            )
+            .is_err()
+        );
+        assert!(
+            build_url_elicitation_request(
+                json!("u3"),
+                "Script",
+                "javascript:void(0)",
+                "el-3",
+                full_caps
+            )
+            .is_err()
+        );
+
+        // Response validation
+        let accepted = parse_elicitation_result(
+            Some(&confirm),
+            &json!({"action": "accept", "content": {"confirm": true, "note": "approved"}}),
+        )
+        .unwrap();
+        assert!(accepted.is_confirmed());
+        assert_eq!(
+            parse_elicitation_result(Some(&confirm), &json!({"action": "decline"})).unwrap(),
+            ElicitationOutcome::Declined
+        );
+        assert_eq!(
+            parse_elicitation_result(Some(&confirm), &json!({"action": "cancel"})).unwrap(),
+            ElicitationOutcome::Cancelled
+        );
+        assert!(
+            parse_elicitation_result(
+                Some(&confirm),
+                &json!({"action": "accept", "content": {"confirm": "yes"}})
+            )
+            .is_err()
+        );
+    }
+}

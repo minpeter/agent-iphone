@@ -435,6 +435,7 @@ pub async fn serve_http_on_listener_with_config(
     }
 
     let _watchdog = AbortOnDrop(server.spawn_idle_watchdog());
+    server.enable_resource_push();
     let security = Arc::new(HttpSecurityPolicy::from_config(&config));
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
@@ -851,6 +852,8 @@ async fn handle_connection(
     let mut content_length: Option<usize> = None;
     let mut transfer_encoding: Option<String> = None;
     let mut content_type: Option<String> = None;
+    let mut accept_header: Option<String> = None;
+    let mut last_event_id_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
     let mut session_header: Option<String> = None;
     let mut host_header: Option<String> = None;
@@ -947,6 +950,13 @@ async fn handle_connection(
                 transfer_encoding = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("content-type") {
                 content_type = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("accept") {
+                accept_header = Some(match accept_header {
+                    Some(prev) => format!("{prev}, {val}"),
+                    None => val.to_string(),
+                });
+            } else if key.eq_ignore_ascii_case("last-event-id") {
+                last_event_id_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("authorization") {
                 if auth_header.is_some() {
                     write_http_response(
@@ -1161,8 +1171,16 @@ async fn handle_connection(
                 "oauthEnabled": security.enable_oauth,
             });
             let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            write_http_response(&mut stream, 200, "OK", "application/json", &bytes, None, origin_ref)
-                .await
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                &bytes,
+                None,
+                origin_ref,
+            )
+            .await
         }
         ("GET", "/.well-known/oauth-authorization-server") => {
             if !security.enable_oauth {
@@ -1178,8 +1196,16 @@ async fn handle_connection(
                 .await;
             }
             let bytes = serde_json::to_vec(&oauth.metadata_json()).unwrap_or_default();
-            write_http_response(&mut stream, 200, "OK", "application/json", &bytes, None, origin_ref)
-                .await
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                &bytes,
+                None,
+                origin_ref,
+            )
+            .await
         }
         ("POST", "/register") => {
             if !security.enable_oauth {
@@ -1393,7 +1419,11 @@ async fn handle_connection(
                 }
             }
         }
-        ("OPTIONS", "/mcp" | "/register" | "/oauth/authorize" | "/oauth/token") => {
+        (
+            "OPTIONS",
+            "/mcp" | "/mirror" | "/mirror/frame" | "/register" | "/oauth/authorize"
+            | "/oauth/token",
+        ) => {
             write_http_response(
                 &mut stream,
                 204,
@@ -1405,16 +1435,145 @@ async fn handle_connection(
             )
             .await
         }
-        ("GET", "/mcp") => {
-            write_http_response_with_extra_headers(
+        ("GET", "/mirror" | "/mirror/frame") => {
+            if check_bearer_auth(auth_header.as_deref(), &security, &oauth).is_err() {
+                return write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    br#"{"ok":false,"error":"missing or invalid Bearer token"}"#,
+                    None,
+                    origin_ref,
+                )
+                .await;
+            }
+            let surface_hint = query_param_value(raw_target, "surface_hint");
+            let snapshot = server
+                .capture_live_mirror_snapshot(surface_hint.as_deref())
+                .await;
+            let payload = if path == "/mirror/frame" {
+                serde_json::json!({
+                    "ok": true,
+                    "resource_uri": crate::workflows::LIVE_MIRROR_RESOURCE_URI,
+                    "privacy_curtain_active": snapshot.curtain.active,
+                    "curtain_reason": snapshot.curtain.reason,
+                    "curtain_source": snapshot.curtain.source,
+                    "mime_type": snapshot.mime_type,
+                    "frame_base64": snapshot.frame_base64,
+                    "lease": snapshot.lease,
+                })
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "resource_uri": crate::workflows::LIVE_MIRROR_RESOURCE_URI,
+                    "privacy_curtain_active": snapshot.curtain.active,
+                    "curtain_reason": snapshot.curtain.reason,
+                    "curtain_source": snapshot.curtain.source,
+                    "mime_type": snapshot.mime_type,
+                    "has_frame": snapshot.frame_base64.is_some(),
+                    "lease": snapshot.lease,
+                })
+            };
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            write_http_response(
                 &mut stream,
-                405,
-                "Method Not Allowed",
+                200,
+                "OK",
                 "application/json",
-                br#"{"ok":false,"error":"method_not_allowed","message":"GET /mcp SSE stream is not enabled; use POST /mcp or DELETE /mcp"}"#,
+                &bytes,
                 None,
                 origin_ref,
-                "Allow: POST, DELETE, OPTIONS\r\n",
+            )
+            .await
+        }
+        ("GET", "/mcp") => {
+            let wants_sse = accept_header
+                .as_deref()
+                .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+            if !wants_sse {
+                return write_http_response_with_extra_headers(
+                    &mut stream,
+                    405,
+                    "Method Not Allowed",
+                    "application/json",
+                    br#"{"ok":false,"error":"method_not_allowed","message":"GET /mcp requires Accept: text/event-stream for SSE; otherwise use POST /mcp or DELETE /mcp"}"#,
+                    None,
+                    origin_ref,
+                    "Allow: POST, DELETE, OPTIONS\r\n",
+                )
+                .await;
+            }
+            let auth = match check_bearer_auth(auth_header.as_deref(), &security, &oauth) {
+                Ok(ctx) => ctx,
+                Err(()) => {
+                    return write_http_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "application/json",
+                        br#"{"ok":false,"error":"missing or invalid Bearer token"}"#,
+                        None,
+                        origin_ref,
+                    )
+                    .await;
+                }
+            };
+            let session_id = match session_header.as_deref() {
+                Some(sid) => match sessions.touch_existing(sid, auth.client_id.as_deref()) {
+                    SessionTouchResult::Touched { evicted } => {
+                        for ev_sid in &evicted {
+                            server.release_http_session_lock(ev_sid).await;
+                        }
+                        sid.to_string()
+                    }
+                    SessionTouchResult::ForbiddenOwner => {
+                        return write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            br#"{"ok":false,"error":"forbidden_session","message":"Session belongs to another client"}"#,
+                            None,
+                            origin_ref,
+                        )
+                        .await;
+                    }
+                    SessionTouchResult::NotFound => {
+                        return write_http_response(
+                            &mut stream,
+                            404,
+                            "Not Found",
+                            "application/json",
+                            br#"{"ok":false,"error":"session_not_found","message":"Unknown or expired Mcp-Session-Id"}"#,
+                            None,
+                            origin_ref,
+                        )
+                        .await;
+                    }
+                },
+                None => {
+                    let (new_id, evicted) = sessions.create_session(auth.client_id.clone());
+                    for ev_sid in &evicted {
+                        server.release_http_session_lock(ev_sid).await;
+                    }
+                    new_id
+                }
+            };
+            let last_event_id = last_event_id_header
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let heartbeat_ms = query_param_value(raw_target, "heartbeat_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|ms| ms.clamp(25, 60_000))
+                .unwrap_or(15_000);
+            stream_mcp_sse(
+                &mut stream,
+                &server,
+                &session_id,
+                origin_ref,
+                last_event_id,
+                Duration::from_millis(heartbeat_ms),
             )
             .await
         }
@@ -1551,7 +1710,9 @@ async fn handle_connection(
                 Value::Array(items) => {
                     let scope_errors: Vec<Option<(Value, String)>> = items
                         .iter()
-                        .map(|item| check_jsonrpc_scopes(item, auth.granted_scopes.as_deref()).err())
+                        .map(|item| {
+                            check_jsonrpc_scopes(item, auth.granted_scopes.as_deref()).err()
+                        })
                         .collect();
                     if scope_errors.iter().all(Option::is_some) {
                         let errs: Vec<Value> = scope_errors
@@ -1615,14 +1776,20 @@ async fn handle_connection(
             }
 
             let is_initialize = match &parsed {
-                Value::Object(map) => map.get("method").and_then(Value::as_str) == Some("initialize"),
+                Value::Object(map) => {
+                    map.get("method").and_then(Value::as_str) == Some("initialize")
+                }
                 Value::Array(items) => items
                     .iter()
                     .any(|it| it.get("method").and_then(Value::as_str) == Some("initialize")),
                 _ => false,
             };
 
-            let session_id = match session_header.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let session_id = match session_header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(sid) => match sessions.touch_existing(sid, auth.client_id.as_deref()) {
                     SessionTouchResult::Touched { evicted } => {
                         if !evicted.is_empty() {
@@ -1814,7 +1981,7 @@ async fn write_http_response_with_extra_headers(
             format!(
                 "Access-Control-Allow-Origin: {orig}\r\n\
                  Vary: Origin\r\n\
-                 Access-Control-Allow-Headers: Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id, X-OAuth-Consent-Token\r\n\
+                 Access-Control-Allow-Headers: Content-Type, Accept, Last-Event-ID, Authorization, MCP-Protocol-Version, Mcp-Session-Id, X-OAuth-Consent-Token\r\n\
                  Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
             )
         })
@@ -1839,6 +2006,143 @@ async fn write_http_response_with_extra_headers(
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout"))?
+}
+
+fn query_param_value(raw_target: &str, name: &str) -> Option<String> {
+    let (_, query) = raw_target.split_once('?')?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == name {
+            return Some(percent_decode_query_component(v));
+        }
+    }
+    None
+}
+
+fn percent_decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn format_sse_frame(ev: &crate::server::SseEventEnvelope) -> String {
+    let data = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".into());
+    format!("id: {}\nevent: {}\ndata: {}\n\n", ev.id, ev.event, data)
+}
+
+async fn stream_mcp_sse(
+    stream: &mut TcpStream,
+    server: &McpServer,
+    session_id: &str,
+    allowed_origin: Option<&str>,
+    last_event_id: Option<u64>,
+    heartbeat: Duration,
+) -> std::io::Result<()> {
+    // Subscribe BEFORE replaying history so no live event is missed across the boundary.
+    let mut rx = server.subscribe_sse_events();
+    let replay = last_event_id
+        .map(|id| server.replay_sse_events_since(id))
+        .unwrap_or_default();
+
+    let cors_hdr = allowed_origin
+        .map(|orig| {
+            format!(
+                "Access-Control-Allow-Origin: {orig}\r\n\
+                 Vary: Origin\r\n\
+                 Access-Control-Allow-Headers: Content-Type, Accept, Last-Event-ID, Authorization, MCP-Protocol-Version, Mcp-Session-Id, X-OAuth-Consent-Token\r\n\
+                 Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+            )
+        })
+        .unwrap_or_default();
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         Connection: keep-alive\r\n\
+         X-Accel-Buffering: no\r\n\
+         MCP-Protocol-Version: {MCP_PROTOCOL_VERSION}\r\n\
+         Mcp-Session-Id: {session_id}\r\n\
+         {cors_hdr}\r\n\
+         : stream-open\n\n"
+    );
+
+    tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SSE header write timeout"))??;
+
+    let mut last_sent_id = last_event_id.unwrap_or(0);
+    for ev in replay {
+        let frame = format_sse_frame(&ev);
+        stream.write_all(frame.as_bytes()).await?;
+        last_sent_id = last_sent_id.max(ev.id);
+    }
+    stream.flush().await?;
+
+    let mut ticker = tokio::time::interval(heartbeat);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate initial tick so the first keep-alive fires after `heartbeat`.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        if ev.id <= last_sent_id {
+                            continue;
+                        }
+                        let frame = format_sse_frame(&ev);
+                        if stream.write_all(frame.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        last_sent_id = ev.id;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ticker.tick() => {
+                if stream.write_all(b": keep-alive\n\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2975,6 +3279,188 @@ mod tests {
             Value::Bool(false),
             "obs B2 body: {obs_b2_json}"
         );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave3_http_sse_stream_last_event_id_replay_heartbeat_and_subscribe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = Arc::new(McpServer::new(client, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_clone = Arc::clone(&server);
+        let task = tokio::spawn(serve_http_on_listener(srv_clone, listener, None));
+
+        // 1. POST /mcp initialize + resources/subscribe succeeds over Streamable HTTP
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let init_resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                init_body.len(),
+                init_body
+            ),
+        )
+        .await;
+        assert!(init_resp.starts_with("HTTP/1.1 200 OK"), "{init_resp}");
+        let sid = init_resp
+            .lines()
+            .find_map(|l| l.trim_end().strip_prefix("Mcp-Session-Id: "))
+            .expect("session id")
+            .to_string();
+        let init_json = http_json_body(&init_resp);
+        assert_eq!(
+            init_json["result"]["capabilities"]["resources"]["subscribe"],
+            true
+        );
+
+        let sub_body = r#"{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"ui://agent-iphone/live-mirror"}}"#;
+        let sub_resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                sub_body.len(),
+                sub_body
+            ),
+        )
+        .await;
+        assert!(sub_resp.starts_with("HTTP/1.1 200 OK"), "{sub_resp}");
+        let sub_json = http_json_body(&sub_resp);
+        assert!(
+            sub_json.get("error").is_none(),
+            "subscribe failed: {sub_json}"
+        );
+
+        // Publish two SSE events so we can test Last-Event-ID replay
+        let ev1 = server.publish_sse_event(
+            "message",
+            Some(crate::workflows::LIVE_MIRROR_RESOURCE_URI.to_string()),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"seq":1}}),
+        );
+        let ev2 = server.publish_sse_event(
+            "message",
+            Some(crate::workflows::LIVE_MIRROR_RESOURCE_URI.to_string()),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"seq":2}}),
+        );
+
+        // 2. Open GET /mcp with Accept: text/event-stream & Last-Event-ID = ev1.id
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /mcp?heartbeat_ms=50 HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\nLast-Event-ID: {}\r\n\r\n",
+            ev1.id
+        );
+        sse_stream.write_all(req.as_bytes()).await.unwrap();
+        sse_stream.flush().await.unwrap();
+
+        let mut acc = String::new();
+        let mut buf = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), sse_stream.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.contains(&format!("id: {}", ev2.id)) && acc.contains(": keep-alive") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(acc.starts_with("HTTP/1.1 200 OK"), "SSE headers: {acc}");
+        assert!(
+            acc.to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+            "missing SSE content-type: {acc}"
+        );
+        assert!(
+            acc.contains(&format!("id: {}", ev2.id)),
+            "expected replayed event {} in: {acc}",
+            ev2.id
+        );
+        assert!(
+            !acc.contains(&format!("id: {}\n", ev1.id)),
+            "must not replay already-seen event {}: {acc}",
+            ev1.id
+        );
+        assert!(acc.contains(": keep-alive"), "expected heartbeat in: {acc}");
+
+        // 3. resources/unsubscribe works cleanly
+        let unsub_body = r#"{"jsonrpc":"2.0","id":3,"method":"resources/unsubscribe","params":{"uri":"ui://agent-iphone/live-mirror"}}"#;
+        let unsub_resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                unsub_body.len(),
+                unsub_body
+            ),
+        )
+        .await;
+        assert!(unsub_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(http_json_body(&unsub_resp).get("error").is_none());
+
+        drop(sse_stream);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave3_http_mirror_enforces_fail_closed_privacy_curtain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = Arc::new(McpServer::new(Arc::clone(&client), None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_http_on_listener(
+            Arc::clone(&server),
+            listener,
+            Some("test-mirror-token".into()),
+        ));
+
+        // Unauthenticated GET /mirror -> 401
+        let unauth = send_raw_http(addr, "GET /mirror HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{unauth}");
+
+        // Clear state
+        let clear = send_raw_http(
+            addr,
+            "GET /mirror HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-mirror-token\r\n\r\n",
+        )
+        .await;
+        assert!(clear.starts_with("HTTP/1.1 200 OK"), "{clear}");
+        assert_eq!(http_json_body(&clear)["privacy_curtain_active"], false);
+
+        // Sensitive surface hint -> fail-closed Privacy Curtain with synthetic curtain PNG
+        let sensitive = send_raw_http(
+            addr,
+            "GET /mirror/frame?surface_hint=Enter+verification+code HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-mirror-token\r\n\r\n",
+        )
+        .await;
+        assert!(sensitive.starts_with("HTTP/1.1 200 OK"), "{sensitive}");
+        let sens_json = http_json_body(&sensitive);
+        assert_eq!(sens_json["privacy_curtain_active"], true);
+        assert_eq!(sens_json["mime_type"], "image/png");
+        assert!(
+            sens_json["frame_base64"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        // Pause -> fail-closed Privacy Curtain
+        client.policy().set_paused(true, Some("human auth".into()));
+        let paused = send_raw_http(
+            addr,
+            "GET /mirror/frame HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-mirror-token\r\n\r\n",
+        )
+        .await;
+        assert!(paused.starts_with("HTTP/1.1 200 OK"), "{paused}");
+        let paused_json = http_json_body(&paused);
+        assert_eq!(paused_json["privacy_curtain_active"], true);
+        assert_eq!(paused_json["curtain_source"], "paused_by_human");
 
         task.abort();
     }

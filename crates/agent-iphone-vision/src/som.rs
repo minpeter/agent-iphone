@@ -14,7 +14,7 @@ use crate::budget::{
     fit_dimensions_in_box,
 };
 use crate::error::{VisionError, VisionResult};
-use crate::ocr::UiElement;
+use crate::ocr::{Bounds, UiElement, is_interactive_ui_role};
 
 /// Editorial Cobalt Set-of-Mark palette (`#3A5CFF`).
 pub const SOM_COBALT: Rgba<u8> = Rgba([58, 92, 255, 255]);
@@ -22,6 +22,95 @@ pub const SOM_COBALT_LINE: Rgba<u8> = Rgba([58, 92, 255, 238]);
 pub const SOM_SWITCH_ON: Rgba<u8> = Rgba([16, 138, 72, 255]);
 pub const SOM_SWITCH_OFF: Rgba<u8> = Rgba([71, 85, 105, 255]);
 pub const SOM_WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
+pub const SOM_HALO_DARK: Rgba<u8> = Rgba([15, 23, 42, 220]);
+pub const SOM_HALO_LIGHT: Rgba<u8> = Rgba([255, 255, 255, 220]);
+
+/// Badge numbering format for Set-of-Mark overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SomIndexStyle {
+    /// Legacy 4-digit zero-padded tags (`0001..00NN`).
+    #[default]
+    ZeroPadded4,
+    /// Adaptive SoM v2 compact numeric tags (`1..N`), cutting badge area by 55-75%.
+    Compact,
+}
+
+/// Element filtering policy for Set-of-Mark overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SomFilterMode {
+    /// Mark all provided elements (legacy default).
+    #[default]
+    All,
+    /// Mark only interactive controls/icons/inputs (reducing visual clutter on dense screens).
+    InteractiveOnly,
+}
+
+/// Configuration for Adaptive SoM v2 rendering ([`draw_som_markup_v2_rgba`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SomRenderOptions {
+    #[serde(default)]
+    pub index_style: SomIndexStyle,
+    #[serde(default)]
+    pub filter_mode: SomFilterMode,
+    /// When `true`, render compact numeric badges (`1` or `1 ON`) without verbose `LABEL·ROLE` text.
+    #[serde(default)]
+    pub compact_badges: bool,
+    /// When `true`, draw a 1px adaptive high-contrast halo around Cobalt outlines and badges.
+    #[serde(default)]
+    pub contrast_halo: bool,
+    /// Optional explicit whitelist of `@eN` refs to render (empty = render all matching filter).
+    #[serde(default)]
+    pub focus_refs: Vec<String>,
+}
+
+impl Default for SomRenderOptions {
+    fn default() -> Self {
+        Self {
+            index_style: SomIndexStyle::ZeroPadded4,
+            filter_mode: SomFilterMode::All,
+            compact_badges: false,
+            contrast_halo: false,
+            focus_refs: Vec::new(),
+        }
+    }
+}
+
+impl SomRenderOptions {
+    /// Adaptive SoM v2 preset: compact `1..N` tags, interactive-only filtering, and adaptive halo.
+    pub fn adaptive_v2_interactive() -> Self {
+        Self {
+            index_style: SomIndexStyle::Compact,
+            filter_mode: SomFilterMode::InteractiveOnly,
+            compact_badges: true,
+            contrast_halo: true,
+            focus_refs: Vec::new(),
+        }
+    }
+}
+
+/// Placement and occlusion diagnostics for a single rendered SoM badge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SomBadgePlacement {
+    pub ref_id: String,
+    pub badge_text: String,
+    pub badge_bounds: Bounds,
+    pub element_bounds: Bounds,
+    /// `true` when the chosen badge placement overlapped `>= 20%` of another element's bounding box.
+    pub covers_other: bool,
+    /// `true` when the badge overlapped a previously placed badge under total-collision fallback.
+    pub overlapped_badge: bool,
+}
+
+/// Aggregate render diagnostics returned by Adaptive SoM v2.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SomRenderReport {
+    pub drawn_count: usize,
+    pub skipped_count: usize,
+    pub occluding_badge_count: usize,
+    pub placements: Vec<SomBadgePlacement>,
+}
 
 pub const DEFAULT_INLINE_IMAGE_FORMAT: &str = "jpeg";
 pub const DEFAULT_INLINE_IMAGE_MAX_DIM: u32 = 1024;
@@ -353,9 +442,40 @@ fn role_badge_suffix(role: &str) -> &'static str {
 /// Overlay `#3A5CFF` Electric Cobalt Set-of-Mark bounding boxes and `0001..00NN` badges
 /// in-place on an already-decoded [`RgbaImage`] (zero PNG decode/re-encode roundtrip).
 pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
+    let _ = draw_som_markup_v2_rgba(canvas, elements, &SomRenderOptions::default());
+}
+
+fn estimate_box_halo_color(canvas: &RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32) -> Rgba<u8> {
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+    let samples = [
+        (x0.clamp(0, w - 1), y0.clamp(0, h - 1)),
+        (x1.clamp(0, w - 1), y0.clamp(0, h - 1)),
+        (x0.clamp(0, w - 1), y1.clamp(0, h - 1)),
+        (x1.clamp(0, w - 1), y1.clamp(0, h - 1)),
+    ];
+    let mut sum_luma = 0.0f32;
+    for &(sx, sy) in &samples {
+        let p = canvas.get_pixel(sx as u32, sy as u32);
+        sum_luma += 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+    }
+    if sum_luma / (samples.len() as f32) < 135.0 {
+        SOM_HALO_LIGHT
+    } else {
+        SOM_HALO_DARK
+    }
+}
+
+/// Adaptive SoM v2 renderer supporting compact `1..N` indexing, `InteractiveOnly` filtering,
+/// `covers_other` occlusion reporting, optional 1px adaptive contrast halos, and `focus_refs`.
+pub fn draw_som_markup_v2_rgba(
+    canvas: &mut RgbaImage,
+    elements: &[UiElement],
+    opts: &SomRenderOptions,
+) -> SomRenderReport {
     let (width, height) = (canvas.width() as i32, canvas.height() as i32);
     if width <= 0 || height <= 0 {
-        return;
+        return SomRenderReport::default();
     }
 
     let scale_f = (width.max(height) as f32 / 1360.0).clamp(0.75, 2.5);
@@ -367,6 +487,7 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
 
     let (mono, ko) = load_som_fonts();
     let mut box_coords: Vec<(&UiElement, i32, i32, i32, i32)> = Vec::new();
+    let mut skipped_count = 0usize;
 
     let is_switch_like = |el: &UiElement| -> bool {
         let role_lc = el.role.trim().to_ascii_lowercase();
@@ -386,6 +507,23 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
     };
 
     for el in elements {
+        if !opts.focus_refs.is_empty()
+            && !opts
+                .focus_refs
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&el.ref_id))
+        {
+            skipped_count += 1;
+            continue;
+        }
+        if opts.filter_mode == SomFilterMode::InteractiveOnly {
+            let interactive =
+                el.clickable || is_interactive_ui_role(&el.role) || is_switch_like(el);
+            if !interactive {
+                skipped_count += 1;
+                continue;
+            }
+        }
         let b = el.bounds;
         // Frame switch pills slightly further outward so Cobalt borders never obscure green/gray ON/OFF state.
         let extra = if is_switch_like(el) {
@@ -398,13 +536,29 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
         let x1 = (b.x + b.width + pad_box + extra).min(width - 2);
         let y1 = (b.y + b.height + pad_box + extra).min(height - 2);
         if x1 <= x0 + 4 || y1 <= y0 + 4 {
+            skipped_count += 1;
             continue;
+        }
+        if opts.contrast_halo {
+            let halo = estimate_box_halo_color(canvas, x0, y0, x1, y1);
+            stroke_rect(
+                canvas,
+                (x0 - 1).max(0),
+                (y0 - 1).max(0),
+                (x1 + 1).min(width - 1),
+                (y1 + 1).min(height - 1),
+                1,
+                halo,
+            );
         }
         stroke_rect(canvas, x0, y0, x1, y1, line_w, SOM_COBALT_LINE);
         box_coords.push((el, x0, y0, x1, y1));
     }
 
     let mut placed_tabs: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut placements: Vec<SomBadgePlacement> = Vec::with_capacity(box_coords.len());
+    let mut occluding_badge_count = 0usize;
+
     let overlaps_placed = |cand: (i32, i32, i32, i32), placed: &[(i32, i32, i32, i32)]| -> bool {
         let (cx0, cy0, cx1, cy1) = cand;
         placed.iter().any(|&(px0, py0, px1, py1)| {
@@ -435,7 +589,10 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
     for (own_idx, &(el, x0, y0, x1, y1)) in box_coords.iter().enumerate() {
         let digits: String = el.ref_id.chars().filter(|c| c.is_ascii_digit()).collect();
         let code = if let Ok(n) = digits.parse::<u32>() {
-            format!("{n:04}")
+            match opts.index_style {
+                SomIndexStyle::ZeroPadded4 => format!("{n:04}"),
+                SomIndexStyle::Compact => n.to_string(),
+            }
         } else {
             el.ref_id.to_ascii_uppercase()
         };
@@ -455,10 +612,14 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
         } else {
             String::new()
         };
-        let full_text = format!("{code} {clean_lbl}{role_suffix}")
-            .trim()
-            .to_string();
         let compact_text = code.clone();
+        let full_text = if opts.compact_badges {
+            compact_text.clone()
+        } else {
+            format!("{code} {clean_lbl}{role_suffix}")
+                .trim()
+                .to_string()
+        };
         let switch_state = if is_switch_like(el) {
             el.value
                 .as_deref()
@@ -498,9 +659,6 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
         let ty_bot_c = y1.min(height - ch_h - 1);
 
         let mut candidates = Vec::with_capacity(12);
-        // For toggle switches (and right-aligned switch-shaped pills), always prefer placing
-        // the ON/OFF state badge ("0018 OFF" / "0016 ON") ahead of plain numeric fallbacks:
-        // left gutter -> right gutter -> top -> bottom, so ON/OFF never gets silently dropped.
         if is_switch_like(el) && switch_state.is_some() {
             let cy_mid = ((y0 + y1) - swh) / 2;
             let ty_mid = cy_mid.clamp(1, (height - swh - 1).max(1));
@@ -605,8 +763,6 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
             chosen = Some((txt, cbox));
             break;
         }
-        // On total collision (e.g. dense icon rows/keypads), choose the candidate with minimum
-        // overlap area against already-placed badges instead of blindly painting over the first one.
         let (chosen_txt, chosen_box) = chosen.unwrap_or_else(|| {
             let mut best = (
                 compact_text.as_str(),
@@ -629,7 +785,44 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
             best
         });
 
+        let did_cover_other = covers_other(chosen_box, own_idx);
+        let did_overlap_badge = overlaps_placed(chosen_box, &placed_tabs);
+        if did_cover_other {
+            occluding_badge_count += 1;
+        }
         placed_tabs.push(chosen_box);
+        placements.push(SomBadgePlacement {
+            ref_id: el.ref_id.clone(),
+            badge_text: chosen_txt.to_string(),
+            badge_bounds: Bounds {
+                x: chosen_box.0,
+                y: chosen_box.1,
+                width: (chosen_box.2 - chosen_box.0).max(1),
+                height: (chosen_box.3 - chosen_box.1).max(1),
+            },
+            element_bounds: el.bounds,
+            covers_other: did_cover_other,
+            overlapped_badge: did_overlap_badge,
+        });
+
+        if opts.contrast_halo {
+            let halo = estimate_box_halo_color(
+                canvas,
+                chosen_box.0,
+                chosen_box.1,
+                chosen_box.2,
+                chosen_box.3,
+            );
+            stroke_rect(
+                canvas,
+                (chosen_box.0 - 1).max(0),
+                (chosen_box.1 - 1).max(0),
+                (chosen_box.2 + 1).min(width - 1),
+                (chosen_box.3 + 1).min(height - 1),
+                1,
+                halo,
+            );
+        }
         fill_rect(
             canvas,
             chosen_box.0,
@@ -649,6 +842,28 @@ pub fn draw_som_markup_rgba(canvas: &mut RgbaImage, elements: &[UiElement]) {
             ko.as_ref(),
         );
     }
+
+    SomRenderReport {
+        drawn_count: placements.len(),
+        skipped_count,
+        occluding_badge_count,
+        placements,
+    }
+}
+
+/// Overlay Adaptive SoM v2 markup onto PNG/JPEG bytes and return `(png_bytes, SomRenderReport)`.
+pub fn draw_som_markup_v2(
+    image_bytes: &[u8],
+    elements: &[UiElement],
+    opts: &SomRenderOptions,
+) -> VisionResult<(Vec<u8>, SomRenderReport)> {
+    let mut canvas = image::load_from_memory(image_bytes)?.to_rgba8();
+    let report = draw_som_markup_v2_rgba(&mut canvas, elements, opts);
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(canvas)
+        .to_rgb8()
+        .write_to(&mut out, ImageFormat::Png)?;
+    Ok((out.into_inner(), report))
 }
 
 /// Overlay `#3A5CFF` Electric Cobalt Set-of-Mark bounding boxes and `0001..00NN` badges
@@ -1075,5 +1290,61 @@ mod tests {
         assert_eq!(clamp_mcp_inline_max_dim(Some(3000), 1024), 1920);
         assert_eq!(clamp_mcp_inline_max_dim(Some(720), 1024), 720);
         assert_eq!(clamp_mcp_inline_max_dim(None, 1024), 1024);
+    }
+
+    #[test]
+    fn adaptive_som_v2_compact_indexing_interactive_only_and_covers_other() {
+        let png = synthetic_png(390, 844);
+        let els = vec![
+            UiElement::new(
+                "@e1",
+                "Static Heading",
+                Bounds {
+                    x: 20,
+                    y: 60,
+                    width: 240,
+                    height: 36,
+                },
+                "static_text",
+                Some(99.0),
+                "ax",
+            ),
+            UiElement::new(
+                "@e2",
+                "Submit",
+                Bounds {
+                    x: 40,
+                    y: 160,
+                    width: 120,
+                    height: 44,
+                },
+                "button",
+                Some(99.0),
+                "ax",
+            ),
+            UiElement::new(
+                "@e3",
+                "Cancel",
+                Bounds {
+                    x: 200,
+                    y: 160,
+                    width: 120,
+                    height: 44,
+                },
+                "button",
+                Some(99.0),
+                "ax",
+            ),
+        ];
+
+        let opts = SomRenderOptions::adaptive_v2_interactive();
+        let (out_png, report) = draw_som_markup_v2(&png, &els, &opts).unwrap();
+        assert_ne!(out_png, png);
+        assert_eq!(report.drawn_count, 2);
+        assert_eq!(report.skipped_count, 1);
+        assert_eq!(report.placements[0].badge_text, "2");
+        assert_eq!(report.placements[1].badge_text, "3");
+        assert!(!report.placements[0].covers_other);
+        assert!(!report.placements[1].covers_other);
     }
 }

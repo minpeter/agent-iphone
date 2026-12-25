@@ -1,0 +1,158 @@
+name: Offline (PNG+AX) Eval & Architecture Gate
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "8388608"
+
+jobs:
+  offline-eval:
+    name: Offline (PNG+AX) Eval & Vision v2 CI (Zero Hardware)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: offline-eval-ci
+
+      - name: Architecture Layer, Module Wiring & Anti-Stub Gate
+        run: python3 scripts/check-layers.py
+
+      - name: Vision v2 & Core Offline Unit Suites
+        run: |
+          cargo test -p agent-iphone-vision -- --test-threads=2
+          cargo test -p agent-iphone-core --lib glimpse_and_snap_point -- --test-threads=2
+
+      - name: Run Deterministic Offline (PNG+AX) Eval Harness
+        run: |
+          set -euo pipefail
+          DATASET_DIR="$(mktemp -d)"
+          trap 'rm -rf "${DATASET_DIR}"' EXIT
+          python3 - "${DATASET_DIR}" <<'PY'
+          import json, os, struct, sys, zlib
+
+          root = sys.argv[1]
+          sample_dir = os.path.join(root, "samples", "synth_settings_light")
+          os.makedirs(sample_dir, exist_ok=True)
+
+          def write_png(path, width, height, fill_rgb=(245, 246, 250)):
+              raw = bytearray()
+              r, g, b = fill_rgb
+              row = bytes([0] + [r, g, b] * width)
+              for _ in range(height):
+                  raw.extend(row)
+              def chunk(tag, data):
+                  return (
+                      struct.pack(">I", len(data))
+                      + tag
+                      + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                  )
+              ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+              png = (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+                  + chunk(b"IEND", b"")
+              )
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          w, h = 390, 844
+          write_png(os.path.join(sample_dir, "raw.png"), w, h)
+
+          gt = {
+              "image_width": w,
+              "image_height": h,
+              "mean_luma": 245.0,
+              "elements": [
+                  {"role": "button", "label": "Wi-Fi", "box": [20.0, 140.0, 370.0, 188.0]},
+                  {"role": "switch", "label": "Airplane Mode", "box": [20.0, 200.0, 370.0, 248.0]},
+                  {"role": "button", "label": "Bluetooth", "box": [20.0, 260.0, 370.0, 308.0]},
+              ],
+          }
+          with open(os.path.join(sample_dir, "gt_clean.json"), "w") as f:
+              json.dump(gt, f, indent=2)
+
+          ax = {
+              "width": float(w),
+              "height": float(h),
+              "apps": [
+                  {"name": "Settings", "pid": 100, "bundle_id": "com.apple.Preferences"}
+              ],
+              "element_count": 3,
+              "elements": [
+                  {
+                      "id": "ax-1",
+                      "role": "button",
+                      "label": "Wi-Fi",
+                      "identifier": "wifi_row",
+                      "frame": {"x": 20.0, "y": 140.0, "w": 350.0, "h": 48.0},
+                      "enabled": True,
+                      "traits": ["button"],
+                  },
+                  {
+                      "id": "ax-2",
+                      "role": "switch",
+                      "label": "Airplane Mode",
+                      "identifier": "airplane_toggle",
+                      "value": "0",
+                      "frame": {"x": 20.0, "y": 200.0, "w": 350.0, "h": 48.0},
+                      "enabled": True,
+                      "traits": ["switch"],
+                  },
+                  {
+                      "id": "ax-3",
+                      "role": "button",
+                      "label": "Bluetooth",
+                      "identifier": "bluetooth_row",
+                      "frame": {"x": 20.0, "y": 260.0, "w": 350.0, "h": 48.0},
+                      "enabled": True,
+                      "traits": ["button"],
+                  },
+              ],
+          }
+          with open(os.path.join(sample_dir, "ax_normalized.json"), "w") as f:
+              json.dump(ax, f, indent=2)
+
+          meta = {
+              "sample_id": "synth_settings_light",
+              "source": "ci_synthetic",
+              "form_factor": "iphone",
+              "theme": "light",
+              "app_bundle": "com.apple.Preferences",
+          }
+          with open(os.path.join(sample_dir, "meta.json"), "w") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+          cargo run -p agent-iphone-core --example offline_eval -- "${DATASET_DIR}"
+          python3 - "${DATASET_DIR}/eval_baseline.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              report = json.load(f)
+          overall = report["overall"]
+          assert report["total_samples"] >= 1, f"expected >=1 sample, got {report}"
+          assert overall["fused_recall_iou50"] >= 99.0, f"AX+Vision fusion recall regressed: {overall}"
+          assert overall["fused_unlabeled_icons"] == 0, f"unexpected unlabeled icons: {overall}"
+          print(f"Offline (PNG+AX) eval gate PASSED: {overall}")
+          PY
+
+      - name: Validate Packaging Scripts & Launchers
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/install.sh
+          scripts/install.sh --version v0.4.33 --dry-run
+          node --check packaging/npm/bin/agent-iphone.js

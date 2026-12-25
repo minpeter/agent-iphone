@@ -1,0 +1,38 @@
+{
+  "name": "agent-iphone",
+  "version": "0.4.33",
+  "description": "Thin npm launcher for the native Rust agent-iphone CLI and MCP server with fail-closed SHA-256 verification.",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/minpeter/agent-iphone.git"
+  },
+  "homepage": "https://github.com/minpeter/agent-iphone",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "agent-iphone": "bin/agent-iphone.js",
+    "agent-iphone-mcp": "bin/agent-iphone.js"
+  },
+  "files": [
+    "bin/agent-iphone.js"
+  ],
+  "keywords": [
+    "iphone",
+    "ios",
+    "automation",
+    "mcp",
+    "ai-agent",
+    "rust"
+  ],
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
+}

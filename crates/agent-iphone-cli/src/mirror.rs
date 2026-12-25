@@ -15,6 +15,7 @@
 //! dependencies.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -303,25 +304,37 @@ pub struct MirrorState {
     pub active_clients: AtomicUsize,
     pub frame_interval: Duration,
     pub allow_remote_approval: bool,
+    pub session_dir: Option<PathBuf>,
     token: String,
 }
 
 impl MirrorState {
     #[allow(dead_code)]
     pub fn new(client: Arc<PhoneClient>, fps: u8) -> Self {
-        Self::with_options(client, fps, None, false)
+        Self::with_studio_options(client, fps, None, false, None)
     }
 
     #[allow(dead_code)]
     pub fn with_token(client: Arc<PhoneClient>, fps: u8, token: Option<String>) -> Self {
-        Self::with_options(client, fps, token, false)
+        Self::with_studio_options(client, fps, token, false, None)
     }
 
+    #[allow(dead_code)]
     pub fn with_options(
         client: Arc<PhoneClient>,
         fps: u8,
         token: Option<String>,
         allow_remote_approval: bool,
+    ) -> Self {
+        Self::with_studio_options(client, fps, token, allow_remote_approval, None)
+    }
+
+    pub fn with_studio_options(
+        client: Arc<PhoneClient>,
+        fps: u8,
+        token: Option<String>,
+        allow_remote_approval: bool,
+        session_dir: Option<PathBuf>,
     ) -> Self {
         let clamped_fps = fps.clamp(1, 30);
         let effective_token = token
@@ -339,6 +352,7 @@ impl MirrorState {
             active_clients: AtomicUsize::new(0),
             frame_interval: Duration::from_millis(1000 / u64::from(clamped_fps)),
             allow_remote_approval,
+            session_dir,
             token: effective_token,
         }
     }
@@ -430,6 +444,7 @@ impl MirrorState {
 }
 
 /// Bind and run the Web Live Mirror HTTP + WebSocket server (strictly loopback-only).
+#[allow(dead_code)]
 pub async fn serve_mirror(
     client: Arc<PhoneClient>,
     bind_addr: SocketAddr,
@@ -460,12 +475,26 @@ fn validate_mirror_remote_approval_env(
 
 /// Bind and run the Web Live Mirror HTTP + WebSocket server with optional out-of-band
 /// mobile/remote WebAuthn Passkey approval mode (`allow_remote_approval`).
+#[allow(dead_code)]
 pub async fn serve_mirror_with_options(
     client: Arc<PhoneClient>,
     bind_addr: SocketAddr,
     fps: u8,
     token: Option<String>,
     allow_remote_approval: bool,
+) -> Result<()> {
+    serve_studio_with_options(client, bind_addr, fps, token, allow_remote_approval, None).await
+}
+
+/// Bind and run the Interactive Local Studio (`agent-iphone studio` / `serve-mirror`) server
+/// with optional trajectory session directory attachment for step scrubbing.
+pub async fn serve_studio_with_options(
+    client: Arc<PhoneClient>,
+    bind_addr: SocketAddr,
+    fps: u8,
+    token: Option<String>,
+    allow_remote_approval: bool,
+    session_dir: Option<PathBuf>,
 ) -> Result<()> {
     client
         .verify_operator_lineage()
@@ -485,21 +514,22 @@ pub async fn serve_mirror_with_options(
     }
     let listener = TcpListener::bind(bind_addr).await?;
     let local = listener.local_addr()?;
-    let state = Arc::new(MirrorState::with_options(
+    let state = Arc::new(MirrorState::with_studio_options(
         client,
         fps,
         token,
         allow_remote_approval,
+        session_dir,
     ));
     if allow_remote_approval {
         eprintln!(
-            "agent-iphone web live mirror listening at http://{local}/?token={} (mobile passkey approvals: http://{local}/approve?token={}, remote_approval=ENABLED, passkey required for non-loopback)",
+            "agent-iphone studio & web live mirror listening at http://{local}/?token={} (mobile passkey approvals: http://{local}/approve?token={}, remote_approval=ENABLED, passkey required for non-loopback)",
             state.token(),
             state.token()
         );
     } else {
         eprintln!(
-            "agent-iphone web live mirror listening at http://{local}/?token={} (WS /stream, PFWS v1)",
+            "agent-iphone studio & web live mirror listening at http://{local}/?token={} (WS /stream, PFWS v1)",
             state.token()
         );
     }
@@ -1273,6 +1303,7 @@ async fn handle_mirror_conn(
                 "takeover": state.client.takeover_guard().status(),
                 "pending_say": state.client.steering().pending_count(),
                 "pending_approvals": state.client.approval_broker().list_pending().len(),
+                "studio_session_attached": state.session_dir.is_some() || state.client.trajectory_status().root_dir.is_some(),
             });
             write_http(
                 &mut stream,
@@ -1282,6 +1313,243 @@ async fn handle_mirror_conn(
                 serde_json::to_string(&payload)?.as_bytes(),
             )
             .await?;
+        }
+        ("GET", "/api/elements") => {
+            if state.curtain.is_active() {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "curtain_active": true,
+                    "redacted": true,
+                    "width": 0,
+                    "height": 0,
+                    "element_count": 0,
+                    "elements": [],
+                });
+                write_http(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&payload)?.as_bytes(),
+                )
+                .await?;
+                return Ok(());
+            }
+            let (width_pt, height_pt) = resolve_device_point_dimensions(&state.client).await;
+            let obs_opts = agent_iphone_core::ObserveOptions {
+                include_image: false,
+                som: false,
+                ..Default::default()
+            };
+            match state.client.observe(&obs_opts).await {
+                Ok(obs) => {
+                    let items: Vec<Value> = obs
+                        .elements
+                        .iter()
+                        .map(|el| {
+                            let selector = build_studio_selector(el);
+                            let safe_value = if el.role.eq_ignore_ascii_case("securetextfield")
+                                || el.role.eq_ignore_ascii_case("secure_textfield")
+                            {
+                                Some("<redacted>".to_string())
+                            } else {
+                                el.value.clone()
+                            };
+                            serde_json::json!({
+                                "ref": el.ref_id,
+                                "label": el.label,
+                                "role": el.role,
+                                "identifier": el.identifier,
+                                "value": safe_value,
+                                "enabled": el.enabled,
+                                "bounds": {
+                                    "x": el.bounds.x,
+                                    "y": el.bounds.y,
+                                    "width": el.bounds.width,
+                                    "height": el.bounds.height,
+                                },
+                                "center": {
+                                    "x": el.center.x,
+                                    "y": el.center.y,
+                                },
+                                "selector": selector,
+                                "tap_command": format!("agent-iphone tap {}", el.ref_id),
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "curtain_active": false,
+                        "redacted": false,
+                        "observation_id": obs.observation_id,
+                        "width": obs.geometry.width,
+                        "height": obs.geometry.height,
+                        "width_pt": width_pt,
+                        "height_pt": height_pt,
+                        "element_count": items.len(),
+                        "elements": items,
+                    });
+                    write_http(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        serde_json::to_string(&payload)?.as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "code": err.code(),
+                        "error": err.to_string(),
+                        "elements": [],
+                    });
+                    write_http(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "application/json",
+                        serde_json::to_string(&payload)?.as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/api/lock") => {
+            let (policy_paused, pause_reason) = state.client.policy().is_paused();
+            let estop_val = state
+                .client
+                .estop_status()
+                .ok()
+                .and_then(|s| serde_json::to_value(s).ok())
+                .unwrap_or_else(|| serde_json::json!({ "active": false }));
+            let lock_val = match state
+                .client
+                .control_lock("status", None, None, None, None, false)
+                .await
+            {
+                Ok(resp) => serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "code": err.code(),
+                    "error": err.to_string(),
+                }),
+            };
+            let payload = serde_json::json!({
+                "ok": true,
+                "paused": state.paused.load(Ordering::Acquire) || policy_paused,
+                "pause_reason": pause_reason,
+                "curtain_active": state.curtain.is_active(),
+                "takeover": state.client.takeover_guard().status(),
+                "estop": estop_val,
+                "control_lock": lock_val,
+            });
+            write_http(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                serde_json::to_string(&payload)?.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/api/actions") => {
+            let recent = state.client.journal().recent(50);
+            let actions: Vec<Value> = recent
+                .into_iter()
+                .filter_map(|entry| serde_json::to_value(entry).ok())
+                .map(|v| agent_iphone_core::redact_trajectory_value(&v))
+                .collect();
+            let payload = serde_json::json!({
+                "ok": true,
+                "count": actions.len(),
+                "actions": actions,
+            });
+            write_http(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                serde_json::to_string(&payload)?.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/api/trajectories") => {
+            let effective_dir = state
+                .session_dir
+                .clone()
+                .or_else(|| state.client.trajectory_status().root_dir.map(PathBuf::from));
+            let requested_session = extract_query_param(query, "session");
+            let payload = load_studio_trajectory_payload(
+                effective_dir.as_deref(),
+                requested_session,
+                state.curtain.is_active(),
+            );
+            write_http(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                serde_json::to_string(&payload)?.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/api/trajectories/artifact") => {
+            if state.curtain.is_active() {
+                write_http(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "application/json",
+                    br#"{"ok":false,"code":"PRIVACY_CURTAIN_ACTIVE","error":"Privacy Curtain is active; trajectory artifacts are fail-closed redacted"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            let effective_dir = state
+                .session_dir
+                .clone()
+                .or_else(|| state.client.trajectory_status().root_dir.map(PathBuf::from));
+            let Some(base_dir) = effective_dir else {
+                write_http(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    br#"{"ok":false,"error":"no trajectory session directory attached"}"#,
+                )
+                .await?;
+                return Ok(());
+            };
+            let Some(name) = extract_query_param(query, "name") else {
+                write_http(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"missing 'name' query parameter"}"#,
+                )
+                .await?;
+                return Ok(());
+            };
+            let requested_session = extract_query_param(query, "session");
+            match read_confined_trajectory_artifact(&base_dir, requested_session, name) {
+                Ok((content_type, bytes)) => {
+                    write_http(&mut stream, 200, "OK", content_type, &bytes).await?;
+                }
+                Err((status, reason, msg)) => {
+                    let payload = serde_json::json!({ "ok": false, "error": msg });
+                    write_http(
+                        &mut stream,
+                        status,
+                        reason,
+                        "application/json",
+                        serde_json::to_string(&payload)?.as_bytes(),
+                    )
+                    .await?;
+                }
+            }
         }
         ("GET", "/api/passkeys") => {
             if let Err(err) = state.client.verify_operator_lineage() {
@@ -3202,31 +3470,300 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
+fn build_studio_selector(el: &agent_iphone_core::UiElement) -> String {
+    if let Some(ref id) = el.identifier {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return format!("id={trimmed}");
+        }
+    }
+    let label = el.label.trim();
+    if !label.is_empty() && !label.eq_ignore_ascii_case("ICON") {
+        let safe = label.replace('"', "\\\"");
+        return format!("label=\"{safe}\"");
+    }
+    el.ref_id.clone()
+}
+
+fn is_safe_single_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains("..")
+        && !s.contains('\0')
+        && s != "."
+}
+
+fn session_jsonl_path(dir: &Path) -> Option<PathBuf> {
+    let traj = dir.join("trajectory.jsonl");
+    if traj.is_file() {
+        return Some(traj);
+    }
+    let steps = dir.join("steps.jsonl");
+    if steps.is_file() {
+        return Some(steps);
+    }
+    None
+}
+
+fn resolve_attached_trajectory_session_dir(
+    base: &Path,
+    requested_session: Option<&str>,
+) -> Option<(PathBuf, Vec<String>)> {
+    if !base.is_dir() {
+        return None;
+    }
+    if session_jsonl_path(base).is_some() || base.join("manifest.json").is_file() {
+        let name = base
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session")
+            .to_string();
+        return Some((base.to_path_buf(), vec![name]));
+    }
+    let mut sessions = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && !p.is_symlink()
+                && (session_jsonl_path(&p).is_some() || p.join("manifest.json").is_file())
+                && let Some(name) = entry.file_name().to_str()
+                && is_safe_single_segment(name)
+            {
+                sessions.push(name.to_string());
+            }
+        }
+    }
+    sessions.sort();
+    sessions.reverse();
+    if sessions.is_empty() {
+        return None;
+    }
+    let chosen = requested_session
+        .map(str::trim)
+        .filter(|s| is_safe_single_segment(s) && sessions.iter().any(|x| x == s))
+        .unwrap_or(sessions[0].as_str());
+    Some((base.join(chosen), sessions))
+}
+
+fn extract_step_artifact_name(step: &Value) -> Option<String> {
+    let candidates = [
+        step.get("screenshot_artifact").and_then(Value::as_str),
+        step.get("artifact").and_then(Value::as_str),
+        step.get("artifacts")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| {
+                item.as_str()
+                    .or_else(|| item.get("path").and_then(Value::as_str))
+                    .or_else(|| item.get("file").and_then(Value::as_str))
+            }),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let file_name = Path::new(raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw);
+        let lower = file_name.to_ascii_lowercase();
+        if is_safe_single_segment(file_name)
+            && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
+        {
+            return Some(file_name.to_string());
+        }
+    }
+    None
+}
+
+fn load_studio_trajectory_payload(
+    base: Option<&Path>,
+    requested_session: Option<&str>,
+    curtain_active: bool,
+) -> Value {
+    let Some(base_dir) = base else {
+        return serde_json::json!({
+            "ok": true,
+            "attached": false,
+            "curtain_active": curtain_active,
+            "sessions": [],
+            "step_count": 0,
+            "steps": [],
+        });
+    };
+    let Some((session_dir, sessions)) =
+        resolve_attached_trajectory_session_dir(base_dir, requested_session)
+    else {
+        return serde_json::json!({
+            "ok": true,
+            "attached": false,
+            "curtain_active": curtain_active,
+            "sessions": [],
+            "step_count": 0,
+            "steps": [],
+        });
+    };
+    let active_session = session_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session")
+        .to_string();
+    if curtain_active {
+        return serde_json::json!({
+            "ok": true,
+            "attached": true,
+            "curtain_active": true,
+            "redacted": true,
+            "active_session": active_session,
+            "sessions": sessions,
+            "step_count": 0,
+            "steps": [],
+        });
+    }
+    let manifest: Option<Value> = std::fs::read_to_string(session_dir.join("manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|v| agent_iphone_core::redact_trajectory_value(&v));
+    let artifacts_dir = session_dir.join("artifacts");
+    let mut steps: Vec<Value> = Vec::new();
+    if let Some(jsonl_path) = session_jsonl_path(&session_dir)
+        && let Ok(raw_lines) = std::fs::read_to_string(&jsonl_path)
+    {
+        for (idx, line) in raw_lines.lines().take(500).enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                let mut scrubbed = agent_iphone_core::redact_trajectory_value(&parsed);
+                let artifact_name = extract_step_artifact_name(&scrubbed)
+                    .filter(|name| artifacts_dir.join(name).is_file());
+                if let Some(obj) = scrubbed.as_object_mut() {
+                    if !obj.contains_key("seq") {
+                        obj.insert("seq".into(), Value::from((idx + 1) as u64));
+                    }
+                    if let Some(ref name) = artifact_name {
+                        obj.insert("artifact_name".into(), Value::String(name.clone()));
+                    }
+                }
+                steps.push(scrubbed);
+            }
+        }
+    }
+    serde_json::json!({
+        "ok": true,
+        "attached": true,
+        "curtain_active": false,
+        "redacted": false,
+        "active_session": active_session,
+        "sessions": sessions,
+        "manifest": manifest,
+        "step_count": steps.len(),
+        "steps": steps,
+    })
+}
+
+fn read_confined_trajectory_artifact(
+    base: &Path,
+    requested_session: Option<&str>,
+    name: &str,
+) -> Result<(&'static str, Vec<u8>), (u16, &'static str, &'static str)> {
+    const MAX_ARTIFACT_BYTES: u64 = 10 * 1024 * 1024;
+    if !is_safe_single_segment(name) {
+        return Err((400, "Bad Request", "invalid artifact filename"));
+    }
+    let lower = name.to_ascii_lowercase();
+    let content_type = if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        return Err((400, "Bad Request", "unsupported artifact image extension"));
+    };
+    let Some((session_dir, _)) = resolve_attached_trajectory_session_dir(base, requested_session)
+    else {
+        return Err((404, "Not Found", "trajectory session not found"));
+    };
+    let artifacts_root = session_dir.join("artifacts");
+    let canonical_root = std::fs::canonicalize(&artifacts_root)
+        .map_err(|_| (404, "Not Found", "artifacts directory not found"))?;
+    let target = artifacts_root.join(name);
+    let canonical_target =
+        std::fs::canonicalize(&target).map_err(|_| (404, "Not Found", "artifact not found"))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err((403, "Forbidden", "artifact path escapes session directory"));
+    }
+    let meta = std::fs::metadata(&canonical_target)
+        .map_err(|_| (404, "Not Found", "artifact metadata unavailable"))?;
+    if !meta.is_file() || meta.len() > MAX_ARTIFACT_BYTES {
+        return Err((413, "Payload Too Large", "artifact exceeds 10 MiB limit"));
+    }
+    let bytes = std::fs::read(&canonical_target)
+        .map_err(|_| (500, "Internal Server Error", "failed to read artifact"))?;
+    Ok((content_type, bytes))
+}
+
 const MIRROR_HTML_TEMPLATE: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>agent-iphone Live Mirror</title>
+<title>agent-iphone Studio &amp; Live Mirror</title>
 <style>
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f1117; color: #eef2ff; display: flex; flex-direction: column; align-items: center; padding: 16px; }
-  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; justify-content: center; max-width: 720px; }
-  button { border: 0; border-radius: 8px; padding: 9px 13px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f1117; color: #eef2ff; display: flex; flex-direction: column; align-items: center; padding: 14px; gap: 10px; }
+  .lock-banner { width: 100%; max-width: 1020px; display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; border: 1px solid #2b3347; background: #151924; box-sizing: border-box; font-size: 13px; }
+  .lock-banner.paused { border-color: #ef4444; background: rgba(127,29,29,0.28); }
+  .lock-banner.curtain-on { border-color: #3a5cff; }
+  .banner-group { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .indicator-pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e2433; color: #cbd5e1; }
+  .indicator-pill.ok { background: #064e3b; color: #a7f3d0; }
+  .indicator-pill.warn { background: #78350f; color: #fde68a; }
+  .indicator-pill.danger { background: #7f1d1d; color: #fecaca; }
+  .indicator-pill.curtain { background: #1e3a8a; color: #bfdbfe; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; max-width: 1020px; }
+  button { border: 0; border-radius: 8px; padding: 8px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   .takeover { background: #ef4444; color: #fff; }
   .resume { background: #10b981; color: #fff; }
   .curtain { background: #3a5cff; color: #fff; }
   .passkey-btn { background: #7c3aed; color: #fff; }
   .send-btn { background: #6366f1; color: #fff; }
-  .key-btn { background: #263047; color: #eef2ff; padding: 8px 10px; }
+  .key-btn { background: #263047; color: #eef2ff; padding: 7px 10px; }
   .approve-btn { background: #10b981; color: #fff; padding: 8px 12px; }
   .reject-btn { background: #ef4444; color: #fff; padding: 8px 12px; }
   .pill { padding: 6px 10px; border-radius: 999px; background: #1e2433; font-size: 12px; }
   .passkey-badge { padding: 6px 10px; border-radius: 999px; background: #2e1f4d; color: #d8b4fe; font-size: 12px; border: 1px solid #6d28d9; }
   .check-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: #1e2433; font-size: 12px; cursor: pointer; }
+  .studio-grid { width: 100%; max-width: 1020px; display: flex; gap: 16px; align-items: flex-start; justify-content: center; flex-wrap: wrap; }
+  .studio-left { display: flex; flex-direction: column; align-items: center; }
+  .studio-right { flex: 1; min-width: 300px; max-width: 580px; display: flex; flex-direction: column; gap: 12px; }
+  .panel { background: #151924; border: 1px solid #2b3347; border-radius: 14px; padding: 12px; box-sizing: border-box; }
+  .panel h3 { margin: 0 0 8px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; display: flex; justify-content: space-between; align-items: center; }
   .stage { width: 390px; min-height: 680px; border: 2px solid #2b3347; border-radius: 18px; background: #151924; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; touch-action: none; user-select: none; }
   .stage.takeover-active { border-color: #ef4444; box-shadow: 0 0 0 2px rgba(239,68,68,0.28); cursor: crosshair; }
   #frame, #hevcCanvas { max-width: 100%; max-height: 82vh; display: block; touch-action: none; }
+  #somOverlaySvg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 14; pointer-events: none; display: none; }
+  #somOverlaySvg.interactive { pointer-events: auto; display: block; }
+  .som-box { fill: rgba(56,189,248,0.08); stroke: rgba(56,189,248,0.75); stroke-width: 1.5; cursor: pointer; transition: fill 0.1s ease, stroke 0.1s ease; }
+  .som-box:hover, .som-box.selected { fill: rgba(251,191,36,0.22); stroke: #fbbf24; stroke-width: 2.5; }
+  .som-badge-bg { fill: #1d4ed8; }
+  .som-badge-text { fill: #fff; font-size: 10px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; pointer-events: none; }
+  .inspector-kv { display: grid; grid-template-columns: 84px 1fr; gap: 6px 8px; font-size: 12px; margin-bottom: 10px; }
+  .inspector-kv .k { color: #94a3b8; }
+  .inspector-kv .v { color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .copy-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .action-feed { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+  .action-row { display: flex; justify-content: space-between; gap: 8px; padding: 7px 9px; border-radius: 8px; background: #0f1117; border: 1px solid #22293b; }
+  .action-row.err { border-color: #7f1d1d; }
+  .action-method { font-weight: 600; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .action-meta { color: #94a3b8; font-size: 11px; }
+  .scrubber { width: 100%; max-width: 1020px; display: none; flex-direction: column; gap: 10px; }
+  .scrubber.visible { display: flex; }
+  .scrubber-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .scrubber-controls input[type="range"] { flex: 1; min-width: 180px; }
+  .scrubber-body { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  #stepArtifactImg { max-height: 220px; border-radius: 10px; border: 1px solid #2b3347; display: none; }
+  #stepMeta { flex: 1; min-width: 240px; margin: 0; padding: 10px; border-radius: 8px; background: #0f1117; color: #cbd5e1; font-size: 11px; max-height: 220px; overflow: auto; }
   .touch-ripple { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 999px; border: 2px solid #38bdf8; background: rgba(56,189,248,0.25); pointer-events: none; z-index: 15; animation: rippleFade 0.45s ease-out forwards; }
   @keyframes rippleFade { from { transform: scale(0.5); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
   #curtainBanner { display: none; position: absolute; inset: 0; background: rgba(15,17,23,0.95); align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; z-index: 18; }
@@ -3241,16 +3778,28 @@ const MIRROR_HTML_TEMPLATE: &str = r#"<!doctype html>
   .takeover-row input { flex: 1; padding: 9px 10px; border-radius: 8px; border: 1px solid #2b3347; background: #0f1117; color: #eef2ff; font-size: 13px; }
   .steer-bar { width: 390px; display: flex; gap: 8px; margin-top: 10px; }
   .steer-bar input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #2b3347; background: #151924; color: #eef2ff; font-size: 14px; }
-  .token-bar { width: 390px; display: none; gap: 8px; margin-bottom: 12px; }
+  .token-bar { width: 390px; display: none; gap: 8px; margin-bottom: 4px; }
   .token-bar input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #f59e0b; background: #151924; color: #eef2ff; font-size: 14px; }
-  #steerStatus { width: 390px; margin-top: 6px; font-size: 12px; color: #94a3b8; min-height: 16px; }
+  #steerStatus { width: 100%; max-width: 1020px; font-size: 12px; color: #94a3b8; min-height: 16px; text-align: center; }
 </style>
 </head>
 <body>
+  <div id="studioLockBanner" class="lock-banner">
+    <div class="banner-group">
+      <strong>agent-iphone Studio</strong>
+      <span id="lockHolderPill" class="indicator-pill">Lock: unlocked</span>
+      <span id="takeoverStatePill" class="indicator-pill ok">AI Ready</span>
+    </div>
+    <div class="banner-group">
+      <span id="curtainIndicator" class="indicator-pill">Privacy Curtain: OFF (Fail-Closed Ready)</span>
+    </div>
+  </div>
   <div class="toolbar">
     <button class="takeover" onclick="takeOver()">One-Click Take Over</button>
     <button class="resume" onclick="resumeAi()">Resume AI</button>
     <button class="curtain" onclick="toggleCurtain()">Privacy Curtain</button>
+    <label class="check-pill"><input id="somOverlayToggle" type="checkbox" onchange="toggleSomOverlay()" /> AX/SoM Overlay</label>
+    <button class="key-btn" type="button" onclick="refreshElements()">Refresh Elements</button>
     <button class="passkey-btn" onclick="registerPasskey()">Register Passkey</button>
     <button class="passkey-btn" onclick="mintEnrollmentInvite()">Phone Enrollment Code</button>
     <span id="passkeyBadge" class="passkey-badge">Passkey (Face ID / Touch ID): 0</span>
@@ -3261,34 +3810,96 @@ const MIRROR_HTML_TEMPLATE: &str = r#"<!doctype html>
     <input id="tokenInput" type="password" placeholder="Paste mirror auth token…" autocomplete="off" />
     <button class="send-btn" type="submit">Connect</button>
   </form>
-  <div id="stage" class="stage">
-    <img id="frame" alt="iPhone Live Mirror" draggable="false" />
-    <canvas id="hevcCanvas" style="max-width:100%;max-height:82vh;display:none;"></canvas>
-    <div id="curtainBanner">Privacy Curtain Active — Screen Redacted</div>
-    <div id="approvalOverlay" aria-live="polite"></div>
-  </div>
-  <div id="takeoverBar" class="takeover-bar">
-    <form class="takeover-row" onsubmit="sendTakeoverText(event)">
-      <input id="takeoverText" type="text" placeholder="Type on iPhone (active during Human Take Over)…" autocomplete="off" disabled />
-      <button id="takeoverSendBtn" class="send-btn" type="submit" disabled>Send</button>
-    </form>
-    <div class="takeover-row">
-      <button id="btnHome" class="key-btn" type="button" onclick="sendTakeoverInput({action:'home'})" disabled>Home</button>
-      <button id="btnLock" class="key-btn" type="button" onclick="sendTakeoverInput({action:'lock'})" disabled>Lock</button>
-      <button id="btnBackspace" class="key-btn" type="button" onclick="sendTakeoverInput({action:'press_key',key:'Backspace'})" disabled>Backspace</button>
-      <button id="btnEnter" class="key-btn" type="button" onclick="sendTakeoverInput({action:'press_key',key:'Enter'})" disabled>Enter</button>
+  <div class="studio-grid">
+    <div class="studio-left">
+      <div id="stage" class="stage">
+        <img id="frame" alt="iPhone Live Mirror" draggable="false" />
+        <canvas id="hevcCanvas" style="max-width:100%;max-height:82vh;display:none;"></canvas>
+        <svg id="somOverlaySvg" preserveAspectRatio="none"></svg>
+        <div id="curtainBanner">Privacy Curtain Active — Screen Redacted</div>
+        <div id="approvalOverlay" aria-live="polite"></div>
+      </div>
+      <div id="takeoverBar" class="takeover-bar">
+        <form class="takeover-row" onsubmit="sendTakeoverText(event)">
+          <input id="takeoverText" type="text" placeholder="Type on iPhone (active during Human Take Over)…" autocomplete="off" disabled />
+          <button id="takeoverSendBtn" class="send-btn" type="submit" disabled>Send</button>
+        </form>
+        <div class="takeover-row">
+          <button id="btnHome" class="key-btn" type="button" onclick="sendTakeoverInput({action:'home'})" disabled>Home</button>
+          <button id="btnLock" class="key-btn" type="button" onclick="sendTakeoverInput({action:'lock'})" disabled>Lock</button>
+          <button id="btnBackspace" class="key-btn" type="button" onclick="sendTakeoverInput({action:'press_key',key:'Backspace'})" disabled>Backspace</button>
+          <button id="btnEnter" class="key-btn" type="button" onclick="sendTakeoverInput({action:'press_key',key:'Enter'})" disabled>Enter</button>
+        </div>
+      </div>
+      <form id="steerForm" class="steer-bar" onsubmit="sendSteer(event)">
+        <input id="steerInput" type="text" placeholder="Steer agent mid-run (/api/say)…" autocomplete="off" />
+        <button class="send-btn" type="submit">Say</button>
+      </form>
+    </div>
+    <div id="studioSidePanel" class="studio-right">
+      <div id="elementInspector" class="panel">
+        <h3>Element Inspector <span id="elementCountBadge" class="action-meta">0 elements</span></h3>
+        <div id="inspectorEmpty" class="action-meta">Enable <strong>AX/SoM Overlay</strong> and click any highlighted element to inspect and copy <code>@eN</code>, selector, or coordinates.</div>
+        <div id="inspectorBody" style="display:none;">
+          <div class="inspector-kv">
+            <div class="k">Ref</div><div id="insRef" class="v"></div>
+            <div class="k">Role / Label</div><div id="insLabel" class="v"></div>
+            <div class="k">Selector</div><div id="insSelector" class="v"></div>
+            <div class="k">Coords</div><div id="insCoords" class="v"></div>
+            <div class="k">CLI Tap</div><div id="insTapCmd" class="v"></div>
+          </div>
+          <div class="copy-row">
+            <button class="key-btn" type="button" onclick="copyInspectorField('ref')">Copy @eN</button>
+            <button class="key-btn" type="button" onclick="copyInspectorField('selector')">Copy Selector</button>
+            <button class="key-btn" type="button" onclick="copyInspectorField('coords')">Copy Coords</button>
+            <button class="send-btn" type="button" onclick="copyInspectorField('tap_command')">Copy CLI</button>
+          </div>
+        </div>
+      </div>
+      <div id="actionFeedPanel" class="panel">
+        <h3>Live Action Feed <span id="actionFeedCount" class="action-meta">0 recent</span></h3>
+        <div id="actionFeedList" class="action-feed">
+          <div class="action-meta">No recorded actions yet.</div>
+        </div>
+      </div>
     </div>
   </div>
-  <form id="steerForm" class="steer-bar" onsubmit="sendSteer(event)">
-    <input id="steerInput" type="text" placeholder="Steer agent mid-run (/api/say)…" autocomplete="off" />
-    <button class="send-btn" type="submit">Say</button>
-  </form>
+  <div id="trajectoryScrubber" class="panel scrubber">
+    <h3>Trajectory Step Scrubber <span id="scrubberSummary" class="action-meta">No session attached</span></h3>
+    <div class="scrubber-controls">
+      <button id="stepPrevBtn" class="key-btn" type="button" onclick="scrubStepDelta(-1)">Prev</button>
+      <input id="stepSlider" type="range" min="0" max="0" value="0" oninput="renderScrubberStep(Number(this.value))" />
+      <button id="stepNextBtn" class="key-btn" type="button" onclick="scrubStepDelta(1)">Next</button>
+      <span id="stepPositionLabel" class="pill">Step 0 / 0</span>
+    </div>
+    <div class="scrubber-body">
+      <img id="stepArtifactImg" alt="Trajectory step artifact" />
+      <pre id="stepMeta"></pre>
+    </div>
+  </div>
   <div id="steerStatus"></div>
 <script>
 let mirrorToken = (new URLSearchParams(window.location.search).get('token') || '').trim();
 const statusPill = document.getElementById('statusPill');
 const passkeyBadge = document.getElementById('passkeyBadge');
 const usePasskeyToggle = document.getElementById('usePasskeyToggle');
+const studioLockBanner = document.getElementById('studioLockBanner');
+const lockHolderPill = document.getElementById('lockHolderPill');
+const takeoverStatePill = document.getElementById('takeoverStatePill');
+const curtainIndicator = document.getElementById('curtainIndicator');
+const somOverlayToggle = document.getElementById('somOverlayToggle');
+const somOverlaySvg = document.getElementById('somOverlaySvg');
+const elementCountBadge = document.getElementById('elementCountBadge');
+const inspectorEmpty = document.getElementById('inspectorEmpty');
+const inspectorBody = document.getElementById('inspectorBody');
+const actionFeedList = document.getElementById('actionFeedList');
+const actionFeedCount = document.getElementById('actionFeedCount');
+const trajectoryScrubber = document.getElementById('trajectoryScrubber');
+const scrubberSummary = document.getElementById('scrubberSummary');
+const stepSlider = document.getElementById('stepSlider');
+const stepPositionLabel = document.getElementById('stepPositionLabel');
+const stepArtifactImg = document.getElementById('stepArtifactImg');
+const stepMeta = document.getElementById('stepMeta');
 const tokenForm = document.getElementById('tokenForm');
 const tokenInput = document.getElementById('tokenInput');
 const stageEl = document.getElementById('stage');
@@ -3316,15 +3927,274 @@ let hevcDecoder = null;
 let hevcCodecString = null;
 let forceJpegMode = false;
 let isPaused = false;
+let curtainActive = false;
 let deviceWidthPt = 393;
 let deviceHeightPt = 852;
 let passkeyCount = 0;
 let remoteApprovalMode = false;
 let pointerState = null;
 let lastWheelTs = 0;
+let studioElements = [];
+let studioImgWidth = 393;
+let studioImgHeight = 852;
+let selectedElement = null;
+let trajectorySteps = [];
+let activeTrajectorySession = null;
 const viewerId = (typeof crypto !== 'undefined' && crypto.randomUUID)
   ? crypto.randomUUID()
   : (String(Date.now()) + '-' + Math.random().toString(16).slice(2, 10));
+
+function updateCurtainUi(active) {
+  curtainActive = Boolean(active);
+  studioLockBanner.classList.toggle('curtain-on', curtainActive);
+  curtainIndicator.textContent = curtainActive
+    ? 'Privacy Curtain: ACTIVE (Fail-Closed Redacted)'
+    : 'Privacy Curtain: OFF (Fail-Closed Ready)';
+  curtainIndicator.className = curtainActive ? 'indicator-pill curtain' : 'indicator-pill';
+  if (curtainActive) {
+    somOverlaySvg.innerHTML = '';
+    stepArtifactImg.style.display = 'none';
+  }
+}
+
+function selectStudioElement(el) {
+  selectedElement = el;
+  inspectorEmpty.style.display = 'none';
+  inspectorBody.style.display = 'block';
+  document.getElementById('insRef').textContent = el.ref || '';
+  document.getElementById('insLabel').textContent = `${el.role || 'element'} — ${el.label || '(unlabeled)'}`;
+  document.getElementById('insSelector').textContent = el.selector || el.ref || '';
+  const cx = el.center ? el.center.x : 0;
+  const cy = el.center ? el.center.y : 0;
+  document.getElementById('insCoords').textContent = `${cx}, ${cy}`;
+  document.getElementById('insTapCmd').textContent = el.tap_command || `agent-iphone tap ${el.ref}`;
+  renderSomOverlay();
+}
+
+function copyInspectorField(field) {
+  if (!selectedElement) return;
+  let value = '';
+  if (field === 'ref') value = selectedElement.ref || '';
+  else if (field === 'selector') value = selectedElement.selector || selectedElement.ref || '';
+  else if (field === 'coords') value = `${selectedElement.center.x},${selectedElement.center.y}`;
+  else if (field === 'tap_command') value = selectedElement.tap_command || `agent-iphone tap ${selectedElement.ref}`;
+  if (!value) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(value).then(() => {
+      steerStatus.textContent = `Copied ${field}: ${value}`;
+    }).catch(() => {
+      steerStatus.textContent = `Value (${field}): ${value}`;
+    });
+  } else {
+    steerStatus.textContent = `Value (${field}): ${value}`;
+  }
+}
+
+function renderSomOverlay() {
+  const show = somOverlayToggle.checked && !curtainActive;
+  somOverlaySvg.classList.toggle('interactive', show);
+  somOverlaySvg.innerHTML = '';
+  if (!show || !studioElements.length) return;
+  const w = Math.max(1, studioImgWidth);
+  const h = Math.max(1, studioImgHeight);
+  somOverlaySvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  const ns = 'http://www.w3.org/2000/svg';
+  for (const el of studioElements) {
+    const b = el.bounds;
+    if (!b || b.width <= 0 || b.height <= 0) continue;
+    const g = document.createElementNS(ns, 'g');
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', String(b.x));
+    rect.setAttribute('y', String(b.y));
+    rect.setAttribute('width', String(b.width));
+    rect.setAttribute('height', String(b.height));
+    rect.setAttribute('rx', '4');
+    rect.setAttribute('class', selectedElement && selectedElement.ref === el.ref ? 'som-box selected' : 'som-box');
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = `${el.ref} [${el.role}] ${el.label || ''} (${el.center.x}, ${el.center.y})`;
+    rect.appendChild(title);
+    rect.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      selectStudioElement(el);
+    });
+    g.appendChild(rect);
+    const badgeLabel = (el.ref || '').replace(/^@e/, '');
+    const badgeW = Math.max(16, badgeLabel.length * 7 + 8);
+    const badgeRect = document.createElementNS(ns, 'rect');
+    badgeRect.setAttribute('x', String(Math.max(0, b.x)));
+    badgeRect.setAttribute('y', String(Math.max(0, b.y - 14)));
+    badgeRect.setAttribute('width', String(badgeW));
+    badgeRect.setAttribute('height', '14');
+    badgeRect.setAttribute('rx', '3');
+    badgeRect.setAttribute('class', 'som-badge-bg');
+    g.appendChild(badgeRect);
+    const badgeText = document.createElementNS(ns, 'text');
+    badgeText.setAttribute('x', String(Math.max(0, b.x) + 4));
+    badgeText.setAttribute('y', String(Math.max(0, b.y - 4)));
+    badgeText.setAttribute('class', 'som-badge-text');
+    badgeText.textContent = badgeLabel;
+    g.appendChild(badgeText);
+    somOverlaySvg.appendChild(g);
+  }
+}
+
+function toggleSomOverlay() {
+  if (somOverlayToggle.checked) {
+    refreshElements();
+  } else {
+    renderSomOverlay();
+  }
+}
+
+async function refreshElements() {
+  if (!mirrorToken) return;
+  try {
+    const resp = await fetch('/api/elements', { headers: apiHeaders(false) });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.curtain_active) {
+      updateCurtainUi(true);
+      studioElements = [];
+      elementCountBadge.textContent = 'redacted';
+      renderSomOverlay();
+      return;
+    }
+    studioElements = Array.isArray(data.elements) ? data.elements : [];
+    studioImgWidth = Number(data.width || deviceWidthPt || 393);
+    studioImgHeight = Number(data.height || deviceHeightPt || 852);
+    elementCountBadge.textContent = `${studioElements.length} elements`;
+    renderSomOverlay();
+  } catch (_) {}
+}
+
+async function pollLockStatus() {
+  if (!mirrorToken) return;
+  try {
+    const resp = await fetch('/api/lock', { headers: apiHeaders(false) });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const paused = Boolean(data.paused);
+    const estopActive = Boolean(data.estop && data.estop.active);
+    updateCurtainUi(Boolean(data.curtain_active));
+    studioLockBanner.classList.toggle('paused', paused || estopActive);
+    const lk = data.control_lock || {};
+    if (lk.locked || lk.holder || lk.owner) {
+      const owner = lk.owner || lk.holder || 'active';
+      const ttl = typeof lk.remaining_secs === 'number' ? ` (${lk.remaining_secs}s)` : '';
+      lockHolderPill.textContent = `Lock: ${owner}${ttl}`;
+      lockHolderPill.className = 'indicator-pill warn';
+    } else {
+      lockHolderPill.textContent = 'Lock: unlocked';
+      lockHolderPill.className = 'indicator-pill';
+    }
+    if (estopActive) {
+      takeoverStatePill.textContent = 'E-STOP ACTIVE';
+      takeoverStatePill.className = 'indicator-pill danger';
+    } else if (paused) {
+      takeoverStatePill.textContent = 'HUMAN TAKE-OVER (AI PAUSED)';
+      takeoverStatePill.className = 'indicator-pill danger';
+    } else {
+      takeoverStatePill.textContent = 'AI Ready';
+      takeoverStatePill.className = 'indicator-pill ok';
+    }
+  } catch (_) {}
+}
+
+async function pollActionFeed() {
+  if (!mirrorToken) return;
+  try {
+    const resp = await fetch('/api/actions', { headers: apiHeaders(false) });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const actions = Array.isArray(data.actions) ? data.actions : [];
+    actionFeedCount.textContent = `${actions.length} recent`;
+    actionFeedList.innerHTML = '';
+    if (!actions.length) {
+      const empty = document.createElement('div');
+      empty.className = 'action-meta';
+      empty.textContent = 'No recorded actions yet.';
+      actionFeedList.appendChild(empty);
+      return;
+    }
+    for (const act of actions.slice().reverse().slice(0, 30)) {
+      const row = document.createElement('div');
+      const ok = act.ok !== false && !act.error;
+      row.className = ok ? 'action-row' : 'action-row err';
+      const left = document.createElement('div');
+      const m = document.createElement('div');
+      m.className = 'action-method';
+      m.textContent = act.action || act.method || act.command || 'action';
+      const sub = document.createElement('div');
+      sub.className = 'action-meta';
+      sub.textContent = act.summary || act.outcome || act.error || '';
+      left.appendChild(m);
+      left.appendChild(sub);
+      const right = document.createElement('div');
+      right.className = 'action-meta';
+      const ms = typeof act.duration_ms === 'number' ? `${act.duration_ms}ms` : '';
+      right.textContent = `${ok ? 'OK' : 'ERR'} ${ms}`.trim();
+      row.appendChild(left);
+      row.appendChild(right);
+      actionFeedList.appendChild(row);
+    }
+  } catch (_) {}
+}
+
+async function pollTrajectories() {
+  if (!mirrorToken) return;
+  try {
+    const resp = await fetch('/api/trajectories', { headers: apiHeaders(false) });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!data.attached) {
+      trajectoryScrubber.classList.remove('visible');
+      return;
+    }
+    trajectoryScrubber.classList.add('visible');
+    activeTrajectorySession = data.active_session || null;
+    if (data.curtain_active) {
+      scrubberSummary.textContent = `${activeTrajectorySession || 'session'} (Redacted by Privacy Curtain)`;
+      trajectorySteps = [];
+      stepMeta.textContent = 'Privacy Curtain is active — trajectory scrubber is fail-closed redacted.';
+      stepArtifactImg.style.display = 'none';
+      return;
+    }
+    trajectorySteps = Array.isArray(data.steps) ? data.steps : [];
+    scrubberSummary.textContent = `${activeTrajectorySession || 'session'} (${trajectorySteps.length} steps)`;
+    stepSlider.min = '0';
+    stepSlider.max = String(Math.max(0, trajectorySteps.length - 1));
+    if (trajectorySteps.length > 0) {
+      const cur = Math.min(Number(stepSlider.value || 0), trajectorySteps.length - 1);
+      stepSlider.value = String(cur);
+      renderScrubberStep(cur);
+    } else {
+      stepPositionLabel.textContent = 'Step 0 / 0';
+      stepMeta.textContent = 'Session attached; waiting for steps…';
+      stepArtifactImg.style.display = 'none';
+    }
+  } catch (_) {}
+}
+
+function scrubStepDelta(delta) {
+  if (!trajectorySteps.length) return;
+  const next = Math.min(trajectorySteps.length - 1, Math.max(0, Number(stepSlider.value || 0) + delta));
+  stepSlider.value = String(next);
+  renderScrubberStep(next);
+}
+
+function renderScrubberStep(idx) {
+  if (!trajectorySteps.length || idx < 0 || idx >= trajectorySteps.length) return;
+  const step = trajectorySteps[idx];
+  stepPositionLabel.textContent = `Step ${idx + 1} / ${trajectorySteps.length}`;
+  stepMeta.textContent = JSON.stringify(step, null, 2);
+  if (step.artifact_name && !curtainActive) {
+    const sessQ = activeTrajectorySession ? `&session=${encodeURIComponent(activeTrajectorySession)}` : '';
+    stepArtifactImg.src = `/api/trajectories/artifact?name=${encodeURIComponent(step.artifact_name)}${sessQ}`;
+    stepArtifactImg.style.display = 'block';
+  } else {
+    stepArtifactImg.style.display = 'none';
+  }
+}
 
 function b64urlEncode(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -3539,6 +4409,9 @@ function applyToken(ev) {
     activeWs = null;
   }
   pollStatus();
+  pollLockStatus();
+  pollActionFeed();
+  pollTrajectories();
   pollPasskeys();
   pollApprovals();
   connectWs();
@@ -3756,7 +4629,12 @@ async function resumeAi() {
   if (resp.ok) setTakeoverUi(false);
 }
 async function toggleCurtain() {
-  await fetch('/api/curtain', { method: 'POST', headers: apiHeaders(true), body: '{}' });
+  const resp = await fetch('/api/curtain', { method: 'POST', headers: apiHeaders(true), body: '{}' });
+  if (resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    updateCurtainUi(Boolean(data.curtain_active));
+    pollTrajectories();
+  }
 }
 async function sendSteer(ev) {
   ev.preventDefault();
@@ -3842,12 +4720,18 @@ if (!mirrorToken) {
   tokenForm.style.display = 'flex';
 } else {
   pollStatus();
+  pollLockStatus();
+  pollActionFeed();
+  pollTrajectories();
   pollPasskeys();
   pollApprovals();
   connectWs();
 }
 setInterval(pollApprovals, 2000);
 setInterval(pollStatus, 3000);
+setInterval(pollLockStatus, 2500);
+setInterval(pollActionFeed, 2500);
+setInterval(pollTrajectories, 4000);
 </script>
 </body>
 </html>
@@ -5982,6 +6866,122 @@ mod tests {
         )
         .await;
         assert!(resp_400.starts_with("HTTP/1.1 400 "), "got: {resp_400}");
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn studio_endpoints_elements_lock_actions_trajectories_and_curtain_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sess_dir = tmp.path().join("session-001");
+        let artifacts_dir = sess_dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::write(
+            sess_dir.join("manifest.json"),
+            r#"{"session_id":"session-001","schema":"agent-trajectory/v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sess_dir.join("steps.jsonl"),
+            "{\"seq\":1,\"method\":\"observe\",\"ok\":true,\"duration_ms\":42,\"screenshot_artifact\":\"step1.png\"}\n",
+        )
+        .unwrap();
+        // Minimal 1x1 PNG header bytes for artifact read verification
+        std::fs::write(
+            artifacts_dir.join("step1.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .unwrap();
+
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(tmp.path().to_path_buf())
+                .with_skip_ambient_harness_check_for_test(true),
+        );
+        let state = Arc::new(MirrorState::with_studio_options(
+            client,
+            2,
+            Some("studio-tok-1234".into()),
+            false,
+            Some(sess_dir.clone()),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let s = Arc::clone(&state_bg);
+                    tokio::spawn(async move {
+                        let _ = handle_mirror_conn(stream, peer, s).await;
+                    });
+                }
+            }
+        });
+
+        let get = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Mirror-Token: studio-tok-1234\r\n\r\n",
+                addr.port()
+            )
+        };
+
+        // 1. Studio HTML page renders interactive overlay, inspector, action feed, and scrubber
+        let html_resp = send_raw_http(addr, &get("/")).await;
+        assert!(html_resp.starts_with("HTTP/1.1 200 "));
+        assert!(html_resp.contains("somOverlaySvg"));
+        assert!(html_resp.contains("elementInspector"));
+        assert!(html_resp.contains("actionFeedList"));
+        assert!(html_resp.contains("trajectoryScrubber"));
+
+        // 2. /api/elements returns mock elements with selector & tap_command
+        let el_resp = send_raw_http(addr, &get("/api/elements")).await;
+        assert!(el_resp.starts_with("HTTP/1.1 200 "), "got: {el_resp}");
+        assert!(el_resp.contains("\"tap_command\":\"agent-iphone tap @e"));
+
+        // 3. /api/lock and /api/actions succeed
+        let lock_resp = send_raw_http(addr, &get("/api/lock")).await;
+        assert!(lock_resp.starts_with("HTTP/1.1 200 "));
+        assert!(lock_resp.contains("\"control_lock\""));
+
+        let act_resp = send_raw_http(addr, &get("/api/actions")).await;
+        assert!(act_resp.starts_with("HTTP/1.1 200 "));
+        assert!(act_resp.contains("\"actions\""));
+
+        // 4. /api/trajectories and confined artifact serving
+        let traj_resp = send_raw_http(addr, &get("/api/trajectories")).await;
+        assert!(traj_resp.starts_with("HTTP/1.1 200 "));
+        assert!(traj_resp.contains("\"attached\":true"));
+        assert!(traj_resp.contains("\"artifact_name\":\"step1.png\""));
+
+        let art_ok = send_raw_http(addr, &get("/api/trajectories/artifact?name=step1.png")).await;
+        assert!(art_ok.starts_with("HTTP/1.1 200 "));
+        assert!(art_ok.contains("Content-Type: image/png"));
+
+        // Path traversal rejected
+        let art_bad = send_raw_http(
+            addr,
+            &get("/api/trajectories/artifact?name=../../etc/passwd"),
+        )
+        .await;
+        assert!(art_bad.starts_with("HTTP/1.1 400 "), "got: {art_bad}");
+
+        // 5. Privacy Curtain active -> fail-closed across /api/elements, /api/trajectories, and artifacts
+        state.curtain.set(true);
+        let el_redacted = send_raw_http(addr, &get("/api/elements")).await;
+        assert!(el_redacted.contains("\"curtain_active\":true"));
+        assert!(el_redacted.contains("\"elements\":[]"));
+
+        let traj_redacted = send_raw_http(addr, &get("/api/trajectories")).await;
+        assert!(traj_redacted.contains("\"curtain_active\":true"));
+        assert!(traj_redacted.contains("\"steps\":[]"));
+
+        let art_redacted =
+            send_raw_http(addr, &get("/api/trajectories/artifact?name=step1.png")).await;
+        assert!(
+            art_redacted.starts_with("HTTP/1.1 403 "),
+            "got: {art_redacted}"
+        );
 
         task.abort();
     }

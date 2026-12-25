@@ -22,8 +22,10 @@ pub mod lifecycle;
 pub mod lockscreen;
 pub mod macos_sim_ffi;
 pub mod macros;
+pub mod ner;
 pub mod pilot;
 pub mod policy;
+pub mod privacy;
 pub mod push_approval;
 pub mod quarantine;
 pub mod scripting;
@@ -77,13 +79,17 @@ pub use agent_iphone_protocol::{
 };
 pub use agent_iphone_vision::{
     AxQuality, AxTreeQuality, BLIND_AREA_PARTIAL_RATIO, BLIND_AREA_UNUSABLE_RATIO, Bounds,
-    CoordinateSpace, ElementsMode, InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM,
+    CoordinateSpace, DEFAULT_PRIVACY_BORDER_RGBA, DEFAULT_PRIVACY_FILL_RGBA,
+    DEFAULT_REDACT_PADDING_PX, ElementsMode, InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM,
     ModelCacheInspection, ModelDownloadOutcome, ModelDownloadSpec, ObservationDiff,
     ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, RawAetherBox, RawOcrBox,
-    ScreenGeometry, UiElement, VisionRawSnapshot, VisionRuntimeInfo, appearance_from_luma,
-    assess_ax_tree_quality, clamp_mcp_inline_max_dim, compute_mean_luma_rgb,
-    default_vision_model_specs, detect_aether_ui_raw_only_rgb, detect_vision_info,
-    download_vision_models, inspect_model_cache, is_interactive_ui_role,
+    RedactedRegionSummary, RedactionMaskStyle, RedactionRegion, ScreenGeometry,
+    ScreenshotRedactionConfig, ScreenshotRedactionReport, UiElement, VisionRawSnapshot,
+    VisionRuntimeInfo, appearance_from_luma, assess_ax_tree_quality, clamp_mcp_inline_max_dim,
+    compute_mean_luma_rgb, default_vision_model_specs, detect_aether_ui_raw_only_rgb,
+    detect_vision_info, download_vision_models, inspect_model_cache, is_interactive_ui_role,
+    mask_png_regions, redact_png_bounds, redact_png_regions, redact_rgba_regions,
+    render_privacy_curtain_png,
 };
 pub use ax_diff::{
     AxDiffNodeSummary, AxTreeDiffResult, AxTreeSnapshot, compute_ax_tree_diff,
@@ -198,6 +204,12 @@ pub use lifecycle::{
 pub use macros::{
     MacroDivergence, MacroRecorder, MacroRecording, MacroReplayOutcome, MacroReplayer, MacroStep,
 };
+pub use ner::{
+    HeuristicNerEngine, MULTILANG_PII_NER_LABELS, NER_BIO_LABELS, NerBackend, NerEntityKind,
+    NerSpan, WordPieceToken, WordPieceTokenizer, decode_bio_ner_spans, detect_ner_spans,
+    detect_ner_spans_from_logits, detect_ner_spans_from_tokens_and_logits, detect_ner_spans_hybrid,
+    load_wordpiece_vocab_file, merge_ner_spans, ner_labels_for_dim,
+};
 pub use pilot::{
     DEFAULT_PILOT_HTTP_TIMEOUT_SECS, DEFAULT_PILOT_MAX_DURATION_SECS, DEFAULT_PILOT_MAX_STEPS,
     MAX_PILOT_STEPS, PILOT_ALLOWED_ORIGINS_ENV, PILOT_ALLOWED_SECRET_HANDLES_ENV,
@@ -209,13 +221,23 @@ pub use pilot::{
     operator_allowed_pilot_secret_handles, parse_pilot_decision_json, validate_pilot_config_policy,
 };
 pub use policy::{
-    ActionDecision, CONTROL_ENV_VAR, ControlPolicy, DEFAULT_IDEMPOTENCY_CACHE_CAPACITY,
-    DEFAULT_RISKY_LABEL_KEYWORDS, DEFAULT_SAFE_LABELS, HIDDEN_KEYPAD_MIN_DIGITS,
-    HiddenKeypadDetection, IdempotencyRingCache, MESSENGER_APP_NAMES, MESSENGER_BUNDLE_PREFIXES,
-    MUTATING_ACTIONS, NAV_ESCAPE_KEYS, PAUSE_STATE_FILENAME, PauseStateRecord, PolicyRule,
-    PolicyRuleKind, PolicyRuleSet, READ_ONLY_ACTIONS, REQUIRE_HUMAN_APPROVAL_ENV,
-    detect_hidden_secure_keypad, env_require_human_approval, inspect_hidden_secure_keypad,
-    normalize_action_name, redact_for_logging, redact_json_for_logging,
+    ActionDecision, CONTROL_ENV_VAR, ControlPolicy, DEFAULT_BLOCKED_URI_SCHEMES,
+    DEFAULT_IDEMPOTENCY_CACHE_CAPACITY, DEFAULT_RISKY_LABEL_KEYWORDS, DEFAULT_SAFE_LABELS,
+    HIDDEN_KEYPAD_MIN_DIGITS, HiddenKeypadDetection, IdempotencyRingCache, MESSENGER_APP_NAMES,
+    MESSENGER_BUNDLE_PREFIXES, MUTATING_ACTIONS, NAV_ESCAPE_KEYS, PAUSE_STATE_FILENAME,
+    PauseStateRecord, PolicyRule, PolicyRuleKind, PolicyRuleSet, READ_ONLY_ACTIONS,
+    REQUIRE_HUMAN_APPROVAL_ENV, detect_hidden_secure_keypad, env_require_human_approval,
+    inspect_hidden_secure_keypad, is_blocked_uri_scheme, normalize_action_name, redact_for_logging,
+    redact_json_for_logging,
+};
+pub use privacy::{
+    FENCE_UNTRUSTED_ENV, PRIVACY_MODE_ENV, PiiCategory, PiiSpan, PrivacyConfig, PrivacyRedactor,
+    PseudonymStore, RedactionAudit, RedactionMode, detect_pii_spans, detect_pii_spans_fast,
+    fence_untrusted_env_enabled, fence_untrusted_screen_text, fence_untrusted_text, iban_valid,
+    is_credential_context, is_secure_ax_element, is_sensitive_surface_text, korean_rrn_valid,
+    luhn_valid, normalize_for_matching, privacy_mode_env_enabled, redact_ax_elements,
+    redact_elements_and_collect_bounds, redact_elements_and_collect_bounds_fast, redact_text,
+    redact_text_fast, strip_prompt_injection_delimiters, us_ssn_valid,
 };
 pub use push_approval::{
     APPROVE_PUBLIC_URL_ENV, DEFAULT_PUSH_TIMEOUT_SECS, PUSH_DEVICE_KEY_ENV, PUSH_PROVIDER_ENV,

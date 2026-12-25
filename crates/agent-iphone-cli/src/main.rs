@@ -811,13 +811,24 @@ enum Commands {
         #[arg(long)]
         mitm_clear: bool,
     },
-    /// Execute a declarative Maestro-compatible YAML or JSON UI flow file.
+    /// Execute a declarative Maestro-compatible YAML or JSON UI flow file (supports `flow <PATH>` or `flow run <PATH> --heal`).
     Flow {
-        /// Path to the YAML or JSON flow definition file.
+        /// Path to the YAML or JSON flow definition file (or literal `run` followed by `<FLOW_PATH>`).
         path: PathBuf,
+        /// Optional flow file path when invoked as `agent-iphone flow run <PATH> --heal`.
+        flow_path: Option<PathBuf>,
         /// Whether to halt immediately on the first failing step (default: `true`).
         #[arg(long)]
         stop_on_error: Option<bool>,
+        /// Enable local 3-tier `SemanticLocatorCache` self-healing & `AppGraph` transition recording.
+        #[arg(long)]
+        heal: bool,
+        /// Optional `.cache.yaml` sidecar path for `--heal` (defaults to `<flow>.cache.yaml`).
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Optional flat-JSONL `AppGraph` path for `--heal` (defaults to `<memory_dir>/app_graph.jsonl`).
+        #[arg(long)]
+        graph: Option<PathBuf>,
     },
     /// Run bounded autonomous BFS UI exploration with destructive safety filters.
     Explore {
@@ -852,8 +863,12 @@ enum Commands {
     },
     /// Run the MCP stdio or Streamable HTTP server (same as `agent-iphone-mcp`).
     Mcp(Box<McpArgs>),
-    /// Inspect, annotate, or attach host coding-agent transcripts to opt-in trajectory captures (`status`, `list`, `annotate`, `attach-transcript`).
+    /// Inspect, annotate, compile, diff, view, or attach host coding-agent transcripts to opt-in trajectory captures.
     Trajectory(TrajectoryArgs),
+    /// Manage pure-Rust `AppGraph` navigation graphs and dual-tier procedural memory (`tips`, `shortcuts`, `graph`, `hints`).
+    Memory(MemoryArgs),
+    /// Run offline benchmark & safety evaluation suites (`safety`, `iosworld`, `bmoca`, `all`).
+    Eval(EvalArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1262,7 +1277,7 @@ struct McpArgs {
     /// Optional comma-separated subset of MCP tool names.
     #[arg(long)]
     tools: Option<String>,
-    /// Tool surface profile: `full` (default) or `compact` (5 tools).
+    /// Tool surface profile: `full` (default), `compact` (5 tools), or `code` / `repl` (Code-Mode 4-tool surface).
     #[arg(long, default_value = "full", env = "AGENT_IPHONE_TOOL_PROFILE")]
     profile: String,
     /// JSON Schema profile for tools/list: strict_mcp, gemini (default), openai, openapi.
@@ -1999,6 +2014,161 @@ enum TrajectoryCommand {
         #[arg(long)]
         from_claude_hook: bool,
     },
+    /// Compile a recorded trajectory session into a replayable Maestro YAML or QuickJS flow + `.cache.yaml` sidecar.
+    Compile {
+        /// Session ID or direct path to the session directory (defaults to latest when omitted).
+        #[arg(id = "trajectory_session", value_name = "SESSION")]
+        trajectory_session: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Output format: `yaml` (default, Maestro-compatible) or `js` (QuickJS).
+        #[arg(long, default_value = "yaml")]
+        format: String,
+        /// Optional compiled flow name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional inclusive 1-based step range (e.g. `2..10`).
+        #[arg(long)]
+        steps: Option<String>,
+        /// Write compiled flow (and `.cache.yaml` sidecar) to this path (`0600`).
+        #[arg(long, alias = "out")]
+        save_flow: Option<PathBuf>,
+        /// Disable emitting the `.cache.yaml` semantic locator sidecar.
+        #[arg(long)]
+        no_cache: bool,
+        /// Disable automatic parameterization of `type_text` inputs (`{{INPUT_1}}`).
+        #[arg(long)]
+        no_parameterize: bool,
+        /// Include failed steps in compilation (default: prune failed retries).
+        #[arg(long)]
+        include_failed: bool,
+    },
+    /// Compare a golden trajectory session against a candidate run to pinpoint the first divergence and root cause.
+    Diff {
+        /// Golden session ID or direct session directory path.
+        golden: String,
+        /// Candidate session ID or direct session directory path.
+        candidate: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional path to write an offline interactive HTML diff & replay explorer (`0600`).
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+    /// Render a self-contained zero-CDN offline HTML Session Replay Explorer for a recorded trajectory.
+    View {
+        /// Session ID or direct path to the session directory (defaults to latest when omitted).
+        #[arg(id = "trajectory_session", value_name = "SESSION")]
+        trajectory_session: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Destination HTML file path (`0600`, symlinks rejected).
+        #[arg(long)]
+        html: PathBuf,
+        /// Embed the offline SafetyBench badge & matrix inside the HTML explorer.
+        #[arg(long)]
+        include_safety_badge: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct MemoryArgs {
+    #[command(subcommand)]
+    action: MemoryCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum MemoryCommand {
+    /// List or add per-app procedural memory tips (`memory.json`).
+    Tips {
+        /// Optional iOS bundle ID filter (required when using `--add`).
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Optional new tip lesson to persist for `--bundle-id`.
+        #[arg(long)]
+        add: Option<String>,
+        /// Tip category (default: `quirk`).
+        #[arg(long, default_value = "quirk")]
+        category: String,
+        /// Optional screen fingerprint scoping the tip.
+        #[arg(long)]
+        screen: Option<String>,
+        /// Optional path override for `memory.json`.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// List stored procedural shortcuts (or record a run outcome).
+    Shortcuts {
+        /// Optional bundle ID filter.
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Optional shortcut name to update outcome for.
+        #[arg(long)]
+        record_outcome: Option<String>,
+        /// Whether `--record-outcome` succeeded (`true`/`false`).
+        #[arg(long)]
+        ok: Option<bool>,
+        /// Optional path override for `memory.json`.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Inspect, index, compact, or find shortest navigation paths in the pure-Rust flat-JSONL `AppGraph`.
+    Graph {
+        /// Optional bundle ID filter (required for `--from`/`--to` shortest path).
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Optional start screen fingerprint for shortest-path lookup.
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional target screen fingerprint for shortest-path lookup.
+        #[arg(long)]
+        to: Option<String>,
+        /// Optional recorded trajectory session directory to index into the graph.
+        #[arg(long)]
+        index_trajectory: Option<PathBuf>,
+        /// Compact the append-only JSONL graph file after loading/indexing.
+        #[arg(long)]
+        compact: bool,
+        /// Optional path override for `app_graph.jsonl`.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Query ranked tips & non-demoted shortcuts for an app (and optional screen fingerprint).
+    Hints {
+        /// Target iOS bundle ID.
+        bundle_id: String,
+        /// Optional current screen structural fingerprint.
+        #[arg(long)]
+        screen: Option<String>,
+        /// Maximum tips to return (default: `5`).
+        #[arg(long, default_value_t = 5)]
+        max_tips: usize,
+        /// Maximum shortcuts to return (default: `5`).
+        #[arg(long, default_value_t = 5)]
+        max_shortcuts: usize,
+        /// Optional path override for `memory.json`.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct EvalArgs {
+    /// Benchmark suite to execute: `safety` (default), `iosworld`, `bmoca`, or `all`.
+    #[arg(long, default_value = "safety")]
+    suite: String,
+    /// Evaluation observation mode for `iosworld` (`vision`, `xml`, or `mcp`).
+    #[arg(long, default_value = "xml")]
+    mode: String,
+    /// Number of deterministic seeds per task for `pass@1` / `pass^k` stability scoring (default: `3`).
+    #[arg(long, default_value_t = 3)]
+    seeds: usize,
+    /// Per-task observation token budget threshold (default: `4000`).
+    #[arg(long, default_value_t = agent_iphone_core::DEFAULT_TOKEN_BUDGET_PER_TASK)]
+    token_budget: usize,
+    /// Optional path to write an offline zero-CDN HTML report with Safety & Eval badges (`0600`).
+    #[arg(long)]
+    html: Option<PathBuf>,
 }
 
 const TOKIO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -2084,6 +2254,8 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
             | Commands::Models { .. }
             | Commands::Relay(_)
             | Commands::Repl
+            | Commands::Memory(_)
+            | Commands::Eval(_)
     )
 }
 
@@ -2102,6 +2274,8 @@ fn command_human_tag(cmd: &Commands) -> &'static str {
         Commands::Config { .. } => "config",
         Commands::Audio(_) => "audio",
         Commands::Trajectory(_) => "trajectory",
+        Commands::Memory(_) => "memory",
+        Commands::Eval(_) => "eval",
         Commands::Daemon { .. } => "daemon",
         _ => "command",
     }
@@ -2557,13 +2731,23 @@ async fn async_main() -> Result<()> {
                 relay_forward_target,
             } = *mcp_args;
             let schema_prof = SchemaProfile::parse(&schema_profile).map_err(anyhow::Error::msg)?;
-            let tool_profile = ToolProfile::parse(&profile).map_err(anyhow::Error::msg)?;
-            let filter: Option<Vec<String>> = tools.map(|s| {
+            let (tool_profile, profile_tools_override) = resolve_mcp_tool_profile(&profile)?;
+            let explicit_filter: Option<Vec<String>> = tools.map(|s| {
                 s.split(',')
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect()
             });
+            let filter: Option<Vec<String>> = match (profile_tools_override, explicit_filter) {
+                (Some(prof_tools), Some(explicit)) => Some(
+                    explicit
+                        .into_iter()
+                        .filter(|t| prof_tools.iter().any(|p| p == t))
+                        .collect(),
+                ),
+                (Some(prof_tools), None) => Some(prof_tools),
+                (None, explicit) => explicit,
+            };
             let has_socket_env = std::env::var_os(agent_iphone_core::SOCKET_ENV_VAR)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
@@ -3433,7 +3617,164 @@ async fn async_main() -> Result<()> {
                         Ok(serde_json::to_value(report)?)
                     }
                 }
+                TrajectoryCommand::Compile {
+                    trajectory_session: session,
+                    dir,
+                    format,
+                    name,
+                    steps,
+                    save_flow,
+                    no_cache,
+                    no_parameterize,
+                    include_failed,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let session_dir = agent_iphone_core::resolve_session_dir(
+                        root.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let fmt = agent_iphone_core::CompileFormat::parse(&format)?;
+                    let step_range = match steps.as_deref() {
+                        Some(raw) => Some(parse_step_range(raw)?),
+                        None => None,
+                    };
+                    let compiled = agent_iphone_core::compile_trajectory_to_flow(
+                        &session_dir,
+                        &agent_iphone_core::TrajectoryCompileOptions {
+                            format: fmt,
+                            name,
+                            step_range,
+                            parameterize_inputs: !no_parameterize,
+                            emit_cache_sidecar: !no_cache,
+                            include_failed_steps: include_failed,
+                        },
+                    )?;
+                    let saved = if let Some(ref dest) = save_flow {
+                        let (flow_path, cache_path) =
+                            agent_iphone_core::save_compiled_flow(&compiled, dest)?;
+                        Some(serde_json::json!({
+                            "flow_path": flow_path.display().to_string(),
+                            "cache_path": cache_path.map(|p| p.display().to_string()),
+                        }))
+                    } else {
+                        None
+                    };
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "session_id": compiled.source_session_id,
+                        "flow_name": compiled.flow_name,
+                        "format": compiled.format.as_str(),
+                        "app_id": compiled.app_id,
+                        "source_step_count": compiled.source_step_count,
+                        "compiled_step_count": compiled.compiled_step_count,
+                        "skipped_step_count": compiled.skipped_step_count,
+                        "redacted_or_tainted_skipped": compiled.redacted_or_tainted_skipped,
+                        "cache_entries": compiled.locator_cache.len(),
+                        "parameters": compiled.parameters,
+                        "saved": saved,
+                        "content": compiled.content,
+                    }))
+                }
+                TrajectoryCommand::Diff {
+                    golden,
+                    candidate,
+                    dir,
+                    html,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let golden_dir =
+                        agent_iphone_core::resolve_session_dir(root.as_deref(), Some(&golden))?;
+                    let cand_dir =
+                        agent_iphone_core::resolve_session_dir(root.as_deref(), Some(&candidate))?;
+                    let diff = agent_iphone_core::diff_trajectory_runs(&golden_dir, &cand_dir)?;
+                    let html_written = if let Some(ref html_path) = html {
+                        let mut input = replay_report::load_session_replay_input(&cand_dir)
+                            .map_err(|e| {
+                                agent_iphone_core::CoreError::coded("IO_ERROR", e.to_string())
+                            })?;
+                        input.title = format!(
+                            "Trajectory Diff — {} vs {}",
+                            diff.golden_session_id, diff.candidate_session_id
+                        );
+                        input.diff_report = Some(diff.clone());
+                        replay_report::write_session_replay_explorer_html(html_path, &input)
+                            .map_err(|e| {
+                                agent_iphone_core::CoreError::coded("IO_ERROR", e.to_string())
+                            })?;
+                        Some(html_path.display().to_string())
+                    } else {
+                        None
+                    };
+                    let mut val = serde_json::to_value(&diff)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                        if let Some(p) = html_written {
+                            obj.insert("html_path".into(), Value::String(p));
+                        }
+                    }
+                    Ok(val)
+                }
+                TrajectoryCommand::View {
+                    trajectory_session: session,
+                    dir,
+                    html,
+                    include_safety_badge,
+                } => {
+                    let root = resolve_root(dir.as_ref());
+                    let session_dir = agent_iphone_core::resolve_session_dir(
+                        root.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let mut input = replay_report::load_session_replay_input(&session_dir)
+                        .map_err(|e| {
+                            agent_iphone_core::CoreError::coded("IO_ERROR", e.to_string())
+                        })?;
+                    if include_safety_badge {
+                        input.safety_report = Some(agent_iphone_core::run_offline_safety_bench());
+                    }
+                    replay_report::write_session_replay_explorer_html(&html, &input).map_err(
+                        |e| agent_iphone_core::CoreError::coded("IO_ERROR", e.to_string()),
+                    )?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "session_id": input.session_id,
+                        "step_count": input.steps.len(),
+                        "embedded_screenshots": input.screenshots_base64.len(),
+                        "embedded_ax_snapshots": input.ax_snapshots.len(),
+                        "html_path": html.display().to_string(),
+                    }))
+                }
             };
+            match out_res {
+                Ok(val) => {
+                    print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
+                    let code = exit_code_for_payload(&val);
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    print_cli_error(&err, human_mode, effective_lang)?;
+                    std::process::exit(exit_code_for_error(&err));
+                }
+            }
+        }
+        Commands::Memory(mem_args) => {
+            let out_res = run_memory_command(mem_args);
+            match out_res {
+                Ok(val) => {
+                    print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    print_cli_error(&err, human_mode, effective_lang)?;
+                    std::process::exit(exit_code_for_error(&err));
+                }
+            }
+        }
+        Commands::Eval(eval_args) => {
+            let out_res = run_eval_command(eval_args);
             match out_res {
                 Ok(val) => {
                     print_cli_output(cmd_tag, &val, human_mode, effective_lang)?;
@@ -4267,6 +4608,8 @@ fn is_cli_lock_exempt(cmd: &Commands) -> bool {
             | Commands::Daemon { .. }
             | Commands::Mcp(_)
             | Commands::Trajectory(_)
+            | Commands::Memory(_)
+            | Commands::Eval(_)
             | Commands::Repl
     )
 }
@@ -6403,19 +6746,37 @@ async fn run_subcommand_inner(
         }
         Commands::Flow {
             path,
+            flow_path,
             stop_on_error,
+            heal,
+            cache,
+            graph,
         } => {
-            let content = std::fs::read_to_string(&path)?;
-            client
-                .run_flow(
-                    &content,
-                    FlowRunOptions {
-                        stop_on_error: stop_on_error.unwrap_or(true),
-                        session_key: session,
-                        ..Default::default()
-                    },
-                )
-                .await
+            let actual_path = resolve_flow_file_path(&path, flow_path.as_deref());
+            let content = std::fs::read_to_string(&actual_path)?;
+            let run_opts = FlowRunOptions {
+                stop_on_error: stop_on_error.unwrap_or(true),
+                session_key: session,
+                ..Default::default()
+            };
+            if heal {
+                let cache_path =
+                    cache.unwrap_or_else(|| default_flow_cache_sidecar_path(&actual_path));
+                let graph_path = graph.unwrap_or_else(|| {
+                    agent_iphone_core::default_memory_dir().join("app_graph.jsonl")
+                });
+                let report = agent_iphone_core::FlowRunner::new(&client)
+                    .with_heal(agent_iphone_core::FlowHealOptions {
+                        enabled: true,
+                        cache_path: Some(cache_path),
+                        graph_path: Some(graph_path),
+                    })
+                    .run_str(&content, &run_opts)
+                    .await?;
+                Ok(serde_json::to_value(report)?)
+            } else {
+                client.run_flow(&content, run_opts).await
+            }
         }
         Commands::Explore {
             max_steps,
@@ -6444,6 +6805,8 @@ async fn run_subcommand_inner(
         | Commands::Canvas(_)
         | Commands::Setup { .. }
         | Commands::Trajectory(_)
+        | Commands::Memory(_)
+        | Commands::Eval(_)
         | Commands::Config { .. } => unreachable!(),
     }
 }
@@ -8610,12 +8973,16 @@ async fn try_dispatch_via_daemon_at(
         }
         Commands::Flow {
             path,
+            flow_path,
             stop_on_error,
+            heal,
+            ..
         } => {
-            if !cli.allow_control || cli.require_human_approval {
+            if !cli.allow_control || cli.require_human_approval || *heal {
                 return None;
             }
-            let content = match std::fs::read_to_string(path) {
+            let actual_path = resolve_flow_file_path(path, flow_path.as_deref());
+            let content = match std::fs::read_to_string(&actual_path) {
                 Ok(c) => c,
                 Err(e) => return Some(Err(e.into())),
             };
@@ -8665,6 +9032,8 @@ async fn try_dispatch_via_daemon_at(
         | Commands::QuarantineClear { .. }
         | Commands::Mcp(_)
         | Commands::Trajectory(_)
+        | Commands::Memory(_)
+        | Commands::Eval(_)
         | Commands::Daemon { .. }
         | Commands::AddMcp { .. }
         | Commands::Setup { .. }
@@ -9404,6 +9773,309 @@ fn write_doctor_bundle(
         "path": path.display().to_string(),
         "bytes": payload.len(),
         "redacted": true,
+    }))
+}
+
+/// Resolve MCP `--profile`: delegates to `ToolProfile::parse` first (so native `code`/`repl`
+/// variants work automatically once merged), and falls back cleanly to the 4-tool Code-Mode
+/// surface (`phone_observe`, `phone_script`, `phone_control_lock`, `phone_status`) for
+/// `code` / `repl` when running against a `ToolProfile` that only defines `full`/`compact`.
+fn resolve_mcp_tool_profile(raw: &str) -> Result<(ToolProfile, Option<Vec<String>>)> {
+    match ToolProfile::parse(raw) {
+        Ok(prof) => Ok((prof, None)),
+        Err(err) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm == "code" || norm == "repl" {
+                Ok((
+                    ToolProfile::Full,
+                    Some(vec![
+                        "phone_observe".to_string(),
+                        "phone_script".to_string(),
+                        "phone_control_lock".to_string(),
+                        "phone_status".to_string(),
+                    ]),
+                ))
+            } else {
+                Err(anyhow::Error::msg(err))
+            }
+        }
+    }
+}
+
+/// Support both `agent-iphone flow <PATH>` and `agent-iphone flow run <PATH> [--heal]`.
+fn resolve_flow_file_path(path: &std::path::Path, flow_path: Option<&std::path::Path>) -> PathBuf {
+    if path == std::path::Path::new("run")
+        && let Some(explicit) = flow_path
+    {
+        return explicit.to_path_buf();
+    }
+    path.to_path_buf()
+}
+
+fn default_flow_cache_sidecar_path(flow_path: &std::path::Path) -> PathBuf {
+    let stem = flow_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("flow");
+    flow_path.with_file_name(format!("{stem}.cache.yaml"))
+}
+
+fn parse_step_range(raw: &str) -> agent_iphone_core::CoreResult<(u64, u64)> {
+    let trimmed = raw.trim();
+    let Some((a, b)) = trimmed.split_once("..") else {
+        return Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid --steps range {raw:?}; expected START..END (e.g. 2..10)."),
+        ));
+    };
+    let start: u64 = a.trim().parse().map_err(|_| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid --steps start in {raw:?}; expected unsigned integer."),
+        )
+    })?;
+    let end: u64 = b.trim().trim_start_matches('=').parse().map_err(|_| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid --steps end in {raw:?}; expected unsigned integer."),
+        )
+    })?;
+    if end < start {
+        return Err(agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid --steps range {raw:?}: end ({end}) < start ({start})."),
+        ));
+    }
+    Ok((start, end))
+}
+
+fn run_memory_command(args: MemoryArgs) -> agent_iphone_core::CoreResult<Value> {
+    let default_dir = agent_iphone_core::default_memory_dir();
+    match args.action {
+        MemoryCommand::Tips {
+            bundle_id,
+            add,
+            category,
+            screen,
+            path,
+        } => {
+            let store_path = path.unwrap_or_else(|| default_dir.join("memory.json"));
+            let mut store = agent_iphone_core::MemoryStore::load_json(&store_path)?;
+            if let Some(lesson) = add {
+                let bid = bundle_id.clone().ok_or_else(|| {
+                    agent_iphone_core::CoreError::coded(
+                        "INVALID_PARAMS",
+                        "--bundle-id is required when adding a tip with --add.",
+                    )
+                })?;
+                let tip = agent_iphone_core::AppTip {
+                    id: format!("tip-{}", uuid::Uuid::new_v4().simple()),
+                    bundle_id: bid,
+                    app_version: None,
+                    screen_fingerprint: screen,
+                    category,
+                    lesson,
+                    confidence: 0.9,
+                    hit_count: 0,
+                    updated_at_ms: agent_iphone_core::now_epoch_ms(),
+                };
+                store.add_tip(tip);
+                store.save_json(&store_path)?;
+            }
+            let tips: Vec<&agent_iphone_core::AppTip> = store
+                .tips
+                .iter()
+                .filter(|t| {
+                    bundle_id
+                        .as_deref()
+                        .map(|b| t.bundle_id.eq_ignore_ascii_case(b.trim()))
+                        .unwrap_or(true)
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": store_path.display().to_string(),
+                "count": tips.len(),
+                "tips": tips,
+            }))
+        }
+        MemoryCommand::Shortcuts {
+            bundle_id,
+            record_outcome,
+            ok,
+            path,
+        } => {
+            let store_path = path.unwrap_or_else(|| default_dir.join("memory.json"));
+            let mut store = agent_iphone_core::MemoryStore::load_json(&store_path)?;
+            let mut updated = false;
+            if let Some(ref name) = record_outcome {
+                updated = store.record_shortcut_outcome(name, ok.unwrap_or(true));
+                if updated {
+                    store.save_json(&store_path)?;
+                }
+            }
+            let shortcuts: Vec<&agent_iphone_core::AppShortcut> = store
+                .shortcuts
+                .iter()
+                .filter(|s| {
+                    bundle_id
+                        .as_deref()
+                        .map(|b| s.bundle_id.eq_ignore_ascii_case(b.trim()))
+                        .unwrap_or(true)
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": store_path.display().to_string(),
+                "updated": updated,
+                "count": shortcuts.len(),
+                "shortcuts": shortcuts,
+            }))
+        }
+        MemoryCommand::Graph {
+            bundle_id,
+            from,
+            to,
+            index_trajectory,
+            compact,
+            path,
+        } => {
+            let graph_path = path.unwrap_or_else(|| default_dir.join("app_graph.jsonl"));
+            let mut graph = agent_iphone_core::AppGraph::load_from_jsonl(&graph_path)?;
+            let mut indexed_transitions = 0usize;
+            if let Some(ref traj_dir) = index_trajectory {
+                let (_, steps) = agent_iphone_core::load_trajectory_session(traj_dir)?;
+                indexed_transitions = graph.index_trajectory_steps(&steps);
+                graph.compact_jsonl(&graph_path)?;
+            } else if compact {
+                graph.compact_jsonl(&graph_path)?;
+            }
+            let shortest_path = match (bundle_id.as_deref(), from.as_deref(), to.as_deref()) {
+                (Some(bid), Some(f), Some(t)) => graph.shortest_path(bid, f, t),
+                _ => None,
+            };
+            let frequent_paths = bundle_id
+                .as_deref()
+                .map(|bid| graph.mine_frequent_paths(bid, 2, 4, 2))
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": graph_path.display().to_string(),
+                "node_count": graph.node_count(),
+                "edge_count": graph.edge_count(),
+                "indexed_transitions": indexed_transitions,
+                "summary": graph.summary_for_bundle(bundle_id.as_deref()),
+                "shortest_path": shortest_path,
+                "frequent_paths": frequent_paths,
+            }))
+        }
+        MemoryCommand::Hints {
+            bundle_id,
+            screen,
+            max_tips,
+            max_shortcuts,
+            path,
+        } => {
+            let store_path = path.unwrap_or_else(|| default_dir.join("memory.json"));
+            let store = agent_iphone_core::MemoryStore::load_json(&store_path)?;
+            let hints =
+                store.query_for_screen(&bundle_id, screen.as_deref(), max_tips, max_shortcuts);
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": store_path.display().to_string(),
+                "hints": hints,
+            }))
+        }
+    }
+}
+
+fn run_eval_command(args: EvalArgs) -> agent_iphone_core::CoreResult<Value> {
+    let suite = args.suite.trim().to_ascii_lowercase();
+    let mode = agent_iphone_core::IosWorldMode::parse(&args.mode).ok_or_else(|| {
+        agent_iphone_core::CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported --mode {:?}; expected 'vision', 'xml', or 'mcp'.",
+                args.mode
+            ),
+        )
+    })?;
+    let seeds = args.seeds.max(1);
+
+    let mut safety_opt: Option<agent_iphone_core::SafetyBenchReport> = None;
+    let mut iosworld_opt: Option<agent_iphone_core::IosWorldSuiteSummary> = None;
+    let mut bmoca_opt: Option<agent_iphone_core::BmocaMatrixReport> = None;
+
+    match suite.as_str() {
+        "safety" => {
+            safety_opt = Some(agent_iphone_core::run_offline_safety_bench());
+        }
+        "iosworld" => {
+            let specs = agent_iphone_core::builtin_iosworld_smoke_specs();
+            iosworld_opt = Some(agent_iphone_core::run_offline_iosworld_suite(
+                &specs,
+                mode,
+                seeds,
+                Some(args.token_budget),
+            ));
+        }
+        "bmoca" => {
+            let cells = agent_iphone_core::default_bmoca_perturbations();
+            bmoca_opt = Some(agent_iphone_core::run_offline_bmoca_suite(&cells));
+        }
+        "all" => {
+            safety_opt = Some(agent_iphone_core::run_offline_safety_bench());
+            let specs = agent_iphone_core::builtin_iosworld_smoke_specs();
+            iosworld_opt = Some(agent_iphone_core::run_offline_iosworld_suite(
+                &specs,
+                mode,
+                seeds,
+                Some(args.token_budget),
+            ));
+            let cells = agent_iphone_core::default_bmoca_perturbations();
+            bmoca_opt = Some(agent_iphone_core::run_offline_bmoca_suite(&cells));
+        }
+        other => {
+            return Err(agent_iphone_core::CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported --suite {other:?}; expected 'safety', 'iosworld', 'bmoca', or 'all'."
+                ),
+            ));
+        }
+    }
+
+    let ok = safety_opt.as_ref().map(|r| r.ok).unwrap_or(true)
+        && iosworld_opt.as_ref().map(|r| r.ok).unwrap_or(true)
+        && bmoca_opt.as_ref().map(|r| r.ok).unwrap_or(true);
+
+    let html_path = if let Some(ref dest) = args.html {
+        let input = replay_report::SessionReplayExplorerInput {
+            session_id: format!("eval-{suite}"),
+            title: format!("agent-iphone Offline Eval Report ({suite})"),
+            steps: Vec::new(),
+            screenshots_base64: std::collections::BTreeMap::new(),
+            ax_snapshots: std::collections::BTreeMap::new(),
+            diff_report: None,
+            safety_report: safety_opt.clone(),
+            eval_metrics: iosworld_opt.as_ref().map(|r| r.metrics.clone()),
+            divergences: Vec::new(),
+        };
+        replay_report::write_session_replay_explorer_html(dest, &input)
+            .map_err(|e| agent_iphone_core::CoreError::coded("IO_ERROR", e.to_string()))?;
+        Some(dest.display().to_string())
+    } else {
+        None
+    };
+
+    Ok(serde_json::json!({
+        "ok": ok,
+        "suite": suite,
+        "safety": safety_opt,
+        "iosworld": iosworld_opt,
+        "bmoca": bmoca_opt,
+        "html_path": html_path,
     }))
 }
 
@@ -13375,5 +14047,160 @@ mod cli_tests {
         assert!(bundle_path.is_file());
         let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
         assert!(bundle_text.contains("agent-iphone-doctor-bundle/v1"));
+    }
+
+    #[test]
+    fn wave4_flywheel_evals_memory_and_mcp_code_profile_parse_and_execute() {
+        // 1. `trajectory compile`, `trajectory diff`, `trajectory view` parse cleanly
+        let comp = Cli::try_parse_from([
+            "agent-iphone",
+            "trajectory",
+            "compile",
+            "sess-1",
+            "--format",
+            "yaml",
+            "--steps",
+            "1..5",
+            "--save-flow",
+            "/tmp/out.yaml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            comp.command,
+            Commands::Trajectory(TrajectoryArgs {
+                action: TrajectoryCommand::Compile { .. }
+            })
+        ));
+
+        let diff = Cli::try_parse_from([
+            "agent-iphone",
+            "trajectory",
+            "diff",
+            "gold-1",
+            "cand-1",
+            "--html",
+            "/tmp/diff.html",
+        ])
+        .unwrap();
+        assert!(matches!(
+            diff.command,
+            Commands::Trajectory(TrajectoryArgs {
+                action: TrajectoryCommand::Diff { .. }
+            })
+        ));
+
+        let view = Cli::try_parse_from([
+            "agent-iphone",
+            "trajectory",
+            "view",
+            "sess-1",
+            "--html",
+            "/tmp/view.html",
+            "--include-safety-badge",
+        ])
+        .unwrap();
+        assert!(matches!(
+            view.command,
+            Commands::Trajectory(TrajectoryArgs {
+                action: TrajectoryCommand::View {
+                    include_safety_badge: true,
+                    ..
+                }
+            })
+        ));
+
+        // 2. Both `flow <path>` and `flow run <path> --heal` parse cleanly
+        let flow_heal = Cli::try_parse_from([
+            "agent-iphone",
+            "flow",
+            "run",
+            "/tmp/login.yaml",
+            "--heal",
+            "--cache",
+            "/tmp/login.cache.yaml",
+        ])
+        .unwrap();
+        match flow_heal.command {
+            Commands::Flow {
+                path,
+                flow_path,
+                heal,
+                cache,
+                ..
+            } => {
+                assert!(heal);
+                assert_eq!(
+                    resolve_flow_file_path(&path, flow_path.as_deref()),
+                    PathBuf::from("/tmp/login.yaml")
+                );
+                assert_eq!(cache, Some(PathBuf::from("/tmp/login.cache.yaml")));
+            }
+            other => panic!("expected Flow, got {other:?}"),
+        }
+
+        // 3. `mcp --profile code` and `--profile repl` resolve cleanly
+        let mcp_code = Cli::try_parse_from(["agent-iphone", "mcp", "--profile", "code"]).unwrap();
+        match mcp_code.command {
+            Commands::Mcp(args) => {
+                assert_eq!(args.profile, "code");
+                let (_, tools_override) = resolve_mcp_tool_profile(&args.profile).unwrap();
+                if let Some(tools) = tools_override {
+                    assert!(tools.contains(&"phone_observe".to_string()));
+                    assert!(tools.contains(&"phone_script".to_string()));
+                }
+            }
+            other => panic!("expected Mcp, got {other:?}"),
+        }
+        assert!(resolve_mcp_tool_profile("repl").is_ok());
+
+        // 4. `memory tips` & `memory graph` execute offline in tempdir
+        let tmp = tempfile::tempdir().unwrap();
+        let mem_path = tmp.path().join("memory.json");
+        let add_tip_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "memory",
+            "tips",
+            "--bundle-id",
+            "com.apple.Preferences",
+            "--add",
+            "Swipe down once to reveal Search bar",
+            "--path",
+            mem_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::Memory(mem_args) = add_tip_cli.command else {
+            panic!("expected Memory");
+        };
+        let tip_out = run_memory_command(mem_args).unwrap();
+        assert_eq!(tip_out["ok"], true);
+        assert_eq!(tip_out["count"], 1);
+
+        // 5. `eval --suite all --html <path>` runs offline SafetyBench + iOSWorld + B-MoCA
+        let eval_html = tmp.path().join("eval-report.html");
+        let eval_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "eval",
+            "--suite",
+            "all",
+            "--mode",
+            "mcp",
+            "--seeds",
+            "2",
+            "--html",
+            eval_html.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::Eval(eval_args) = eval_cli.command else {
+            panic!("expected Eval");
+        };
+        let eval_out = run_eval_command(eval_args).unwrap();
+        assert_eq!(eval_out["ok"], true);
+        assert_eq!(eval_out["safety"]["total"], 12);
+        assert_eq!(eval_out["iosworld"]["catalog_total_tasks"], 133);
+        assert_eq!(eval_out["bmoca"]["perturbations_tested"], 8);
+        assert!(eval_html.is_file());
+        let html_text = std::fs::read_to_string(&eval_html).unwrap();
+        assert!(!html_text.contains("https://"));
+        assert!(html_text.contains("Offline SafetyBench Matrix"));
     }
 }

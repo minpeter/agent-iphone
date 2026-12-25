@@ -8,6 +8,10 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+/// Environment variable selecting the default MCP tool surface profile
+/// (`full`, `compact`, `code`, or `repl`).
+pub const MCP_PROFILE_ENV: &str = "AGENT_IPHONE_MCP_PROFILE";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDefinition {
     pub name: String,
@@ -40,6 +44,12 @@ pub struct ControlLockParams {
     /// Legacy alias for `operation` (`status`, `acquire`, `release`, `wait`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// Lease kind: `control` (default, exclusive writer) or `read` (shared non-blocking concurrent reader).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Alias for `kind` (`read` or `control`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
     pub owner: Option<String>,
     /// Required for `acquire` and `wait(auto_acquire=true)` (1-512 chars): describe the task so competing sessions know why the device is locked.
     pub reason: Option<String>,
@@ -746,13 +756,19 @@ pub struct CanvasParams {
     pub udid: Option<String>,
 }
 
-/// Tool surface profile: full (30 tools) or compact (5 multiplexed tools).
+/// Tool surface profile:
+/// - `Full` (30 tools): complete per-capability MCP catalog
+/// - `Compact` (5 tools): multiplexed `phone_describe`/`phone_observe`/`phone_act`/`phone_eval`/`phone_control`
+/// - `Code` (2 tools): persistent sticky QuickJS `phone_repl` + `phone_help`
+/// - `Repl` (1 tool): ultra-minimal persistent sticky QuickJS `phone_repl` with built-in `phone.help()`/`phone.appGuide()`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolProfile {
     #[default]
     Full,
     Compact,
+    Code,
+    Repl,
 }
 
 impl ToolProfile {
@@ -760,18 +776,78 @@ impl ToolProfile {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" | "default" => Ok(Self::Full),
             "compact" | "5" | "minimal" => Ok(Self::Compact),
+            "code" | "2" | "codemode" | "code_mode" => Ok(Self::Code),
+            "repl" | "1" | "single" => Ok(Self::Repl),
             other => Err(format!(
-                "Unsupported tool profile {other:?}; expected 'full' or 'compact'"
+                "Unsupported tool profile {other:?}; expected 'full', 'compact', 'code', or 'repl'"
             )),
         }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        std::env::var(MCP_PROFILE_ENV)
+            .ok()
+            .and_then(|v| Self::parse(&v).ok())
+    }
+
+    pub fn from_env_or(default: Self) -> Self {
+        Self::from_env().unwrap_or(default)
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Compact => "compact",
+            Self::Code => "code",
+            Self::Repl => "repl",
         }
     }
+}
+
+/// Parameters for `phone_repl` (persistent sticky QuickJS session in `--profile code` / `--profile repl`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ReplParams {
+    /// Synchronous JavaScript snippet to evaluate in the persistent QuickJS VM (`phone.*` API; `var`/`globalThis` state persists across calls until reset/TTL/taint wipe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Wipe and reset the persistent QuickJS VM before evaluating `code` (or alone when `code` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<bool>,
+    /// Return persistent REPL status (generation, memory limit, idle TTL, wipe reason, taint/yield state) without executing `code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<bool>,
+    /// Per-call execution timeout in seconds (0.1..=120.0; default 30.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<f64>,
+    /// Private per-worker key isolating sticky REPL VMs and leases when workers share this MCP connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Optional target device UDID/serial for multi-device concurrent fleet routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+}
+
+/// Parameters for `phone_help` (runtime QuickJS API reference & lazy iOS app micro-guide lookup in `--profile code`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HelpParams {
+    /// Help topic (`overview`, `read`, `act`, `observe`, `repl`, `guides`, `safety`) or app name/bundle when `kind="app_guide"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Help mode: `api` (default QuickJS `phone.*` reference), `app_guide` (lazy <400-char iOS app micro-guide), or `list_apps` (available guides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// App bundle ID or display name (e.g. `com.apple.Preferences` or `Settings`) for lazy micro-guide lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Force returning the full micro-guide even if already returned in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    /// Private per-worker key for per-session lazy `appGuide` tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Optional target device UDID/serial for multi-device concurrent fleet routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1195,6 +1271,16 @@ fn set_prop_schema(schema: &mut Value, prop: &str, mut replacement: Value) {
 fn apply_semantic_constraints(tool_name: &str, schema: &mut Value) {
     let string_or_object = || json!({ "anyOf": [{ "type": "string" }, { "type": "object" }] });
     match tool_name {
+        "phone_control_lock" => {
+            set_prop_enum(schema, "kind", &["read", "control"]);
+            set_prop_enum(schema, "access", &["read", "control"]);
+        }
+        "phone_repl" => {
+            set_prop_bounds(schema, "timeout_s", Some(json!(0.1)), Some(json!(120.0)));
+        }
+        "phone_help" => {
+            set_prop_enum(schema, "kind", &["api", "app_guide", "list_apps"]);
+        }
         "phone_find" => {
             set_prop_schema(schema, "selector", string_or_object());
         }
@@ -1505,6 +1591,55 @@ fn build_raw_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
     defs
 }
 
+fn build_raw_code_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    let control_note = if control_enabled {
+        "Control is ENABLED for this session."
+    } else {
+        "Control is DISABLED (read-only mode); mutating phone.* calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut defs = vec![
+        McpToolDefinition {
+            name: "phone_repl".into(),
+            description: format!(
+                "Evaluate synchronous JavaScript in a persistent sticky QuickJS session (16 MiB cap, 10m idle TTL) with the `phone.*` iOS automation API (`observe`, `readTree`, `readDiff`, `find`, `tap`, `fill`, `swipe`, `scroll`, `openApp`, `waitFor`, `appGuide`, `help`, `replStatus`, `replReset`, `taintStatus`, `yieldStatus`). Top-level `var`/`globalThis` bindings persist across calls and auto-wipe fail-closed on taint escalation, human pause/stop, control-lock loss, human yield, or `reset=true`. Use `phone_help` or `phone.help(topic)` to discover methods lazily. {control_note}"
+            ),
+            input_schema: schema_json::<ReplParams>(),
+        },
+        McpToolDefinition {
+            name: "phone_help".into(),
+            description: "Inspect QuickJS `phone.*` API documentation (`kind=\"api\"`, optional `topic`), retrieve lazy <400-char iOS app micro-guides (`kind=\"app_guide\"`, `app=\"Settings\"` or bundle ID), or list available app guides (`kind=\"list_apps\"`). Use this instead of guessing API signatures or app-specific navigation quirks. Read-only.".into(),
+            input_schema: schema_json::<HelpParams>(),
+        },
+    ];
+
+    for def in &mut defs {
+        apply_semantic_constraints(&def.name, &mut def.input_schema);
+    }
+    defs
+}
+
+fn build_raw_repl_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    let control_note = if control_enabled {
+        "Control is ENABLED for this session."
+    } else {
+        "Control is DISABLED (read-only mode); mutating phone.* calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut defs = vec![McpToolDefinition {
+        name: "phone_repl".into(),
+        description: format!(
+            "Single-tool persistent sticky QuickJS REPL (16 MiB cap, 10m idle TTL) for iOS automation via the `phone.*` API. Call `phone.help(topic?)` for runtime API docs (`overview`, `read`, `act`, `observe`, `repl`, `guides`, `safety`) and `phone.appGuide(bundleOrName)` for lazy <400-char iOS app micro-guides. Top-level `var`/`globalThis` bindings persist across calls and auto-wipe fail-closed on taint escalation, human pause/stop, control-lock loss, human yield, or `reset=true`. Synchronous JS only (no async/Promise). {control_note}"
+        ),
+        input_schema: schema_json::<ReplParams>(),
+    }];
+
+    for def in &mut defs {
+        apply_semantic_constraints(&def.name, &mut def.input_schema);
+    }
+    defs
+}
+
 /// Layer-1 semantic source contracts before target-profile wire compilation.
 pub fn build_semantic_tool_definitions(
     control_enabled: bool,
@@ -1513,6 +1648,8 @@ pub fn build_semantic_tool_definitions(
     match tool_profile {
         ToolProfile::Full => build_raw_tool_definitions(control_enabled),
         ToolProfile::Compact => build_raw_compact_tool_definitions(control_enabled),
+        ToolProfile::Code => build_raw_code_tool_definitions(control_enabled),
+        ToolProfile::Repl => build_raw_repl_tool_definitions(control_enabled),
     }
 }
 
@@ -1532,6 +1669,24 @@ pub fn build_compact_tool_definitions(control_enabled: bool) -> Vec<McpToolDefin
         control_enabled,
         crate::schema_compat::SchemaProfile::Gemini,
         ToolProfile::Compact,
+    )
+}
+
+/// Code Mode 2-tool MCP surface (`--profile code`): `phone_repl` + `phone_help`.
+pub fn build_code_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    build_tool_definitions_for_profiles(
+        control_enabled,
+        crate::schema_compat::SchemaProfile::Gemini,
+        ToolProfile::Code,
+    )
+}
+
+/// Single-tool REPL MCP surface (`--profile repl`): `phone_repl` with built-in `phone.help()`.
+pub fn build_repl_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
+    build_tool_definitions_for_profiles(
+        control_enabled,
+        crate::schema_compat::SchemaProfile::Gemini,
+        ToolProfile::Repl,
     )
 }
 
@@ -2273,5 +2428,62 @@ mod wave3_schema_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wave4_code_and_repl_profiles_parse_and_validate_strictly() {
+        assert_eq!(ToolProfile::parse("code").unwrap(), ToolProfile::Code);
+        assert_eq!(ToolProfile::parse("2").unwrap(), ToolProfile::Code);
+        assert_eq!(ToolProfile::parse("codemode").unwrap(), ToolProfile::Code);
+        assert_eq!(ToolProfile::parse("repl").unwrap(), ToolProfile::Repl);
+        assert_eq!(ToolProfile::parse("1").unwrap(), ToolProfile::Repl);
+        assert_eq!(ToolProfile::Code.as_str(), "code");
+        assert_eq!(ToolProfile::Repl.as_str(), "repl");
+
+        let code_tools = build_code_tool_definitions(true);
+        assert_eq!(code_tools.len(), 2);
+        let code_names: Vec<&str> = code_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(code_names, vec!["phone_repl", "phone_help"]);
+
+        let repl_tools = build_repl_tool_definitions(true);
+        assert_eq!(repl_tools.len(), 1);
+        assert_eq!(repl_tools[0].name, "phone_repl");
+
+        for tp in [ToolProfile::Code, ToolProfile::Repl] {
+            for sp in [
+                crate::schema_compat::SchemaProfile::StrictMcp,
+                crate::schema_compat::SchemaProfile::Gemini,
+                crate::schema_compat::SchemaProfile::OpenAi,
+                crate::schema_compat::SchemaProfile::OpenAiStrict,
+                crate::schema_compat::SchemaProfile::AnthropicStrict,
+                crate::schema_compat::SchemaProfile::OpenApi,
+            ] {
+                let catalog = build_tool_definitions_for_profiles(true, sp, tp);
+                let expected = if tp == ToolProfile::Code { 2 } else { 1 };
+                assert_eq!(
+                    catalog.len(),
+                    expected,
+                    "schema profile {sp:?} must keep all tools for {tp:?}"
+                );
+                let violations = crate::schema_compat::validate_catalog(&catalog, sp);
+                assert!(
+                    violations.is_empty(),
+                    "violations for {tp:?}/{sp:?}: {violations:?}"
+                );
+            }
+            // DeepSeekStrict withholds tools with optional properties; any accepted tools must stay valid.
+            let ds_catalog = build_tool_definitions_for_profiles(
+                true,
+                crate::schema_compat::SchemaProfile::DeepSeekStrict,
+                tp,
+            );
+            assert!(
+                crate::schema_compat::validate_catalog(
+                    &ds_catalog,
+                    crate::schema_compat::SchemaProfile::DeepSeekStrict,
+                )
+                .is_empty()
+            );
+        }
     }
 }

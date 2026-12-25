@@ -20,14 +20,15 @@ use agent_iphone_core::{
     CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, CoreError, CoreResult,
     DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
     FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
-    LockPolicy, MAX_MCP_INLINE_IMAGE_DIM, MacroRecording, MacroReplayer, MockPhoneBackend,
-    ObserveOptions, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
-    PrivacyConfig, PrivacyRedactor, ReadOptions, RedactionRegion, RegionCrop,
-    ScreenshotRedactionConfig, ScriptRunOptions, SecretHandle, SyslogFilter, WaitAuthOptions,
-    WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc, current_process_identity,
-    device_runtime_dir_for, fence_untrusted_env_enabled, fence_untrusted_text, find_script,
-    is_daemon_unreachable, is_sensitive_surface_text, list_scripts, parse_canvas_device_specs,
-    redact_png_regions, render_privacy_curtain_png, run_script,
+    LeaseKind, LockPolicy, MAX_MCP_INLINE_IMAGE_DIM, MacroRecording, MacroReplayer,
+    MockPhoneBackend, ObserveOptions, PhoneAction, PhoneBackend, PhoneClient, PilotConfig,
+    PilotProvider, PrivacyConfig, PrivacyRedactor, ReadOptions, RedactionRegion, RegionCrop,
+    ReplEvalOptions, ScreenshotRedactionConfig, ScriptRunOptions, SecretHandle, SyslogFilter,
+    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
+    current_process_identity, device_runtime_dir_for, fence_untrusted_env_enabled,
+    fence_untrusted_text, find_script, is_daemon_unreachable, is_sensitive_surface_text,
+    list_scripts, parse_canvas_device_specs, quickjs_api_help, redact_png_regions,
+    render_privacy_curtain_png, run_script,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -48,12 +49,12 @@ use crate::schemas::{
     AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, ClientElicitationCaps,
     CompactControlParams, CompactDescribeParams, ConnectParams, ControlLockParams, CrashesParams,
     DevicesParams, DiagnoseParams, DndParams, DoctorParams, ElicitationError, ElicitationSchema,
-    FillSecretParams, FindParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams,
-    PauseParams, PullParams, PushParams, ReadParams, RecordParams, SEP_1865_UI_PROTOCOL_VERSION,
-    ScriptParams, SyslogParams, ToolProfile, WaitAuthParams, WaitParams, WaitReadyParams,
-    build_elicitation_fallback_guidance, build_form_elicitation_request,
-    build_semantic_tool_definitions, build_url_elicitation_request, filter_tools,
-    tool_definition_to_json,
+    FillSecretParams, FindParams, HelpParams, ManageWorkflowsParams, McpToolDefinition,
+    ObserveParams, PauseParams, PullParams, PushParams, ReadParams, RecordParams, ReplParams,
+    SEP_1865_UI_PROTOCOL_VERSION, ScriptParams, SyslogParams, ToolProfile, WaitAuthParams,
+    WaitParams, WaitReadyParams, build_elicitation_fallback_guidance,
+    build_form_elicitation_request, build_semantic_tool_definitions, build_url_elicitation_request,
+    filter_tools, tool_definition_to_json,
 };
 #[cfg(test)]
 use crate::schemas::{build_compact_tool_definitions, build_tool_definitions};
@@ -105,6 +106,15 @@ pub const MCP_INSTRUCTIONS: &str = "iPhone/iPad automation via agent-iphone (iOS
 - `phone_fill_secret` never cold-auto-acquires a lock — hold an explicit or auto lease (e.g. from `phone_observe` or `phone_control_lock(acquire)`) before injecting credentials.\n\
 - If any call returns `CONTROL_LOCKED`, never busy-poll — wait in the event-driven FIFO queue with `phone_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...)` (or `phone_wait_ready(auto_acquire=true)`).\n\
 - Observe-act loop: `phone_observe` -> `phone_act` (prefer `ref`/`text`/`label` over raw coordinates) -> verify; use `phone_fill_secret` for credentials/OTP so secrets never enter tool logs.";
+
+pub const MCP_INSTRUCTIONS_CODE: &str = "iPhone/iPad Code Mode via agent-iphone (2-tool profile: `phone_repl` + `phone_help`).\n\
+- Run synchronous JS in `phone_repl`: top-level `var`/`globalThis` state persists across calls (16 MiB cap, 10m idle TTL) and auto-wipes fail-closed on taint escalation, pause/stop, lock release, or human yield.\n\
+- Discover APIs lazily with `phone_help(topic=\"overview\"|\"read\"|\"act\"|\"observe\"|\"repl\"|\"guides\"|\"safety\")` or `phone.help(topic)`.\n\
+- Load <400-char iOS app tips lazily with `phone_help(kind=\"app_guide\", app=\"Settings\")` or `phone.appGuide(\"Settings\")`.";
+
+pub const MCP_INSTRUCTIONS_REPL: &str = "iPhone/iPad Single-Tool REPL via agent-iphone (`phone_repl`).\n\
+- Run synchronous JS in `phone_repl`: top-level `var`/`globalThis` state persists across calls (16 MiB cap, 10m idle TTL) and auto-wipes fail-closed on taint escalation, pause/stop, lock release, or human yield.\n\
+- Call `phone.help(topic?)` for runtime API docs and `phone.appGuide(appOrBundle)` for lazy <400-char iOS app micro-guides.";
 
 tokio::task_local! {
     /// Active Streamable HTTP `Mcp-Session-Id` scoped per HTTP request so concurrent HTTP clients
@@ -184,7 +194,8 @@ impl McpServer {
         tool_filter: Option<&[String]>,
         schema_profile: SchemaProfile,
     ) -> Self {
-        Self::with_profiles(client, tool_filter, schema_profile, ToolProfile::Full)
+        let tool_profile = ToolProfile::from_env_or(ToolProfile::Full);
+        Self::with_profiles(client, tool_filter, schema_profile, tool_profile)
     }
 
     pub fn with_profiles(
@@ -1427,7 +1438,11 @@ impl McpServer {
                         "name": "agent-iphone",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": MCP_INSTRUCTIONS,
+                    "instructions": match self.tool_profile {
+                        ToolProfile::Full | ToolProfile::Compact => MCP_INSTRUCTIONS,
+                        ToolProfile::Code => MCP_INSTRUCTIONS_CODE,
+                        ToolProfile::Repl => MCP_INSTRUCTIONS_REPL,
+                    },
                 }))
             }
             "ping" => Ok(serde_json::json!({})),
@@ -2933,10 +2948,11 @@ impl McpServer {
         if self.client.policy().allow_control {
             return Ok(());
         }
-        // `phone_script` / `phone_eval` execute inside QuickJS with monotonic `allow_control`
-        // clamping (each mutating `phone.*` host call checks `self.policy.allow_control` and
-        // fails closed with `CONTROL_DISABLED`, while pure read-only scripts succeed).
-        if matches!(name, "phone_script" | "phone_eval") {
+        // `phone_script` / `phone_eval` / `phone_repl` execute inside QuickJS with monotonic
+        // `allow_control` clamping (each mutating `phone.*` host call checks
+        // `self.policy.allow_control` and fails closed with `CONTROL_DISABLED`, while pure
+        // read-only scripts succeed).
+        if matches!(name, "phone_script" | "phone_eval" | "phone_repl") {
             return Ok(());
         }
         if tool_requires_control(name, args) {
@@ -3044,12 +3060,23 @@ impl McpServer {
             return Some(Err(err));
         }
 
-        // MCP-instance workflow management, multi-device canvas orchestration, and local
-        // whisper.cpp audio pipelines execute on the MCP server.
+        // MCP-instance workflow management, multi-device canvas orchestration, local
+        // whisper.cpp audio pipelines, persistent sticky REPL sessions, and local help
+        // execute on the MCP server.
         if matches!(
             name,
-            "phone_manage_workflows" | "phone_audio" | "phone_canvas"
+            "phone_manage_workflows" | "phone_audio" | "phone_canvas" | "phone_repl" | "phone_help"
         ) {
+            return None;
+        }
+        // Shared `read` control leases execute directly against `<runtime_dir>/read_leases.json`.
+        if name == "phone_control_lock"
+            && args
+                .get("kind")
+                .or_else(|| args.get("access"))
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("read"))
+        {
             return None;
         }
 
@@ -3538,6 +3565,19 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
+                let lease_kind = match p.kind.as_deref().or(p.access.as_deref()) {
+                    Some(raw_k) if !raw_k.trim().is_empty() => {
+                        LeaseKind::parse(raw_k).ok_or_else(|| {
+                            CoreError::coded(
+                                "INVALID_PARAMS",
+                                format!(
+                                    "Unsupported lease kind {raw_k:?}; expected 'read' or 'control'"
+                                ),
+                            )
+                        })?
+                    }
+                    _ => LeaseKind::Control,
+                };
                 let sk = self.resolve_session_key(p.session_key);
                 if matches!(raw_op.as_str(), "wait" | "watch") {
                     let resp = Box::pin(client.wait_control_lock_with_process(
@@ -3556,8 +3596,9 @@ impl McpServer {
                     Ok((serde_json::to_value(resp)?, None))
                 } else {
                     let resp = client
-                        .control_lock_with_process(
+                        .control_lock_with_kind(
                             &raw_op,
+                            lease_kind,
                             sk.as_deref(),
                             p.owner.as_deref(),
                             p.reason.as_deref(),
@@ -3567,6 +3608,135 @@ impl McpServer {
                         )
                         .await?;
                     Ok((serde_json::to_value(resp)?, None))
+                }
+            }
+            "phone_repl" => {
+                let p: ReplParams = serde_json::from_value(args)?;
+                let sk = self.resolve_session_key(p.session_key);
+                let code_trimmed = p.code.as_deref().map(str::trim).unwrap_or("");
+                if p.status.unwrap_or(false) && code_trimmed.is_empty() && !p.reset.unwrap_or(false)
+                {
+                    let status = client.sticky_repl().status(sk.as_deref());
+                    return Ok((
+                        serde_json::json!({
+                            "ok": true,
+                            "initialized": status.is_some(),
+                            "status": status,
+                            "taint": client.session_taint().snapshot(),
+                            "human_yield": client.human_yield().snapshot(),
+                        }),
+                        None,
+                    ));
+                }
+                if p.reset.unwrap_or(false) && code_trimmed.is_empty() {
+                    client
+                        .sticky_repl()
+                        .wipe_session(sk.as_deref(), "explicit_reset");
+                    client
+                        .app_guides()
+                        .reset_session(sk.as_deref().unwrap_or("default"));
+                    let status = client.sticky_repl().status(sk.as_deref());
+                    return Ok((
+                        serde_json::json!({
+                            "ok": true,
+                            "reset": true,
+                            "status": status,
+                        }),
+                        None,
+                    ));
+                }
+                if code_trimmed.is_empty() {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "phone_repl requires `code`, or set `status=true` or `reset=true`.",
+                    ));
+                }
+                let timeout_secs = p.timeout_s.unwrap_or(30.0);
+                if !timeout_secs.is_finite() || timeout_secs <= 0.0 {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "phone_repl `timeout_s` must be a finite positive number.",
+                    ));
+                }
+                let res = client
+                    .eval_repl(ReplEvalOptions {
+                        code: p.code,
+                        reset: p.reset.unwrap_or(false),
+                        status_only: p.status.unwrap_or(false),
+                        timeout_s: Some(timeout_secs.clamp(0.1, 120.0)),
+                        session_key: sk,
+                    })
+                    .await?;
+                Ok((serde_json::to_value(res)?, None))
+            }
+            "phone_help" => {
+                let p: HelpParams = serde_json::from_value(args)?;
+                let sk = self.resolve_session_key(p.session_key);
+                let default_kind = if p
+                    .app
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    "app_guide"
+                } else {
+                    "api"
+                };
+                let kind = p
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_kind)
+                    .to_ascii_lowercase();
+                match kind.as_str() {
+                    "app_guide" | "guide" | "app" => {
+                        let target = p
+                            .app
+                            .as_deref()
+                            .or(p.topic.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                CoreError::coded(
+                                    "INVALID_PARAMS",
+                                    "phone_help(kind=\"app_guide\") requires `app` (bundle ID or app name).",
+                                )
+                            })?;
+                        let lookup =
+                            client.app_guide(sk.as_deref(), target, p.force.unwrap_or(false));
+                        Ok((serde_json::to_value(lookup)?, None))
+                    }
+                    "list_apps" | "apps" | "list" => {
+                        let guides = client.app_guides().list();
+                        Ok((
+                            serde_json::json!({
+                                "ok": true,
+                                "count": guides.len(),
+                                "apps": guides,
+                            }),
+                            None,
+                        ))
+                    }
+                    _ => {
+                        let topic = p.topic.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let help_text = quickjs_api_help(topic);
+                        let available_apps: Vec<String> = client
+                            .app_guides()
+                            .list()
+                            .into_iter()
+                            .map(|g| g.bundle_id)
+                            .collect();
+                        Ok((
+                            serde_json::json!({
+                                "ok": true,
+                                "topic": topic.unwrap_or("overview"),
+                                "help": help_text,
+                                "available_app_guides": available_apps,
+                            }),
+                            None,
+                        ))
+                    }
                 }
             }
             "phone_apps" => {
@@ -4819,7 +4989,8 @@ pub(crate) fn tool_requires_control(tool_name: &str, args: &Value) -> bool {
         | "phone_traffic"
         | "phone_history"
         | "phone_live_activities"
-        | "phone_audio_capture" => false,
+        | "phone_audio_capture"
+        | "phone_help" => false,
         "phone_webview" => {
             let action = args
                 .get("action")
@@ -4966,16 +5137,32 @@ pub(crate) fn tool_requires_control(tool_name: &str, args: &Value) -> bool {
                 .unwrap_or("status")
                 .trim()
                 .to_ascii_lowercase();
+            let is_read_kind = args
+                .get("kind")
+                .or_else(|| args.get("access"))
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("read"));
             let auto_acquire = args
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             match op.as_str() {
                 "status" => false,
+                "acquire" | "release" if is_read_kind => false,
                 "wait" | "watch" => auto_acquire,
                 // `acquire`, `release` (including `end_keep_awake`), and any unknown op fail closed.
                 _ => true,
             }
+        }
+        "phone_repl" => {
+            let has_code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let status_only = args.get("status").and_then(Value::as_bool).unwrap_or(false);
+            let reset_only = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+            has_code || !(status_only || reset_only)
         }
         "phone_manage_workflows" => {
             let action = args
@@ -7163,7 +7350,12 @@ mod tests {
 
     #[test]
     fn stage_b1_catalog_validates_all_four_profiles_and_exposes_udid_on_per_device_tools() {
-        for tool_profile in [ToolProfile::Full, ToolProfile::Compact] {
+        for tool_profile in [
+            ToolProfile::Full,
+            ToolProfile::Compact,
+            ToolProfile::Code,
+            ToolProfile::Repl,
+        ] {
             for schema_profile in [
                 SchemaProfile::StrictMcp,
                 SchemaProfile::Gemini,
@@ -7175,6 +7367,8 @@ mod tests {
                 let expected_len = match tool_profile {
                     ToolProfile::Full => 30,
                     ToolProfile::Compact => 5,
+                    ToolProfile::Code => 2,
+                    ToolProfile::Repl => 1,
                 };
                 assert_eq!(catalog.len(), expected_len);
                 let violations = validate_catalog(&catalog, schema_profile);
@@ -8077,7 +8271,12 @@ mod tests {
 
     #[test]
     fn stage_b1_wave2_all_four_schema_profiles_validate_full_and_compact_with_new_fields() {
-        for tool_profile in [ToolProfile::Full, ToolProfile::Compact] {
+        for tool_profile in [
+            ToolProfile::Full,
+            ToolProfile::Compact,
+            ToolProfile::Code,
+            ToolProfile::Repl,
+        ] {
             for schema_profile in [
                 SchemaProfile::StrictMcp,
                 SchemaProfile::Gemini,
@@ -8089,6 +8288,8 @@ mod tests {
                 let expected_len = match tool_profile {
                     ToolProfile::Full => 30,
                     ToolProfile::Compact => 5,
+                    ToolProfile::Code => 2,
+                    ToolProfile::Repl => 1,
                 };
                 assert_eq!(catalog.len(), expected_len);
                 let violations = validate_catalog(&catalog, schema_profile);
@@ -10852,5 +11053,157 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn wave4_mcp_code_and_repl_profiles_sticky_state_app_guides_and_read_leases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+
+        // 1. `--profile code` exposes exactly 2 tools: `phone_repl` + `phone_help`
+        let code_srv = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Code,
+        );
+        let init_code = code_srv
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+            )
+            .await
+            .unwrap();
+        assert!(
+            init_code["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("phone_repl")
+        );
+        let list_code = code_srv
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        let names_code: Vec<&str> = list_code["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names_code, vec!["phone_repl", "phone_help"]);
+
+        // Persistent state across turns in `phone_repl` + compact single-line JSON contract
+        let r1 = code_srv
+            .call_tool(
+                "phone_repl",
+                serde_json::json!({"code": "var acc = 10; acc", "session_key": "mcp-w4"}),
+            )
+            .await;
+        let r1_text = r1["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !r1_text.contains('\n'),
+            "phone_repl must emit single-line JSON"
+        );
+        let r1_json: Value = serde_json::from_str(r1_text).unwrap();
+        assert_eq!(r1_json["ok"], true);
+        assert_eq!(r1_json["value"], 10);
+
+        let r2 = code_srv
+            .call_tool(
+                "phone_repl",
+                serde_json::json!({"code": "acc += 5; acc", "session_key": "mcp-w4"}),
+            )
+            .await;
+        let r2_json = parse_tool_json(&r2);
+        assert_eq!(r2_json["value"], 15);
+
+        // Mutating call inside read-only server fails closed with CONTROL_DISABLED
+        let r_mut = code_srv
+            .call_tool(
+                "phone_repl",
+                serde_json::json!({"code": "phone.tap(10, 10)", "session_key": "mcp-w4"}),
+            )
+            .await;
+        assert_eq!(r_mut["isError"], true);
+        let r_mut_text = r_mut["content"][0]["text"].as_str().unwrap();
+        assert!(!r_mut_text.contains('\n'));
+        assert!(r_mut_text.contains("CONTROL_DISABLED"));
+
+        // `phone_help` API + lazy `app_guide`
+        let help_api = code_srv
+            .call_tool("phone_help", serde_json::json!({"topic": "repl"}))
+            .await;
+        let help_api_text = help_api["content"][0]["text"].as_str().unwrap();
+        assert!(!help_api_text.contains('\n'));
+        let help_api_json: Value = serde_json::from_str(help_api_text).unwrap();
+        assert_eq!(help_api_json["ok"], true);
+        assert!(
+            help_api_json["help"]
+                .as_str()
+                .unwrap()
+                .contains("phone.replStatus")
+        );
+
+        let g1 = code_srv
+            .call_tool(
+                "phone_help",
+                serde_json::json!({"kind": "app_guide", "app": "Settings", "session_key": "mcp-w4"}),
+            )
+            .await;
+        let g1_json = parse_tool_json(&g1);
+        assert_eq!(g1_json["found"], true);
+        assert_eq!(g1_json["already_seen"], false);
+        assert!(g1_json["guide"].as_str().unwrap().len() < 400);
+
+        let g2 = code_srv
+            .call_tool(
+                "phone_help",
+                serde_json::json!({"kind": "app_guide", "app": "Settings", "session_key": "mcp-w4"}),
+            )
+            .await;
+        let g2_json = parse_tool_json(&g2);
+        assert_eq!(g2_json["already_seen"], true);
+        assert!(g2_json["guide"].is_null());
+
+        // 2. `--profile repl` exposes exactly 1 tool (`phone_repl`)
+        let repl_srv = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Repl,
+        );
+        let list_repl = repl_srv
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        let names_repl: Vec<&str> = list_repl["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names_repl, vec!["phone_repl"]);
+
+        // 3. Full profile `phone_control_lock(kind="read")` works in read-only mode
+        let full_srv = McpServer::with_profiles(
+            Arc::clone(&client),
+            None,
+            SchemaProfile::Gemini,
+            ToolProfile::Full,
+        );
+        let read_lock = full_srv
+            .call_tool(
+                "phone_control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "kind": "read",
+                    "reason": "concurrent screen monitor",
+                    "session_key": "ro-watcher"
+                }),
+            )
+            .await;
+        let read_lock_json = parse_tool_json(&read_lock);
+        assert_eq!(read_lock_json["ok"], true);
+        assert_eq!(read_lock_json["read_leases"].as_array().unwrap().len(), 1);
     }
 }

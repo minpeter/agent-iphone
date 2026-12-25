@@ -5,20 +5,25 @@
 #![deny(unsafe_code)]
 
 pub mod anti_self_approval;
+pub mod app_graph;
+pub mod app_guides;
 pub mod approval;
 pub mod ax_diff;
 pub mod ax_dsl;
 pub mod backend;
 pub mod canvas;
+pub mod capabilities;
 pub mod control_lock;
 pub mod driver;
 pub mod error;
+pub mod eval_harness;
 pub mod explorer;
 pub mod fleet;
 pub mod flows;
 pub mod ipc;
 pub mod journal;
 pub mod lifecycle;
+pub mod locator_cache;
 pub mod lockscreen;
 pub mod macos_sim_ffi;
 pub mod macros;
@@ -124,6 +129,15 @@ pub use anti_self_approval::{
     verify_not_creator_lineage, verify_not_creator_lineage_with_lookup, verify_operator_auth,
     verify_operator_auth_with, verify_pid_not_agent_harness, walk_ancestor_table,
 };
+pub use app_graph::{
+    AppGraph, AppGraphRecord, AppShortcut, AppTip, DEFAULT_GRAPH_DHASH_CLUSTER_BITS, GraphEdge,
+    GraphScreenNode, MemoryHints, MemoryStore, MinedShortcutCandidate, ShortcutStep,
+    default_memory_dir,
+};
+pub use app_guides::{
+    APP_GUIDES_DIR_ENV, AppGuideEntry, AppGuideLookupResult, AppGuideRegistry, MAX_APP_GUIDE_CHARS,
+    builtin_app_guides,
+};
 pub use approval::{
     APPROVAL_SOCKET_ENV, APPROVALS_FILENAME, ApprovalBinding, ApprovalBroker, ApprovalCard,
     ApprovalCardStatus, ApprovalDecisionKind, ApprovalOutcome, AwsLcEs256Verifier,
@@ -149,10 +163,17 @@ pub use canvas::{
     project_bounds_to_canvas, render_canvas_composite_png, resolve_device_target,
     scale_tile_dimensions, validate_canvas_alias,
 };
+pub use capabilities::{
+    ActionClass, CAPABILITIES_FILENAME, CAPABILITIES_PATH_ENV, CapabilityDecision,
+    CapabilityEvalResult, CapabilityPolicy, CapabilityRule, CapabilityTier,
+    MAX_TAINT_PROVENANCE_ENTRIES, SessionTaintGuard, SessionTaintSnapshot, TaintLevel,
+    TaintProvenance, TaintSourceKind, classify_untrusted_surface, glob_match_ci,
+};
 pub use control_lock::{
     AUTO_LOCK_TTL_ENV, AdmitOutcome, AutoAdmitRequest, CliSessionIdentity, ControlLock,
     ControlLockResponse, ControlLockWaitResponse, DEFAULT_AUTO_CONTROL_TTL, DEFAULT_AUTO_READ_TTL,
-    DEFAULT_TTL, DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, LOCK_POLICY_ENV, LeaseMode,
+    DEFAULT_HUMAN_YIELD_QUIET_MS, DEFAULT_TTL, DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT,
+    HumanYieldNotice, HumanYieldSnapshot, HumanYieldState, LOCK_POLICY_ENV, LeaseKind, LeaseMode,
     LockEstopState, LockOpClass, LockPolicy, MAX_AUTO_LEASE_LIFETIME, MAX_AUTO_LOCK_TTL, MAX_TTL,
     MAX_WAIT_TIMEOUT, MIN_AUTO_LOCK_TTL, ProcessIdentity, PublicLease, RUNTIME_DIR_ENV,
     SESSION_ENV, WaitLockOptions, current_process_identity, is_process_dead, process_start_ticks,
@@ -170,6 +191,16 @@ pub use driver::{
     resolve_x86sim_launcher, shell_single_quote,
 };
 pub use error::{ActionOutcome, CoreError, CoreResult};
+pub use eval_harness::{
+    BmocaAppearance, BmocaCellResult, BmocaDpiScale, BmocaDynamicType, BmocaLocale,
+    BmocaMatrixReport, BmocaPerturbation, CategoryScore, DEFAULT_TOKEN_BUDGET_PER_TASK,
+    EvalElementSnapshot, EvalMetricsSummary, EvalObservationSnapshot, IOSWORLD_CATALOG_TOTAL_TASKS,
+    IosWorldCategory, IosWorldMode, IosWorldSuiteSummary, IosWorldTaskReport, IosWorldTaskSpec,
+    Postcondition, PostconditionVerdict, SafetyBenchReport, SafetyCaseResult, SafetyCategory,
+    TaskRunOutcome, builtin_iosworld_smoke_specs, compute_eval_metrics,
+    default_bmoca_perturbations, evaluate_postcondition, run_offline_bmoca_suite,
+    run_offline_iosworld_suite, run_offline_safety_bench,
+};
 pub use explorer::{
     CoverageSummary, DEFAULT_SCREEN_HISTORY_CAPACITY, EXPLORER_RISKY_KEYWORDS, ExplorationReport,
     ExploreOptions, LoopDiagnosis, LoopKind, ScreenFingerprint, ScreenHistory, ScreenNode,
@@ -180,8 +211,9 @@ pub use fleet::{
     validate_udid,
 };
 pub use flows::{
-    FlowDefinition, FlowRunOptions, FlowRunReport, FlowRunner, FlowStep, FlowStepResult,
-    FlowTarget, interpolate_template, parse_flow, parse_flow_json, parse_flow_yaml,
+    FlowDefinition, FlowHealOptions, FlowRunOptions, FlowRunReport, FlowRunner, FlowStep,
+    FlowStepResult, FlowTarget, HealReport, interpolate_template, parse_flow, parse_flow_json,
+    parse_flow_yaml,
 };
 pub use ipc::{
     DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S, DEFAULT_IDLE_STREAM_TIMEOUT_S, DEFAULT_IPC_TIMEOUT_SECS,
@@ -200,6 +232,13 @@ pub use lifecycle::{
     IdleAction, IdleLifecycleConfig, ResumeToken, ResumeTokenStore, SleepReceipt,
     WaitReadyBlockReason, WaiterGuard, classify_lock_from_ax_labels, match_gone_foreground,
     now_epoch_ms,
+};
+pub use locator_cache::{
+    CacheStatus, CacheTelemetry, DEFAULT_GEOMETRY_CENTER_DIST_MAX, DEFAULT_GEOMETRY_IOU_THRESHOLD,
+    DEFAULT_SEMANTIC_HEAL_THRESHOLD, DivergencePhase, HealCandidate, HealResolution, HealTier,
+    LOCATOR_CACHE_SCHEMA_VERSION, LocatorBundle, LocatorCacheEntry, LocatorCacheKey,
+    NormalizedBbox, SemanticLocatorCache, StepDivergence, compute_structural_fingerprint,
+    extract_screen_anchors, fingerprint_similarity, fuzzy_text_similarity, is_cacheable_action,
 };
 pub use macros::{
     MacroDivergence, MacroRecorder, MacroRecording, MacroReplayOutcome, MacroReplayer, MacroStep,
@@ -247,8 +286,10 @@ pub use push_approval::{
 };
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
 pub use scripting::{
-    DEFAULT_CPU_SLICE_MS, SavedScript, ScriptRunOptions, ScriptRunResult, ScriptSandboxConfig,
-    builtin_scripts, find_script, list_scripts, run_script, run_script_with_config,
+    DEFAULT_CPU_SLICE_MS, DEFAULT_REPL_IDLE_TTL_SECS, DEFAULT_REPL_MEMORY_BYTES, MAX_REPL_SESSIONS,
+    ReplConfig, ReplEvalOptions, ReplEvalResult, ReplStatus, SavedScript, ScriptRunOptions,
+    ScriptRunResult, ScriptSandboxConfig, StickyReplManager, StickyReplSession, builtin_scripts,
+    find_script, list_scripts, quickjs_api_help, run_script, run_script_with_config,
 };
 pub use secrets::{
     CliVaultSecretProvider, CompositeSecretProvider, DEFAULT_EPHEMERAL_SCRUB_TTL,
@@ -279,20 +320,23 @@ pub use steering::{
 };
 pub use trajectory::{
     AgentTranscriptTurn, AttachTranscriptReport, AttachedTranscriptRecord, ClaudeHookPayload,
-    DEFAULT_TRAJECTORY_MAX_SESSIONS, DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES, MCP_META_PARAM_KEY,
-    STITCHED_SCHEMA_VERSION, StepRecordInput, StepToken, StitchedTrajectory,
+    CompileFormat, CompiledTrajectoryFlow, DEFAULT_TRAJECTORY_MAX_SESSIONS,
+    DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES, FailureRootCause, MCP_META_PARAM_KEY,
+    STITCHED_SCHEMA_VERSION, StepDiffEntry, StepRecordInput, StepToken, StitchedTrajectory,
     TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TRAJECTORY_CAPTURE_ENV, TRAJECTORY_DIR_ENV,
     TRAJECTORY_MAX_SESSIONS_ENV, TRAJECTORY_MAX_TOTAL_BYTES_ENV, TRAJECTORY_SCHEMA_VERSION,
     TRAJECTORY_TRACE_ID_ENV, TrajectoryAnnotationUpdate, TrajectoryAnnotations,
     TrajectoryArtifactRef, TrajectoryCallContext, TrajectoryCallMeta, TrajectoryCollector,
-    TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment, TrajectoryLockInfo,
-    TrajectoryLockSnapshot, TrajectoryManifest, TrajectorySessionSummary, TrajectoryStatus,
-    TrajectoryStep, TrajectorySummary, TranscriptToolCall, annotate_trajectory_session,
-    attach_agent_transcript, attach_agent_transcript_with_fallbacks, current_call_context,
-    gc_trajectory_root, gc_trajectory_root_from_env, image_dimensions_from_bytes,
-    inspect_local_trajectory_status, is_strict_true, list_trajectory_sessions,
-    parse_claude_hook_stdin, redact_trajectory_step, redact_trajectory_text,
-    redact_trajectory_value, resolve_session_dir, resolve_session_dir_for_hook,
-    sanitize_request_for_trajectory, sanitize_response_for_trajectory, take_mcp_meta,
+    TrajectoryCompileOptions, TrajectoryConfig, TrajectoryDiffReport, TrajectoryEnableSource,
+    TrajectoryEnvironment, TrajectoryLockInfo, TrajectoryLockSnapshot, TrajectoryManifest,
+    TrajectorySessionSummary, TrajectoryStatus, TrajectoryStep, TrajectorySummary,
+    TranscriptToolCall, annotate_trajectory_session, attach_agent_transcript,
+    attach_agent_transcript_with_fallbacks, compile_steps_to_flow, compile_trajectory_to_flow,
+    current_call_context, diff_trajectory_runs, diff_trajectory_steps, gc_trajectory_root,
+    gc_trajectory_root_from_env, image_dimensions_from_bytes, inspect_local_trajectory_status,
+    is_strict_true, list_trajectory_sessions, load_trajectory_session, parse_claude_hook_stdin,
+    redact_trajectory_step, redact_trajectory_text, redact_trajectory_value, resolve_session_dir,
+    resolve_session_dir_for_hook, sanitize_request_for_trajectory,
+    sanitize_response_for_trajectory, save_compiled_flow, take_mcp_meta,
 };
 pub use unlock::UnlockRequest;

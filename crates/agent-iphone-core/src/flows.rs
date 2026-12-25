@@ -6,12 +6,18 @@
 //! [`FlowRunReport`] output.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::app_graph::AppGraph;
 use crate::error::{CoreError, CoreResult};
+use crate::locator_cache::{
+    CacheStatus, HealTier, LocatorBundle, LocatorCacheKey, SemanticLocatorCache, StepDivergence,
+    compute_structural_fingerprint, is_cacheable_action,
+};
 use crate::service::{ObserveOptions, PhoneAction, PhoneClient, WaitOptions};
 
 /// Target specification for tap / double-tap / long-press / assert steps.
@@ -203,6 +209,30 @@ impl Default for FlowRunOptions {
     }
 }
 
+/// Optional self-healing and transition-graph recording configuration for [`FlowRunner`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlowHealOptions {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_path: Option<PathBuf>,
+}
+
+/// Summary telemetry emitted when `flow run --heal` is active.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealReport {
+    pub enabled: bool,
+    pub cache_hits: u64,
+    pub healed_steps: u64,
+    pub cache_misses: u64,
+    pub cache_writebacks: u64,
+    pub graph_transitions_recorded: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergences: Vec<StepDivergence>,
+}
+
 /// Result of one executed step inside [`FlowRunReport`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowStepResult {
@@ -220,6 +250,12 @@ pub struct FlowStepResult {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_status: Option<CacheStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_tier: Option<HealTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<StepDivergence>,
 }
 
 /// Structured report returned by [`FlowRunner::run`].
@@ -235,6 +271,8 @@ pub struct FlowRunReport {
     pub step_results: Vec<FlowStepResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_step: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_report: Option<HealReport>,
 }
 
 /// Parse either a JSON or Maestro-style YAML flow document into a [`FlowDefinition`].
@@ -1188,11 +1226,21 @@ fn parse_point_spec(raw: &str) -> CoreResult<(f64, f64, &'static str)> {
 /// Sequential declarative flow runner operating against [`PhoneClient`].
 pub struct FlowRunner<'a> {
     client: &'a PhoneClient,
+    heal_opts: FlowHealOptions,
 }
 
 impl<'a> FlowRunner<'a> {
     pub fn new(client: &'a PhoneClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            heal_opts: FlowHealOptions::default(),
+        }
+    }
+
+    /// Enable 3-tier local self-healing (`SemanticLocatorCache`) and `AppGraph` transition recording.
+    pub fn with_heal(mut self, heal_opts: FlowHealOptions) -> Self {
+        self.heal_opts = heal_opts;
+        self
     }
 
     /// Parse and execute a raw YAML or JSON flow string.
@@ -1201,11 +1249,33 @@ impl<'a> FlowRunner<'a> {
         self.run(&flow, opts).await
     }
 
+    /// Parse and execute a raw flow string with explicit [`FlowHealOptions`].
+    pub async fn run_str_with_heal(
+        &self,
+        raw: &str,
+        opts: &FlowRunOptions,
+        heal_opts: FlowHealOptions,
+    ) -> CoreResult<FlowRunReport> {
+        let flow = parse_flow(raw)?;
+        self.run_with_heal(&flow, opts, heal_opts).await
+    }
+
     /// Execute a parsed [`FlowDefinition`] sequentially against [`PhoneClient`].
     pub async fn run(
         &self,
         flow: &FlowDefinition,
         opts: &FlowRunOptions,
+    ) -> CoreResult<FlowRunReport> {
+        self.run_with_heal(flow, opts, self.heal_opts.clone()).await
+    }
+
+    /// Execute a parsed [`FlowDefinition`] with optional 3-tier local self-healing and
+    /// `AppGraph` recording.
+    pub async fn run_with_heal(
+        &self,
+        flow: &FlowDefinition,
+        opts: &FlowRunOptions,
+        heal_opts: FlowHealOptions,
     ) -> CoreResult<FlowRunReport> {
         let started = Instant::now();
         let total_steps = flow.steps.len();
@@ -1213,22 +1283,223 @@ impl<'a> FlowRunner<'a> {
         let mut completed_steps = 0usize;
         let mut failed_step: Option<usize> = None;
 
+        let mut cache = if heal_opts.enabled {
+            match heal_opts.cache_path.as_deref() {
+                Some(p) => SemanticLocatorCache::load_from_path(p)?,
+                None => SemanticLocatorCache::new(),
+            }
+        } else {
+            SemanticLocatorCache::new()
+        };
+        let mut graph = if heal_opts.enabled {
+            match heal_opts.graph_path.as_deref() {
+                Some(p) => AppGraph::load_from_jsonl(p)?,
+                None => AppGraph::new(),
+            }
+        } else {
+            AppGraph::new()
+        };
+        let mut heal_report = if heal_opts.enabled {
+            Some(HealReport {
+                enabled: true,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+
+        let active_app_id = flow
+            .app_id
+            .clone()
+            .unwrap_or_else(|| "unknown.app".to_string());
+
         for (idx, step) in flow.steps.iter().enumerate() {
             let step_start = Instant::now();
             let optional = step.is_optional();
-            match self.execute_step(flow, step, opts).await {
+
+            // Pre-step structural observation when healing is enabled on cacheable steps.
+            let pre_obs = if heal_opts.enabled {
+                self.client
+                    .observe(&ObserveOptions {
+                        include_image: false,
+                        session_key: opts.session_key.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let pre_fp = pre_obs
+                .as_ref()
+                .map(|o| compute_structural_fingerprint(Some(&active_app_id), &o.elements));
+
+            let mut step_cache_status: Option<CacheStatus> = None;
+            let mut step_heal_tier: Option<HealTier> = None;
+            let mut step_divergence: Option<StepDivergence> = None;
+
+            let exec_res = match self.execute_step(flow, step, opts).await {
+                Ok(output) => {
+                    if heal_opts.enabled
+                        && let Some((target, action_verb)) = step_target_and_verb(step)
+                        && is_cacheable_action(action_verb, false, false)
+                        && let Some(ref obs) = pre_obs
+                    {
+                        let fp = pre_fp.clone().unwrap_or_default();
+                        let intent = build_target_intent(action_verb, target, flow, opts);
+                        let key = LocatorCacheKey::new(&active_app_id, &fp, &intent);
+                        let existed = cache.lookup(&key).is_some();
+                        if let Some(matched_el) =
+                            find_matching_element_for_target(target, flow, opts, &obs.elements)
+                        {
+                            let bundle = LocatorBundle::from_ui_element(
+                                matched_el,
+                                &obs.elements,
+                                obs.geometry.width,
+                                obs.geometry.height,
+                                Some(fp),
+                            );
+                            if existed {
+                                if let Some(entry_key) = cache.lookup(&key).map(|e| e.key.clone()) {
+                                    cache.record_hit(&entry_key);
+                                }
+                                step_cache_status = Some(CacheStatus::Hit);
+                                step_heal_tier = Some(HealTier::Exact);
+                                if let Some(ref mut hr) = heal_report {
+                                    hr.cache_hits += 1;
+                                }
+                            } else {
+                                cache.upsert(key, bundle, action_verb, false, false);
+                                cache.record_miss(None);
+                                step_cache_status = Some(CacheStatus::Miss);
+                                step_heal_tier = Some(HealTier::Exact);
+                                if let Some(ref mut hr) = heal_report {
+                                    hr.cache_misses += 1;
+                                    hr.cache_writebacks += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(output)
+                }
+                Err(err) => {
+                    let hard_halt = is_hard_safety_halt(err.code());
+                    if heal_opts.enabled
+                        && !hard_halt
+                        && let Some((target, action_verb)) = step_target_and_verb(step)
+                        && is_cacheable_action(action_verb, false, false)
+                        && let Some(ref obs) = pre_obs
+                    {
+                        let fp = pre_fp.clone().unwrap_or_default();
+                        let intent = build_target_intent(action_verb, target, flow, opts);
+                        let key = LocatorCacheKey::new(&active_app_id, &fp, &intent);
+                        let fallback_bundle = build_fallback_bundle(target, flow, opts, Some(fp));
+                        let remaining = total_steps.saturating_sub(idx + 1);
+                        let resolution = cache.resolve_and_heal(
+                            &key,
+                            &fallback_bundle,
+                            &obs.elements,
+                            obs.geometry.width,
+                            obs.geometry.height,
+                            idx,
+                            step.name(),
+                            remaining,
+                        );
+                        step_cache_status = Some(resolution.cache_status);
+                        step_heal_tier = Some(resolution.tier);
+                        if let Some(ref matched) = resolution.matched_element {
+                            let mut healed_act = PhoneAction {
+                                action: Some(action_verb.to_string()),
+                                session_key: opts.session_key.clone(),
+                                confirm_risky: opts.confirm_risky,
+                                ..Default::default()
+                            };
+                            if !matched.label.trim().is_empty() {
+                                healed_act.label = Some(matched.label.clone());
+                            } else if let Some(ref id) = matched.identifier {
+                                healed_act.identifier = Some(id.clone());
+                            } else {
+                                healed_act.x = Some(f64::from(matched.center.x));
+                                healed_act.y = Some(f64::from(matched.center.y));
+                                healed_act.coord_space = Some("pixel".to_string());
+                            }
+                            if let FlowStep::LongPressOn(t) = step
+                                && let Some(ms) = t.hold_ms
+                            {
+                                healed_act.hold = Some((ms as f64 / 1000.0).clamp(0.1, 10.0));
+                            }
+                            match self.client.act(&healed_act).await {
+                                Ok(healed_out) => {
+                                    if let Some(ref mut hr) = heal_report {
+                                        hr.healed_steps += 1;
+                                        hr.cache_writebacks += 1;
+                                    }
+                                    Ok(healed_out)
+                                }
+                                Err(heal_err) => Err(heal_err),
+                            }
+                        } else {
+                            step_divergence = resolution.divergence.clone();
+                            if let Some(ref mut hr) = heal_report {
+                                hr.cache_misses += 1;
+                                if let Some(div) = resolution.divergence {
+                                    hr.divergences.push(div);
+                                }
+                            }
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+
+            let step_elapsed = step_start.elapsed().as_millis() as u64;
+            match exec_res {
                 Ok(output) => {
                     completed_steps += 1;
+                    if heal_opts.enabled
+                        && let Some(ref from_fp) = pre_fp
+                    {
+                        let post_fp = self
+                            .client
+                            .observe(&ObserveOptions {
+                                include_image: false,
+                                session_key: opts.session_key.clone(),
+                                ..Default::default()
+                            })
+                            .await
+                            .ok()
+                            .map(|o| {
+                                compute_structural_fingerprint(Some(&active_app_id), &o.elements)
+                            })
+                            .unwrap_or_else(|| from_fp.clone());
+                        let sig = step_action_signature(step, flow, opts);
+                        graph.record_transition(
+                            &active_app_id,
+                            from_fp,
+                            &sig,
+                            &post_fp,
+                            true,
+                            step_elapsed,
+                        );
+                        if let Some(ref mut hr) = heal_report {
+                            hr.graph_transitions_recorded += 1;
+                        }
+                    }
                     step_results.push(FlowStepResult {
                         index: idx,
                         step: step.name().to_string(),
                         ok: true,
                         optional,
                         skipped: false,
-                        elapsed_ms: step_start.elapsed().as_millis() as u64,
+                        elapsed_ms: step_elapsed,
                         error: None,
                         error_code: None,
                         output: Some(output),
+                        cache_status: step_cache_status,
+                        heal_tier: step_heal_tier,
+                        divergence: None,
                     });
                 }
                 Err(err) => {
@@ -1241,10 +1512,13 @@ impl<'a> FlowRunner<'a> {
                             ok: true,
                             optional: true,
                             skipped: true,
-                            elapsed_ms: step_start.elapsed().as_millis() as u64,
+                            elapsed_ms: step_elapsed,
                             error: Some(err.to_string()),
                             error_code: Some(err.code().to_string()),
                             output: None,
+                            cache_status: step_cache_status,
+                            heal_tier: step_heal_tier,
+                            divergence: step_divergence,
                         });
                     } else {
                         failed_step.get_or_insert(idx);
@@ -1254,16 +1528,28 @@ impl<'a> FlowRunner<'a> {
                             ok: false,
                             optional,
                             skipped: false,
-                            elapsed_ms: step_start.elapsed().as_millis() as u64,
+                            elapsed_ms: step_elapsed,
                             error: Some(err.to_string()),
                             error_code: Some(err.code().to_string()),
                             output: None,
+                            cache_status: step_cache_status,
+                            heal_tier: step_heal_tier,
+                            divergence: step_divergence,
                         });
                         if opts.stop_on_error || hard_halt {
                             break;
                         }
                     }
                 }
+            }
+        }
+
+        if heal_opts.enabled {
+            if let Some(ref cp) = heal_opts.cache_path {
+                cache.save_to_path(cp)?;
+            }
+            if let Some(ref gp) = heal_opts.graph_path {
+                graph.compact_jsonl(gp)?;
             }
         }
 
@@ -1283,6 +1569,7 @@ impl<'a> FlowRunner<'a> {
             elapsed_ms: started.elapsed().as_millis() as u64,
             step_results,
             failed_step,
+            heal_report,
         })
     }
 
@@ -1600,6 +1887,95 @@ impl<'a> FlowRunner<'a> {
     }
 }
 
+fn step_target_and_verb(step: &FlowStep) -> Option<(&FlowTarget, &'static str)> {
+    match step {
+        FlowStep::TapOn(t) => Some((t, "tap")),
+        FlowStep::DoubleTapOn(t) => Some((t, "double_tap")),
+        FlowStep::LongPressOn(t) => Some((t, "long_press")),
+        _ => None,
+    }
+}
+
+fn build_target_intent(
+    verb: &str,
+    target: &FlowTarget,
+    flow: &FlowDefinition,
+    opts: &FlowRunOptions,
+) -> String {
+    let interp = |s: &str| interpolate_template(s, &opts.args, &flow.env);
+    let tok = target
+        .text
+        .as_deref()
+        .map(interp)
+        .or_else(|| target.id.as_deref().map(interp))
+        .or_else(|| target.point.as_deref().map(interp))
+        .unwrap_or_else(|| "target".to_string());
+    format!("{verb}:{tok}")
+}
+
+fn build_fallback_bundle(
+    target: &FlowTarget,
+    flow: &FlowDefinition,
+    opts: &FlowRunOptions,
+    screen_fingerprint: Option<String>,
+) -> LocatorBundle {
+    let interp = |s: &str| interpolate_template(s, &opts.args, &flow.env);
+    LocatorBundle {
+        ax_id: target.id.as_deref().map(interp),
+        role: None,
+        label: target.text.as_deref().map(interp),
+        row_anchor: None,
+        normalized_bbox: None,
+        screen_fingerprint,
+    }
+}
+
+fn find_matching_element_for_target<'a>(
+    target: &FlowTarget,
+    flow: &FlowDefinition,
+    opts: &FlowRunOptions,
+    elements: &'a [agent_iphone_vision::UiElement],
+) -> Option<&'a agent_iphone_vision::UiElement> {
+    let interp = |s: &str| interpolate_template(s, &opts.args, &flow.env);
+    if let Some(id) = target.id.as_deref().map(interp)
+        && let Some(el) = elements
+            .iter()
+            .find(|e| e.identifier.as_deref().is_some_and(|ei| ei == id))
+    {
+        return Some(el);
+    }
+    if let Some(txt) = target.text.as_deref().map(interp) {
+        let low = txt.trim().to_ascii_lowercase();
+        if let Some(el) = elements
+            .iter()
+            .find(|e| e.label.trim().to_ascii_lowercase() == low)
+        {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn step_action_signature(step: &FlowStep, flow: &FlowDefinition, opts: &FlowRunOptions) -> String {
+    let interp = |s: &str| interpolate_template(s, &opts.args, &flow.env);
+    match step {
+        FlowStep::TapOn(t) | FlowStep::DoubleTapOn(t) | FlowStep::LongPressOn(t) => {
+            build_target_intent(step.name(), t, flow, opts)
+        }
+        FlowStep::LaunchApp { app_id, .. } => format!(
+            "launchApp:{}",
+            app_id
+                .as_deref()
+                .or(flow.app_id.as_deref())
+                .map(interp)
+                .unwrap_or_default()
+        ),
+        FlowStep::Scroll { direction, .. } => format!("scroll:{}", interp(direction)),
+        FlowStep::PressKey { key, .. } => format!("pressKey:{}", interp(key)),
+        _ => step.name().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1899,5 +2275,75 @@ name: search-wifi
             .filter_map(|a| a.detail.get("count").and_then(Value::as_u64))
             .collect();
         assert_eq!(counts, vec![50, 25]);
+    }
+
+    #[tokio::test]
+    async fn flow_run_with_heal_self_heals_drifted_label_writes_cache_and_records_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("settings.cache.yaml");
+        let graph_path = dir.path().join("app_graph.jsonl");
+
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(backend, policy).with_runtime_dir(dir.path().to_path_buf());
+
+        // MockPhoneBackend exposes "General" — use a slightly drifted copy "Generals" to trigger Tier 2 semantic heal!
+        let yaml = r#"
+appId: com.apple.Preferences
+name: heal-smoke
+---
+- tapOn: "Generals"
+- home
+"#;
+        let report = FlowRunner::new(&client)
+            .with_heal(FlowHealOptions {
+                enabled: true,
+                cache_path: Some(cache_path.clone()),
+                graph_path: Some(graph_path.clone()),
+            })
+            .run_str(yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(report.ok, "healed flow failed: {:?}", report.step_results);
+        assert_eq!(
+            report.step_results[0].cache_status,
+            Some(CacheStatus::Healed)
+        );
+        assert_eq!(
+            report.step_results[0].heal_tier,
+            Some(HealTier::SemanticAnchor)
+        );
+        let hr = report.heal_report.expect("expected heal_report");
+        assert_eq!(hr.healed_steps, 1);
+        assert!(hr.cache_writebacks >= 1);
+        assert!(hr.graph_transitions_recorded >= 1);
+        assert!(cache_path.exists());
+        assert!(graph_path.exists());
+
+        let persisted_cache = SemanticLocatorCache::load_from_path(&cache_path).unwrap();
+        assert!(!persisted_cache.is_empty());
+        let persisted_graph = AppGraph::load_from_jsonl(&graph_path).unwrap();
+        assert!(persisted_graph.edge_count() >= 1);
+
+        // Now verify completely unhealable target emits StepDivergence
+        let bad_yaml = r#"
+appId: com.apple.Preferences
+name: unhealable-smoke
+---
+- tapOn: "CompletelyUnrelatedQuantumButton9999"
+"#;
+        let bad_report = FlowRunner::new(&client)
+            .with_heal(FlowHealOptions {
+                enabled: true,
+                cache_path: None,
+                graph_path: None,
+            })
+            .run_str(bad_yaml, &FlowRunOptions::default())
+            .await
+            .unwrap();
+        assert!(!bad_report.ok);
+        assert!(bad_report.step_results[0].divergence.is_some());
+        assert_eq!(bad_report.heal_report.unwrap().divergences.len(), 1);
     }
 }

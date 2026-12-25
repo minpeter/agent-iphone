@@ -5812,6 +5812,1069 @@ fn sum_dir_bytes(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Trajectory Flywheel: Compiler (`trajectory compile`) & Cross-Run Failure Diff
+// ---------------------------------------------------------------------------
+
+/// Output format for [`compile_trajectory_to_flow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileFormat {
+    #[default]
+    Yaml,
+    Js,
+}
+
+impl CompileFormat {
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yaml" | "yml" | "maestro" => Ok(Self::Yaml),
+            "js" | "quickjs" | "javascript" => Ok(Self::Js),
+            other => Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Unsupported compile format {other:?}; expected 'yaml' or 'js'"),
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Js => "js",
+        }
+    }
+
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Js => "js",
+        }
+    }
+}
+
+/// Configuration for distilling a recorded trajectory session into a deterministic flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryCompileOptions {
+    #[serde(default)]
+    pub format: CompileFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_range: Option<(u64, u64)>,
+    #[serde(default = "compile_default_true")]
+    pub parameterize_inputs: bool,
+    #[serde(default = "compile_default_true")]
+    pub emit_cache_sidecar: bool,
+    #[serde(default)]
+    pub include_failed_steps: bool,
+}
+
+const fn compile_default_true() -> bool {
+    true
+}
+
+impl Default for TrajectoryCompileOptions {
+    fn default() -> Self {
+        Self {
+            format: CompileFormat::Yaml,
+            name: None,
+            step_range: None,
+            parameterize_inputs: true,
+            emit_cache_sidecar: true,
+            include_failed_steps: false,
+        }
+    }
+}
+
+/// Compiled deterministic flow (Maestro YAML or QuickJS) + multi-signal locator cache sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledTrajectoryFlow {
+    pub format: CompileFormat,
+    pub flow_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub source_session_id: String,
+    pub source_step_count: usize,
+    pub compiled_step_count: usize,
+    pub skipped_step_count: usize,
+    pub redacted_or_tainted_skipped: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+    pub content: String,
+    pub locator_cache: crate::locator_cache::SemanticLocatorCache,
+}
+
+/// Load a trajectory session's manifest and step list (rejecting symlinks).
+pub fn load_trajectory_session(
+    session_dir: &Path,
+) -> CoreResult<(TrajectoryManifest, Vec<TrajectoryStep>)> {
+    validate_session_dir_non_symlink(session_dir)?;
+    let manifest_raw = fs::read_to_string(session_dir.join("manifest.json"))?;
+    let manifest: TrajectoryManifest = serde_json::from_str(&manifest_raw)?;
+    let mut steps = load_trajectory_steps(session_dir)?;
+    if steps.is_empty() {
+        let fallback = session_dir.join("steps.jsonl");
+        if let Ok(meta) = fs::symlink_metadata(&fallback)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let reader = BufReader::new(File::open(&fallback)?);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(step) = serde_json::from_str::<TrajectoryStep>(trimmed) {
+                    steps.push(step);
+                }
+            }
+        }
+    }
+    Ok((manifest, steps))
+}
+
+/// Distill a recorded trajectory session directory into a deterministic Maestro YAML or
+/// QuickJS flow plus an optional [`crate::locator_cache::SemanticLocatorCache`] sidecar.
+pub fn compile_trajectory_to_flow(
+    session_dir: &Path,
+    opts: &TrajectoryCompileOptions,
+) -> CoreResult<CompiledTrajectoryFlow> {
+    let (manifest, steps) = load_trajectory_session(session_dir)?;
+    compile_steps_to_flow(Some(&manifest), &steps, opts)
+}
+
+#[derive(Debug, Clone)]
+enum DistilledStep {
+    LaunchApp {
+        app_id: String,
+        clear_state: bool,
+    },
+    TerminateApp {
+        app_id: String,
+    },
+    OpenLink {
+        url: String,
+    },
+    TapOn {
+        label: Option<String>,
+        id: Option<String>,
+        point: Option<String>,
+        double: bool,
+        long_press_ms: Option<u64>,
+    },
+    InputText {
+        value_expr: String,
+        clear: bool,
+        submit: bool,
+    },
+    PressKey {
+        key: String,
+        count: usize,
+    },
+    Scroll {
+        direction: String,
+    },
+    Swipe {
+        direction: String,
+    },
+    Home,
+    Back,
+    FillSecretPlaceholder {
+        handle: String,
+    },
+}
+
+/// Pure in-memory distillation from [`TrajectoryStep`]s into Maestro YAML or QuickJS.
+pub fn compile_steps_to_flow(
+    manifest: Option<&TrajectoryManifest>,
+    steps: &[TrajectoryStep],
+    opts: &TrajectoryCompileOptions,
+) -> CoreResult<CompiledTrajectoryFlow> {
+    let source_session_id = manifest
+        .map(|m| m.session_id.clone())
+        .unwrap_or_else(|| "inline".to_string());
+    let redacted_set: std::collections::HashSet<u64> = manifest
+        .map(|m| m.annotations.redacted_steps.iter().copied().collect())
+        .unwrap_or_default();
+
+    let mut inferred_app_id: Option<String> = None;
+    let mut distilled: Vec<DistilledStep> = Vec::new();
+    let mut parameters: BTreeMap<String, String> = BTreeMap::new();
+    let mut locator_cache = crate::locator_cache::SemanticLocatorCache::new();
+    let mut skipped_step_count = 0usize;
+    let mut redacted_or_tainted_skipped = 0usize;
+    let mut input_counter = 0usize;
+    let mut url_counter = 0usize;
+
+    for step in steps {
+        if let Some((start, end)) = opts.step_range
+            && (step.seq < start || step.seq > end)
+        {
+            skipped_step_count += 1;
+            continue;
+        }
+        if redacted_set.contains(&step.seq) || step.flag_secure == Some(true) {
+            redacted_or_tainted_skipped += 1;
+            skipped_step_count += 1;
+            continue;
+        }
+        if !step.ok && !opts.include_failed_steps {
+            skipped_step_count += 1;
+            continue;
+        }
+
+        if inferred_app_id.is_none()
+            && let Some(ref fg) = step.foreground_app
+            && !fg.trim().is_empty()
+        {
+            inferred_app_id = Some(fg.trim().to_string());
+        }
+
+        let norm_method = normalize_tool_method(&step.method);
+        let req = &step.request;
+        let action_verb = req
+            .get("action")
+            .and_then(Value::as_str)
+            .map(normalize_tool_method)
+            .unwrap_or_else(|| norm_method.clone());
+
+        // Filter out read-only observations, locks, and wait polls
+        if matches!(
+            action_verb.as_str(),
+            "observe"
+                | "read"
+                | "find"
+                | "ax"
+                | "status"
+                | "devices"
+                | "capabilities"
+                | "apps"
+                | "icons"
+                | "control_lock"
+                | "lock"
+                | "wait"
+                | "wait_ready"
+                | "wait_auth"
+                | "diagnose"
+                | "doctor"
+        ) {
+            skipped_step_count += 1;
+            continue;
+        }
+
+        match action_verb.as_str() {
+            "launch" | "launch_app" => {
+                if let Some(bid) = req
+                    .get("bundle_id")
+                    .or_else(|| req.get("app_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    inferred_app_id.get_or_insert_with(|| bid.to_string());
+                    distilled.push(DistilledStep::LaunchApp {
+                        app_id: bid.to_string(),
+                        clear_state: req
+                            .get("kill_existing")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                } else {
+                    skipped_step_count += 1;
+                }
+            }
+            "terminate" | "terminate_app" => {
+                if let Some(bid) = req
+                    .get("bundle_id")
+                    .or_else(|| req.get("app_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    distilled.push(DistilledStep::TerminateApp {
+                        app_id: bid.to_string(),
+                    });
+                } else {
+                    skipped_step_count += 1;
+                }
+            }
+            "open_url" | "open_link" => {
+                if let Some(raw_url) = req
+                    .get("uri")
+                    .or_else(|| req.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let expr = if opts.parameterize_inputs {
+                        url_counter += 1;
+                        let var = format!("URL_{url_counter}");
+                        parameters.insert(var.clone(), raw_url.to_string());
+                        format!("{{{{{var}}}}}")
+                    } else {
+                        raw_url.to_string()
+                    };
+                    distilled.push(DistilledStep::OpenLink { url: expr });
+                } else {
+                    skipped_step_count += 1;
+                }
+            }
+            "tap" | "double_tap" | "long_press" => {
+                let target_label = step
+                    .resolved_target
+                    .as_ref()
+                    .and_then(|v| v.get("label").and_then(Value::as_str))
+                    .or_else(|| req.get("label").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let target_id = step
+                    .resolved_target
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("identifier")
+                            .or_else(|| v.get("id"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| req.get("identifier").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let point = if target_label.is_none() && target_id.is_none() {
+                    match (
+                        req.get("x").and_then(Value::as_f64),
+                        req.get("y").and_then(Value::as_f64),
+                    ) {
+                        (Some(x), Some(y)) => Some(format!("{x:.0},{y:.0}")),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if target_label.is_none() && target_id.is_none() && point.is_none() {
+                    skipped_step_count += 1;
+                    continue;
+                }
+
+                // Populate semantic locator cache sidecar when enabled and cacheable
+                if opts.emit_cache_sidecar {
+                    let app = step
+                        .foreground_app
+                        .as_deref()
+                        .or(inferred_app_id.as_deref())
+                        .unwrap_or("unknown.app");
+                    let fp = step
+                        .pre_observation_id
+                        .as_deref()
+                        .unwrap_or("compiled_screen");
+                    let intent = format!(
+                        "{action_verb}:{}",
+                        target_label
+                            .as_deref()
+                            .or(target_id.as_deref())
+                            .or(point.as_deref())
+                            .unwrap_or("target")
+                    );
+                    let role = step
+                        .resolved_target
+                        .as_ref()
+                        .and_then(|v| v.get("role").and_then(Value::as_str))
+                        .map(ToString::to_string);
+                    let key = crate::locator_cache::LocatorCacheKey::new(app, fp, intent);
+                    let bundle = crate::locator_cache::LocatorBundle {
+                        ax_id: target_id.clone(),
+                        role,
+                        label: target_label.clone(),
+                        row_anchor: None,
+                        normalized_bbox: extract_normalized_bbox_from_target(
+                            step.resolved_target.as_ref(),
+                        ),
+                        screen_fingerprint: Some(fp.to_string()),
+                    };
+                    locator_cache.upsert(key, bundle, &action_verb, false, false);
+                }
+
+                let hold_ms = if action_verb == "long_press" {
+                    req.get("hold")
+                        .and_then(Value::as_f64)
+                        .map(|s| (s * 1000.0).round() as u64)
+                        .or(Some(600))
+                } else {
+                    None
+                };
+
+                distilled.push(DistilledStep::TapOn {
+                    label: target_label,
+                    id: target_id,
+                    point,
+                    double: action_verb == "double_tap",
+                    long_press_ms: hold_ms,
+                });
+            }
+            "type_text" | "type" | "fill" => {
+                let raw_text = req
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("[REDACTED_TEXT]");
+                input_counter += 1;
+                let var = format!("INPUT_{input_counter}");
+                let value_expr = if opts.parameterize_inputs || raw_text.contains("[REDACTED") {
+                    parameters.insert(var.clone(), format!("example_input_{input_counter}"));
+                    format!("{{{{{var}}}}}")
+                } else {
+                    raw_text.to_string()
+                };
+                distilled.push(DistilledStep::InputText {
+                    value_expr,
+                    clear: req.get("clear").and_then(Value::as_bool).unwrap_or(false),
+                    submit: req.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                });
+            }
+            "press_key" | "key" => {
+                if let Some(k) = req.get("key").and_then(Value::as_str) {
+                    let count = req.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                    distilled.push(DistilledStep::PressKey {
+                        key: k.to_string(),
+                        count: count.max(1),
+                    });
+                } else {
+                    skipped_step_count += 1;
+                }
+            }
+            "scroll" => {
+                let dir = req
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("down")
+                    .to_string();
+                distilled.push(DistilledStep::Scroll { direction: dir });
+            }
+            "swipe" => {
+                let dir = req.get("direction").and_then(Value::as_str).unwrap_or("up");
+                if dir.eq_ignore_ascii_case("back") {
+                    distilled.push(DistilledStep::Back);
+                } else {
+                    distilled.push(DistilledStep::Swipe {
+                        direction: dir.to_string(),
+                    });
+                }
+            }
+            "home" => distilled.push(DistilledStep::Home),
+            "fill_secret" => {
+                let handle = req
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("env://SECRET_REF")
+                    .to_string();
+                distilled.push(DistilledStep::FillSecretPlaceholder { handle });
+            }
+            _ => {
+                skipped_step_count += 1;
+            }
+        }
+    }
+
+    let flow_name = opts
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("compiled-{source_session_id}"));
+
+    let content = match opts.format {
+        CompileFormat::Yaml => render_compiled_yaml(
+            &flow_name,
+            inferred_app_id.as_deref(),
+            &parameters,
+            &distilled,
+        ),
+        CompileFormat::Js => render_compiled_js(
+            &flow_name,
+            inferred_app_id.as_deref(),
+            &parameters,
+            &distilled,
+        ),
+    };
+
+    Ok(CompiledTrajectoryFlow {
+        format: opts.format,
+        flow_name,
+        app_id: inferred_app_id,
+        source_session_id,
+        source_step_count: steps.len(),
+        compiled_step_count: distilled.len(),
+        skipped_step_count,
+        redacted_or_tainted_skipped,
+        parameters,
+        content,
+        locator_cache,
+    })
+}
+
+fn extract_normalized_bbox_from_target(
+    target: Option<&Value>,
+) -> Option<crate::locator_cache::NormalizedBbox> {
+    let obj = target?.as_object()?;
+    let b = obj.get("normalized_bbox").and_then(Value::as_object)?;
+    Some(crate::locator_cache::NormalizedBbox {
+        x: b.get("x")?.as_f64()?,
+        y: b.get("y")?.as_f64()?,
+        width: b.get("width")?.as_f64()?,
+        height: b.get("height")?.as_f64()?,
+    })
+}
+
+fn yaml_escape_scalar(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s.replace('"', "\\\"")))
+}
+
+fn render_compiled_yaml(
+    flow_name: &str,
+    app_id: Option<&str>,
+    params: &BTreeMap<String, String>,
+    steps: &[DistilledStep],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("name: {}\n", yaml_escape_scalar(flow_name)));
+    if let Some(bid) = app_id {
+        out.push_str(&format!("appId: {}\n", yaml_escape_scalar(bid)));
+    }
+    if !params.is_empty() {
+        out.push_str("env:\n");
+        for (k, v) in params {
+            out.push_str(&format!("  {k}: {}\n", yaml_escape_scalar(v)));
+        }
+    }
+    out.push_str("---\n");
+    if steps.is_empty() {
+        out.push_str("- waitForAnimationToEnd\n");
+        return out;
+    }
+    for step in steps {
+        match step {
+            DistilledStep::LaunchApp {
+                app_id,
+                clear_state,
+            } => {
+                if *clear_state {
+                    out.push_str("- launchApp:\n");
+                    out.push_str(&format!("    appId: {}\n", yaml_escape_scalar(app_id)));
+                    out.push_str("    clearState: true\n");
+                } else {
+                    out.push_str(&format!("- launchApp: {}\n", yaml_escape_scalar(app_id)));
+                }
+            }
+            DistilledStep::TerminateApp { app_id } => {
+                out.push_str(&format!("- terminateApp: {}\n", yaml_escape_scalar(app_id)));
+            }
+            DistilledStep::OpenLink { url } => {
+                out.push_str(&format!("- openLink: {}\n", yaml_escape_scalar(url)));
+            }
+            DistilledStep::TapOn {
+                label,
+                id,
+                point,
+                double,
+                long_press_ms,
+            } => {
+                let verb = if *double {
+                    "doubleTapOn"
+                } else if long_press_ms.is_some() {
+                    "longPressOn"
+                } else {
+                    "tapOn"
+                };
+                if label.is_some() && id.is_none() && point.is_none() && long_press_ms.is_none() {
+                    out.push_str(&format!(
+                        "- {verb}: {}\n",
+                        yaml_escape_scalar(label.as_deref().unwrap_or(""))
+                    ));
+                } else {
+                    out.push_str(&format!("- {verb}:\n"));
+                    if let Some(l) = label {
+                        out.push_str(&format!("    text: {}\n", yaml_escape_scalar(l)));
+                    }
+                    if let Some(i) = id {
+                        out.push_str(&format!("    id: {}\n", yaml_escape_scalar(i)));
+                    }
+                    if let Some(p) = point {
+                        out.push_str(&format!("    point: {}\n", yaml_escape_scalar(p)));
+                    }
+                    if let Some(ms) = long_press_ms {
+                        out.push_str(&format!("    hold: {ms}\n"));
+                    }
+                }
+            }
+            DistilledStep::InputText {
+                value_expr,
+                clear,
+                submit,
+            } => {
+                if !clear && !submit {
+                    out.push_str(&format!(
+                        "- inputText: {}\n",
+                        yaml_escape_scalar(value_expr)
+                    ));
+                } else {
+                    out.push_str("- inputText:\n");
+                    out.push_str(&format!("    text: {}\n", yaml_escape_scalar(value_expr)));
+                    if *clear {
+                        out.push_str("    clear: true\n");
+                    }
+                    if *submit {
+                        out.push_str("    submit: true\n");
+                    }
+                }
+            }
+            DistilledStep::PressKey { key, count } => {
+                if *count <= 1 {
+                    out.push_str(&format!("- pressKey: {}\n", yaml_escape_scalar(key)));
+                } else {
+                    out.push_str("- pressKey:\n");
+                    out.push_str(&format!("    key: {}\n", yaml_escape_scalar(key)));
+                    out.push_str(&format!("    count: {count}\n"));
+                }
+            }
+            DistilledStep::Scroll { direction } => {
+                out.push_str(&format!("- scroll: {}\n", yaml_escape_scalar(direction)));
+            }
+            DistilledStep::Swipe { direction } => {
+                out.push_str(&format!("- swipe: {}\n", yaml_escape_scalar(direction)));
+            }
+            DistilledStep::Home => out.push_str("- home\n"),
+            DistilledStep::Back => out.push_str("- back\n"),
+            DistilledStep::FillSecretPlaceholder { handle } => {
+                out.push_str(&format!(
+                    "# secret_ref placeholder (inject out-of-band via `fill-secret --handle {}`)\n",
+                    handle
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn render_compiled_js(
+    flow_name: &str,
+    app_id: Option<&str>,
+    params: &BTreeMap<String, String>,
+    steps: &[DistilledStep],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "// Compiled deterministic QuickJS script: {flow_name}\n"
+    ));
+    if let Some(bid) = app_id {
+        out.push_str(&format!("// Target appId: {bid}\n"));
+    }
+    out.push_str("const inputArgs = (typeof args === 'object' && args) ? args : {};\n");
+    for (k, v) in params {
+        let js_key = k.to_ascii_lowercase();
+        out.push_str(&format!(
+            "const {js_key} = inputArgs[{k_lit}] ?? {v_lit};\n",
+            k_lit = yaml_escape_scalar(k),
+            v_lit = yaml_escape_scalar(v)
+        ));
+    }
+    out.push_str("const results = [];\n");
+    for step in steps {
+        match step {
+            DistilledStep::LaunchApp {
+                app_id,
+                clear_state,
+            } => {
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'launch_app', bundle_id: {}, kill_existing: {} }}));\n",
+                    yaml_escape_scalar(app_id),
+                    clear_state
+                ));
+            }
+            DistilledStep::TerminateApp { app_id } => {
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'terminate_app', bundle_id: {} }}));\n",
+                    yaml_escape_scalar(app_id)
+                ));
+            }
+            DistilledStep::OpenLink { url } => {
+                let expr = js_template_expr(url);
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'open_url', uri: {expr} }}));\n"
+                ));
+            }
+            DistilledStep::TapOn {
+                label,
+                id,
+                point,
+                double,
+                long_press_ms,
+            } => {
+                let act = if *double {
+                    "double_tap"
+                } else if long_press_ms.is_some() {
+                    "long_press"
+                } else {
+                    "tap"
+                };
+                let mut fields = vec![format!("action: '{act}'")];
+                if let Some(l) = label {
+                    fields.push(format!("label: {}", yaml_escape_scalar(l)));
+                }
+                if let Some(i) = id {
+                    fields.push(format!("identifier: {}", yaml_escape_scalar(i)));
+                }
+                if let Some(p) = point
+                    && let Some((x, y)) = p.split_once(',')
+                {
+                    fields.push(format!("x: {x}, y: {y}, coord_space: 'point'"));
+                }
+                if let Some(ms) = long_press_ms {
+                    fields.push(format!("hold: {:.3}", (*ms as f64) / 1000.0));
+                }
+                out.push_str(&format!(
+                    "results.push(phone.act({{ {} }}));\n",
+                    fields.join(", ")
+                ));
+            }
+            DistilledStep::InputText {
+                value_expr,
+                clear,
+                submit,
+            } => {
+                let expr = js_template_expr(value_expr);
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'type_text', text: {expr}, clear: {clear}, submit: {submit} }}));\n"
+                ));
+            }
+            DistilledStep::PressKey { key, count } => {
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'press_key', key: {}, count: {count} }}));\n",
+                    yaml_escape_scalar(key)
+                ));
+            }
+            DistilledStep::Scroll { direction } => {
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'scroll', direction: {} }}));\n",
+                    yaml_escape_scalar(direction)
+                ));
+            }
+            DistilledStep::Swipe { direction } => {
+                out.push_str(&format!(
+                    "results.push(phone.act({{ action: 'swipe', direction: {} }}));\n",
+                    yaml_escape_scalar(direction)
+                ));
+            }
+            DistilledStep::Home => {
+                out.push_str("results.push(phone.act({ action: 'home' }));\n");
+            }
+            DistilledStep::Back => {
+                out.push_str("results.push(phone.act({ action: 'swipe', direction: 'back' }));\n");
+            }
+            DistilledStep::FillSecretPlaceholder { handle } => {
+                out.push_str(&format!(
+                    "// secret_ref placeholder: invoke fill_secret({})\n",
+                    yaml_escape_scalar(handle)
+                ));
+            }
+        }
+    }
+    out.push_str("({ ok: true, steps: results.length, results });\n");
+    out
+}
+
+fn js_template_expr(raw: &str) -> String {
+    if let Some(inner) = raw.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+        inner.trim().to_ascii_lowercase()
+    } else {
+        yaml_escape_scalar(raw)
+    }
+}
+
+/// Atomically persist a compiled flow (`0600`, refusing symlinks) and, if non-empty, its
+/// sibling `<stem>.cache.yaml` sidecar. Returns `(flow_path, optional_cache_path)`.
+pub fn save_compiled_flow(
+    compiled: &CompiledTrajectoryFlow,
+    out_path: &Path,
+) -> CoreResult<(PathBuf, Option<PathBuf>)> {
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!("Refusing symlink flow output path: {}", out_path.display()),
+        ));
+    }
+    write_private_atomic(out_path, compiled.content.as_bytes())?;
+    let cache_path = if !compiled.locator_cache.is_empty() {
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("flow");
+        let sidecar = out_path.with_file_name(format!("{stem}.cache.yaml"));
+        compiled.locator_cache.save_to_path(&sidecar)?;
+        Some(sidecar)
+    } else {
+        None
+    };
+    Ok((out_path.to_path_buf(), cache_path))
+}
+
+/// Classified root cause for cross-run trajectory failure diffing (`trajectory diff`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureRootCause {
+    Identical,
+    AppVersionUiDrift,
+    UnexpectedModalOrPermission,
+    LatencyTimeoutRace,
+    ForegroundAppSwitch,
+    ActionNoop,
+    ErrorCodeDivergence,
+    StepCountMismatch,
+}
+
+/// Per-step alignment and delta record inside [`TrajectoryDiffReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepDiffEntry {
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_duration_ms: Option<u64>,
+    pub duration_delta_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash_delta: Option<i16>,
+    pub diverged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Cross-run trajectory regression diff report isolating the first divergence step and root cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryDiffReport {
+    pub golden_session_id: String,
+    pub candidate_session_id: String,
+    pub aligned_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_divergence_index: Option<usize>,
+    pub root_cause: FailureRootCause,
+    pub summary: String,
+    pub latency_regression_ms: i64,
+    pub step_diffs: Vec<StepDiffEntry>,
+}
+
+/// Compare two recorded trajectory session directories offline and isolate the first divergence.
+pub fn diff_trajectory_runs(
+    golden_dir: &Path,
+    candidate_dir: &Path,
+) -> CoreResult<TrajectoryDiffReport> {
+    let (g_manifest, g_steps) = load_trajectory_session(golden_dir)?;
+    let (c_manifest, c_steps) = load_trajectory_session(candidate_dir)?;
+    Ok(diff_trajectory_steps(
+        &g_manifest.session_id,
+        &g_steps,
+        &c_manifest.session_id,
+        &c_steps,
+    ))
+}
+
+/// Pure offline cross-run diff over two slices of [`TrajectoryStep`].
+pub fn diff_trajectory_steps(
+    golden_session_id: &str,
+    golden: &[TrajectoryStep],
+    candidate_session_id: &str,
+    candidate: &[TrajectoryStep],
+) -> TrajectoryDiffReport {
+    let max_len = golden.len().max(candidate.len());
+    let mut step_diffs = Vec::with_capacity(max_len);
+    let mut first_divergence_index: Option<usize> = None;
+    let mut root_cause = FailureRootCause::Identical;
+    let mut total_golden_ms: i64 = 0;
+    let mut total_cand_ms: i64 = 0;
+
+    for idx in 0..max_len {
+        let g = golden.get(idx);
+        let c = candidate.get(idx);
+        let g_ms = g.map(|s| s.duration_ms);
+        let c_ms = c.map(|s| s.duration_ms);
+        total_golden_ms += g_ms.unwrap_or(0) as i64;
+        total_cand_ms += c_ms.unwrap_or(0) as i64;
+        let duration_delta_ms = c_ms.unwrap_or(0) as i64 - g_ms.unwrap_or(0) as i64;
+        let dhash_delta = match (
+            g.and_then(|s| s.screen_dhash_distance),
+            c.and_then(|s| s.screen_dhash_distance),
+        ) {
+            (Some(gd), Some(cd)) => Some(i16::from(cd) - i16::from(gd)),
+            _ => None,
+        };
+
+        let (diverged, cause, reason) = match (g, c) {
+            (Some(gs), Some(cs)) => classify_step_pair_divergence(gs, cs),
+            (Some(gs), None) => (
+                true,
+                FailureRootCause::StepCountMismatch,
+                Some(format!(
+                    "Candidate ended early before golden step seq={} ({})",
+                    gs.seq, gs.method
+                )),
+            ),
+            (None, Some(cs)) => (
+                true,
+                FailureRootCause::StepCountMismatch,
+                Some(format!(
+                    "Candidate executed extra step seq={} ({})",
+                    cs.seq, cs.method
+                )),
+            ),
+            (None, None) => (false, FailureRootCause::Identical, None),
+        };
+
+        if diverged && first_divergence_index.is_none() {
+            first_divergence_index = Some(idx);
+            root_cause = cause;
+        }
+
+        step_diffs.push(StepDiffEntry {
+            index: idx,
+            golden_seq: g.map(|s| s.seq),
+            candidate_seq: c.map(|s| s.seq),
+            golden_method: g.map(|s| s.method.clone()),
+            candidate_method: c.map(|s| s.method.clone()),
+            golden_app: g.and_then(|s| s.foreground_app.clone()),
+            candidate_app: c.and_then(|s| s.foreground_app.clone()),
+            golden_ok: g.map(|s| s.ok),
+            candidate_ok: c.map(|s| s.ok),
+            golden_duration_ms: g_ms,
+            candidate_duration_ms: c_ms,
+            duration_delta_ms,
+            dhash_delta,
+            diverged,
+            reason,
+        });
+    }
+
+    let latency_regression_ms = total_cand_ms - total_golden_ms;
+    let summary = match first_divergence_index {
+        None => format!(
+            "Runs matched across {max_len} step(s) (latency delta {latency_regression_ms:+}ms)."
+        ),
+        Some(idx) => {
+            let detail = step_diffs
+                .get(idx)
+                .and_then(|d| d.reason.as_deref())
+                .unwrap_or("step diverged");
+            format!("First divergence at step #{idx} ({root_cause:?}): {detail}")
+        }
+    };
+
+    TrajectoryDiffReport {
+        golden_session_id: golden_session_id.to_string(),
+        candidate_session_id: candidate_session_id.to_string(),
+        aligned_steps: golden.len().min(candidate.len()),
+        first_divergence_index,
+        root_cause,
+        summary,
+        latency_regression_ms,
+        step_diffs,
+    }
+}
+
+fn classify_step_pair_divergence(
+    gs: &TrajectoryStep,
+    cs: &TrajectoryStep,
+) -> (bool, FailureRootCause, Option<String>) {
+    if let (Some(ga), Some(ca)) = (&gs.foreground_app, &cs.foreground_app)
+        && !ga.eq_ignore_ascii_case(ca)
+    {
+        return (
+            true,
+            FailureRootCause::ForegroundAppSwitch,
+            Some(format!("Foreground app switched from {ga:?} to {ca:?}")),
+        );
+    }
+
+    if gs.ok && !cs.ok {
+        let code = cs.error_code.as_deref().unwrap_or("UNKNOWN_ERROR");
+        let msg = cs.error_message.as_deref().unwrap_or("");
+        let low = format!("{code} {msg}").to_ascii_lowercase();
+        let cause = if low.contains("alert")
+            || low.contains("modal")
+            || low.contains("permission")
+            || low.contains("dialog")
+        {
+            FailureRootCause::UnexpectedModalOrPermission
+        } else if low.contains("timeout") || low.contains("stale") || low.contains("wait") {
+            FailureRootCause::LatencyTimeoutRace
+        } else if low.contains("not_found")
+            || low.contains("selector")
+            || low.contains("no_match")
+            || low.contains("element")
+        {
+            FailureRootCause::AppVersionUiDrift
+        } else {
+            FailureRootCause::ErrorCodeDivergence
+        };
+        return (
+            true,
+            cause,
+            Some(format!(
+                "Golden step succeeded but candidate failed with {code} ({msg})"
+            )),
+        );
+    }
+
+    if gs.screen_changed == Some(true) && cs.screen_changed == Some(false) {
+        return (
+            true,
+            FailureRootCause::ActionNoop,
+            Some(format!(
+                "Action `{}` changed screen in golden run but was a no-op in candidate",
+                cs.method
+            )),
+        );
+    }
+
+    if normalize_tool_method(&gs.method) != normalize_tool_method(&cs.method) {
+        return (
+            true,
+            FailureRootCause::AppVersionUiDrift,
+            Some(format!(
+                "Method diverged: golden `{}` vs candidate `{}`",
+                gs.method, cs.method
+            )),
+        );
+    }
+
+    if gs.duration_ms > 0
+        && cs.duration_ms > gs.duration_ms.saturating_mul(3).max(gs.duration_ms + 2_000)
+    {
+        return (
+            true,
+            FailureRootCause::LatencyTimeoutRace,
+            Some(format!(
+                "Latency regression: {}ms -> {}ms",
+                gs.duration_ms, cs.duration_ms
+            )),
+        );
+    }
+
+    (false, FailureRootCause::Identical, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6660,5 +7723,201 @@ mod tests {
         assert_eq!(evicted_more, 1);
         assert!(!root.join(&finalized_ids[2]).exists());
         assert!(root.join(&active_id).exists());
+    }
+
+    fn make_synthetic_step(
+        seq: u64,
+        method: &str,
+        request: Value,
+        ok: bool,
+        app: Option<&str>,
+    ) -> TrajectoryStep {
+        TrajectoryStep {
+            seq,
+            ts_ms: 1_700_000_000_000 + seq * 1000,
+            ts_utc: "2026-12-25T00:00:00Z".into(),
+            duration_ms: 120,
+            source: "mcp".into(),
+            method: method.into(),
+            parent_seq: None,
+            control_epoch: 1,
+            owner: "tester".into(),
+            owner_hash: "hash1".into(),
+            peer_pid: None,
+            peer_uid: None,
+            request_id: None,
+            mcp_meta: None,
+            request,
+            ok,
+            outcome: Some(if ok { "done" } else { "error" }.into()),
+            error_code: None,
+            error_message: None,
+            observation_id: Some(format!("obs_{seq}")),
+            pre_observation_id: Some(format!("obs_{}", seq.saturating_sub(1))),
+            foreground_app: app.map(ToString::to_string),
+            flag_secure: Some(false),
+            resolved_target: None,
+            action_feedback: None,
+            screen_changed: Some(true),
+            screen_dhash_distance: Some(12),
+            timing_ms: BTreeMap::new(),
+            response: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compiles_trajectory_to_maestro_yaml_and_quickjs_with_cache_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let mut tap_step = make_synthetic_step(
+            3,
+            "phone_act",
+            json!({"action": "tap", "label": "General"}),
+            true,
+            Some("com.apple.Preferences"),
+        );
+        tap_step.resolved_target = Some(json!({
+            "label": "General",
+            "identifier": "GENERAL_ROW",
+            "role": "cell",
+            "normalized_bbox": { "x": 0.05, "y": 0.25, "width": 0.9, "height": 0.06 }
+        }));
+
+        let steps = vec![
+            make_synthetic_step(
+                1,
+                "phone_observe",
+                json!({}),
+                true,
+                Some("com.apple.Preferences"),
+            ),
+            make_synthetic_step(
+                2,
+                "phone_act",
+                json!({"action": "launch_app", "bundle_id": "com.apple.Preferences"}),
+                true,
+                Some("com.apple.Preferences"),
+            ),
+            make_synthetic_step(
+                99,
+                "phone_act",
+                json!({"action": "tap", "label": "RetryFailed"}),
+                false,
+                Some("com.apple.Preferences"),
+            ),
+            tap_step,
+            make_synthetic_step(
+                4,
+                "phone_act",
+                json!({"action": "type_text", "text": "Wi-Fi", "submit": true}),
+                true,
+                Some("com.apple.Preferences"),
+            ),
+            make_synthetic_step(
+                5,
+                "phone_act",
+                json!({"action": "home"}),
+                true,
+                Some("com.apple.Preferences"),
+            ),
+        ];
+
+        let yaml_compiled = compile_steps_to_flow(
+            None,
+            &steps,
+            &TrajectoryCompileOptions {
+                format: CompileFormat::Yaml,
+                name: Some("settings-flow".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(yaml_compiled.compiled_step_count, 4);
+        assert_eq!(yaml_compiled.skipped_step_count, 2);
+        assert_eq!(yaml_compiled.locator_cache.len(), 1);
+        assert!(yaml_compiled.parameters.contains_key("INPUT_1"));
+        // Compiled YAML must parse cleanly through our own Maestro flow parser!
+        let parsed = crate::flows::parse_flow_yaml(&yaml_compiled.content).unwrap();
+        assert_eq!(parsed.steps.len(), 4);
+
+        // Save flow + sidecar .cache.yaml
+        let out_yaml = dir.path().join("settings.yaml");
+        let (saved_flow, saved_cache) = save_compiled_flow(&yaml_compiled, &out_yaml).unwrap();
+        assert!(saved_flow.exists());
+        let sidecar = saved_cache.expect("expected .cache.yaml sidecar");
+        assert!(sidecar.exists());
+        let loaded_cache =
+            crate::locator_cache::SemanticLocatorCache::load_from_path(&sidecar).unwrap();
+        assert_eq!(loaded_cache.len(), 1);
+
+        // QuickJS compilation
+        let js_compiled = compile_steps_to_flow(
+            None,
+            &steps,
+            &TrajectoryCompileOptions {
+                format: CompileFormat::Js,
+                name: Some("settings-js".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(js_compiled.content.contains("phone.act("));
+        assert!(js_compiled.content.contains("input_1"));
+    }
+
+    #[test]
+    fn diffs_trajectory_runs_and_classifies_root_causes() {
+        let g1 = make_synthetic_step(
+            1,
+            "tap",
+            json!({"label": "General"}),
+            true,
+            Some("com.apple.Preferences"),
+        );
+        let g2 = make_synthetic_step(
+            2,
+            "tap",
+            json!({"label": "About"}),
+            true,
+            Some("com.apple.Preferences"),
+        );
+
+        // Identical runs
+        let identical = diff_trajectory_steps(
+            "g",
+            &[g1.clone(), g2.clone()],
+            "c",
+            &[g1.clone(), g2.clone()],
+        );
+        assert_eq!(identical.root_cause, FailureRootCause::Identical);
+        assert!(identical.first_divergence_index.is_none());
+
+        // Foreground app switch at step #1
+        let mut c_switch = g2.clone();
+        c_switch.foreground_app = Some("com.apple.mobilesafari".into());
+        let switch_diff =
+            diff_trajectory_steps("g", &[g1.clone(), g2.clone()], "c", &[g1.clone(), c_switch]);
+        assert_eq!(switch_diff.first_divergence_index, Some(1));
+        assert_eq!(
+            switch_diff.root_cause,
+            FailureRootCause::ForegroundAppSwitch
+        );
+
+        // UI drift (ELEMENT_NOT_FOUND)
+        let mut c_drift = g2.clone();
+        c_drift.ok = false;
+        c_drift.error_code = Some("ELEMENT_NOT_FOUND".into());
+        c_drift.error_message = Some("Selector did not match About".into());
+        let drift_diff =
+            diff_trajectory_steps("g", &[g1.clone(), g2.clone()], "c", &[g1.clone(), c_drift]);
+        assert_eq!(drift_diff.first_divergence_index, Some(1));
+        assert_eq!(drift_diff.root_cause, FailureRootCause::AppVersionUiDrift);
+
+        // Action no-op
+        let mut c_noop = g2.clone();
+        c_noop.screen_changed = Some(false);
+        let noop_diff = diff_trajectory_steps("g", &[g1.clone(), g2], "c", &[g1, c_noop]);
+        assert_eq!(noop_diff.first_divergence_index, Some(1));
+        assert_eq!(noop_diff.root_cause, FailureRootCause::ActionNoop);
     }
 }

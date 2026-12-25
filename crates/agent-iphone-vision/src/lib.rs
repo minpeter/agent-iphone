@@ -6,13 +6,17 @@ pub mod coordinates;
 pub mod diff;
 pub mod error;
 pub mod fusion;
+pub mod glimpse;
 pub mod guards;
 pub mod macos_vision;
 pub mod ocr;
 pub mod onnx_vision;
 pub mod otp_redact;
 pub mod quality;
+pub mod redact;
+pub mod siglip;
 pub mod som;
+pub mod widgets;
 pub mod wireframe;
 
 pub use budget::{
@@ -38,6 +42,12 @@ pub use error::{VisionError, VisionResult};
 pub use fusion::{
     DEFAULT_FUSION_IOU_THRESHOLD, DEFAULT_FUSION_ROW_BAND_PX, DEFAULT_MAX_CONTAINMENT_AREA_RATIO,
     ElementProvenance, FusedElement, FusionOptions, FusionResult, fuse_ax_and_ocr,
+};
+pub use glimpse::{
+    DEFAULT_GLIMPSE_MAX_DIM, DEFAULT_GLIMPSE_PADDING_PX, DEFAULT_GLIMPSE_POINT_RADIUS_PX,
+    DEFAULT_GLIMPSE_ZOOM, GlimpseResult, GlimpseSpec, GlimpseTarget, GlimpseTransform,
+    MAX_GLIMPSE_DIM, MAX_GLIMPSE_ZOOM, crop_and_zoom_glimpse, crop_and_zoom_glimpse_image,
+    resolve_glimpse_crop_rect,
 };
 pub use guards::{
     BANNER_DISMISS_FROM_NORM, BANNER_DISMISS_TO_NORM, BANNER_GUARD_MAX_Y_RATIO,
@@ -97,11 +107,34 @@ pub use quality::{
     AxQuality, AxTreeQuality, BLIND_AREA_PARTIAL_RATIO, BLIND_AREA_UNUSABLE_RATIO,
     assess_ax_tree_quality,
 };
+pub use redact::{
+    DEFAULT_PRIVACY_BORDER_RGBA, DEFAULT_PRIVACY_FILL_RGBA, DEFAULT_REDACT_PADDING_PX,
+    RedactedRegionSummary, RedactionMaskStyle, RedactionRegion, ScreenshotRedactionConfig,
+    ScreenshotRedactionReport, mask_png_regions, redact_png_bounds, redact_png_regions,
+    redact_rgba_regions, render_privacy_curtain_png,
+};
+pub use siglip::{
+    CANONICAL_MOBILE_ICON_PROMPTS, IconPromptEntry, IconPrototype, IconPrototypeBank,
+    IconSemanticMatch, IconSemanticsConfig, SIGLIP2_DEFAULT_MIN_MARGIN,
+    SIGLIP2_DEFAULT_MIN_SIMILARITY, SIGLIP2_EMBEDDING_DIM, SIGLIP2_INPUT_SIZE,
+    SIGLIP2_INT8_SIZE_MIB, SIGLIP2_LICENSE, SIGLIP2_MODEL_ID, SIGLIP2_VISION_INT8_FILENAME,
+    SIGLIP2_VISION_INT8_UPSTREAM_PATH, SiglipModelSpec, classify_icon_crop_offline,
+    cosine_similarity_l2, enrich_unlabeled_icons_with_siglip, is_license_permitted,
+    is_siglip_model_cached, l2_normalize, siglip2_model_spec,
+};
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON,
-    clamp_mcp_inline_max_dim, draw_coordinate_grid, draw_coordinate_grid_rgba, draw_som_markup,
-    draw_som_markup_rgba, encode_inline_image,
+    InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM, SOM_COBALT, SOM_HALO_DARK, SOM_HALO_LIGHT,
+    SOM_SWITCH_OFF, SOM_SWITCH_ON, SomBadgePlacement, SomFilterMode, SomIndexStyle,
+    SomRenderOptions, SomRenderReport, clamp_mcp_inline_max_dim, draw_coordinate_grid,
+    draw_coordinate_grid_rgba, draw_som_markup, draw_som_markup_rgba, draw_som_markup_v2,
+    draw_som_markup_v2_rgba, encode_inline_image,
+};
+pub use widgets::{
+    DEFAULT_KERNEL_CONSENSUS_RADIUS_PX, DEFAULT_POINT_SNAP_RADIUS_PX, PointSnapResult,
+    SoftKeyboardState, SpinnerMotionReport, SpinnerRegion, WidgetStateKind, WidgetStateObservation,
+    detect_soft_keyboard, detect_spinner_motion, detect_widget_states, snap_point_to_element,
+    spatial_kernel_consensus,
 };
 pub use wireframe::{
     DEFAULT_WIREFRAME_IGNORE_TOP_RATIO, DEFAULT_WIREFRAME_MIN_LABELED_ELEMENTS, DrmBlankStatus,

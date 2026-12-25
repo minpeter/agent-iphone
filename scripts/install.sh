@@ -142,9 +142,9 @@ http_get() {
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -o "${dest}" "${url}"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 15 -o "${dest}" "${url}"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only --secure-protocol=TLSv1_2 -qO "${dest}" "${url}"
+    wget --https-only --secure-protocol=TLSv1_2 --tries=3 --timeout=15 -qO "${dest}" "${url}"
   else
     err "Neither curl nor wget is installed; cannot download release artifacts."
     exit 1
@@ -154,9 +154,9 @@ http_get() {
 http_get_stdout() {
   url="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 "${url}"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 15 "${url}"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only --secure-protocol=TLSv1_2 -qO- "${url}"
+    wget --https-only --secure-protocol=TLSv1_2 --tries=3 --timeout=15 -qO- "${url}"
   else
     err "Neither curl nor wget is installed; cannot query GitHub Releases."
     exit 1
@@ -179,7 +179,10 @@ compute_sha256() {
 
 resolve_version() {
   if [ "${VERSION}" != "latest" ]; then
-    TAG="${VERSION}"
+    case "${VERSION}" in
+      v*) TAG="${VERSION}" ;;
+      *)  TAG="v${VERSION}" ;;
+    esac
     return 0
   fi
 

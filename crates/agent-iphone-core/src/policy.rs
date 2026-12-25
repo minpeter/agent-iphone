@@ -141,6 +141,7 @@ pub const DEFAULT_SAFE_LABELS: &[&str] = &[
 pub const DEFAULT_RISKY_LABEL_KEYWORDS: &[&str] = &[
     "즉시결제",
     "분할결제",
+    "정기결제",
     "리볼빙",
     "송금",
     "이체",
@@ -151,12 +152,94 @@ pub const DEFAULT_RISKY_LABEL_KEYWORDS: &[&str] = &[
     "계정 삭제",
     "회원 탈퇴",
     "카드 해지",
+    "공장 초기화",
+    "기기 초기화",
+    "모든 데이터 삭제",
     "Transfer",
     "Send Money",
+    "Wire Money",
     "Pay Now",
+    "Confirm Payment",
+    "Place Order",
     "Purchase",
     "Delete Account",
+    "Factory Reset",
+    "Erase All",
 ];
+
+/// URI schemes blocked by default on `open_url` to prevent prompt-injection call, SMS,
+/// shortcut, payment, or script pivots.
+pub const DEFAULT_BLOCKED_URI_SCHEMES: &[&str] = &[
+    "tel",
+    "telprompt",
+    "facetime",
+    "facetime-audio",
+    "sms",
+    "smsto",
+    "mms",
+    "intent",
+    "shortcuts",
+    "itms-services",
+    "javascript",
+    "data",
+    "file",
+    "supertoss",
+    "kakaopay",
+    "ispmobile",
+    "shinhan-sr-ansimclick",
+    "kb-acp",
+    "liivbank",
+    "mpocket.online.ansimclick",
+    "wooripay",
+    "nhallonepayansimclick",
+    "samsungpay",
+    "bitcoin",
+    "ethereum",
+];
+
+/// URI schemes that are unconditionally forbidden even with `confirm_risky=true`.
+const ALWAYS_BLOCKED_URI_SCHEMES: &[&str] = &["javascript", "data", "file", "itms-services"];
+
+/// Call/SMS URI schemes that require explicit human confirmation (`APPROVAL_REQUIRED`)
+/// unless `confirm_risky=true`.
+const CALL_SMS_CONFIRM_SCHEMES: &[&str] = &[
+    "tel",
+    "telprompt",
+    "facetime",
+    "facetime-audio",
+    "sms",
+    "smsto",
+    "mms",
+];
+
+fn extract_uri_scheme(raw: &str) -> Option<String> {
+    let norm = crate::privacy::normalize_for_matching(raw);
+    let cleaned: String = norm
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let colon = cleaned.find(':')?;
+    if colon == 0 {
+        return None;
+    }
+    let scheme = &cleaned[..colon];
+    if scheme
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(scheme.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Return `true` when `uri` uses a scheme in [`DEFAULT_BLOCKED_URI_SCHEMES`].
+pub fn is_blocked_uri_scheme(uri: &str) -> bool {
+    let Some(scheme) = extract_uri_scheme(uri) else {
+        return false;
+    };
+    DEFAULT_BLOCKED_URI_SCHEMES.contains(&scheme.as_str())
+}
 
 /// Messenger bundle prefixes subject to the `Enter`-to-send safety guard.
 pub const MESSENGER_BUNDLE_PREFIXES: &[&str] = &[
@@ -515,7 +598,7 @@ fn redaction_rules() -> &'static [RedactionRule] {
     })
 }
 
-/// Scrub 15+ secret, token, payment card, bank account, RRN, email, phone, and OTP
+/// Scrub 15+ secret, token, payment card, bank account, RRN, email, phone, IBAN, SSN, and OTP
 /// patterns from a log or diagnostic string.
 pub fn redact_for_logging(input: &str) -> String {
     let mut out = input.to_string();
@@ -525,6 +608,18 @@ pub fn redact_for_logging(input: &str) -> String {
             out = rule.regex.replace_all(&out, rule.replacement).into_owned();
         }
     }
+    let (redacted, _) = crate::privacy::redact_text_fast(&out, false);
+    redacted
+}
+
+/// Scrub secrets, structured PII, and heuristic NER entities (person/organization/address)
+/// from a string using [`crate::privacy::PrivacyRedactor`] and [`crate::ner::HeuristicNerEngine`].
+pub fn redact_for_logging_with_ner(input: &str) -> String {
+    let base = redact_for_logging(input);
+    let ner = crate::ner::HeuristicNerEngine::new();
+    let cfg = crate::privacy::PrivacyConfig::enabled_irreversible();
+    let mut redactor = crate::privacy::PrivacyRedactor::new(cfg).with_ner_engine(ner);
+    let (out, _) = redactor.redact_text_with_audit(&base, false);
     out
 }
 
@@ -933,15 +1028,98 @@ impl ControlPolicy {
         rt.idempotency.insert(command_id, outcome);
     }
 
-    /// Returns `true` if `label` matches the `SAFE_LABEL` false-positive whitelist.
+    /// Returns `true` if `label` matches the `SAFE_LABEL` false-positive whitelist
+    /// (normalized with NFKC + zero-width stripping).
     pub fn is_safe_label(&self, label: &str) -> bool {
-        let trimmed = label.trim().to_lowercase();
+        let trimmed = crate::privacy::normalize_for_matching(label)
+            .trim()
+            .to_lowercase();
         if trimmed.is_empty() {
             return false;
         }
-        self.safe_labels
-            .iter()
-            .any(|safe| trimmed == safe.trim().to_lowercase())
+        self.safe_labels.iter().any(|safe| {
+            trimmed
+                == crate::privacy::normalize_for_matching(safe)
+                    .trim()
+                    .to_lowercase()
+        })
+    }
+
+    /// Returns `true` when `text` matches a sensitive credential/auth/payment surface
+    /// that should trigger fail-closed Privacy Curtain masking.
+    pub fn is_sensitive_screen_text(&self, text: &str) -> bool {
+        crate::privacy::is_sensitive_surface_text(text)
+    }
+
+    /// Returns `true` when any AX element on screen represents a secure/password/OTP field.
+    pub fn has_secure_ax_element(&self, elements: &[AxElement]) -> bool {
+        elements.iter().any(crate::privacy::is_secure_ax_element)
+    }
+
+    /// Reject dangerous or prompt-injected URI schemes on `open_url`.
+    pub fn check_uri_scheme(&self, uri: &str, confirm_risky: bool) -> CoreResult<()> {
+        let Some(scheme) = extract_uri_scheme(uri) else {
+            return Ok(());
+        };
+        if ALWAYS_BLOCKED_URI_SCHEMES.contains(&scheme.as_str()) {
+            self.record_audit(
+                "open_url",
+                &serde_json::json!({ "scheme": scheme }),
+                &ActionDecision {
+                    allowed: false,
+                    action: "open_url".into(),
+                    reason: "BLOCKED_URI_SCHEME".into(),
+                    dry_run: self.dry_run,
+                },
+            );
+            return Err(CoreError::with_details(
+                "BLOCKED_URI_SCHEME",
+                format!("URI scheme {scheme:?} is unconditionally blocked for safety."),
+                Some("Use an explicit https:// URL instead.".into()),
+                serde_json::json!({ "scheme": scheme, "always_blocked": true }),
+            ));
+        }
+        if !confirm_risky && CALL_SMS_CONFIRM_SCHEMES.contains(&scheme.as_str()) {
+            self.record_audit(
+                "open_url",
+                &serde_json::json!({ "scheme": scheme }),
+                &ActionDecision {
+                    allowed: false,
+                    action: "open_url".into(),
+                    reason: "APPROVAL_REQUIRED:call_or_sms_scheme".into(),
+                    dry_run: self.dry_run,
+                },
+            );
+            return Err(CoreError::with_details(
+                "APPROVAL_REQUIRED",
+                format!(
+                    "Call/SMS URI scheme {scheme:?} requires explicit confirmation. Pass confirm_risky=true after owner approval."
+                ),
+                Some("Re-invoke with confirm_risky=true after explicit human confirmation.".into()),
+                serde_json::json!({ "scheme": scheme, "guard": "call_scheme" }),
+            ));
+        }
+        if !confirm_risky && DEFAULT_BLOCKED_URI_SCHEMES.contains(&scheme.as_str()) {
+            self.record_audit(
+                "open_url",
+                &serde_json::json!({ "scheme": scheme }),
+                &ActionDecision {
+                    allowed: false,
+                    action: "open_url".into(),
+                    reason: "BLOCKED_URI_SCHEME".into(),
+                    dry_run: self.dry_run,
+                },
+            );
+            return Err(CoreError::with_details(
+                "BLOCKED_URI_SCHEME",
+                format!(
+                    "URI scheme {scheme:?} is blocked by default to prevent payment/shortcut/intent pivots. Pass confirm_risky=true after explicit owner approval."
+                ),
+                Some("Re-invoke with confirm_risky=true after explicit human confirmation.".into()),
+                serde_json::json!({ "scheme": scheme }),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns `true` if the action + params represent a navigation-only escape (`home`, `back`, `escape`).
@@ -1060,9 +1238,9 @@ impl ControlPolicy {
         if self.is_safe_label(lbl) {
             return Ok(());
         }
-        let lowered = lbl.to_lowercase();
+        let lowered = crate::privacy::normalize_for_matching(lbl).to_lowercase();
         for kw in &self.risky_label_keywords {
-            if lowered.contains(&kw.to_lowercase()) {
+            if lowered.contains(&crate::privacy::normalize_for_matching(kw).to_lowercase()) {
                 let err = CoreError::with_details(
                     "APPROVAL_REQUIRED",
                     format!(
@@ -1154,6 +1332,16 @@ impl ControlPolicy {
         }
 
         self.check_messenger_enter_guard(action, params, foreground_bundle_id, confirm_risky)?;
+        if action == "open_url" {
+            if let Some(uri) = params
+                .get("url")
+                .or_else(|| params.get("uri"))
+                .or_else(|| params.get("text"))
+                .and_then(Value::as_str)
+            {
+                self.check_uri_scheme(uri, confirm_risky)?;
+            }
+        }
         self.validate_params(action, params)?;
 
         if !bypass_rate_limit && self.min_action_interval_ms > 0.0 {
@@ -1793,5 +1981,75 @@ mod tests {
             let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "audit.jsonl must be 0600");
         }
+    }
+
+    #[test]
+    fn blocked_uri_schemes_nfkc_risky_labels_and_ner_redaction() {
+        assert!(is_blocked_uri_scheme("tel:+821012345678"));
+        assert!(is_blocked_uri_scheme("  JAVASCRIPT:alert(1)"));
+        assert!(is_blocked_uri_scheme(
+            "shortcuts://run-shortcut?name=Export"
+        ));
+        assert!(!is_blocked_uri_scheme("https://example.com/path"));
+
+        let policy = ControlPolicy::new(true, false);
+        let tel_err = policy
+            .check_action(
+                "open_url",
+                &serde_json::json!({"url": "tel:01012345678"}),
+                None,
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(tel_err.code(), "APPROVAL_REQUIRED");
+        assert!(
+            policy
+                .check_action(
+                    "open_url",
+                    &serde_json::json!({"url": "tel:01012345678"}),
+                    None,
+                    true,
+                    true,
+                )
+                .is_ok()
+        );
+        let shortcut_err = policy
+            .check_action(
+                "open_url",
+                &serde_json::json!({"url": "shortcuts://run-shortcut?name=Export"}),
+                None,
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(shortcut_err.code(), "BLOCKED_URI_SCHEME");
+        // Script/file/data schemes stay blocked even with confirm_risky=true
+        let js_err = policy
+            .check_action(
+                "open_url",
+                &serde_json::json!({"url": "javascript:void(0)"}),
+                None,
+                true,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(js_err.code(), "BLOCKED_URI_SCHEME");
+
+        // Zero-width obfuscated risky label still triggers APPROVAL_REQUIRED
+        let obf = "즉\u{200B}시결제";
+        assert_eq!(
+            policy
+                .check_target_label_risk(Some(obf), false)
+                .unwrap_err()
+                .code(),
+            "APPROVAL_REQUIRED"
+        );
+
+        // NER-backed logging redaction masks contextual Korean & English person entities
+        let ner_out = redact_for_logging_with_ner("Account Holder: Alice Kim, 수취인: 김철수");
+        assert!(!ner_out.contains("Alice Kim"), "ner_out={ner_out}");
+        assert!(!ner_out.contains("김철수"), "ner_out={ner_out}");
+        assert!(ner_out.contains("[REDACTED:PER]"), "ner_out={ner_out}");
     }
 }

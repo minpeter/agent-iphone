@@ -37,23 +37,33 @@ use agent_iphone_vision::{
     DEFAULT_WAIT_AUTH_SETTLE, DEFAULT_WAIT_AUTH_THRESHOLD, DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO,
     DEFAULT_WAIT_STABLE_POLL_INTERVAL, DEFAULT_WAIT_STABLE_SETTLE, DEFAULT_WAIT_STABLE_THRESHOLD,
     DEFAULT_WAIT_STABLE_TIMEOUT, ElementsMode, InlineImageBlock, MAX_MCP_INLINE_IMAGE_DIM,
-    ObservationDiff, ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, ScreenGeometry,
-    UiElement, VisionRawSnapshot, active_ocr_engine_name, appearance_from_luma,
-    assess_ax_tree_quality,
+    ObservationDiff, ObservationGeometry, ObservationRecord, OcrEngine, OcrOptions, Point2i,
+    ScreenGeometry, SomRenderOptions, UiElement, VisionRawSnapshot, active_ocr_engine_name,
+    appearance_from_luma, assess_ax_tree_quality,
     budget::{
         MAX_RAW_SCREENSHOT_BYTES, ScreenshotBudgetConfig, ScreenshotFormat, enforce_image_budget,
     },
     clamp_mcp_inline_max_dim, compute_mean_luma_rgb, compute_visual_diff, crop_region, decode_rgb,
     detect_incoming_call, detect_tesseract_info, detect_top_push_banner, detect_vision_info,
-    diff_observations, draw_coordinate_grid_rgba, draw_som_markup_rgba, extract_elements,
+    diff_observations, draw_coordinate_grid_rgba, draw_som_markup_rgba, draw_som_markup_v2_rgba,
+    extract_elements,
     fusion::{FusionOptions, fuse_ax_and_ocr},
+    glimpse::{GlimpseSpec, GlimpseTarget, crop_and_zoom_glimpse},
     is_high_bit_depth_image, make_observation_id, ocr_degraded_warning, ocr_unavailable_hint,
     otp_redact::{
         OtpRedactionConfig, contains_otp_keyword, detect_otp_elements, redact_otp_boxes_in_rgb,
         scrub_otp_text,
     },
-    recover_bottom_tab_bar_slots, resolve_element_target, stabilize_element_refs,
-    to_oriented_hid_point,
+    recover_bottom_tab_bar_slots, resolve_element_target,
+    siglip::{
+        IconSemanticsConfig, enrich_unlabeled_icons_with_siglip, is_siglip_model_cached,
+        siglip2_model_spec,
+    },
+    stabilize_element_refs, to_oriented_hid_point,
+    widgets::{
+        DEFAULT_POINT_SNAP_RADIUS_PX, PointSnapResult, SoftKeyboardState, detect_soft_keyboard,
+        detect_spinner_motion, detect_widget_states, snap_point_to_element,
+    },
     wireframe::{WireframeConfig, detect_drm_blank_screen, render_ax_wireframe_rgba},
 };
 use serde::{Deserialize, Serialize};
@@ -414,6 +424,45 @@ pub struct RegionCrop {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Options for [`PhoneClient::glimpse`] (native-resolution coarse-to-fine crop-and-zoom).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlimpseOptions {
+    /// Optional element ref (e.g. `@e12`) to center the crop around.
+    pub ref_id: Option<String>,
+    /// Optional explicit pixel bounds to crop around.
+    pub bounds: Option<Bounds>,
+    /// Optional point X coordinate (used together with `y`).
+    pub x: Option<i32>,
+    /// Optional point Y coordinate (used together with `x`).
+    pub y: Option<i32>,
+    /// Point window half-size in raw source pixels (default `96`).
+    pub radius_px: Option<u32>,
+    /// Context padding in raw source pixels (default `48`).
+    pub padding_px: Option<u32>,
+    /// Zoom factor in `1.0..=4.0` (default `2.0`).
+    pub zoom: Option<f32>,
+    /// Output longest-edge pixel ceiling (clamped `<= 1920`).
+    pub max_dim: Option<u32>,
+    /// Image format (`"png"` or `"jpeg"`, default `"png"`).
+    pub image_format: Option<String>,
+    /// JPEG quality `1..=100` when `image_format="jpeg"` (default `86`).
+    pub jpeg_quality: Option<u8>,
+    /// Overlay Adaptive SoM v2 badges onto the zoomed crop.
+    #[serde(default)]
+    pub draw_som: bool,
+    /// Restrict SoM overlay to interactive elements only when `draw_som=true`.
+    #[serde(default)]
+    pub interactive_only_som: bool,
+    /// Report crop-to-screen transform in `"point"` space instead of `"pixel"` space.
+    #[serde(default)]
+    pub point_coords: bool,
+    /// Optional output file path for the cropped image.
+    pub output_path: Option<String>,
+    /// Force capturing a fresh observation before cropping instead of reusing the last cached frame.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// Complete observation payload returned by `PhoneClient::observe`.
@@ -6029,9 +6078,16 @@ impl PhoneClient {
                         DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO,
                         12,
                     )?;
+                    let spinner_active = detect_spinner_motion(
+                        &prev_rgb,
+                        &next_rgb,
+                        DEFAULT_WAIT_STABLE_IGNORE_TOP_RATIO,
+                    )
+                    .map(|r| r.has_spinner)
+                    .unwrap_or(false);
                     cur_bytes = next_bytes;
                     prev_rgb = next_rgb;
-                    if diff.changed_pixel_ratio < thresh {
+                    if diff.changed_pixel_ratio < thresh && !spinner_active {
                         let since = *stable_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= settle {
                             break;
@@ -6106,6 +6162,7 @@ impl PhoneClient {
             vision_raw_opt,
             ax_quality_opt,
             auto_settled_ms_opt,
+            visual_keyboard_opt,
         ) = if let Some((iw, ih)) = fast_none_ihdr {
             (
                 iw,
@@ -6130,6 +6187,7 @@ impl PhoneClient {
                 0usize,
                 false,
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -6784,6 +6842,7 @@ impl PhoneClient {
                 bool,
                 u64,
                 Option<u64>,
+                SoftKeyboardState,
             );
             let scrubber = Arc::clone(&self.ephemeral_scrubber);
             let (
@@ -6800,10 +6859,35 @@ impl PhoneClient {
                 som_drawn,
                 render_ms,
                 inline_encode_ms,
+                visual_keyboard,
             ) = tokio::task::spawn_blocking(move || -> CoreResult<RenderedObserveTuple> {
                 let render_started = Instant::now();
                 let mut rgb = work_rgb;
                 let mut mutated = false;
+
+                // 0. Fast Vision v2 enrichment (<1ms): SigLIP 2 offline icon semantics,
+                //    multi-widget visual state enrichment, and visual+AX soft-keyboard fusion.
+                if offset_x == 0 && offset_y == 0 && !elements.is_empty() {
+                    let _ = enrich_unlabeled_icons_with_siglip(
+                        &rgb,
+                        &mut elements,
+                        None,
+                        &IconSemanticsConfig::default(),
+                    );
+                    let _ = detect_widget_states(&rgb, &mut elements);
+                }
+                let visual_keyboard = if offset_x == 0 && offset_y == 0 {
+                    detect_soft_keyboard(&rgb, &elements)
+                } else {
+                    SoftKeyboardState {
+                        visible: false,
+                        bounds: None,
+                        safe_bottom_y: rgb.height() as i32,
+                        key_count: 0,
+                        confidence: 0.0,
+                        source: "none".to_string(),
+                    }
+                };
 
                 // 1. Redact OTP digits directly on the in-memory RGB pixels AND scrub OTP
                 //    text from elements BEFORE saving to disk or encoding inline image.
@@ -6910,12 +6994,31 @@ impl PhoneClient {
                     });
                     // `elements` hold global screen coordinates for tapping; convert to crop-local
                     // coordinates before drawing overlays onto a cropped ROI canvas.
+                    let use_som_v2 = std::env::var("AGENT_IPHONE_SOM_V2")
+                        .map(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                        })
+                        .unwrap_or(false);
                     if offset_x != 0 || offset_y != 0 {
                         let local_elements: Vec<_> = elements
                             .iter()
                             .map(|el| el.clone().with_offset(-offset_x, -offset_y))
                             .collect();
-                        draw_som_markup_rgba(rgba, &local_elements);
+                        if use_som_v2 {
+                            let _ = draw_som_markup_v2_rgba(
+                                rgba,
+                                &local_elements,
+                                &SomRenderOptions::adaptive_v2_interactive(),
+                            );
+                        } else {
+                            draw_som_markup_rgba(rgba, &local_elements);
+                        }
+                    } else if use_som_v2 {
+                        let _ = draw_som_markup_v2_rgba(
+                            rgba,
+                            &elements,
+                            &SomRenderOptions::adaptive_v2_interactive(),
+                        );
                     } else {
                         draw_som_markup_rgba(rgba, &elements);
                     }
@@ -7018,6 +7121,7 @@ impl PhoneClient {
                     som_drawn,
                     render_ms,
                     inline_encode_ms,
+                    visual_keyboard,
                 ))
             })
             .await
@@ -7078,6 +7182,7 @@ impl PhoneClient {
                 vision_raw_opt,
                 ax_quality_opt,
                 auto_settled_ms_opt,
+                Some(visual_keyboard),
             )
         };
 
@@ -7129,10 +7234,17 @@ impl PhoneClient {
             orientation: orientation.to_string(),
         };
         let active_alert = ax_screen_opt.as_ref().and_then(detect_active_alert);
-        let (keyboard_visible, keyboard_bounds) = ax_screen_opt
+        let (ax_kb_visible, ax_kb_bounds) = ax_screen_opt
             .as_ref()
             .map(|scr| detect_ios_keyboard_overlay(scr, full_w, full_h))
             .unwrap_or((false, None));
+        let (keyboard_visible, keyboard_bounds) = if ax_kb_visible {
+            (true, ax_kb_bounds)
+        } else if let Some(vkb) = visual_keyboard_opt.as_ref().filter(|k| k.visible) {
+            (true, vkb.bounds)
+        } else {
+            (false, None)
+        };
         let fg_for_step = fg_bundle_for_history.clone().or(cached_fg);
 
         // Save screenshot inside private runtime dir with matching extension (`.jpg` vs `.png`)
@@ -7451,6 +7563,155 @@ impl PhoneClient {
         let fp = ScreenFingerprint::from_observation(&obs, fg_bundle_for_history);
         self.screen_history.record_screen(fp);
         Ok(obs)
+    }
+
+    /// Native-resolution coarse-to-fine **Glimpse** crop-and-zoom around a target `@eN` ref,
+    /// pixel bounding box, or `(x, y)` coordinate.
+    pub async fn glimpse(&self, opts: &GlimpseOptions) -> CoreResult<Value> {
+        let (raw_bytes, elements, screen_scale) = {
+            let cached = if !opts.refresh {
+                let st = self.state.lock().await;
+                let obs = st.last_observation.clone();
+                let scale = st.last_geometry.as_ref().map(|g| g.scale).unwrap_or(1.0);
+                obs.and_then(|o| {
+                    std::fs::read(&o.screenshot_path)
+                        .ok()
+                        .map(|bytes| (bytes, o.elements, scale))
+                })
+            } else {
+                None
+            };
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let obs = self
+                    .observe(&ObserveOptions {
+                        include_image: false,
+                        ..Default::default()
+                    })
+                    .await?;
+                let bytes = std::fs::read(&obs.screenshot_path)?;
+                let scale = self
+                    .state
+                    .lock()
+                    .await
+                    .last_geometry
+                    .as_ref()
+                    .map(|g| g.scale)
+                    .unwrap_or(1.0);
+                (bytes, obs.elements, scale)
+            }
+        };
+
+        let target = if let Some(ref ref_id) = opts.ref_id {
+            GlimpseTarget::Ref {
+                ref_id: ref_id.clone(),
+            }
+        } else if let Some(bounds) = opts.bounds {
+            GlimpseTarget::Bounds { bounds }
+        } else if let (Some(x), Some(y)) = (opts.x, opts.y) {
+            GlimpseTarget::Point {
+                x,
+                y,
+                radius_px: opts.radius_px.unwrap_or(96),
+            }
+        } else {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "glimpse requires one of ref_id, bounds, or (x, y) coordinates",
+            ));
+        };
+
+        let spec = GlimpseSpec {
+            target,
+            padding_px: opts.padding_px.unwrap_or(48),
+            zoom: opts.zoom.unwrap_or(2.0),
+            max_dim: opts.max_dim.unwrap_or(1280),
+            image_format: opts
+                .image_format
+                .clone()
+                .unwrap_or_else(|| "png".to_string()),
+            jpeg_quality: opts.jpeg_quality.unwrap_or(86),
+            draw_som: opts.draw_som,
+            interactive_only_som: opts.interactive_only_som,
+            coord_space: if opts.point_coords {
+                "point".to_string()
+            } else {
+                "pixel".to_string()
+            },
+            screen_scale,
+        };
+
+        let mut res = tokio::task::spawn_blocking(move || {
+            crop_and_zoom_glimpse(&raw_bytes, &elements, &spec)
+        })
+        .await
+        .map_err(|e| CoreError::coded("INTERNAL", format!("glimpse task panicked: {e}")))??;
+
+        let shots_dir = self.runtime_dir.join("screenshots");
+        std::fs::create_dir_all(&shots_dir)?;
+        let ext = if res.mime_type == "image/jpeg" {
+            "jpg"
+        } else {
+            "png"
+        };
+        let fallback_name = format!("glimpse-{}.{ext}", uuid::Uuid::new_v4());
+        let (glimpse_path, strip_warning) =
+            resolve_runtime_output_path(opts.output_path.as_deref(), &shots_dir, &fallback_name);
+        write_0600_bytes(&glimpse_path, &res.image_bytes)?;
+        let _ = evict_screenshot_ring_from_env(&shots_dir, &glimpse_path);
+
+        // Include SigLIP 2 Apache-2.0 icon semantics availability metadata
+        let cache_dir = agent_iphone_vision::resolve_vision_cache_dir();
+        let siglip_spec = siglip2_model_spec();
+        let siglip_cached = is_siglip_model_cached(&cache_dir);
+        let mut warnings = Vec::new();
+        if let Some(w) = strip_warning {
+            warnings.push(w);
+        }
+        // Keep image bytes out of JSON (inline_image carries base64)
+        res.image_bytes.clear();
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "glimpse_path": glimpse_path.to_string_lossy(),
+            "mime_type": res.mime_type,
+            "resolved_ref": res.resolved_ref,
+            "transform": res.transform,
+            "element_count": res.elements.len(),
+            "elements": res.elements,
+            "local_elements": res.local_elements,
+            "som_report": res.som_report,
+            "inline_image": res.inline_image,
+            "siglip": {
+                "model_id": siglip_spec.model_id,
+                "license": siglip_spec.license,
+                "cached": siglip_cached,
+            },
+            "warnings": warnings,
+        }))
+    }
+
+    /// Snap a raw coordinate `(x, y)` to the nearest interactive element from the latest
+    /// observation within `max_snap_radius_px` (`<1ms` DVB-Fovea point refinement).
+    pub async fn snap_point(
+        &self,
+        x: i32,
+        y: i32,
+        max_snap_radius_px: Option<f64>,
+    ) -> PointSnapResult {
+        let elements = {
+            let st = self.state.lock().await;
+            st.last_observation
+                .as_ref()
+                .map(|o| o.elements.clone())
+                .unwrap_or_default()
+        };
+        snap_point_to_element(
+            Point2i { x, y },
+            &elements,
+            max_snap_radius_px.unwrap_or(DEFAULT_POINT_SNAP_RADIUS_PX),
+        )
     }
 
     /// Execute a single input or lifecycle action with full policy, stale-screen,
@@ -29411,5 +29672,44 @@ mod wait_ready_tests {
             "clipboard_get must scrub registered ephemeral secret: {clip_text}"
         );
         assert!(clip_text.contains(crate::secrets::EPHEMERAL_SCRUB_PLACEHOLDER));
+    }
+
+    #[tokio::test]
+    async fn glimpse_and_snap_point_work_end_to_end_on_mock_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf());
+        let obs = client
+            .observe(&ObserveOptions {
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(obs.ok);
+        assert!(!obs.elements.is_empty());
+
+        let target_ref = obs.elements[0].ref_id.clone();
+        let res = client
+            .glimpse(&GlimpseOptions {
+                ref_id: Some(target_ref.clone()),
+                padding_px: Some(32),
+                zoom: Some(2.0),
+                draw_som: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["resolved_ref"].as_str(), Some(target_ref.as_str()));
+        assert_eq!(res["siglip"]["license"].as_str(), Some("Apache-2.0"));
+        assert!(res["transform"]["scale"].as_f64().unwrap() >= 1.0);
+        let glimpse_path = PathBuf::from(res["glimpse_path"].as_str().unwrap());
+        assert!(glimpse_path.is_file());
+
+        let first_center = obs.elements[0].center;
+        let snapped = client
+            .snap_point(first_center.x + 2, first_center.y + 2, Some(40.0))
+            .await;
+        assert!(snapped.snapped_ref.is_some());
     }
 }

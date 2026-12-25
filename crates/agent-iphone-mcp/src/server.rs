@@ -1,31 +1,37 @@
 //! Reusable MCP JSON-RPC 2.0 stdio/HTTP server dispatching the `phone_*` tool suite
 //! to `agent_iphone_core::PhoneClient`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::{Deserialize, Serialize};
 
 tokio::task_local! {
     static CURRENT_MCP_META: Option<Value>;
 }
 
 use agent_iphone_core::{
-    AndroidAdbDriver, BatchOptions, CanvasActRequest, CanvasActionItem, CanvasLayoutMode,
+    AndroidAdbDriver, BatchOptions, Bounds, CanvasActRequest, CanvasActionItem, CanvasLayoutMode,
     CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform, CoreError, CoreResult,
     DeviceFleetRouter, ExploreOptions, FileDomain, FileTransport, FillSecretRequest,
     FleetClientFactory, FlowRunOptions, InlineImageBlock, IosCoreDeviceBackend, IosSimulatorDriver,
     LockPolicy, MAX_MCP_INLINE_IMAGE_DIM, MacroRecording, MacroReplayer, MockPhoneBackend,
     ObserveOptions, PhoneAction, PhoneBackend, PhoneClient, PilotConfig, PilotProvider,
-    ReadOptions, RegionCrop, ScriptRunOptions, SecretHandle, SyslogFilter, WaitAuthOptions,
+    PrivacyConfig, PrivacyRedactor, ReadOptions, RedactionRegion, RegionCrop,
+    ScreenshotRedactionConfig, ScriptRunOptions, SecretHandle, SyslogFilter, WaitAuthOptions,
     WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc, current_process_identity,
-    device_runtime_dir_for, find_script, is_daemon_unreachable, list_scripts,
-    parse_canvas_device_specs, run_script,
+    device_runtime_dir_for, fence_untrusted_env_enabled, fence_untrusted_text, find_script,
+    is_daemon_unreachable, is_sensitive_surface_text, list_scripts, parse_canvas_device_specs,
+    redact_png_regions, render_privacy_curtain_png, run_script,
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 
 use crate::audio::{
     AudioTranscriber, AudioTranscriberConfig, DEFAULT_SILENCE_GATE_DBFS, confine_audio_path,
@@ -39,12 +45,15 @@ use crate::schema_compat::{
     validate_catalog,
 };
 use crate::schemas::{
-    AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, CompactControlParams,
-    CompactDescribeParams, ConnectParams, ControlLockParams, CrashesParams, DevicesParams,
-    DiagnoseParams, DndParams, DoctorParams, FillSecretParams, FindParams, ManageWorkflowsParams,
-    McpToolDefinition, ObserveParams, PauseParams, PullParams, PushParams, ReadParams,
-    RecordParams, ScriptParams, SyslogParams, ToolProfile, WaitAuthParams, WaitParams,
-    WaitReadyParams, build_semantic_tool_definitions, filter_tools,
+    AppsParams, AudioParams, AxParams, BatchParams, CanvasParams, ClientElicitationCaps,
+    CompactControlParams, CompactDescribeParams, ConnectParams, ControlLockParams, CrashesParams,
+    DevicesParams, DiagnoseParams, DndParams, DoctorParams, ElicitationError, ElicitationSchema,
+    FillSecretParams, FindParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams,
+    PauseParams, PullParams, PushParams, ReadParams, RecordParams, SEP_1865_UI_PROTOCOL_VERSION,
+    ScriptParams, SyslogParams, ToolProfile, WaitAuthParams, WaitParams, WaitReadyParams,
+    build_elicitation_fallback_guidance, build_form_elicitation_request,
+    build_semantic_tool_definitions, build_url_elicitation_request, filter_tools,
+    tool_definition_to_json,
 };
 #[cfg(test)]
 use crate::schemas::{build_compact_tool_definitions, build_tool_definitions};
@@ -57,7 +66,38 @@ use crate::workflows::{
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// MCP protocol versions negotiated during `initialize` (newest-first preference).
-pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-03-26", "2024-11-05"];
+/// Maximum buffered SSE events retained for `Last-Event-ID` replay.
+const MAX_SSE_REPLAY_HISTORY: usize = 128;
+
+/// Monotonically sequenced event envelope delivered over Streamable HTTP `GET /mcp` SSE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SseEventEnvelope {
+    pub id: u64,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    pub data: Value,
+}
+
+/// Evaluated fail-closed Privacy Curtain state for live mirror / frame endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyCurtainState {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub source: String,
+}
+
+/// Snapshot returned by [`McpServer::capture_live_mirror_snapshot`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMirrorSnapshot {
+    pub curtain: PrivacyCurtainState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_base64: Option<String>,
+    pub mime_type: String,
+    pub lease: Value,
+}
 /// Concise operational guidance returned in MCP `initialize.instructions`.
 pub const MCP_INSTRUCTIONS: &str = "iPhone/iPad automation via agent-iphone (iOS CoreDevice/HID, WDA, Simulator, Android ADB).\n\
 - Multi-agent exclusive control lock: for multi-step flows, call `phone_control_lock(operation=\"acquire\", owner=..., reason=...)` up front and `phone_control_lock(operation=\"release\")` as soon as you finish.\n\
@@ -110,6 +150,18 @@ pub struct McpServer {
     next_flight_token: AtomicU64,
     subscribed_resources: Arc<std::sync::Mutex<HashSet<String>>>,
     supports_resource_push: Arc<AtomicBool>,
+    supports_tools_list_changed: Arc<AtomicBool>,
+    fence_untrusted: bool,
+    privacy_config: PrivacyConfig,
+    privacy_redactor: std::sync::Mutex<PrivacyRedactor>,
+    privacy_curtain_override: AtomicBool,
+    privacy_curtain_reason: std::sync::Mutex<Option<String>>,
+    client_elicitation: std::sync::Mutex<HashMap<String, ClientElicitationCaps>>,
+    sse_tx: broadcast::Sender<SseEventEnvelope>,
+    sse_history: std::sync::Mutex<VecDeque<SseEventEnvelope>>,
+    next_sse_id: AtomicU64,
+    next_elicitation_id: AtomicU64,
+    last_ui_context: std::sync::Mutex<Option<Value>>,
 }
 
 fn next_mcp_session_key() -> String {
@@ -238,6 +290,8 @@ impl McpServer {
         } else {
             LockPolicy::from_env_or(LockPolicy::Auto)
         };
+        let privacy_config = PrivacyConfig::default();
+        let (sse_tx, _) = broadcast::channel(MAX_SSE_REPLAY_HISTORY);
         Self {
             client,
             fleet,
@@ -258,7 +312,328 @@ impl McpServer {
             next_flight_token: AtomicU64::new(1),
             subscribed_resources: Arc::new(std::sync::Mutex::new(HashSet::new())),
             supports_resource_push: Arc::new(AtomicBool::new(false)),
+            supports_tools_list_changed: Arc::new(AtomicBool::new(false)),
+            fence_untrusted: fence_untrusted_env_enabled(),
+            privacy_redactor: std::sync::Mutex::new(PrivacyRedactor::new(privacy_config.clone())),
+            privacy_config,
+            privacy_curtain_override: AtomicBool::new(false),
+            privacy_curtain_reason: std::sync::Mutex::new(None),
+            client_elicitation: std::sync::Mutex::new(HashMap::new()),
+            sse_tx,
+            sse_history: std::sync::Mutex::new(VecDeque::with_capacity(MAX_SSE_REPLAY_HISTORY)),
+            next_sse_id: AtomicU64::new(1),
+            next_elicitation_id: AtomicU64::new(1),
+            last_ui_context: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Enable or disable `<untrusted>...</untrusted>` prompt-injection fencing on MCP observation outputs.
+    pub fn with_untrusted_fencing(mut self, enabled: bool) -> Self {
+        self.fence_untrusted = enabled;
+        self
+    }
+
+    /// Configure PII/NER + screenshot redaction on MCP observation outputs.
+    pub fn with_privacy_config(mut self, config: PrivacyConfig) -> Self {
+        self.privacy_redactor = std::sync::Mutex::new(PrivacyRedactor::new(config.clone()));
+        self.privacy_config = config;
+        self
+    }
+
+    /// Activate streaming resource push notifications (called by stdio `run_io` and Streamable HTTP SSE).
+    pub fn enable_resource_push(&self) {
+        self.supports_resource_push.store(true, Ordering::Release);
+    }
+
+    /// Whether streaming resource push (`resources/subscribe`) is active.
+    pub fn supports_resource_push(&self) -> bool {
+        self.supports_resource_push.load(Ordering::Acquire)
+    }
+
+    /// Manually enable or disable the fail-closed Privacy Curtain on live mirror endpoints.
+    pub fn set_privacy_curtain(&self, active: bool, reason: Option<String>) {
+        self.privacy_curtain_override
+            .store(active, Ordering::Release);
+        *self
+            .privacy_curtain_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = if active { reason.clone() } else { None };
+        let _ = self.publish_sse_event(
+            "message",
+            Some(LIVE_MIRROR_RESOURCE_URI.to_string()),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/resources/updated",
+                "params": {
+                    "uri": LIVE_MIRROR_RESOURCE_URI,
+                    "meta": {
+                        "privacy_curtain_active": active,
+                        "curtain_reason": reason,
+                    }
+                }
+            }),
+        );
+    }
+
+    /// Evaluate the fail-closed Privacy Curtain state for live mirror / frame endpoints.
+    ///
+    /// Fails closed (returns `active = true`) whenever manual curtain override is enabled,
+    /// human takeover pause is active, emergency stop is active, the screen is locked, or
+    /// any provided/observed surface text indicates a password/auth/OTP/payment surface.
+    pub async fn evaluate_privacy_curtain(
+        &self,
+        surface_hint: Option<&str>,
+    ) -> PrivacyCurtainState {
+        if self.privacy_curtain_override.load(Ordering::Acquire) {
+            let reason = self
+                .privacy_curtain_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Privacy curtain manually enabled".to_string());
+            return PrivacyCurtainState {
+                active: true,
+                reason: Some(reason),
+                source: "manual_override".to_string(),
+            };
+        }
+        let (paused, pause_reason) = self.client.policy().is_paused();
+        if paused {
+            return PrivacyCurtainState {
+                active: true,
+                reason: Some(
+                    pause_reason.unwrap_or_else(|| "Control paused for human takeover".to_string()),
+                ),
+                source: "paused_by_human".to_string(),
+            };
+        }
+        if self.client.estop_status().ok().is_some_and(|st| st.active) {
+            return PrivacyCurtainState {
+                active: true,
+                reason: Some("Emergency stop active".to_string()),
+                source: "estop".to_string(),
+            };
+        }
+        if let Some(hint) = surface_hint
+            && is_sensitive_surface_text(hint)
+        {
+            return PrivacyCurtainState {
+                active: true,
+                reason: Some("Sensitive authentication or credential surface detected".to_string()),
+                source: "sensitive_surface".to_string(),
+            };
+        }
+        if let Ok(status) = Box::pin(self.client.status()).await {
+            if status.get("locked").and_then(Value::as_bool) == Some(true)
+                || status.get("passcode_locked").and_then(Value::as_bool) == Some(true)
+            {
+                return PrivacyCurtainState {
+                    active: true,
+                    reason: Some("Device screen is locked".to_string()),
+                    source: "device_locked".to_string(),
+                };
+            }
+            for key in [
+                "foreground_app",
+                "foreground_bundle_id",
+                "screen_title",
+                "alert",
+            ] {
+                if let Some(text) = status.get(key).and_then(Value::as_str)
+                    && is_sensitive_surface_text(text)
+                {
+                    return PrivacyCurtainState {
+                        active: true,
+                        reason: Some(format!("Sensitive foreground surface detected ({key})")),
+                        source: "sensitive_foreground".to_string(),
+                    };
+                }
+            }
+        }
+        PrivacyCurtainState {
+            active: false,
+            reason: None,
+            source: "clear".to_string(),
+        }
+    }
+
+    /// Capture a live-mirror snapshot with fail-closed Privacy Curtain enforcement.
+    ///
+    /// When the Privacy Curtain is active, zero source pixels are captured or transmitted;
+    /// instead a synthetic blank curtain PNG is rendered locally.
+    pub async fn capture_live_mirror_snapshot(
+        &self,
+        surface_hint: Option<&str>,
+    ) -> LiveMirrorSnapshot {
+        let lease = self.frame_leases.acquire_or_renew();
+        let curtain = self.evaluate_privacy_curtain(surface_hint).await;
+        if curtain.active {
+            let curtain_b64 = render_privacy_curtain_png(360, 640)
+                .ok()
+                .map(|bytes| BASE64_STANDARD.encode(bytes));
+            return LiveMirrorSnapshot {
+                curtain,
+                frame_base64: curtain_b64,
+                mime_type: "image/png".to_string(),
+                lease: lease.to_json(),
+            };
+        }
+        let opts = ObserveOptions {
+            elements_mode: Some("none".into()),
+            include_image: true,
+            image_format: Some("jpeg".into()),
+            image_quality: Some(70),
+            max_dim: Some(640),
+            ..Default::default()
+        };
+        let (frame_b64, mime) = match self.client.observe(&opts).await {
+            Ok(obs) => match obs.inline_image {
+                Some(img) => (Some(img.data), img.mime_type),
+                None => (None, "image/jpeg".to_string()),
+            },
+            Err(_) => (None, "image/jpeg".to_string()),
+        };
+        LiveMirrorSnapshot {
+            curtain,
+            frame_base64: frame_b64,
+            mime_type: mime,
+            lease: lease.to_json(),
+        }
+    }
+
+    /// Publish an SSE event to live subscribers and append it to the bounded replay history.
+    pub fn publish_sse_event(
+        &self,
+        event: impl Into<String>,
+        uri: Option<String>,
+        data: Value,
+    ) -> SseEventEnvelope {
+        let id = self.next_sse_id.fetch_add(1, Ordering::Relaxed);
+        let env = SseEventEnvelope {
+            id,
+            event: event.into(),
+            uri,
+            data,
+        };
+        {
+            let mut history = self.sse_history.lock().unwrap_or_else(|e| e.into_inner());
+            while history.len() >= MAX_SSE_REPLAY_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(env.clone());
+        }
+        let _ = self.sse_tx.send(env.clone());
+        env
+    }
+
+    /// Subscribe to live SSE events broadcast by this MCP server.
+    pub fn subscribe_sse_events(&self) -> broadcast::Receiver<SseEventEnvelope> {
+        self.sse_tx.subscribe()
+    }
+
+    /// Return all buffered SSE events whose `id` is strictly greater than `last_event_id`.
+    pub fn replay_sse_events_since(&self, last_event_id: u64) -> Vec<SseEventEnvelope> {
+        self.sse_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|ev| ev.id > last_event_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Return the currently subscribed MCP resource URIs (sorted deterministically).
+    pub fn subscribed_resource_uris(&self) -> Vec<String> {
+        let mut uris: Vec<String> = self
+            .subscribed_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        uris.sort();
+        uris
+    }
+
+    /// Return the client-advertised MCP Elicitation capabilities for `session_key` (or `"default"`).
+    pub fn client_elicitation_caps(&self, session_key: Option<&str>) -> ClientElicitationCaps {
+        let key = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let guard = self
+            .client_elicitation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(key)
+            .copied()
+            .or_else(|| guard.get("default").copied())
+            .unwrap_or_default()
+    }
+
+    /// Build a form-mode `elicitation/create` request when the client supports form elicitation,
+    /// or return structured fallback guidance (`ApprovalCard` / `phone_wait_auth`) when unsupported.
+    pub fn build_elicitation_form_or_fallback(
+        &self,
+        session_key: Option<&str>,
+        message: &str,
+        schema: &ElicitationSchema,
+    ) -> Result<Value, ElicitationError> {
+        // Always validate schema first so sensitive fields (PIN/OTP/passcode) are refused even on fallback.
+        schema.validate()?;
+        let caps = self.client_elicitation_caps(session_key);
+        if caps.form {
+            let seq = self.next_elicitation_id.fetch_add(1, Ordering::Relaxed);
+            build_form_elicitation_request(
+                serde_json::json!(format!("elicit-form-{seq}")),
+                message,
+                schema,
+                caps,
+            )
+        } else {
+            Ok(build_elicitation_fallback_guidance(
+                "form",
+                message,
+                "phone_wait_auth",
+            ))
+        }
+    }
+
+    /// Build a URL-mode `elicitation/create` request when the client supports URL elicitation,
+    /// or return structured fallback guidance (`phone_wait_auth`) when unsupported.
+    pub fn build_elicitation_url_or_fallback(
+        &self,
+        session_key: Option<&str>,
+        message: &str,
+        url: &str,
+    ) -> Result<Value, ElicitationError> {
+        let caps = self.client_elicitation_caps(session_key);
+        if caps.url {
+            let seq = self.next_elicitation_id.fetch_add(1, Ordering::Relaxed);
+            let elicit_id = format!("elicit-url-{seq}");
+            build_url_elicitation_request(
+                serde_json::json!(elicit_id.clone()),
+                message,
+                url,
+                &elicit_id,
+                caps,
+            )
+        } else {
+            Ok(build_elicitation_fallback_guidance(
+                "url",
+                message,
+                "phone_wait_auth",
+            ))
+        }
+    }
+
+    /// Return the most recent SEP-1865 click-to-context payload sent via `ui/update-model-context`.
+    pub fn last_ui_context(&self) -> Option<Value> {
+        self.last_ui_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Replace the multi-device [`DeviceFleetRouter`] used for per-UDID concurrent tool routing.
@@ -613,6 +988,8 @@ impl McpServer {
         }
 
         self.supports_resource_push.store(true, Ordering::Release);
+        self.supports_tools_list_changed
+            .store(true, Ordering::Release);
         let _watchdog = AbortOnDrop(self.spawn_idle_watchdog());
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let initial_push_rx = self.client.subscribe_push_events().await;
@@ -666,6 +1043,11 @@ impl McpServer {
                                         }
                                     }
                                 });
+                                let _ = server.publish_sse_event(
+                                    "message",
+                                    Some(uri.clone()),
+                                    notif.clone(),
+                                );
                                 if write_json_line(&writer_for_push, &notif).await.is_err() {
                                     return;
                                 }
@@ -1012,14 +1394,33 @@ impl McpServer {
                             .find(|&supported| supported == req_v)
                     })
                     .unwrap_or(MCP_PROTOCOL_VERSION);
+                if let Some(client_caps) = params.get("capabilities") {
+                    let elicit_caps = ClientElicitationCaps::from_client_capabilities(client_caps);
+                    let session_key = CURRENT_HTTP_SESSION_ID
+                        .try_with(|s| s.clone())
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "default".to_string());
+                    self.client_elicitation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(session_key, elicit_caps);
+                }
                 let push_supported = self.supports_resource_push.load(Ordering::Acquire);
+                let tools_list_changed = self.supports_tools_list_changed.load(Ordering::Acquire);
                 Ok(serde_json::json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": { "listChanged": push_supported },
+                        "tools": { "listChanged": tools_list_changed },
                         "resources": {
                             "subscribe": push_supported,
                             "listChanged": false
+                        },
+                        "experimental": {
+                            "mcpApps": {
+                                "protocolVersion": SEP_1865_UI_PROTOCOL_VERSION,
+                                "resourceUri": LIVE_MIRROR_RESOURCE_URI
+                            }
                         }
                     },
                     "serverInfo": {
@@ -1030,7 +1431,49 @@ impl McpServer {
                 }))
             }
             "ping" => Ok(serde_json::json!({})),
-            "tools/list" => Ok(serde_json::json!({ "tools": self.active_tools() })),
+            "tools/list" => {
+                let serialized: Vec<Value> = self
+                    .active_tools()
+                    .iter()
+                    .map(tool_definition_to_json)
+                    .collect();
+                Ok(serde_json::json!({ "tools": serialized }))
+            }
+            "ui/initialize" => {
+                let curtain = self.evaluate_privacy_curtain(None).await;
+                Ok(serde_json::json!({
+                    "protocolVersion": SEP_1865_UI_PROTOCOL_VERSION,
+                    "resourceUri": LIVE_MIRROR_RESOURCE_URI,
+                    "displayModes": ["inline", "fullscreen"],
+                    "hostCapabilities": {
+                        "clickToContext": true,
+                        "toolResultNotifications": true,
+                        "privacyCurtain": true
+                    },
+                    "privacyCurtainActive": curtain.active,
+                    "curtainReason": curtain.reason,
+                }))
+            }
+            "ui/update-model-context" => {
+                *self
+                    .last_ui_context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(params.clone());
+                let _ = self.publish_sse_event(
+                    "ui/update-model-context",
+                    Some(LIVE_MIRROR_RESOURCE_URI.to_string()),
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "ui/update-model-context",
+                        "params": params,
+                    }),
+                );
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "recorded": true,
+                    "resourceUri": LIVE_MIRROR_RESOURCE_URI,
+                }))
+            }
             "resources/list" => Ok(serde_json::json!({
                 "resources": [
                     live_mirror_resource_descriptor(),
@@ -1049,27 +1492,57 @@ impl McpServer {
                             "message": "Live mirror resource requires Vision workflow ('phone_observe') to be enabled"
                         }))
                     } else {
-                        let lease = self.frame_leases.acquire_or_renew();
-                        let opts = ObserveOptions {
-                            elements_mode: Some("none".into()),
-                            include_image: true,
-                            image_format: Some("jpeg".into()),
-                            image_quality: Some(70),
-                            max_dim: Some(640),
-                            ..Default::default()
+                        let surface_hint = params.get("surface_hint").and_then(Value::as_str);
+                        let snapshot = self.capture_live_mirror_snapshot(surface_hint).await;
+                        let lease = self
+                            .frame_leases
+                            .current_lease()
+                            .unwrap_or_else(|| self.frame_leases.acquire_or_renew());
+                        let mut read_payload = if snapshot.curtain.active {
+                            build_live_mirror_curtain_resource_read(
+                                &lease,
+                                &snapshot.curtain,
+                                snapshot.frame_base64.as_deref(),
+                                &snapshot.mime_type,
+                            )
+                        } else {
+                            let mut base = build_live_mirror_resource_read(
+                                &lease,
+                                snapshot.frame_base64.as_deref(),
+                                &snapshot.mime_type,
+                            );
+                            inject_sep1865_bridge_into_live_mirror(&mut base, &snapshot.curtain);
+                            base
                         };
-                        let (frame_b64, mime) = match self.client.observe(&opts).await {
-                            Ok(obs) => match obs.inline_image {
-                                Some(img) => (Some(img.data), img.mime_type),
-                                None => (None, "image/jpeg".to_string()),
-                            },
-                            Err(_) => (None, "image/jpeg".to_string()),
-                        };
-                        Ok(build_live_mirror_resource_read(
-                            &lease,
-                            frame_b64.as_deref(),
-                            &mime,
-                        ))
+                        if let Some(meta) = read_payload
+                            .get_mut("contents")
+                            .and_then(Value::as_array_mut)
+                            .and_then(|arr| arr.first_mut())
+                            .and_then(|c| c.get_mut("_meta"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            meta.insert(
+                                "privacy_curtain_active".into(),
+                                Value::Bool(snapshot.curtain.active),
+                            );
+                            if let Some(ref reason) = snapshot.curtain.reason {
+                                meta.insert("curtain_reason".into(), Value::String(reason.clone()));
+                            }
+                            if let Some(ui) = meta.get_mut("ui").and_then(Value::as_object_mut) {
+                                ui.insert(
+                                    "protocolVersion".into(),
+                                    Value::String(SEP_1865_UI_PROTOCOL_VERSION.into()),
+                                );
+                                ui.insert(
+                                    "csp".into(),
+                                    serde_json::json!({
+                                        "connectDomains": [],
+                                        "resourceDomains": ["data:"]
+                                    }),
+                                );
+                            }
+                        }
+                        Ok(read_payload)
                     }
                 } else if uri == DARWIN_EVENTS_RESOURCE_URI {
                     let status = match Box::pin(self.client.status()).await {
@@ -1103,7 +1576,7 @@ impl McpServer {
                     if !self.supports_resource_push.load(Ordering::Acquire) {
                         Err(serde_json::json!({
                             "code": -32601,
-                            "message": "resources/subscribe requires a streaming stdio MCP transport"
+                            "message": "resources/subscribe requires a streaming stdio or HTTP SSE MCP transport"
                         }))
                     } else {
                         if uri == LIVE_MIRROR_RESOURCE_URI {
@@ -1113,6 +1586,18 @@ impl McpServer {
                             .lock()
                             .unwrap()
                             .insert(uri.to_string());
+                        let _ = self.publish_sse_event(
+                            "message",
+                            Some(uri.to_string()),
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/resources/updated",
+                                "params": {
+                                    "uri": uri,
+                                    "meta": { "subscribed": true }
+                                }
+                            }),
+                        );
                         Ok(serde_json::json!({}))
                     }
                 } else {
@@ -1270,13 +1755,33 @@ impl McpServer {
         let is_mutating = tool_requires_control(name, &validated_args);
 
         match Box::pin(self.dispatch_tool(name, validated_args)).await {
-            Ok((mut payload, inline_image)) => {
+            Ok((mut payload, mut inline_image)) => {
                 strip_inline_image_field(&mut payload);
                 let steering_client = self
                     .fleet
                     .resolve(steering_udid.as_deref())
                     .unwrap_or_else(|_| Arc::clone(&self.client));
                 steering_client.steering().attach_to_response(&mut payload);
+
+                if self.privacy_config.enabled {
+                    let flagged_regions = self.apply_privacy_redaction(&mut payload);
+                    if !flagged_regions.is_empty()
+                        && let Some(ref mut img) = inline_image
+                        && img.mime_type.eq_ignore_ascii_case("image/png")
+                        && let Ok(raw_png) = BASE64_STANDARD.decode(&img.data)
+                        && let Ok((masked_png, _report)) = redact_png_regions(
+                            &raw_png,
+                            &flagged_regions,
+                            &ScreenshotRedactionConfig::default(),
+                        )
+                    {
+                        img.data = BASE64_STANDARD.encode(masked_png);
+                    }
+                }
+                if self.fence_untrusted && tool_has_untrusted_screen_text(name) {
+                    apply_untrusted_fencing_to_value(&mut payload);
+                }
+
                 let mut content = vec![serde_json::json!({
                     "type": "text",
                     "text": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
@@ -1296,6 +1801,34 @@ impl McpServer {
             }
             Err(err) => tool_error_result_for_tool(&err, is_mutating),
         }
+    }
+
+    fn apply_privacy_redaction(&self, payload: &mut Value) -> Vec<RedactionRegion> {
+        let mut redactor = self
+            .privacy_redactor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut flagged_regions = Vec::new();
+        let mut total_redacted_fields = 0usize;
+        redact_json_observation_value(
+            payload,
+            &mut redactor,
+            &mut flagged_regions,
+            &mut total_redacted_fields,
+        );
+        if total_redacted_fields > 0
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "privacy_redaction".into(),
+                serde_json::json!({
+                    "enabled": true,
+                    "redacted_fields": total_redacted_fields,
+                    "masked_regions": flagged_regions.len(),
+                }),
+            );
+        }
+        flagged_regions
     }
 
     fn runtime_dir(&self) -> PathBuf {
@@ -4580,6 +5113,290 @@ fn validate_jsonrpc_object(req: &Value) -> Result<(Option<Value>, String, Value)
         }
     };
     Ok((id, method.to_string(), params))
+}
+
+/// Escape HTML special characters for safe live-mirror markup interpolation.
+fn escape_mirror_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+const SEP_1865_BRIDGE_SCRIPT: &str = r#"<script>
+(function(){
+  if (typeof window === 'undefined' || !window.parent) return;
+  window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26'}}, '*');
+  window.addEventListener('message', function(ev){
+    var msg = ev && ev.data;
+    if (!msg || msg.jsonrpc !== '2.0') return;
+    if (msg.method === 'ui/notifications/tool-result' && msg.params && msg.params.frameBase64) {
+      var img = document.getElementById('mirrorFrame');
+      if (img && /^[A-Za-z0-9+/=]+$/.test(msg.params.frameBase64)) {
+        img.src = 'data:image/jpeg;base64,' + msg.params.frameBase64;
+      }
+    }
+  });
+  var frame = document.getElementById('mirrorFrame');
+  if (frame) {
+    frame.addEventListener('click', function(ev){
+      var rect = frame.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      var nx = (ev.clientX - rect.left) / rect.width;
+      var ny = (ev.clientY - rect.top) / rect.height;
+      window.parent.postMessage({
+        jsonrpc:'2.0',
+        id: Date.now(),
+        method:'ui/update-model-context',
+        params:{ normalizedX: nx, normalizedY: ny, source: 'live-mirror-click' }
+      }, '*');
+    });
+  }
+})();
+</script>"#;
+
+fn build_live_mirror_curtain_resource_read(
+    lease: &crate::workflows::FrameLease,
+    curtain: &PrivacyCurtainState,
+    curtain_b64: Option<&str>,
+    mime_type: &str,
+) -> Value {
+    let reason = escape_mirror_html(
+        curtain
+            .reason
+            .as_deref()
+            .unwrap_or("Privacy Curtain Active — sensitive screen masked"),
+    );
+    let safe_lease_id = escape_mirror_html(&lease.lease_id);
+    let img_markup = match (mime_type, curtain_b64) {
+        ("image/png", Some(b64))
+            if !b64.is_empty()
+                && b64
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) =>
+        {
+            format!(
+                "<img id=\"mirrorCurtain\" src=\"data:image/png;base64,{b64}\" alt=\"Privacy Curtain Active\" style=\"max-width:100%;border-radius:12px;\" />"
+            )
+        }
+        _ => String::new(),
+    };
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'\" />\
+         <title>agent-iphone Live Mirror — Privacy Curtain</title></head>\
+         <body style=\"margin:0;background:#0f1117;color:#eef2ff;font-family:-apple-system,sans-serif;padding:12px;\">\
+         <div id=\"privacyCurtainBanner\" data-curtain=\"active\" style=\"padding:16px;border:1px solid #ef4444;border-radius:12px;background:#1f1215;margin-bottom:8px;\">\
+         <strong>Privacy Curtain Active</strong><div style=\"margin-top:4px;font-size:12px;color:#fca5a5;\">{reason}</div>\
+         <div style=\"margin-top:4px;font-size:11px;color:#94a3b8;\">Lease: {safe_lease_id} ({secs}s)</div></div>\
+         {img_markup}{bridge}</body></html>",
+        secs = lease.duration.as_secs(),
+        bridge = SEP_1865_BRIDGE_SCRIPT,
+    );
+    serde_json::json!({
+        "contents": [
+            {
+                "uri": LIVE_MIRROR_RESOURCE_URI,
+                "mimeType": "text/html;profile=mcp-app",
+                "text": html,
+                "_meta": {
+                    "ui": {
+                        "visibility": ["app"]
+                    },
+                    "frameLease": lease.to_json()
+                }
+            }
+        ]
+    })
+}
+
+fn inject_sep1865_bridge_into_live_mirror(
+    read_payload: &mut Value,
+    _curtain: &PrivacyCurtainState,
+) {
+    if let Some(text_slot) = read_payload
+        .get("contents")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    {
+        let updated = text_slot
+            .replace(
+                "<head>",
+                "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'\" />",
+            )
+            .replace("</body>", &format!("{SEP_1865_BRIDGE_SCRIPT}</body>"));
+        if let Some(c) = read_payload
+            .get_mut("contents")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            c.insert("text".into(), Value::String(updated));
+        }
+    }
+}
+
+fn tool_has_untrusted_screen_text(name: &str) -> bool {
+    matches!(
+        name,
+        "phone_observe"
+            | "phone_read"
+            | "phone_find"
+            | "phone_ax"
+            | "phone_icons"
+            | "phone_syslog"
+            | "phone_crashes"
+            | "phone_describe"
+            | "phone_canvas"
+            | "phone_wait"
+            | "phone_audio"
+    )
+}
+
+fn is_untrusted_screen_field_key(key: &str) -> bool {
+    matches!(
+        key,
+        "label"
+            | "value"
+            | "text"
+            | "hint"
+            | "tree"
+            | "ocr_text"
+            | "transcript"
+            | "summary"
+            | "clipboard"
+            | "line"
+            | "raw_text"
+            | "title"
+    )
+}
+
+fn apply_untrusted_fencing_to_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_untrusted_screen_field_key(k) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            *s = fence_untrusted_text(s);
+                        }
+                        Value::Array(arr) => {
+                            for item in arr.iter_mut() {
+                                if let Value::String(s) = item
+                                    && !s.trim().is_empty()
+                                {
+                                    *s = fence_untrusted_text(s);
+                                } else {
+                                    apply_untrusted_fencing_to_value(item);
+                                }
+                            }
+                        }
+                        _ => apply_untrusted_fencing_to_value(v),
+                    }
+                } else {
+                    apply_untrusted_fencing_to_value(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                apply_untrusted_fencing_to_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_bounds_from_json(obj: &Map<String, Value>) -> Option<Bounds> {
+    let b = obj
+        .get("bounds")
+        .or_else(|| obj.get("frame"))?
+        .as_object()?;
+    let x = b.get("x").and_then(Value::as_f64)?;
+    let y = b.get("y").and_then(Value::as_f64)?;
+    let w = b.get("width").and_then(Value::as_f64)?;
+    let h = b.get("height").and_then(Value::as_f64)?;
+    if w > 0.0 && h > 0.0 {
+        Some(Bounds {
+            x: x.round() as i32,
+            y: y.round() as i32,
+            width: w.round() as i32,
+            height: h.round() as i32,
+        })
+    } else {
+        None
+    }
+}
+
+fn redact_json_observation_value(
+    value: &mut Value,
+    redactor: &mut PrivacyRedactor,
+    flagged_regions: &mut Vec<RedactionRegion>,
+    total_redacted_fields: &mut usize,
+) {
+    match value {
+        Value::Object(map) => {
+            let elem_bounds = extract_bounds_from_json(map);
+            let mut elem_flagged = false;
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "observation_id"
+                        | "udid"
+                        | "session_key"
+                        | "ref"
+                        | "id"
+                        | "role"
+                        | "mimeType"
+                        | "elements_engine"
+                        | "coord_source"
+                ) {
+                    continue;
+                }
+                match v {
+                    Value::String(s) if !s.is_empty() => {
+                        let (redacted, changed) = redactor.redact_text_with_audit(s, false);
+                        if changed {
+                            *s = redacted;
+                            *total_redacted_fields += 1;
+                            elem_flagged = true;
+                        }
+                    }
+                    _ => redact_json_observation_value(
+                        v,
+                        redactor,
+                        flagged_regions,
+                        total_redacted_fields,
+                    ),
+                }
+            }
+            if elem_flagged && let Some(bounds) = elem_bounds {
+                flagged_regions.push(RedactionRegion::new(bounds));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_observation_value(
+                    item,
+                    redactor,
+                    flagged_regions,
+                    total_redacted_fields,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Strictly gate `notifications/tools/list_changed` on `phone_manage_workflows` returning
@@ -9860,5 +10677,180 @@ mod tests {
         assert_eq!(sib_cfg.wifi_port, Some(49152));
         assert_eq!(sib_cfg.tailnet_ip.as_deref(), Some("100.64.0.42"));
         assert_eq!(sib_cfg.tunneld_addr.as_deref(), Some("127.0.0.1:49151"));
+    }
+
+    #[tokio::test]
+    async fn wave3_sep1865_meta_ui_handshake_and_click_to_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        // 1. tools/list includes SEP-1865 _meta.ui.resourceUri on phone_observe & phone_canvas
+        let list_resp = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 30);
+        let obs = tools.iter().find(|t| t["name"] == "phone_observe").unwrap();
+        assert_eq!(obs["_meta"]["ui"]["resourceUri"], LIVE_MIRROR_RESOURCE_URI);
+        let canvas = tools.iter().find(|t| t["name"] == "phone_canvas").unwrap();
+        assert_eq!(
+            canvas["_meta"]["ui"]["resourceUri"],
+            LIVE_MIRROR_RESOURCE_URI
+        );
+
+        // 2. ui/initialize handshake
+        let ui_init = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"ui/initialize","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            ui_init["result"]["protocolVersion"],
+            SEP_1865_UI_PROTOCOL_VERSION
+        );
+        assert_eq!(ui_init["result"]["resourceUri"], LIVE_MIRROR_RESOURCE_URI);
+        assert_eq!(
+            ui_init["result"]["hostCapabilities"]["clickToContext"],
+            true
+        );
+
+        // 3. ui/update-model-context records click context and publishes SSE event
+        let mut rx = server.subscribe_sse_events();
+        let ctx_resp = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"ui/update-model-context","params":{"ref":"@e3","normalizedX":0.42,"normalizedY":0.71}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx_resp["result"]["ok"], true);
+        assert_eq!(server.last_ui_context().unwrap()["ref"], "@e3");
+        let ev = rx.try_recv().expect("SSE event published");
+        assert_eq!(ev.event, "ui/update-model-context");
+    }
+
+    #[tokio::test]
+    async fn wave3_privacy_curtain_fails_closed_on_live_mirror() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(Arc::clone(&client), None);
+
+        // Clear state
+        let clear = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://agent-iphone/live-mirror"}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            clear["result"]["contents"][0]["_meta"]["privacy_curtain_active"],
+            false
+        );
+
+        // Trigger pause -> fail-closed Privacy Curtain
+        client.policy().set_paused(true, Some("PIN entry".into()));
+        let paused = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://agent-iphone/live-mirror"}}"#,
+            )
+            .await
+            .unwrap();
+        let content = &paused["result"]["contents"][0];
+        assert_eq!(content["_meta"]["privacy_curtain_active"], true);
+        let html = content["text"].as_str().unwrap();
+        assert!(html.contains("Privacy Curtain Active"));
+        assert!(html.contains("id=\"mirrorCurtain\""));
+        assert!(!html.contains("id=\"mirrorFrame\""));
+
+        // Clear pause, test explicit sensitive surface hint
+        client.policy().set_paused(false, None);
+        let sensitive = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-iphone/live-mirror","surface_hint":"Enter verification code"}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sensitive["result"]["contents"][0]["_meta"]["privacy_curtain_active"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3_untrusted_fencing_privacy_redaction_and_elicitation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None)
+            .with_untrusted_fencing(true)
+            .with_privacy_config(PrivacyConfig::enabled_irreversible());
+
+        // Initialize with form+url elicitation capabilities
+        let init = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{},"url":{}}}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        let caps = server.client_elicitation_caps(None);
+        assert!(caps.form && caps.url);
+
+        // Build form and URL elicitation requests
+        let form_req = server
+            .build_elicitation_form_or_fallback(
+                None,
+                "Confirm payment?",
+                &ElicitationSchema::confirmation(),
+            )
+            .unwrap();
+        assert_eq!(form_req["method"], "elicitation/create");
+        assert_eq!(form_req["params"]["mode"], "form");
+
+        let url_req = server
+            .build_elicitation_url_or_fallback(
+                None,
+                "Complete sign-in",
+                "http://127.0.0.1:8787/auth",
+            )
+            .unwrap();
+        assert_eq!(url_req["method"], "elicitation/create");
+        assert_eq!(url_req["params"]["mode"], "url");
+
+        // Fallback when client does not advertise elicitation
+        let plain_server = McpServer::new(Arc::new(PhoneClient::mock(false, false)), None);
+        let fallback = plain_server
+            .build_elicitation_form_or_fallback(
+                None,
+                "Confirm action",
+                &ElicitationSchema::confirmation(),
+            )
+            .unwrap();
+        assert_eq!(fallback["elicitation_supported"], false);
+        assert_eq!(fallback["fallback_tool"], "phone_wait_auth");
+
+        // Observe with untrusted fencing keeps compact single-line JSON (zero newlines)
+        let obs = server
+            .call_tool("phone_observe", serde_json::json!({"elements_mode": "ax"}))
+            .await;
+        let text = obs["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains('\n'),
+            "MCP tools/call JSON must remain compact single-line"
+        );
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        if let Some(elems) = parsed.get("elements").and_then(Value::as_array) {
+            if let Some(first_label) = elems
+                .iter()
+                .find_map(|e| e.get("label").and_then(Value::as_str))
+            {
+                assert!(
+                    first_label.starts_with("<untrusted>") && first_label.ends_with("</untrusted>"),
+                    "expected fenced element label, got: {first_label}"
+                );
+            }
+        }
     }
 }

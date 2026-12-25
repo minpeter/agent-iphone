@@ -37,7 +37,7 @@ use agent_iphone_mcp::{
     SchemaProfile, ToolProfile, build_tool_definitions, serve_http,
 };
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Parser)]
@@ -413,6 +413,12 @@ enum Commands {
         /// Reveal the Developer Mode toggle in iOS Settings via AMFI (`com.apple.amfi.lockdown`).
         #[arg(long)]
         reveal_developer_mode: bool,
+        /// Write a self-contained, secret-scrubbed diagnostic bundle JSON (`0600`) to this path.
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Attempt safe, idempotent local remediations (runtime dir permissions, model/udev readiness).
+        #[arg(long)]
+        fix: bool,
     },
     /// Collect a self-contained redacted diagnostic JSON report with optional HTML replay & OTel trace.
     Diagnose {
@@ -579,7 +585,8 @@ enum Commands {
     },
     /// Launch an interactive REPL shell for device inspection and control.
     Repl,
-    /// Serve a Web Live Mirror (`GET /`, `WS /stream` PFWS v1, One-Click Take Over, Privacy Curtain).
+    /// Serve the Interactive Local Studio & Web Live Mirror (`GET /`, `WS /stream` PFWS v1, AX/SoM overlay, Take Over, Privacy Curtain, trajectory scrubber).
+    #[command(visible_alias = "studio")]
     ServeMirror {
         /// Bind address (default: `127.0.0.1:8765`).
         #[arg(long, default_value = "127.0.0.1:8765")]
@@ -596,6 +603,83 @@ enum Commands {
         /// Enable out-of-band mobile/remote WebAuthn Passkey approvals via `/approve`.
         #[arg(long)]
         allow_remote_approval: bool,
+        /// Optional trajectory session directory (or trajectory root) attached to the Studio step scrubber.
+        #[arg(long)]
+        session_dir: Option<PathBuf>,
+    },
+    /// Native-resolution crop-and-zoom around a target `@eN` ref, `(x, y)` point, or `x,y,w,h` bounds.
+    Glimpse {
+        /// Element ref from the latest observation (e.g. `@e3`).
+        #[arg(long = "ref")]
+        ref_id: Option<String>,
+        /// Center X coordinate in screen pixels (or points with `--point-coords`).
+        #[arg(long)]
+        x: Option<i32>,
+        /// Center Y coordinate in screen pixels (or points with `--point-coords`).
+        #[arg(long)]
+        y: Option<i32>,
+        /// Half-width/half-height crop radius around `(x, y)` (default: 96).
+        #[arg(long)]
+        radius: Option<u32>,
+        /// Explicit crop rectangle `x,y,w,h`.
+        #[arg(long)]
+        bounds: Option<String>,
+        /// Padding added around target bounds before zooming (default: 48).
+        #[arg(long)]
+        padding: Option<u32>,
+        /// Zoom scale multiplier (clamped to 1.0..=4.0, default: 2.0).
+        #[arg(long)]
+        zoom: Option<f32>,
+        /// Output maximum edge ceiling (hard-capped at 1920px).
+        #[arg(long)]
+        max_dim: Option<u32>,
+        /// Image format: `png` (default) or `jpeg`.
+        #[arg(long)]
+        format: Option<String>,
+        /// Render Adaptive SoM v2 badges onto the zoomed crop.
+        #[arg(long)]
+        som: bool,
+        /// With `--som`, render badges only on interactive controls.
+        #[arg(long)]
+        interactive_only: bool,
+        /// Interpret `--x`/`--y`/`--bounds` in logical UI points instead of raw pixels.
+        #[arg(long)]
+        point_coords: bool,
+        /// Optional output filename inside the runtime screenshots directory.
+        #[arg(long)]
+        output: Option<String>,
+        /// Force a fresh observation before cropping even if a cached frame exists.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Generate shell completion script (`bash`, `zsh`, `fish`, or `powershell`).
+    Completions {
+        /// Target shell: `bash`, `zsh`, `fish`, or `powershell`.
+        shell: String,
+    },
+    /// Check for or install the latest `agent-iphone` release from GitHub Releases with SHA-256 verification.
+    Upgrade {
+        /// Check for available updates without downloading or modifying binaries.
+        #[arg(long)]
+        check: bool,
+        /// Target release tag (e.g. `v0.5.0`); defaults to latest GitHub release.
+        #[arg(long)]
+        version: Option<String>,
+        /// Override GitHub repository (`owner/repo`, default: `minpeter/agent-iphone`).
+        #[arg(long, default_value = "minpeter/agent-iphone")]
+        repo: String,
+    },
+    /// Expose local Studio / Mirror remotely via a turnkey tunnel (`tailscale` or `cloudflare`).
+    Share {
+        /// Tunnel provider: `tailscale` (default) or `cloudflare`.
+        #[arg(long, default_value = "tailscale")]
+        provider: String,
+        /// Local Studio/Mirror TCP port to expose (default: 8765).
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Resolve and print the exact tunnel command and preflight status without launching the tunnel.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Inspect mounted Cryptex Developer Disk Images (`status`) or personalize & mount one (`mount`).
     Ddi {
@@ -1982,6 +2066,9 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
             | Commands::Pause { .. }
             | Commands::Resume
             | Commands::ServeMirror { .. }
+            | Commands::Completions { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Share { .. }
             | Commands::Passkey { .. }
             | Commands::Estop { .. }
             | Commands::KillSwitch { reset: true, .. }
@@ -2002,9 +2089,12 @@ fn is_agent_automation_command(cmd: &Commands) -> bool {
 
 fn command_human_tag(cmd: &Commands) -> &'static str {
     match cmd {
-        Commands::Observe(_) | Commands::Screenshot { .. } => "observe",
+        Commands::Observe(_) | Commands::Screenshot { .. } | Commands::Glimpse { .. } => "observe",
         Commands::Models { .. } => "models",
         Commands::Doctor { .. } => "doctor",
+        Commands::Completions { .. } => "completions",
+        Commands::Upgrade { .. } => "upgrade",
+        Commands::Share { .. } => "share",
         Commands::Canvas(_) => "canvas",
         Commands::Status => "status",
         Commands::Devices { .. } => "devices",
@@ -2316,6 +2406,33 @@ async fn async_main() -> Result<()> {
         .init();
 
     let mut cli = Cli::parse();
+    // Fast-path purely local CLI ergonomics commands before connecting to any device/daemon.
+    match &cli.command {
+        Commands::Completions { shell } => {
+            let script = generate_shell_completions(shell)?;
+            print!("{script}");
+            return Ok(());
+        }
+        Commands::Upgrade {
+            check,
+            version,
+            repo,
+        } => {
+            let out = run_upgrade_command(*check, version.as_deref(), repo)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Share {
+            provider,
+            port,
+            dry_run,
+        } => {
+            let out = run_share_command(provider, *port, *dry_run || cli.dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     let user_cfg =
         config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
     if cli.udid.is_none() {
@@ -2906,6 +3023,7 @@ async fn async_main() -> Result<()> {
             token,
             token_handle,
             allow_remote_approval,
+            session_dir,
         } => {
             let bind_addr: SocketAddr = bind.parse()?;
             let resolved_token = if let Some(handle_raw) = token_handle
@@ -2921,14 +3039,19 @@ async fn async_main() -> Result<()> {
             } else {
                 token
             };
+            let attached_session_dir = session_dir.or_else(|| cli.trajectory_dir.clone());
             let mirror_client = Arc::clone(&client);
             let mirror_res = tokio::select! {
                 r = async move {
-                    if allow_remote_approval {
-                        mirror::serve_mirror_with_options(mirror_client, bind_addr, fps, resolved_token, true).await
-                    } else {
-                        mirror::serve_mirror(mirror_client, bind_addr, fps, resolved_token).await
-                    }
+                    mirror::serve_studio_with_options(
+                        mirror_client,
+                        bind_addr,
+                        fps,
+                        resolved_token,
+                        allow_remote_approval,
+                        attached_session_dir,
+                    )
+                    .await
                 } => r,
                 _ = agent_iphone_core::wait_for_shutdown_signal() => Ok(()),
             };
@@ -3993,6 +4116,7 @@ fn command_trajectory_method(cmd: &Commands) -> &'static str {
         Commands::Apps { .. } => "apps",
         Commands::Icons => "icons",
         Commands::Observe(_) | Commands::Screenshot { .. } => "observe",
+        Commands::Glimpse { .. } => "glimpse",
         Commands::Read { .. } => "read",
         Commands::Find { .. } => "find",
         Commands::Ax { .. } => "ax",
@@ -4137,6 +4261,9 @@ fn is_cli_lock_exempt(cmd: &Commands) -> bool {
             | Commands::Wda(_)
             | Commands::Relay(_)
             | Commands::ServeMirror { .. }
+            | Commands::Completions { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Share { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp(_)
             | Commands::Trajectory(_)
@@ -5050,7 +5177,13 @@ async fn run_subcommand_inner(
             install_ddi,
             ddi_manifest,
             reveal_developer_mode,
+            bundle,
+            fix,
         } => {
+            let mut fix_report: Option<Value> = None;
+            if fix {
+                fix_report = Some(run_doctor_fix(client.runtime_dir()));
+            }
             let mut res = client.doctor(reset_stream, device || install_ddi).await?;
             let is_mock = client.backend().is_mock();
             if reveal_developer_mode && !is_mock {
@@ -5108,7 +5241,69 @@ async fn run_subcommand_inner(
                     }
                 }
             }
+            if let Some(fixes) = fix_report
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("fix".into(), fixes);
+            }
+            if let Some(ref bundle_path) = bundle {
+                let meta = write_doctor_bundle(bundle_path, &res, &client).map_err(|e| {
+                    agent_iphone_core::CoreError::coded("DOCTOR_BUNDLE_FAILED", e.to_string())
+                })?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("bundle".into(), meta);
+                }
+            }
             Ok(res)
+        }
+        Commands::Glimpse {
+            ref_id,
+            x,
+            y,
+            radius,
+            bounds,
+            padding,
+            zoom,
+            max_dim,
+            format,
+            som,
+            interactive_only,
+            point_coords,
+            output,
+            refresh,
+        } => {
+            let parsed_bounds = match bounds.as_deref() {
+                Some(raw) => {
+                    let [bx, by, bw, bh] = parse_bounds_csv(raw).map_err(|msg| {
+                        agent_iphone_core::CoreError::coded("INVALID_PARAMS", msg)
+                    })?;
+                    Some(agent_iphone_core::Bounds {
+                        x: bx,
+                        y: by,
+                        width: bw,
+                        height: bh,
+                    })
+                }
+                None => None,
+            };
+            let opts = agent_iphone_core::service::GlimpseOptions {
+                ref_id,
+                x,
+                y,
+                radius_px: radius,
+                bounds: parsed_bounds,
+                padding_px: padding,
+                zoom,
+                max_dim,
+                image_format: format,
+                draw_som: som,
+                interactive_only_som: interactive_only,
+                point_coords,
+                output_path: output,
+                refresh,
+                ..Default::default()
+            };
+            client.glimpse(&opts).await
         }
         Commands::Diagnose {
             output,
@@ -6242,6 +6437,9 @@ async fn run_subcommand_inner(
         | Commands::AddMcp { .. }
         | Commands::Repl
         | Commands::ServeMirror { .. }
+        | Commands::Completions { .. }
+        | Commands::Upgrade { .. }
+        | Commands::Share { .. }
         | Commands::Audio(_)
         | Commands::Canvas(_)
         | Commands::Setup { .. }
@@ -7891,8 +8089,15 @@ async fn try_dispatch_via_daemon_at(
             install_ddi,
             ddi_manifest,
             reveal_developer_mode,
+            bundle,
+            fix,
         } => {
-            if *install_ddi || ddi_manifest.is_some() || *reveal_developer_mode {
+            if *install_ddi
+                || ddi_manifest.is_some()
+                || *reveal_developer_mode
+                || bundle.is_some()
+                || *fix
+            {
                 return None;
             }
             (
@@ -8466,6 +8671,10 @@ async fn try_dispatch_via_daemon_at(
         | Commands::Config { .. }
         | Commands::Repl
         | Commands::ServeMirror { .. }
+        | Commands::Glimpse { .. }
+        | Commands::Completions { .. }
+        | Commands::Upgrade { .. }
+        | Commands::Share { .. }
         | Commands::Audio(_)
         | Commands::Canvas(_)
         | Commands::Unlock { .. }
@@ -8598,6 +8807,604 @@ async fn try_dispatch_via_daemon_at(
         Err(err) if is_daemon_unreachable(&err) => None,
         Err(err) => Some(Err(explain_read_only_daemon(err, cli.allow_control))),
     }
+}
+
+fn parse_bounds_csv(raw: &str) -> std::result::Result<[i32; 4], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "Invalid --bounds {raw:?}; expected 4 comma-separated integers `x,y,w,h`."
+        ));
+    }
+    let mut vals = [0i32; 4];
+    for (i, p) in parts.iter().enumerate() {
+        vals[i] = p.parse::<i32>().map_err(|_| {
+            format!("Invalid integer {p:?} in --bounds {raw:?}; expected `x,y,w,h`.")
+        })?;
+    }
+    if vals[2] <= 0 || vals[3] <= 0 {
+        return Err(format!(
+            "Invalid --bounds {raw:?}; width and height must be positive."
+        ));
+    }
+    Ok(vals)
+}
+
+fn generate_shell_completions(shell: &str) -> Result<String> {
+    let normalized = shell.trim().to_ascii_lowercase();
+    let cmd = Cli::command();
+    let mut subcommands: Vec<(String, String)> = Vec::new();
+    for sc in cmd.get_subcommands() {
+        if sc.is_hide_set() {
+            continue;
+        }
+        let about = sc
+            .get_about()
+            .map(|a| a.to_string().replace(['\'', '"'], ""))
+            .unwrap_or_default();
+        subcommands.push((sc.get_name().to_string(), about.clone()));
+        for alias in sc.get_visible_aliases() {
+            subcommands.push((alias.to_string(), about.clone()));
+        }
+    }
+    subcommands.sort_by(|a, b| a.0.cmp(&b.0));
+    subcommands.dedup_by(|a, b| a.0 == b.0);
+
+    let mut global_flags: Vec<String> = Vec::new();
+    for arg in cmd.get_arguments() {
+        if let Some(long) = arg.get_long() {
+            global_flags.push(format!("--{long}"));
+        }
+    }
+    global_flags.sort();
+    global_flags.dedup();
+
+    let sub_names: Vec<&str> = subcommands.iter().map(|(n, _)| n.as_str()).collect();
+    let joined_subs = sub_names.join(" ");
+    let joined_flags = global_flags.join(" ");
+
+    match normalized.as_str() {
+        "bash" => Ok(format!(
+            "# bash completion for agent-iphone\n\
+_agent_iphone_completions() {{\n\
+    local cur prev words cword\n\
+    COMPREPLY=()\n\
+    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+    if [[ \"${{cur}}\" == -* ]]; then\n\
+        COMPREPLY=( $(compgen -W \"{joined_flags} --help --version\" -- \"${{cur}}\") )\n\
+        return 0\n\
+    fi\n\
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then\n\
+        COMPREPLY=( $(compgen -W \"{joined_subs}\" -- \"${{cur}}\") )\n\
+        return 0\n\
+    fi\n\
+}}\n\
+complete -F _agent_iphone_completions agent-iphone\n"
+        )),
+        "zsh" => {
+            let mut entries = String::new();
+            for (name, about) in &subcommands {
+                let desc = about.replace(':', " - ");
+                entries.push_str(&format!("        '{name}:{desc}'\n"));
+            }
+            Ok(format!(
+                "#compdef agent-iphone\n\
+_agent_iphone() {{\n\
+    local -a commands\n\
+    commands=(\n\
+{entries}\
+    )\n\
+    if (( CURRENT == 2 )); then\n\
+        _describe 'command' commands\n\
+    else\n\
+        _arguments '*:flag:({joined_flags} --help --version)'\n\
+    fi\n\
+}}\n\
+compdef _agent_iphone agent-iphone\n"
+            ))
+        }
+        "fish" => {
+            let mut out = String::from("# fish completion for agent-iphone\n");
+            for (name, about) in &subcommands {
+                out.push_str(&format!(
+                    "complete -c agent-iphone -n \"__fish_use_subcommand\" -a \"{name}\" -d \"{about}\"\n"
+                ));
+            }
+            for flag in &global_flags {
+                let trimmed = flag.trim_start_matches("--");
+                out.push_str(&format!("complete -c agent-iphone -l \"{trimmed}\"\n"));
+            }
+            Ok(out)
+        }
+        "powershell" | "pwsh" => {
+            let quoted_subs = sub_names
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let quoted_flags = global_flags
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!(
+                "# PowerShell completion for agent-iphone\n\
+Register-ArgumentCompleter -Native -CommandName 'agent-iphone' -ScriptBlock {{\n\
+    param($wordToComplete, $commandAst, $cursorPosition)\n\
+    $commands = @({quoted_subs})\n\
+    $flags = @({quoted_flags}, '--help', '--version')\n\
+    $pool = if ($wordToComplete -like '-*') {{ $flags }} else {{ $commands }}\n\
+    $pool | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n\
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
+    }}\n\
+}}\n"
+            ))
+        }
+        other => anyhow::bail!(
+            "Unsupported shell {other:?}; expected one of: bash, zsh, fish, powershell."
+        ),
+    }
+}
+
+fn detect_install_method(exe_path: &std::path::Path) -> &'static str {
+    let norm = exe_path.to_string_lossy().replace('\\', "/");
+    if norm.contains("/Cellar/")
+        || norm.contains("/homebrew/")
+        || norm.contains("/linuxbrew/")
+        || norm.contains("/opt/homebrew/")
+    {
+        "homebrew"
+    } else if norm.contains("/.cargo/bin/") {
+        "cargo"
+    } else if norm.contains("/node_modules/") || norm.contains("/agent-iphone/npm/") {
+        "npm"
+    } else {
+        "standalone"
+    }
+}
+
+fn resolve_release_target() -> Option<(&'static str, &'static str, &'static str)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(("darwin-arm64", "tar.gz", "")),
+        ("linux", "x86_64") => Some(("linux-x86_64", "tar.gz", "")),
+        ("linux", "aarch64") => Some(("linux-arm64", "tar.gz", "")),
+        ("windows", "x86_64") => Some(("windows-x86_64", "zip", ".exe")),
+        ("windows", "aarch64") => Some(("windows-arm64", "zip", ".exe")),
+        _ => None,
+    }
+}
+
+fn parse_sha256sums_entry(sums_text: &str, archive_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?.to_ascii_lowercase();
+        let raw_name = parts
+            .next()?
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if raw_name == archive_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+fn run_upgrade_command(check: bool, target_version: Option<&str>, repo: &str) -> Result<Value> {
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-iphone"));
+    let install_method = detect_install_method(&exe_path);
+
+    let tag = if let Some(v) = target_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if v.starts_with('v') {
+            v.to_string()
+        } else {
+            format!("v{v}")
+        }
+    } else {
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let resp = ureq::get(&api_url)
+            .header("User-Agent", &format!("agent-iphone/{current_ver}"))
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| anyhow::anyhow!("Failed to query GitHub Releases ({api_url}): {e}"))?;
+        let body_text = resp
+            .into_body()
+            .read_to_string()
+            .map_err(|e| anyhow::anyhow!("Failed to read GitHub Releases body: {e}"))?;
+        let body: Value = serde_json::from_str(&body_text)
+            .map_err(|e| anyhow::anyhow!("Failed to parse GitHub Releases JSON: {e}"))?;
+        body.get("tag_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("GitHub Releases response missing tag_name"))?
+            .to_string()
+    };
+
+    let latest_ver = tag.trim_start_matches('v');
+    let update_available = latest_ver != current_ver;
+    let release_url = format!("https://github.com/{repo}/releases/tag/{tag}");
+    let suggested_command = match install_method {
+        "homebrew" => "brew upgrade agent-iphone".to_string(),
+        "cargo" => "cargo binstall agent-iphone || cargo install agent-iphone --locked".to_string(),
+        "npm" => "npm install -g agent-iphone@latest".to_string(),
+        _ => format!(
+            "curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/install.sh | sh -s -- --version {tag}"
+        ),
+    };
+
+    if check || !update_available {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "check_only": check,
+            "current_version": current_ver,
+            "latest_version": latest_ver,
+            "tag": tag,
+            "update_available": update_available,
+            "install_method": install_method,
+            "release_url": release_url,
+            "suggested_command": suggested_command,
+        }));
+    }
+
+    let force_replace = std::env::var("AGENT_IPHONE_FORCE_SELF_REPLACE")
+        .ok()
+        .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    if install_method != "standalone" && !force_replace {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "upgraded": false,
+            "current_version": current_ver,
+            "latest_version": latest_ver,
+            "tag": tag,
+            "install_method": install_method,
+            "message": format!("Managed by {install_method}; run the package manager upgrade command instead."),
+            "suggested_command": suggested_command,
+        }));
+    }
+
+    let Some((target_id, ext, bin_ext)) = resolve_release_target() else {
+        anyhow::bail!(
+            "No prebuilt release target for {}/{}; build from source via `cargo install agent-iphone`.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    };
+
+    let archive_base = format!("agent-iphone-{tag}-{target_id}");
+    let archive_name = format!("{archive_base}.{ext}");
+    let base_dl = format!("https://github.com/{repo}/releases/download/{tag}");
+    let archive_url = format!("{base_dl}/{archive_name}");
+    let sums_url = format!("{base_dl}/SHA256SUMS");
+
+    let sums_text = ureq::get(&sums_url)
+        .header("User-Agent", &format!("agent-iphone/{current_ver}"))
+        .call()
+        .map_err(|e| anyhow::anyhow!("Failed to download SHA256SUMS from {sums_url}: {e}"))?
+        .into_body()
+        .read_to_string()
+        .map_err(|e| anyhow::anyhow!("Failed to read SHA256SUMS body: {e}"))?;
+    let expected_sha = parse_sha256sums_entry(&sums_text, &archive_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Archive {archive_name} missing from SHA256SUMS; refusing unverified upgrade."
+        )
+    })?;
+
+    let archive_bytes = ureq::get(&archive_url)
+        .header("User-Agent", &format!("agent-iphone/{current_ver}"))
+        .call()
+        .map_err(|e| anyhow::anyhow!("Failed to download {archive_url}: {e}"))?
+        .into_body()
+        .with_config()
+        .limit(256 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| anyhow::anyhow!("Failed to read release archive bytes: {e}"))?;
+
+    let actual_sha = agent_iphone_vision::sha256_hex(&archive_bytes);
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        anyhow::bail!(
+            "SHA-256 verification FAILED for {archive_name}: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("agent-iphone-upgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let archive_path = tmp_dir.join(&archive_name);
+    std::fs::write(&archive_path, &archive_bytes)?;
+
+    let extract_status = if ext == "tar.gz" {
+        std::process::Command::new("tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .status()
+    } else {
+        std::process::Command::new("unzip")
+            .arg("-q")
+            .arg(&archive_path)
+            .arg("-d")
+            .arg(&tmp_dir)
+            .status()
+    };
+    let status =
+        extract_status.map_err(|e| anyhow::anyhow!("Failed to extract {archive_name}: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        anyhow::bail!("Extraction of {archive_name} failed with status {status}");
+    }
+
+    let src_root = if tmp_dir.join(&archive_base).is_dir() {
+        tmp_dir.join(&archive_base)
+    } else {
+        tmp_dir.clone()
+    };
+    let install_dir = exe_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut replaced = Vec::new();
+    for bin_name in [
+        format!("agent-iphone{bin_ext}"),
+        format!("agent-iphone-mcp{bin_ext}"),
+    ] {
+        let src = src_root.join(&bin_name);
+        let dst = install_dir.join(&bin_name);
+        if src.is_file() && (dst.exists() || bin_name.starts_with("agent-iphone")) {
+            let tmp_dst = install_dir.join(format!(".{bin_name}.upgrade.{}", std::process::id()));
+            std::fs::copy(&src, &tmp_dst)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp_dst, std::fs::Permissions::from_mode(0o755));
+            }
+            std::fs::rename(&tmp_dst, &dst)?;
+            replaced.push(dst.display().to_string());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "upgraded": true,
+        "previous_version": current_ver,
+        "installed_version": latest_ver,
+        "tag": tag,
+        "sha256": actual_sha,
+        "replaced_binaries": replaced,
+    }))
+}
+
+fn find_binary_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn run_share_command(provider: &str, port: u16, dry_run: bool) -> Result<Value> {
+    let norm = provider.trim().to_ascii_lowercase();
+    let (canonical_provider, binary, args, install_hint) = match norm.as_str() {
+        "tailscale" | "ts" => (
+            "tailscale",
+            "tailscale",
+            vec![
+                "funnel".to_string(),
+                "--bg=false".to_string(),
+                port.to_string(),
+            ],
+            "Install Tailscale (https://tailscale.com/download) and enable Funnel (`tailscale funnel status`). For tailnet-only private access, use `tailscale serve`.",
+        ),
+        "cloudflare" | "cloudflared" | "cf" => (
+            "cloudflare",
+            "cloudflared",
+            vec![
+                "tunnel".to_string(),
+                "--url".to_string(),
+                format!("http://127.0.0.1:{port}"),
+            ],
+            "Install cloudflared (https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).",
+        ),
+        other => {
+            anyhow::bail!("Unsupported --provider {other:?}; expected `tailscale` or `cloudflare`.")
+        }
+    };
+
+    let binary_path = find_binary_in_path(binary);
+    let command_str = format!("{binary} {}", args.join(" "));
+    let security_note = "Run Studio with `--allow-remote-approval` so non-loopback requests are strictly restricted to WebAuthn Passkey approval routes (`/approve`).";
+
+    if dry_run {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "provider": canonical_provider,
+            "port": port,
+            "binary": binary,
+            "binary_found": binary_path.is_some(),
+            "binary_path": binary_path.map(|p| p.display().to_string()),
+            "args": args,
+            "command": command_str,
+            "install_hint": install_hint,
+            "security_note": security_note,
+        }));
+    }
+
+    let Some(resolved_bin) = binary_path else {
+        anyhow::bail!("Tunnel binary `{binary}` not found in PATH. {install_hint}");
+    };
+
+    eprintln!("[agent-iphone share] Launching `{command_str}`...");
+    eprintln!("[agent-iphone share] {security_note}");
+    let status = std::process::Command::new(&resolved_bin)
+        .args(&args)
+        .status()
+        .map_err(|e| anyhow::anyhow!("Failed to spawn `{binary}`: {e}"))?;
+
+    Ok(serde_json::json!({
+        "ok": status.success(),
+        "dry_run": false,
+        "provider": canonical_provider,
+        "port": port,
+        "command": command_str,
+        "exit_code": status.code(),
+    }))
+}
+
+fn run_doctor_fix(runtime_dir: &std::path::Path) -> Value {
+    let mut fixes_applied: Vec<String> = Vec::new();
+    let mut manual_steps: Vec<String> = Vec::new();
+
+    if std::fs::create_dir_all(runtime_dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+            {
+                fixes_applied.push(format!(
+                    "Ensured runtime directory {} exists with 0700 permissions",
+                    runtime_dir.display()
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fixes_applied.push(format!(
+                "Ensured runtime directory {} exists",
+                runtime_dir.display()
+            ));
+        }
+    }
+
+    let shots_dir = runtime_dir.join("screenshots");
+    if std::fs::create_dir_all(&shots_dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&shots_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        fixes_applied.push(format!(
+            "Ensured screenshots ring directory {} exists",
+            shots_dir.display()
+        ));
+    }
+
+    let vision_cache = agent_iphone_vision::resolve_vision_cache_dir();
+    if std::fs::create_dir_all(&vision_cache).is_ok() {
+        fixes_applied.push(format!(
+            "Ensured vision model cache directory {} exists",
+            vision_cache.display()
+        ));
+    }
+    let siglip_cached = agent_iphone_vision::is_siglip_model_cached(&vision_cache);
+    if !siglip_cached {
+        manual_steps.push(
+            "Optional: cache local AetherUI / SigLIP 2 (Apache-2.0) vision models via `agent-iphone models download-aether`."
+                .to_string(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let udev_exists = std::path::Path::new("/etc/udev/rules.d/39-usbmuxd.rules").exists()
+            || std::path::Path::new("/lib/udev/rules.d/39-usbmuxd.rules").exists()
+            || std::path::Path::new("/usr/lib/udev/rules.d/39-usbmuxd.rules").exists();
+        if !udev_exists {
+            manual_steps.push(
+                "Linux USB: install `usbmuxd` (`sudo apt install usbmuxd` or distro equivalent) so physical iPhones enumerate over USB."
+                    .to_string(),
+            );
+        }
+    }
+
+    serde_json::json!({
+        "ok": true,
+        "fixes_applied": fixes_applied,
+        "manual_steps": manual_steps,
+        "vision_cache_dir": vision_cache.display().to_string(),
+        "siglip_cached": siglip_cached,
+    })
+}
+
+fn write_doctor_bundle(
+    path: &std::path::Path,
+    doctor_report: &Value,
+    client: &PhoneClient,
+) -> Result<Value> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let vision_cache = agent_iphone_vision::resolve_vision_cache_dir();
+    let siglip_spec = agent_iphone_vision::siglip2_model_spec();
+    let journal_entries: Vec<Value> = client
+        .journal()
+        .recent(100)
+        .into_iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .collect();
+
+    let raw_bundle = serde_json::json!({
+        "schema": "agent-iphone-doctor-bundle/v1",
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "doctor": doctor_report,
+        "recent_journal": journal_entries,
+        "vision": {
+            "cache_dir": vision_cache.display().to_string(),
+            "siglip_model_id": siglip_spec.model_id,
+            "siglip_license": siglip_spec.license,
+            "siglip_cached": agent_iphone_vision::is_siglip_model_cached(&vision_cache),
+        }
+    });
+    let redacted_bundle = agent_iphone_core::redact_trajectory_value(&raw_bundle);
+    let payload = serde_json::to_vec_pretty(&redacted_bundle)?;
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &payload)?;
+    }
+
+    Ok(serde_json::json!({
+        "schema": "agent-iphone-doctor-bundle/v1",
+        "path": path.display().to_string(),
+        "bytes": payload.len(),
+        "redacted": true,
+    }))
 }
 
 #[cfg(test)]
@@ -12438,5 +13245,135 @@ mod cli_tests {
         );
         assert!(steps.iter().any(|s| s["method"] == "act"));
         assert!(steps.iter().any(|s| s["method"] == "observe"));
+    }
+
+    #[tokio::test]
+    async fn wave3_cli_ergonomics_studio_glimpse_completions_upgrade_doctor_bundle_and_share() {
+        // 1. `studio` alias and `--session-dir` parse cleanly into ServeMirror
+        let studio = Cli::try_parse_from([
+            "agent-iphone",
+            "studio",
+            "--bind",
+            "127.0.0.1:8765",
+            "--session-dir",
+            "/tmp/traj-session",
+        ])
+        .unwrap();
+        match studio.command {
+            Commands::ServeMirror {
+                bind, session_dir, ..
+            } => {
+                assert_eq!(bind, "127.0.0.1:8765");
+                assert_eq!(session_dir, Some(PathBuf::from("/tmp/traj-session")));
+            }
+            other => panic!("expected ServeMirror for studio alias, got {other:?}"),
+        }
+
+        // 2. `completions` generates valid scripts for bash, zsh, fish, powershell and rejects unknown
+        for sh in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(sh).expect("shell completion generation");
+            assert!(
+                script.contains("agent-iphone"),
+                "missing binary name for {sh}"
+            );
+            assert!(script.contains("studio"), "missing studio alias for {sh}");
+            assert!(
+                script.contains("glimpse"),
+                "missing glimpse subcommand for {sh}"
+            );
+        }
+        assert!(generate_shell_completions("tcsh").is_err());
+
+        // 3. `upgrade` helpers detect install method & parse SHA256SUMS fail-closed
+        assert_eq!(
+            detect_install_method(std::path::Path::new(
+                "/opt/homebrew/Cellar/agent-iphone/0.4.33/bin/agent-iphone"
+            )),
+            "homebrew"
+        );
+        assert_eq!(
+            detect_install_method(std::path::Path::new("/home/u/.cargo/bin/agent-iphone")),
+            "cargo"
+        );
+        assert_eq!(
+            detect_install_method(std::path::Path::new("/home/u/.local/bin/agent-iphone")),
+            "standalone"
+        );
+        let digest = "a".repeat(64);
+        let sums = format!("{digest}  agent-iphone-v0.4.33-linux-x86_64.tar.gz\n");
+        assert_eq!(
+            parse_sha256sums_entry(&sums, "agent-iphone-v0.4.33-linux-x86_64.tar.gz"),
+            Some(digest)
+        );
+        assert_eq!(parse_sha256sums_entry(&sums, "other.tar.gz"), None);
+
+        // 4. `share --dry-run` works for tailscale and cloudflare and rejects invalid provider
+        let ts = run_share_command("tailscale", 8765, true).unwrap();
+        assert_eq!(ts["ok"], true);
+        assert_eq!(ts["provider"], "tailscale");
+        assert!(ts["command"].as_str().unwrap().contains("tailscale funnel"));
+
+        let cf = run_share_command("cloudflare", 9001, true).unwrap();
+        assert_eq!(cf["ok"], true);
+        assert_eq!(cf["provider"], "cloudflare");
+        assert!(cf["command"].as_str().unwrap().contains("127.0.0.1:9001"));
+        assert!(run_share_command("ngrok", 8765, true).is_err());
+
+        // 5. `glimpse` and `doctor --fix --bundle` execute end-to-end on mock client
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let glimpse_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "--mock",
+            "glimpse",
+            "--ref",
+            "@e1",
+            "--zoom",
+            "2.0",
+            "--som",
+            "--refresh",
+        ])
+        .unwrap();
+        let glimpse_out = run_subcommand_with_identity(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            None,
+            None,
+            glimpse_cli.command,
+        )
+        .await
+        .expect("glimpse should succeed on mock client");
+        assert_eq!(glimpse_out["ok"], true);
+        assert_eq!(glimpse_out["siglip"]["license"], "Apache-2.0");
+
+        let bundle_path = tmp.path().join("diag-bundle.json");
+        let doc_cli = Cli::try_parse_from([
+            "agent-iphone",
+            "--mock",
+            "doctor",
+            "--fix",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let doc_out = run_subcommand_with_identity(
+            Arc::clone(&client),
+            None,
+            None,
+            None,
+            None,
+            None,
+            doc_cli.command,
+        )
+        .await
+        .expect("doctor --fix --bundle should succeed");
+        assert_eq!(doc_out["fix"]["ok"], true);
+        assert_eq!(doc_out["bundle"]["redacted"], true);
+        assert!(bundle_path.is_file());
+        let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
+        assert!(bundle_text.contains("agent-iphone-doctor-bundle/v1"));
     }
 }

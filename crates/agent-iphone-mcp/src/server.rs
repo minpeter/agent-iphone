@@ -7348,6 +7348,89 @@ mod tests {
         serde_json::from_str(resp["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
+    /// Drain an entire HTTP/1.1 request (headers through `\r\n\r\n` plus any
+    /// `Content-Length` or chunked body) so closing a Windows loopback socket never
+    /// emits TCP RST (`WSAECONNABORTED`, os error 10053) on unread request bytes.
+    async fn drain_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+        let mut is_chunked = false;
+
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                            {
+                                is_chunked = true;
+                            }
+                        }
+                    }
+                } else if buf.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+
+            if let Some(end) = header_end {
+                if is_chunked {
+                    let body = &buf[end..];
+                    if body.starts_with(b"0\r\n\r\n")
+                        || body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+                    {
+                        break;
+                    }
+                } else if buf.len() >= end.saturating_add(content_len) {
+                    break;
+                }
+            }
+        }
+
+        let end = header_end.unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    }
+
+    async fn write_test_http_response(
+        stream: &mut tokio::net::TcpStream,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let header = match content_type {
+            Some(ct) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            ),
+            None => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            ),
+        };
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        let mut eof = [0u8; 64];
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut eof))
+            .await;
+    }
+
     #[test]
     fn stage_b1_catalog_validates_all_four_profiles_and_exposes_udid_on_per_device_tools() {
         for tool_profile in [
@@ -7782,11 +7865,7 @@ mod tests {
                 };
                 let manifest_c = manifest_bytes.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
-                        .await
-                        .unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = drain_test_http_request(&mut stream).await;
                     let first_line = req.lines().next().unwrap_or_default();
                     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
                     let body: Vec<u8> = if path.ends_with("/BuildManifest.plist") {
@@ -7794,13 +7873,7 @@ mod tests {
                     } else {
                         b"mock-ddi-artifact".to_vec()
                     };
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ =
-                        tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes()).await;
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &body).await;
+                    write_test_http_response(&mut stream, None, &body).await;
                 });
             }
         });
@@ -8787,21 +8860,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let vlm_srv = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = vec![0u8; 64 * 1024];
-                let _ = stream.read(&mut buf).await;
-                let body = r#"{"choices":[{"message":{"content":"{\"thought\":\"goal already satisfied\",\"status\":\"done\",\"result\":\"complete\"}"}}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
+                let _ = drain_test_http_request(&mut stream).await;
+                let body = br#"{"choices":[{"message":{"content":"{\"thought\":\"goal already satisfied\",\"status\":\"done\",\"result\":\"complete\"}"}}]}"#;
+                write_test_http_response(&mut stream, Some("application/json"), body).await;
             }
         });
 
@@ -8969,21 +9034,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let vlm_addr = listener.local_addr().unwrap();
         let vlm_srv = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = vec![0u8; 64 * 1024];
-                let _ = stream.read(&mut buf).await;
-                let body = r#"{"choices":[{"message":{"content":"{\"thought\":\"daemon pilot done\",\"status\":\"done\",\"result\":\"ipc-ok\"}"}}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
+                let _ = drain_test_http_request(&mut stream).await;
+                let body = br#"{"choices":[{"message":{"content":"{\"thought\":\"daemon pilot done\",\"status\":\"done\",\"result\":\"ipc-ok\"}"}}]}"#;
+                write_test_http_response(&mut stream, Some("application/json"), body).await;
             }
         });
         let base_url = format!("http://{vlm_addr}/v1");

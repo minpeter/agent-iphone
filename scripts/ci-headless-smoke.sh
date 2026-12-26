@@ -145,9 +145,48 @@ try:
     init_resp = recv()
     assert init_resp.get("id") == 1 and "result" in init_resp, init_resp
     send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+    # 1. Under default lock_policy=strict, unheld phone_canvas(op="observe") must fail closed.
     send({
         "jsonrpc": "2.0",
         "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "phone_canvas",
+            "arguments": {
+                "op": "observe",
+                "devices": ["iphone=ios:00008140-SMOKE1", "ipad=ios:00008140-SMOKE2"],
+                "include_image": False,
+            },
+        },
+    })
+    unheld_resp = recv()["result"]
+    assert unheld_resp["isError"] is True, unheld_resp
+    unheld_body = json.loads(unheld_resp["content"][0]["text"])
+    assert unheld_body.get("error") == "CONTROL_LOCK_NOT_HELD", unheld_body
+
+    # 2. Acquire a shared read lease (permitted in read-only mode without --allow-control).
+    send({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "phone_control_lock",
+            "arguments": {
+                "operation": "acquire",
+                "kind": "read",
+                "reason": "ci headless canvas smoke",
+            },
+        },
+    })
+    lock_resp = recv()["result"]
+    assert lock_resp["isError"] is False, lock_resp
+    lock_body = json.loads(lock_resp["content"][0]["text"])
+    assert lock_body.get("ok") is True and len(lock_body.get("read_leases", [])) == 1, lock_body
+
+    # 3. With the shared read lease held, phone_canvas(op="observe") succeeds across both devices.
+    send({
+        "jsonrpc": "2.0",
+        "id": 4,
         "method": "tools/call",
         "params": {
             "name": "phone_canvas",
@@ -162,6 +201,24 @@ try:
     assert call_resp["isError"] is False, call_resp
     body = json.loads(call_resp["content"][0]["text"])
     assert body["schema"] == "agent-canvas/v1" and body["succeeded_count"] == 2, body
+
+    # 4. Release the shared read lease cleanly.
+    send({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "phone_control_lock",
+            "arguments": {
+                "operation": "release",
+                "kind": "read",
+            },
+        },
+    })
+    rel_resp = recv()["result"]
+    assert rel_resp["isError"] is False, rel_resp
+    rel_body = json.loads(rel_resp["content"][0]["text"])
+    assert rel_body.get("ok") is True, rel_body
     p.stdin.close()
     rc = p.wait(timeout=10)
     assert rc == 0, f"MCP server exited with {rc}; stderr: {' | '.join(err_tail)}"

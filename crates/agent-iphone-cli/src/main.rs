@@ -12638,16 +12638,33 @@ mod cli_tests {
                     break;
                 };
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut req = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&chunk[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 16 * 1024 {
+                            break;
+                        }
+                    }
                     let body = b"custom-mirror-onnx-weight-bytes";
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ =
-                        tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes()).await;
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, body).await;
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    let mut eof = [0u8; 64];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        stream.read(&mut eof),
+                    )
+                    .await;
                 });
             }
         });

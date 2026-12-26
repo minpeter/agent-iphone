@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+#[cfg(unix)]
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,6 +33,7 @@ pub const DEFAULT_EPHEMERAL_SCRUB_TTL: Duration = Duration::from_secs(300);
 /// Replacement marker used when scrubbing recently filled ephemeral secrets from outputs/logs.
 pub const EPHEMERAL_SCRUB_PLACEHOLDER: &str = "<redacted:ephemeral_secret>";
 /// Maximum bytes read from an `fd://<N>` ephemeral secret handle (64 KiB).
+#[cfg(any(unix, test))]
 const MAX_FD_SECRET_BYTES: usize = 64 * 1024;
 /// Maximum active entries tracked simultaneously by [`EphemeralSecretScrubber`].
 const MAX_EPHEMERAL_SCRUB_ENTRIES: usize = 32;

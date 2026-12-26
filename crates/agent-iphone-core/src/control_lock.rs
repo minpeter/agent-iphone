@@ -462,6 +462,7 @@ fn sanitize_identity_token(raw: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sanitize_comm_name(comm: &str) -> String {
     let cleaned: String = comm
         .trim()
@@ -476,6 +477,7 @@ fn sanitize_comm_name(comm: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_ephemeral_cli_wrapper(comm: &str, cmdline: &[String]) -> bool {
     let base = comm.trim().trim_start_matches('-').to_ascii_lowercase();
     if matches!(

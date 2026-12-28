@@ -861,6 +861,18 @@ impl Connection {
     }
 }
 
+/// Drop guard that aborts the background mux engine task once the last
+/// [`MuxEngine`] handle is dropped so no detached USB task ever leaks.
+struct EngineTaskGuard {
+    task: JoinHandle<()>,
+}
+
+impl Drop for EngineTaskGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Handle to a running engine.
 #[derive(Clone)]
 pub struct MuxEngine {
@@ -868,6 +880,7 @@ pub struct MuxEngine {
     location_id: u32,
     product_id: u16,
     commands: mpsc::Sender<Command>,
+    task: Option<Arc<EngineTaskGuard>>,
 }
 
 impl std::fmt::Debug for MuxEngine {
@@ -900,8 +913,8 @@ impl MuxEngine {
         );
 
         let (commands, command_rx) = mpsc::channel(64);
-        let engine = Engine::new(dev, negotiated.decoder, commands.clone(), command_rx);
-        tokio::spawn(async move {
+        let engine = Engine::new(dev, negotiated.decoder, commands.downgrade(), command_rx);
+        let task = tokio::spawn(async move {
             if let Err(e) = engine.run().await {
                 tracing::warn!(%e, "mux engine stopped");
             }
@@ -912,6 +925,7 @@ impl MuxEngine {
             location_id,
             product_id,
             commands,
+            task: Some(Arc::new(EngineTaskGuard { task })),
         })
     }
 
@@ -919,6 +933,10 @@ impl MuxEngine {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.commands.is_closed()
+            && self
+                .task
+                .as_ref()
+                .is_none_or(|guard| !guard.task.is_finished())
     }
 
     #[cfg(test)]
@@ -933,6 +951,24 @@ impl MuxEngine {
             location_id,
             product_id,
             commands,
+            task: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_channel_with_task(
+        udid: String,
+        location_id: u32,
+        product_id: u16,
+        commands: mpsc::Sender<Command>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            udid,
+            location_id,
+            product_id,
+            commands,
+            task: Some(Arc::new(EngineTaskGuard { task })),
         }
     }
 
@@ -1196,54 +1232,59 @@ enum Reply {
 ///   packet, and we simply resynchronise: switch to 16-byte headers, send the
 ///   setup packet (which resets both sequence counters) and discard the noise
 ///   the device still had queued.
-pub(crate) async fn handshake(dev: &mut UsbMuxDevice) -> Result<Negotiated, MuxError> {
-    dev.write_all(&MuxPacket::version(VersionHeader::HOST_OFFER))
-        .await?;
+pub(crate) fn handshake<'a>(
+    dev: &'a mut UsbMuxDevice,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Negotiated, MuxError>> + Send + 'a>>
+{
+    Box::pin(async move {
+        dev.write_all(&MuxPacket::version(VersionHeader::HOST_OFFER))
+            .await?;
 
-    let mut decoder = FrameDecoder::new();
-    let ep_in = dev
-        .ep_in
-        .as_mut()
-        .ok_or_else(|| MuxError::Other("inbound endpoint already taken".into()))?;
-    let reply = read_handshake_reply(&mut decoder, HANDSHAKE_TIMEOUT, ep_in).await?;
+        let mut decoder = FrameDecoder::new();
+        let ep_in = dev
+            .ep_in
+            .as_mut()
+            .ok_or_else(|| MuxError::Other("inbound endpoint already taken".into()))?;
+        let reply = read_handshake_reply(&mut decoder, HANDSHAKE_TIMEOUT, ep_in).await?;
 
-    let (handshake, already_initialised) = match reply {
-        Reply::Version(version) => {
-            if version.major != 1 && version.major != 2 {
-                return Err(MuxError::BadHandshake(format!(
-                    "device speaks unsupported mux protocol {}.{}",
-                    version.major, version.minor
-                )));
+        let (handshake, already_initialised) = match reply {
+            Reply::Version(version) => {
+                if version.major != 1 && version.major != 2 {
+                    return Err(MuxError::BadHandshake(format!(
+                        "device speaks unsupported mux protocol {}.{}",
+                        version.major, version.minor
+                    )));
+                }
+                (
+                    Handshake {
+                        major: version.major,
+                        minor: version.minor,
+                    },
+                    false,
+                )
             }
-            (
-                Handshake {
-                    major: version.major,
-                    minor: version.minor,
-                },
-                false,
-            )
+            Reply::AlreadyInitialised => (Handshake { major: 2, minor: 0 }, true),
+        };
+
+        decoder.set_version(MuxVersion::V2);
+        dev.write_all(&MuxPacket::setup_with_magic(MUX_MAGIC))
+            .await?;
+
+        if already_initialised {
+            // Absorb whatever the device still had queued for the previous host.
+            // No client is connected yet, so nothing real can be lost here.
+            let drained = drain_stale(dev, &mut decoder).await;
+            tracing::debug!(
+                packets = drained,
+                "device was already initialised; resynchronised without a version reply"
+            );
         }
-        Reply::AlreadyInitialised => (Handshake { major: 2, minor: 0 }, true),
-    };
 
-    decoder.set_version(MuxVersion::V2);
-    dev.write_all(&MuxPacket::setup_with_magic(MUX_MAGIC))
-        .await?;
-
-    if already_initialised {
-        // Absorb whatever the device still had queued for the previous host.
-        // No client is connected yet, so nothing real can be lost here.
-        let drained = drain_stale(dev, &mut decoder).await;
-        tracing::debug!(
-            packets = drained,
-            "device was already initialised; resynchronised without a version reply"
-        );
-    }
-
-    Ok(Negotiated {
-        handshake,
-        decoder,
-        already_initialised,
+        Ok(Negotiated {
+            handshake,
+            decoder,
+            already_initialised,
+        })
     })
 }
 
@@ -1349,17 +1390,23 @@ struct Engine {
     mux_rx_seq: u16,
     tcp: TcpState,
     window_notify: Arc<Notify>,
-    commands_tx: mpsc::Sender<Command>,
+    commands_tx: mpsc::WeakSender<Command>,
     commands: mpsc::Receiver<Command>,
     chunks: mpsc::Receiver<Result<Vec<u8>, String>>,
     reader: JoinHandle<()>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 impl Engine {
     fn new(
         mut dev: UsbMuxDevice,
         decoder: FrameDecoder,
-        commands_tx: mpsc::Sender<Command>,
+        commands_tx: mpsc::WeakSender<Command>,
         commands: mpsc::Receiver<Command>,
     ) -> Self {
         // Move the IN endpoint into its own task so the engine loop never holds
@@ -1595,7 +1642,10 @@ impl Engine {
             );
         }
 
-        let effect = self.tcp.handle_inbound(header, data, &self.commands_tx);
+        let Some(commands_tx) = self.commands_tx.upgrade() else {
+            return Ok(());
+        };
+        let effect = self.tcp.handle_inbound(header, data, &commands_tx);
         if let Some(outbound) = effect.outbound_header {
             self.write_tcp(&outbound, &[]).await?;
         }
@@ -1639,18 +1689,14 @@ fn hex_prefix(bytes: &[u8], limit: usize) -> String {
         .join(" ")
 }
 
-/// Reads one bulk chunk from the IN endpoint, keeping several in flight.
+/// Reads one bulk chunk from the IN endpoint, keeping several in flight
+/// and recovering automatically from USB `TransferError::Stall` via `clear_halt()`.
 async fn read_chunk(
     ep: &mut nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In>,
 ) -> Result<Vec<u8>, MuxError> {
-    while ep.pending() < RX_LOOPS {
-        ep.submit(nusb::transfer::Buffer::new(USB_MRU));
-    }
-    let completion = ep.next_complete().await;
-    completion.status?;
-    let mut out = completion.buffer.into_vec();
-    out.truncate(completion.actual_len);
-    Ok(out)
+    crate::usb::read_in_chunk_with_stall_recovery(ep, RX_LOOPS, USB_MRU)
+        .await
+        .map_err(MuxError::Usb)
 }
 
 #[cfg(test)]
@@ -1986,5 +2032,50 @@ mod tests {
         let mut source = StalledSource;
         let res = read_handshake_reply(&mut decoder, Duration::from_millis(40), &mut source).await;
         assert!(matches!(res, Err(MuxError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn dropping_last_mux_engine_handle_aborts_background_task() {
+        struct DropSignal(Arc<AtomicBool>, Arc<Notify>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_waiters();
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let aborted_bg = Arc::clone(&aborted);
+        let notify_bg = Arc::clone(&notify);
+
+        let task = tokio::spawn(async move {
+            let _guard = DropSignal(aborted_bg, notify_bg);
+            while rx.recv().await.is_some() {}
+            std::future::pending::<()>().await;
+        });
+
+        let engine =
+            MuxEngine::from_test_channel_with_task("udid-drop".into(), 1, 0x12a8, tx, task);
+        let clone = engine.clone();
+        assert!(engine.is_alive());
+
+        // Dropping one clone while another handle remains must NOT abort the task.
+        drop(clone);
+        tokio::task::yield_now().await;
+        assert!(!aborted.load(Ordering::SeqCst));
+        assert!(engine.is_alive());
+
+        // Dropping the final handle must abort the background task cleanly.
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !aborted.load(Ordering::SeqCst) {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("background mux engine task must be aborted when last MuxEngine handle drops");
+        assert!(aborted.load(Ordering::SeqCst));
     }
 }

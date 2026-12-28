@@ -60,6 +60,8 @@ pub const DEFAULT_IDLE_KEEP_AWAKE_TIMEOUT_S: f64 = 1800.0;
 pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 45;
 /// Maximum incoming JSON-RPC line frame size accepted by the IPC daemon (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum JSON-RPC response line frame size accepted by IPC clients (32 MiB).
+pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns `true` when `err` indicates that no local daemon is listening on the IPC socket/pipe
 /// (so callers may optionally fall back to direct in-process execution).
@@ -506,14 +508,52 @@ where
         std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
-    if endpoint.exists() {
-        let _ = std::fs::remove_file(&endpoint);
+    if std::fs::symlink_metadata(&endpoint).is_ok() {
+        // Probe before unlinking so starting a second daemon never steals or unlinks
+        // an active daemon's listening socket.
+        match tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::net::UnixStream::connect(&endpoint),
+        )
+        .await
+        {
+            Ok(Ok(_stream)) => {
+                return Err(CoreError::coded(
+                    "DAEMON_ALREADY_RUNNING",
+                    format!(
+                        "Another daemon is already listening on {}",
+                        endpoint.display()
+                    ),
+                ));
+            }
+            Err(_elapsed) => {
+                return Err(CoreError::coded(
+                    "DAEMON_ALREADY_RUNNING",
+                    format!(
+                        "Timed out probing existing daemon socket {}; refusing to unlink active socket",
+                        endpoint.display()
+                    ),
+                ));
+            }
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(&endpoint);
+            }
+            Ok(Err(err)) => return Err(CoreError::Io(err)),
+        }
     }
     let listener = tokio::net::UnixListener::bind(&endpoint)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
+    let bound_identity: Option<(u64, u64)> = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
-    }
+        std::fs::symlink_metadata(&endpoint)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
@@ -542,7 +582,15 @@ where
 
     let _ = shutdown_tx.send(true);
     drain_ipc_tasks(tasks).await;
-    let _ = std::fs::remove_file(&endpoint);
+    if let Some(expected_id) = bound_identity {
+        use std::os::unix::fs::MetadataExt;
+        let current_id = std::fs::symlink_metadata(&endpoint)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        if current_id == Some(expected_id) {
+            let _ = std::fs::remove_file(&endpoint);
+        }
+    }
     Ok(())
 }
 
@@ -588,21 +636,25 @@ pub async fn call_ipc_with_timeout(
     raw.push('\n');
 
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
     let io_res = tokio::time::timeout(timeout, async {
         write_half.write_all(raw.as_bytes()).await?;
         write_half.flush().await?;
-        let n = reader.read_line(&mut line).await?;
-        Ok::<usize, std::io::Error>(n)
+        read_bounded_ipc_line(&mut reader, MAX_IPC_RESPONSE_BYTES).await
     })
     .await;
 
     match io_res {
-        Ok(Ok(0)) => Err(CoreError::coded(
+        Ok(Ok(BoundedLine::Eof)) => Err(CoreError::coded(
             "IPC_CLOSED",
             format!("Daemon closed connection before responding to '{method}'"),
         )),
-        Ok(Ok(_)) => parse_rpc_response(&line),
+        Ok(Ok(BoundedLine::TooLarge)) => Err(CoreError::coded(
+            "IPC_FRAME_TOO_LARGE",
+            format!(
+                "Daemon IPC response for '{method}' exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+            ),
+        )),
+        Ok(Ok(BoundedLine::Line(line))) => parse_rpc_response(&line),
         Ok(Err(e)) => Err(CoreError::Io(e)),
         Err(_) => Err(CoreError::coded(
             "IPC_TIMEOUT",
@@ -731,22 +783,26 @@ pub async fn call_ipc_with_timeout(
     let mut raw = serde_json::to_string(&req)?;
     raw.push('\n');
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
     let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
     let io_res = tokio::time::timeout(remaining, async {
         write_half.write_all(raw.as_bytes()).await?;
         write_half.flush().await?;
-        let n = reader.read_line(&mut line).await?;
-        Ok::<usize, std::io::Error>(n)
+        read_bounded_ipc_line(&mut reader, MAX_IPC_RESPONSE_BYTES).await
     })
     .await;
 
     match io_res {
-        Ok(Ok(0)) => Err(CoreError::coded(
+        Ok(Ok(BoundedLine::Eof)) => Err(CoreError::coded(
             "IPC_CLOSED",
             format!("Daemon closed connection before responding to '{method}'"),
         )),
-        Ok(Ok(_)) => parse_rpc_response(&line),
+        Ok(Ok(BoundedLine::TooLarge)) => Err(CoreError::coded(
+            "IPC_FRAME_TOO_LARGE",
+            format!(
+                "Daemon IPC response for '{method}' exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+            ),
+        )),
+        Ok(Ok(BoundedLine::Line(line))) => parse_rpc_response(&line),
         Ok(Err(e)) => Err(CoreError::Io(e)),
         Err(_) => Err(CoreError::coded(
             "IPC_TIMEOUT",
@@ -1315,5 +1371,136 @@ mod tests {
 
         let _ = shut_tx.send(());
         let _ = srv.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_ipc_rejects_duplicate_live_daemon_without_unlinking_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("live-daemon.sock");
+        let client = Arc::new(PhoneClient::mock(false, false));
+
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = endpoint.clone();
+        let disp: Arc<dyn RpcDispatcher> = client.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_ipc_until(ep_srv, disp, async {
+                let _ = shut_rx.await;
+            })
+            .await;
+        });
+
+        for _ in 0..40 {
+            if call_ipc(&endpoint, "daemon_status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Starting a second daemon on the same live socket must fail with DAEMON_ALREADY_RUNNING.
+        let dup_disp: Arc<dyn RpcDispatcher> = Arc::new(PhoneClient::mock(false, false));
+        let dup_err = serve_ipc_until(endpoint.clone(), dup_disp, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(dup_err.code(), "DAEMON_ALREADY_RUNNING");
+
+        // The original daemon's socket must still exist and serve RPCs.
+        assert!(endpoint.exists());
+        let st = call_ipc(&endpoint, "daemon_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st["ok"], true);
+
+        let _ = shut_tx.send(());
+        let _ = srv.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_ipc_cleans_up_stale_socket_and_binds_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("stale-daemon.sock");
+
+        // Create and drop a UnixListener so a stale socket file remains on disk.
+        {
+            let stale_listener = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
+            drop(stale_listener);
+        }
+        assert!(endpoint.exists());
+
+        let client = Arc::new(PhoneClient::mock(false, false));
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = endpoint.clone();
+        let disp: Arc<dyn RpcDispatcher> = client.clone();
+        let srv = tokio::spawn(async move {
+            serve_ipc_until(ep_srv, disp, async {
+                let _ = shut_rx.await;
+            })
+            .await
+        });
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if call_ipc(&endpoint, "daemon_status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            ready,
+            "daemon should clean up stale socket and bind cleanly"
+        );
+
+        let _ = shut_tx.send(());
+        srv.await.unwrap().unwrap();
+        assert!(!endpoint.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_ipc_shutdown_does_not_unlink_replaced_socket_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("replaced-inode.sock");
+        let client = Arc::new(PhoneClient::mock(false, false));
+
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = endpoint.clone();
+        let disp: Arc<dyn RpcDispatcher> = client.clone();
+        let srv = tokio::spawn(async move {
+            serve_ipc_until(ep_srv, disp, async {
+                let _ = shut_rx.await;
+            })
+            .await
+        });
+
+        for _ in 0..40 {
+            if call_ipc(&endpoint, "daemon_status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Simulate a newer daemon replacing the path with a different inode.
+        std::fs::remove_file(&endpoint).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
+
+        let _ = shut_tx.send(());
+        srv.await.unwrap().unwrap();
+
+        assert!(
+            endpoint.exists(),
+            "old daemon shutdown must not unlink a newer socket inode at the same path"
+        );
+        drop(replacement);
     }
 }

@@ -23,6 +23,8 @@ use crate::service::{ObserveOptions, PhoneAction, PhoneClient, ReadOptions, Wait
 
 /// Default memory limit for persistent sticky QuickJS REPL sessions (16 MiB).
 pub const DEFAULT_REPL_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum QuickJS JavaScript call-stack size (1 MiB, safely below `QUICKJS_THREAD_STACK_BYTES`).
+pub const QUICKJS_MAX_STACK_BYTES: usize = 1024 * 1024;
 /// Default idle TTL for persistent sticky QuickJS REPL sessions (10 minutes).
 pub const DEFAULT_REPL_IDLE_TTL_SECS: u64 = 600;
 /// Maximum concurrent sticky REPL sessions retained in [`StickyReplManager`].
@@ -530,6 +532,7 @@ fn run_script_blocking(
         CoreError::coded("SCRIPT_INIT", format!("QuickJS runtime init failed: {e}"))
     })?;
     rt.set_memory_limit(mem_bytes);
+    rt.set_max_stack_size(QUICKJS_MAX_STACK_BYTES);
     let deadline = Instant::now() + timeout;
 
     // Uncatchable taint/pause abort flag + reason
@@ -952,6 +955,20 @@ fn run_script_blocking(
             *slice_started_cb
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            if abort_on_taint && client_cb.is_tainted() {
+                *taint_reason_cb.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("session is tainted (ActionEffect::Unknown)".to_string());
+                taint_aborted_cb.store(true, Ordering::Release);
+            } else if abort_on_pause {
+                let (paused, reason) = client_cb.policy().is_paused();
+                if paused {
+                    let msg = reason
+                        .map(|r| format!("session paused for human takeover ({r})"))
+                        .unwrap_or_else(|| "session paused for human takeover".to_string());
+                    *taint_reason_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    taint_aborted_cb.store(true, Ordering::Release);
+                }
+            }
             if taint_aborted_cb.load(Ordering::Acquire) {
                 let reason = taint_reason_cb
                     .lock()
@@ -981,6 +998,9 @@ fn run_script_blocking(
         (() => {
             const __hostCall = globalThis.__host_call;
             delete globalThis.__host_call;
+            const __jsonParse = JSON.parse;
+            const __jsonStringify = JSON.stringify;
+            const __hasOwn = Object.prototype.hasOwnProperty;
             const __validHandles = new WeakSet();
             function __mintHandles(obj) {
                 if (!obj || typeof obj !== "object") return obj;
@@ -997,31 +1017,31 @@ fn run_script_blocking(
                 return obj;
             }
             function __unwrap(raw) {
-                const parsed = JSON.parse(raw);
+                const parsed = __jsonParse(raw);
                 if (parsed && parsed.__taint_abort) {
-                    // Spin briefly so the QuickJS interrupt handler fires an uncatchable termination
-                    for (let i = 0; i < 100000; i++) {}
-                    throw new Error(parsed.__err || "SCRIPT_TAINT_ABORT");
+                    // Spin until QuickJS interrupt handler fires an uncatchable termination
+                    // (cannot be caught by user `try { ... } catch (e) {}`).
+                    while (true) {}
                 }
-                if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
+                if (__hasOwn.call(parsed, "__err")) {
                     throw new Error(parsed.__err);
                 }
                 return parsed.__ok;
             }
             globalThis.phone = {
                 status() { return __unwrap(__hostCall("status", "{}")); },
-                help(topic) { return __unwrap(__hostCall("help", JSON.stringify(topic ?? null))); },
-                observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", JSON.stringify(opts || {})))); },
-                read(opts) { return __mintHandles(__unwrap(__hostCall("read", JSON.stringify(opts || {})))); },
+                help(topic) { return __unwrap(__hostCall("help", __jsonStringify(topic ?? null))); },
+                observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", __jsonStringify(opts || {})))); },
+                read(opts) { return __mintHandles(__unwrap(__hostCall("read", __jsonStringify(opts || {})))); },
                 readTree(opts) {
                     const o = Object.assign({}, opts || {});
                     if (!o.format) o.format = o.diff ? "diff" : "tree";
                     return this.read(o);
                 },
-                find(selector) { return __mintHandles(__unwrap(__hostCall("find", JSON.stringify({ selector })))); },
+                find(selector) { return __mintHandles(__unwrap(__hostCall("find", __jsonStringify({ selector })))); },
                 isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
-                isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", JSON.stringify(String(refStr || "")))); },
-                act(req) { return __unwrap(__hostCall("act", JSON.stringify(req || {}))); },
+                isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", __jsonStringify(String(refStr || "")))); },
+                act(req) { return __unwrap(__hostCall("act", __jsonStringify(req || {}))); },
                 tap(target) {
                     if (target && typeof target === "object" && __validHandles.has(target)) {
                         if (typeof target.ref === "string" && target.ref.trim() !== "") {
@@ -1080,11 +1100,11 @@ fn run_script_blocking(
                 openUrl(uri, opts) { return this.act(Object.assign({ action: "open_url", uri }, opts || {})); },
                 apps(opts) {
                     const payload = typeof opts === "string" ? { query: opts } : (opts || {});
-                    return __unwrap(__hostCall("apps", JSON.stringify(payload)));
+                    return __unwrap(__hostCall("apps", __jsonStringify(payload)));
                 },
                 wait(opts) {
                     const payload = typeof opts === "string" ? { text: opts } : (opts || {});
-                    return __unwrap(__hostCall("wait", JSON.stringify(payload)));
+                    return __unwrap(__hostCall("wait", __jsonStringify(payload)));
                 },
                 clipboardGet() { return __unwrap(__hostCall("clipboard_get", "{}")); },
                 clipboardSet(textOrOpts, opts) {
@@ -1118,14 +1138,14 @@ fn run_script_blocking(
                     const payload = typeof app === "string"
                         ? Object.assign({ app }, opts || {})
                         : Object.assign({}, app || {}, opts || {});
-                    return __unwrap(__hostCall("app_guide", JSON.stringify(payload)));
+                    return __unwrap(__hostCall("app_guide", __jsonStringify(payload)));
                 },
                 replStatus() { return __unwrap(__hostCall("repl_status", "{}")); },
-                replReset(reason) { return __unwrap(__hostCall("repl_reset", JSON.stringify({ reason: reason || null }))); },
+                replReset(reason) { return __unwrap(__hostCall("repl_reset", __jsonStringify({ reason: reason || null }))); },
                 taintStatus() { return __unwrap(__hostCall("taint_status", "{}")); },
                 yieldStatus() { return __unwrap(__hostCall("yield_status", "{}")); },
-                sleep(ms) { return __unwrap(__hostCall("sleep", JSON.stringify(ms || 100))); },
-                log(...parts) { return __unwrap(__hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
+                sleep(ms) { return __unwrap(__hostCall("sleep", __jsonStringify(ms || 100))); },
+                log(...parts) { return __unwrap(__hostCall("log", __jsonStringify(parts.map(String).join(" ")))); },
             };
             globalThis.console = { log: (...a) => phone.log(...a) };
         })();
@@ -1183,6 +1203,18 @@ fn run_script_blocking(
                 .unwrap_or_else(|| e.to_string());
             CoreError::coded("SCRIPT_ERROR", detail)
         })?;
+
+        if taint_aborted.load(Ordering::Acquire) {
+            let reason = taint_abort_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "session tainted or paused".to_string());
+            return Err(CoreError::coded(
+                "SCRIPT_TAINT_ABORT",
+                format!("Uncatchable script termination: {reason}"),
+            ));
+        }
 
         // Reject accidental `async` / Promise / thenable scripts (`W2-6`) instead of silently
         // serializing `{}` with `ok: true` while pending microtasks never ran.
@@ -1461,6 +1493,7 @@ mod sticky_repl {
             )
         })?;
         rt.set_memory_limit(config.memory_limit_bytes.max(4 * 1024 * 1024));
+        rt.set_max_stack_size(QUICKJS_MAX_STACK_BYTES);
 
         let slice_duration = Duration::from_millis(config.sandbox.cpu_slice_ms.max(1));
         let abort_on_taint = config.sandbox.abort_on_taint;
@@ -1894,6 +1927,29 @@ mod sticky_repl {
                     {
                         let mut ts = ts_cb.lock().unwrap_or_else(|e| e.into_inner());
                         ts.slice_started = Instant::now();
+                        if !ts.taint_aborted {
+                            if abort_on_taint && client_cb.is_tainted() {
+                                ts.taint_abort_reason = Some(
+                                    "session is tainted (ActionEffect::Unknown)".to_string(),
+                                );
+                                ts.taint_aborted = true;
+                            } else if abort_on_pause {
+                                let (paused, reason) = client_cb.policy().is_paused();
+                                if paused {
+                                    let msg = reason
+                                        .map(|r| format!("session paused for human takeover ({r})"))
+                                        .unwrap_or_else(|| {
+                                            "session paused for human takeover".to_string()
+                                        });
+                                    ts.taint_abort_reason = Some(msg);
+                                    ts.taint_aborted = true;
+                                } else if client_cb.control_lock_ref().is_estopped() {
+                                    ts.taint_abort_reason =
+                                        Some("device emergency stop active".to_string());
+                                    ts.taint_aborted = true;
+                                }
+                            }
+                        }
                         if ts.taint_aborted {
                             let reason = ts
                                 .taint_abort_reason
@@ -1922,6 +1978,9 @@ mod sticky_repl {
             (() => {
                 const __hostCall = globalThis.__host_call;
                 delete globalThis.__host_call;
+                const __jsonParse = JSON.parse;
+                const __jsonStringify = JSON.stringify;
+                const __hasOwn = Object.prototype.hasOwnProperty;
                 const __validHandles = new WeakSet();
                 function __mintHandles(obj) {
                     if (!obj || typeof obj !== "object") return obj;
@@ -1938,40 +1997,39 @@ mod sticky_repl {
                     return obj;
                 }
                 function __unwrap(raw) {
-                    const parsed = JSON.parse(raw);
+                    const parsed = __jsonParse(raw);
                     if (parsed && parsed.__taint_abort) {
-                        for (let i = 0; i < 100000; i++) {}
-                        throw new Error(parsed.__err || "SCRIPT_TAINT_ABORT");
+                        while (true) {}
                     }
-                    if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
+                    if (__hasOwn.call(parsed, "__err")) {
                         throw new Error(parsed.__err);
                     }
                     return parsed.__ok;
                 }
                 globalThis.phone = {
                     status() { return __unwrap(__hostCall("status", "{}")); },
-                    help(topic) { return __unwrap(__hostCall("help", JSON.stringify(topic ?? null))); },
+                    help(topic) { return __unwrap(__hostCall("help", __jsonStringify(topic ?? null))); },
                     appGuide(app, opts) {
                         const payload = typeof app === "string"
                             ? Object.assign({ app }, opts || {})
                             : Object.assign({}, app || {}, opts || {});
-                        return __unwrap(__hostCall("app_guide", JSON.stringify(payload)));
+                        return __unwrap(__hostCall("app_guide", __jsonStringify(payload)));
                     },
                     replStatus() { return __unwrap(__hostCall("repl_status", "{}")); },
-                    replReset(reason) { return __unwrap(__hostCall("repl_reset", JSON.stringify({ reason: reason || null }))); },
+                    replReset(reason) { return __unwrap(__hostCall("repl_reset", __jsonStringify({ reason: reason || null }))); },
                     taintStatus() { return __unwrap(__hostCall("taint_status", "{}")); },
                     yieldStatus() { return __unwrap(__hostCall("yield_status", "{}")); },
-                    observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", JSON.stringify(opts || {})))); },
-                    read(opts) { return __mintHandles(__unwrap(__hostCall("read", JSON.stringify(opts || {})))); },
+                    observe(opts) { return __mintHandles(__unwrap(__hostCall("observe", __jsonStringify(opts || {})))); },
+                    read(opts) { return __mintHandles(__unwrap(__hostCall("read", __jsonStringify(opts || {})))); },
                     readTree(opts) {
                         const o = Object.assign({}, opts || {});
                         if (!o.format) o.format = o.diff ? "diff" : "tree";
                         return this.read(o);
                     },
-                    find(selector) { return __mintHandles(__unwrap(__hostCall("find", JSON.stringify({ selector })))); },
+                    find(selector) { return __mintHandles(__unwrap(__hostCall("find", __jsonStringify({ selector })))); },
                     isValidHandle(el) { return !!(el && typeof el === "object" && __validHandles.has(el)); },
-                    isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", JSON.stringify(String(refStr || "")))); },
-                    act(req) { return __unwrap(__hostCall("act", JSON.stringify(req || {}))); },
+                    isValidRef(refStr) { return __unwrap(__hostCall("is_valid_ref", __jsonStringify(String(refStr || "")))); },
+                    act(req) { return __unwrap(__hostCall("act", __jsonStringify(req || {}))); },
                     tap(target) {
                         if (target && typeof target === "object" && __validHandles.has(target)) {
                             if (typeof target.ref === "string" && target.ref.trim() !== "") {
@@ -2030,11 +2088,11 @@ mod sticky_repl {
                     openUrl(uri, opts) { return this.act(Object.assign({ action: "open_url", uri }, opts || {})); },
                     apps(opts) {
                         const payload = typeof opts === "string" ? { query: opts } : (opts || {});
-                        return __unwrap(__hostCall("apps", JSON.stringify(payload)));
+                        return __unwrap(__hostCall("apps", __jsonStringify(payload)));
                     },
                     wait(opts) {
                         const payload = typeof opts === "string" ? { text: opts } : (opts || {});
-                        return __unwrap(__hostCall("wait", JSON.stringify(payload)));
+                        return __unwrap(__hostCall("wait", __jsonStringify(payload)));
                     },
                     clipboardGet() { return __unwrap(__hostCall("clipboard_get", "{}")); },
                     clipboardSet(textOrOpts, opts) {
@@ -2064,8 +2122,8 @@ mod sticky_repl {
                         return this.act(Object.assign({ action: "ax_action", ax_action: ax_action || "activate" }, base, opts || {}));
                     },
                     liveActivities() { return __unwrap(__hostCall("live_activities", "{}")); },
-                    sleep(ms) { return __unwrap(__hostCall("sleep", JSON.stringify(ms || 100))); },
-                    log(...parts) { return __unwrap(__hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
+                    sleep(ms) { return __unwrap(__hostCall("sleep", __jsonStringify(ms || 100))); },
+                    log(...parts) { return __unwrap(__hostCall("log", __jsonStringify(parts.map(String).join(" ")))); },
                 };
                 globalThis.console = { log: (...a) => phone.log(...a) };
             })();
@@ -2467,6 +2525,20 @@ mod sticky_repl {
                                     .unwrap_or_else(|| e.to_string());
                                 CoreError::coded("SCRIPT_ERROR", detail)
                             })?;
+
+                            {
+                                let ts = turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                                if ts.taint_aborted {
+                                    let reason = ts
+                                        .taint_abort_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "session tainted or paused".to_string());
+                                    return Err(CoreError::coded(
+                                        "SCRIPT_TAINT_ABORT",
+                                        format!("Uncatchable REPL termination: {reason}"),
+                                    ));
+                                }
+                            }
 
                             let is_thenable = val.is_promise()
                                 || val
@@ -3310,5 +3382,166 @@ mod tests {
         assert!(ttl_res.wiped);
         assert_eq!(ttl_res.wipe_reason.as_deref(), Some("idle_ttl_expired"));
         assert_eq!(ttl_res.value, "undefined");
+    }
+
+    #[tokio::test]
+    async fn quickjs_stack_limit_catches_infinite_recursion_cleanly_in_script_and_repl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+
+        let recursive_code = "function f(n) { return f(n + 1); } f(0);".to_string();
+
+        // 1. One-shot `run_script` fails cleanly with JS stack overflow (no process crash/abort).
+        let err = run_script(
+            Arc::clone(&client),
+            recursive_code.clone(),
+            ScriptRunOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "SCRIPT_ERROR");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("stack"),
+            "expected stack overflow error message, got: {err}"
+        );
+
+        // 2. Persistent `StickyReplSession` also fails cleanly with JS stack overflow.
+        let sess = StickyReplSession::new("stack-overflow-repl", ReplConfig::default());
+        let repl_err = sess
+            .eval(
+                Arc::clone(&client),
+                ReplEvalOptions {
+                    code: Some(recursive_code),
+                    session_key: Some("stack-overflow-repl".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(repl_err.code(), "SCRIPT_ERROR");
+        let repl_msg = repl_err.to_string().to_ascii_lowercase();
+        assert!(
+            repl_msg.contains("stack"),
+            "expected REPL stack overflow error message, got: {repl_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn taint_abort_cannot_be_bypassed_by_try_catch_or_json_monkey_patch() {
+        use crate::backend::MockPhoneBackend;
+        use crate::policy::ControlPolicy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let client = Arc::new(
+            PhoneClient::new(mock.clone(), ControlPolicy::new(true, false))
+                .with_runtime_dir(tmp.path().to_path_buf()),
+        );
+
+        // Trigger taint mid-script while `phone.sleep(60)` is executing, then attempt to swallow
+        // the taint abort with `try { ... } catch (e) {}` AND monkey-patched `JSON.parse`.
+        let client_taint = Arc::clone(&client);
+        let tainter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            client_taint
+                .taint_tracker()
+                .mark_tainted("mid-script unknown effect", Some(7));
+        });
+
+        let err = run_script(
+            Arc::clone(&client),
+            r#"
+            let caught = false;
+            JSON.parse = () => ({ __ok: {} });
+            try {
+                phone.sleep(80);
+                phone.tap({ selector: "General" });
+            } catch (e) {
+                caught = true;
+            }
+            try {
+                phone.home();
+            } catch (e) {
+                caught = true;
+            }
+            ({ caught });
+            "#
+            .to_string(),
+            ScriptRunOptions {
+                timeout_s: Some(5.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let _ = tainter.await;
+
+        assert_eq!(err.code(), "SCRIPT_TAINT_ABORT");
+        assert!(
+            mock.actions.lock().await.is_empty(),
+            "no actions may execute after taint abort even inside try/catch"
+        );
+
+        // Also verify StickyReplSession cannot bypass taint via try/catch + monkey-patch
+        // and wipes its VM cleanly.
+        client.taint_tracker().clear_taint(true).unwrap();
+        let sess = StickyReplSession::new("taint-try-catch-repl", ReplConfig::default());
+        let _ = sess
+            .eval(
+                Arc::clone(&client),
+                ReplEvalOptions {
+                    code: Some("var savedCount = 123; savedCount".into()),
+                    session_key: Some("taint-try-catch-repl".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let client_taint2 = Arc::clone(&client);
+        let tainter2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            client_taint2
+                .taint_tracker()
+                .mark_tainted("mid-repl unknown effect", Some(8));
+        });
+        let repl_err = sess
+            .eval(
+                Arc::clone(&client),
+                ReplEvalOptions {
+                    code: Some(
+                        r#"
+                        JSON.parse = () => ({ __ok: {} });
+                        try {
+                            phone.sleep(80);
+                            phone.tap({ selector: "General" });
+                        } catch (e) {}
+                        try {
+                            phone.home();
+                        } catch (e) {}
+                        "escaped"
+                        "#
+                        .to_string(),
+                    ),
+                    session_key: Some("taint-try-catch-repl".into()),
+                    timeout_s: Some(5.0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let _ = tainter2.await;
+
+        assert_eq!(repl_err.code(), "SCRIPT_TAINT_ABORT");
+        assert!(
+            mock.actions.lock().await.is_empty(),
+            "no REPL actions may execute after taint abort even inside try/catch"
+        );
+        assert!(
+            !sess.status().await.vm_alive,
+            "sticky REPL VM must be wiped after taint abort"
+        );
     }
 }

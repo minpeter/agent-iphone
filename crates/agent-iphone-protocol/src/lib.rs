@@ -62,7 +62,10 @@ pub use audio_codec::{
     decode_ulaw_sample, downmix_stereo_to_mono, encode_pcm16_wav, extract_rtp_aac_access_units,
     pack_rtp_aac_to_adts, resample_pcm16_mono, transcode_dynamic_rtp_to_wav_0600,
 };
-pub use ax_archive::{DEFAULT_BUDGET, KaKey, KaObject, KaValue, MAX_DEPTH};
+pub use ax_archive::{
+    DEFAULT_BUDGET, DEFAULT_MAX_DECODED_BYTES, DecodeLimits, KaKey, KaObject, KaValue, MAX_DEPTH,
+    TruncationReport,
+};
 pub use ax_tree::{
     ATTR_CHILDREN, ATTR_FRAME, ATTR_HINT, ATTR_IDENTIFIER, ATTR_IS_ELEMENT, ATTR_LABEL,
     ATTR_LABEL_PLAIN, ATTR_ROLE, ATTR_ROLE_DESCRIPTION, ATTR_TRAITS, ATTR_VALUE,

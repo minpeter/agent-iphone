@@ -411,45 +411,35 @@ impl UsbMuxDevice {
         })
     }
 
-    /// Reads one bulk chunk from the device.
+    /// Reads one bulk chunk from the device, automatically issuing a USB
+    /// `CLEAR_FEATURE(ENDPOINT_HALT)` (`clear_halt`) and retrying once on
+    /// [`TransferError::Stall`].
     ///
     /// # Errors
     ///
     /// Propagates transfer failures.
     pub async fn read_chunk(&mut self, len: usize) -> Result<Vec<u8>, UsbError> {
         let ep_in = self.ep_in.as_mut().ok_or(UsbError::NoMuxEndpoints)?;
-        ep_in.submit(Buffer::new(len));
-        let completion = ep_in.next_complete().await;
-        completion.status?;
-        let mut out = completion.buffer.into_vec();
-        out.truncate(completion.actual_len);
-        Ok(out)
+        read_in_chunk_with_stall_recovery(ep_in, 1, len).await
     }
 
     /// Writes `data` to the device, splitting exact `wMaxPacketSize`-multiple
     /// transfers by 1 byte (`len - 1`, `1`) so every transfer terminates with a
     /// short packet without depending on standalone ZLPs (which WSL2 /
-    /// `usbipd-win` VHCI can drop), and bounding completion with
-    /// [`BULK_OUT_TIMEOUT`].
+    /// `usbipd-win` VHCI can drop), bounding completion with
+    /// [`BULK_OUT_TIMEOUT`], and recovering once via `clear_halt()` on
+    /// [`TransferError::Stall`].
     ///
     /// # Errors
     ///
     /// Propagates transfer failures or [`UsbError::WriteTimeout`] when the
     /// outbound bulk pipe wedges.
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), UsbError> {
-        let (first, second) = split_zlp_avoiding_chunks(data, self.max_packet_size);
-        if !first.is_empty() {
-            self.ep_out.submit(Buffer::from(first));
-        }
-        if let Some(tail) = second {
-            self.ep_out.submit(Buffer::from(tail));
-        }
-        drain_out_transfers_with_timeout(&mut self.ep_out, BULK_OUT_TIMEOUT)
-            .await
-            .map_err(|err| match err {
-                DrainError::Transfer(t) => UsbError::Transfer(t),
-                DrainError::Timeout => UsbError::WriteTimeout(BULK_OUT_TIMEOUT),
-            })
+        let mut ops = RealBulkOut {
+            ep: &mut self.ep_out,
+            max_packet_size: self.max_packet_size,
+        };
+        write_all_with_stall_recovery(&mut ops, data).await
     }
 
     /// Detaches the inbound endpoint so it can be moved into a reader task.
@@ -683,6 +673,135 @@ async fn drain_out_transfers_with_timeout<Q: OutTransferQueue>(
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+trait BulkOutOps {
+    async fn write_once(&mut self, data: &[u8]) -> Result<(), UsbError>;
+    async fn clear_halt_ep(&mut self) -> Result<(), String>;
+}
+
+struct RealBulkOut<'a> {
+    ep: &'a mut Endpoint<Bulk, Out>,
+    max_packet_size: usize,
+}
+
+impl BulkOutOps for RealBulkOut<'_> {
+    async fn write_once(&mut self, data: &[u8]) -> Result<(), UsbError> {
+        let (first, second) = split_zlp_avoiding_chunks(data, self.max_packet_size);
+        if !first.is_empty() {
+            self.ep.submit(Buffer::from(first));
+        }
+        if let Some(tail) = second {
+            self.ep.submit(Buffer::from(tail));
+        }
+        drain_out_transfers_with_timeout(self.ep, BULK_OUT_TIMEOUT)
+            .await
+            .map_err(|err| match err {
+                DrainError::Transfer(t) => UsbError::Transfer(t),
+                DrainError::Timeout => UsbError::WriteTimeout(BULK_OUT_TIMEOUT),
+            })
+    }
+
+    async fn clear_halt_ep(&mut self) -> Result<(), String> {
+        self.ep.clear_halt().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Writes `data` over a bulk-OUT endpoint, recovering once via `clear_halt()`
+/// if the endpoint reports [`TransferError::Stall`].
+async fn write_all_with_stall_recovery<E: BulkOutOps>(
+    ep: &mut E,
+    data: &[u8],
+) -> Result<(), UsbError> {
+    match ep.write_once(data).await {
+        Err(UsbError::Transfer(TransferError::Stall)) => {
+            tracing::warn!("USB bulk-OUT endpoint stalled; issuing clear_halt() and retrying once");
+            if let Err(clear_err) = ep.clear_halt_ep().await {
+                tracing::warn!(%clear_err, "USB bulk-OUT clear_halt() failed");
+                return Err(UsbError::Transfer(TransferError::Stall));
+            }
+            ep.write_once(data).await
+        }
+        other => other,
+    }
+}
+
+trait BulkInOps {
+    async fn read_once(&mut self) -> Result<Vec<u8>, TransferError>;
+    async fn cancel_and_drain(&mut self);
+    async fn clear_halt_ep(&mut self) -> Result<(), String>;
+}
+
+struct RealBulkIn<'a> {
+    ep: &'a mut Endpoint<Bulk, In>,
+    min_pending: usize,
+    buf_len: usize,
+}
+
+impl BulkInOps for RealBulkIn<'_> {
+    async fn read_once(&mut self) -> Result<Vec<u8>, TransferError> {
+        while self.ep.pending() < self.min_pending {
+            self.ep.submit(Buffer::new(self.buf_len));
+        }
+        let completion = self.ep.next_complete().await;
+        completion.status?;
+        let mut out = completion.buffer.into_vec();
+        out.truncate(completion.actual_len);
+        Ok(out)
+    }
+
+    async fn cancel_and_drain(&mut self) {
+        if self.ep.pending() > 0 {
+            self.ep.cancel_all();
+            while self.ep.pending() > 0 {
+                if tokio::time::timeout(CANCEL_DRAIN_TIMEOUT, self.ep.next_complete())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn clear_halt_ep(&mut self) -> Result<(), String> {
+        self.ep.clear_halt().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Reads one bulk-IN chunk, cancelling pending URBs, calling `clear_halt()`,
+/// and retrying once if the endpoint reports [`TransferError::Stall`].
+async fn read_chunk_with_stall_recovery<E: BulkInOps>(ep: &mut E) -> Result<Vec<u8>, UsbError> {
+    match ep.read_once().await {
+        Ok(bytes) => Ok(bytes),
+        Err(TransferError::Stall) => {
+            tracing::warn!(
+                "USB bulk-IN endpoint stalled; draining pending transfers, issuing clear_halt(), and retrying once"
+            );
+            ep.cancel_and_drain().await;
+            if let Err(clear_err) = ep.clear_halt_ep().await {
+                tracing::warn!(%clear_err, "USB bulk-IN clear_halt() failed");
+                return Err(UsbError::Transfer(TransferError::Stall));
+            }
+            ep.read_once().await.map_err(UsbError::Transfer)
+        }
+        Err(err) => Err(UsbError::Transfer(err)),
+    }
+}
+
+/// Shared bulk-IN read helper (used by both [`UsbMuxDevice::read_chunk`] and
+/// the mux engine reader loop) with automatic `clear_halt()` stall recovery.
+pub(crate) async fn read_in_chunk_with_stall_recovery(
+    ep: &mut Endpoint<Bulk, In>,
+    min_pending: usize,
+    buf_len: usize,
+) -> Result<Vec<u8>, UsbError> {
+    let mut ops = RealBulkIn {
+        ep,
+        min_pending: min_pending.max(1),
+        buf_len,
+    };
+    read_chunk_with_stall_recovery(&mut ops).await
 }
 
 /// Makes `configuration_value` the active configuration, detaching kernel
@@ -953,5 +1072,166 @@ mod tests {
         // Apple Silicon restore range 0x1901..=0x1904 remains allowed.
         assert!(is_mux_capable_product(0x1901));
         assert!(is_mux_capable_product(0x1904));
+    }
+
+    struct MockBulkOut {
+        outcomes: VecDeque<Result<(), UsbError>>,
+        clear_halt_result: Result<(), String>,
+        clear_halt_calls: usize,
+        write_calls: usize,
+    }
+
+    impl BulkOutOps for MockBulkOut {
+        async fn write_once(&mut self, _data: &[u8]) -> Result<(), UsbError> {
+            self.write_calls += 1;
+            self.outcomes
+                .pop_front()
+                .expect("unexpected write_once call")
+        }
+
+        async fn clear_halt_ep(&mut self) -> Result<(), String> {
+            self.clear_halt_calls += 1;
+            self.clear_halt_result.clone()
+        }
+    }
+
+    struct MockBulkIn {
+        outcomes: VecDeque<Result<Vec<u8>, TransferError>>,
+        clear_halt_result: Result<(), String>,
+        drain_calls: usize,
+        clear_halt_calls: usize,
+        read_calls: usize,
+    }
+
+    impl BulkInOps for MockBulkIn {
+        async fn read_once(&mut self) -> Result<Vec<u8>, TransferError> {
+            self.read_calls += 1;
+            self.outcomes
+                .pop_front()
+                .expect("unexpected read_once call")
+        }
+
+        async fn cancel_and_drain(&mut self) {
+            self.drain_calls += 1;
+        }
+
+        async fn clear_halt_ep(&mut self) -> Result<(), String> {
+            self.clear_halt_calls += 1;
+            self.clear_halt_result.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_out_stall_clears_halt_and_retries_once() {
+        // 1. Stall -> clear_halt succeeds -> retry succeeds.
+        let mut ep = MockBulkOut {
+            outcomes: VecDeque::from([Err(UsbError::Transfer(TransferError::Stall)), Ok(())]),
+            clear_halt_result: Ok(()),
+            clear_halt_calls: 0,
+            write_calls: 0,
+        };
+        write_all_with_stall_recovery(&mut ep, b"hello")
+            .await
+            .expect("retry after clear_halt should succeed");
+        assert_eq!(ep.clear_halt_calls, 1);
+        assert_eq!(ep.write_calls, 2);
+
+        // 2. Repeated stall -> bounded single retry returns TransferError::Stall.
+        let mut ep2 = MockBulkOut {
+            outcomes: VecDeque::from([
+                Err(UsbError::Transfer(TransferError::Stall)),
+                Err(UsbError::Transfer(TransferError::Stall)),
+            ]),
+            clear_halt_result: Ok(()),
+            clear_halt_calls: 0,
+            write_calls: 0,
+        };
+        let err = write_all_with_stall_recovery(&mut ep2, b"hello")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UsbError::Transfer(TransferError::Stall)));
+        assert_eq!(ep2.clear_halt_calls, 1);
+        assert_eq!(ep2.write_calls, 2);
+
+        // 3. clear_halt failure -> returns TransferError::Stall without retrying.
+        let mut ep3 = MockBulkOut {
+            outcomes: VecDeque::from([Err(UsbError::Transfer(TransferError::Stall))]),
+            clear_halt_result: Err("control transfer failed".into()),
+            clear_halt_calls: 0,
+            write_calls: 0,
+        };
+        let err3 = write_all_with_stall_recovery(&mut ep3, b"hello")
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, UsbError::Transfer(TransferError::Stall)));
+        assert_eq!(ep3.clear_halt_calls, 1);
+        assert_eq!(ep3.write_calls, 1);
+
+        // 4. Non-stall error (e.g. Disconnected) does NOT invoke clear_halt or retry.
+        let mut ep4 = MockBulkOut {
+            outcomes: VecDeque::from([Err(UsbError::Transfer(TransferError::Disconnected))]),
+            clear_halt_result: Ok(()),
+            clear_halt_calls: 0,
+            write_calls: 0,
+        };
+        let err4 = write_all_with_stall_recovery(&mut ep4, b"hello")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err4,
+            UsbError::Transfer(TransferError::Disconnected)
+        ));
+        assert_eq!(ep4.clear_halt_calls, 0);
+        assert_eq!(ep4.write_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_in_stall_drains_clears_halt_and_retries_once() {
+        // 1. Stall -> cancel/drain -> clear_halt -> retry succeeds.
+        let mut ep = MockBulkIn {
+            outcomes: VecDeque::from([Err(TransferError::Stall), Ok(b"payload".to_vec())]),
+            clear_halt_result: Ok(()),
+            drain_calls: 0,
+            clear_halt_calls: 0,
+            read_calls: 0,
+        };
+        let data = read_chunk_with_stall_recovery(&mut ep)
+            .await
+            .expect("retry after clear_halt should succeed");
+        assert_eq!(data, b"payload");
+        assert_eq!(ep.drain_calls, 1);
+        assert_eq!(ep.clear_halt_calls, 1);
+        assert_eq!(ep.read_calls, 2);
+
+        // 2. Repeated stall -> bounded single retry returns TransferError::Stall.
+        let mut ep2 = MockBulkIn {
+            outcomes: VecDeque::from([Err(TransferError::Stall), Err(TransferError::Stall)]),
+            clear_halt_result: Ok(()),
+            drain_calls: 0,
+            clear_halt_calls: 0,
+            read_calls: 0,
+        };
+        let err = read_chunk_with_stall_recovery(&mut ep2).await.unwrap_err();
+        assert!(matches!(err, UsbError::Transfer(TransferError::Stall)));
+        assert_eq!(ep2.drain_calls, 1);
+        assert_eq!(ep2.clear_halt_calls, 1);
+        assert_eq!(ep2.read_calls, 2);
+
+        // 3. Non-stall error does NOT drain or call clear_halt.
+        let mut ep3 = MockBulkIn {
+            outcomes: VecDeque::from([Err(TransferError::Disconnected)]),
+            clear_halt_result: Ok(()),
+            drain_calls: 0,
+            clear_halt_calls: 0,
+            read_calls: 0,
+        };
+        let err3 = read_chunk_with_stall_recovery(&mut ep3).await.unwrap_err();
+        assert!(matches!(
+            err3,
+            UsbError::Transfer(TransferError::Disconnected)
+        ));
+        assert_eq!(ep3.drain_calls, 0);
+        assert_eq!(ep3.clear_halt_calls, 0);
+        assert_eq!(ep3.read_calls, 1);
     }
 }

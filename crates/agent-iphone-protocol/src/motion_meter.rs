@@ -86,6 +86,10 @@ pub struct MotionReading {
 pub struct MotionMeter {
     config: MotionMeterConfig,
     window: VecDeque<usize>,
+    /// Consecutive elevated (moving) non-keyframe sizes tracked only to detect a
+    /// genuinely static higher-entropy scene (low relative variance) without letting
+    /// dynamic scrolling drift `window`.
+    recent_moving: VecDeque<usize>,
     state: MotionState,
     consecutive_quiet_frames: usize,
     total_frames: u64,
@@ -115,6 +119,7 @@ impl MotionMeter {
                 min_baseline_samples: config.min_baseline_samples.max(1),
             },
             window: VecDeque::with_capacity(window_cap),
+            recent_moving: VecDeque::with_capacity(window_cap),
             state: MotionState::WarmingUp,
             consecutive_quiet_frames: 0,
             total_frames: 0,
@@ -161,46 +166,130 @@ impl MotionMeter {
         by_ratio.max(by_delta)
     }
 
+    fn push_baseline(&mut self, frame_bytes: usize) {
+        if self.window.len() >= self.config.window_size {
+            self.window.pop_front();
+        }
+        self.window.push_back(frame_bytes);
+    }
+
+    /// Number of consecutive low-variance elevated frames required before re-anchoring
+    /// the static baseline (prevents permanent `Moving` lock-in if a stream transitions
+    /// from an ultra-low blank screen to a steady higher-entropy static scene).
+    fn reanchor_frames(&self) -> usize {
+        self.config
+            .window_size
+            .max(self.config.settle_frames.saturating_mul(4))
+    }
+
     /// Observe one encoded HEVC frame's byte size (zero decode).
     ///
     /// IDR/keyframes naturally carry full intra-frame data and are excluded from the
     /// P/B rolling floor window so periodic keyframes never poison the static floor or
-    /// falsely trigger motion.
+    /// falsely trigger motion. While motion is active (`frame_is_moving`), the rolling
+    /// floor window is frozen so sustained 60Hz scrolling cannot flush out the calm
+    /// baseline and emit false `Settled` transitions mid-scroll.
     pub fn observe(&mut self, frame_bytes: usize, is_keyframe: bool) -> MotionReading {
         self.total_frames = self.total_frames.saturating_add(1);
 
-        if !is_keyframe {
-            if self.window.len() >= self.config.window_size {
-                self.window.pop_front();
-            }
-            self.window.push_back(frame_bytes);
-        }
-
-        let floor_bytes = self.floor_bytes();
-        let threshold_bytes = self.threshold_bytes();
-
+        // During warmup, collect non-keyframe samples to establish the initial static floor.
         if self.window.len() < self.config.min_baseline_samples {
-            self.state = MotionState::WarmingUp;
-            self.consecutive_quiet_frames = 0;
+            if !is_keyframe {
+                self.push_baseline(frame_bytes);
+            }
+            let floor_bytes = self.floor_bytes();
+            let threshold_bytes = self.threshold_bytes();
+
+            if self.window.len() < self.config.min_baseline_samples {
+                self.state = MotionState::WarmingUp;
+                self.consecutive_quiet_frames = 0;
+                let reading = MotionReading {
+                    state: self.state,
+                    frame_bytes,
+                    floor_bytes,
+                    threshold_bytes,
+                    is_keyframe,
+                    frame_is_moving: false,
+                    consecutive_quiet_frames: 0,
+                    total_frames: self.total_frames,
+                };
+                self.last_reading = Some(reading);
+                return reading;
+            }
+
+            let frame_is_moving = if is_keyframe {
+                false
+            } else {
+                frame_bytes >= threshold_bytes
+            };
+            if frame_is_moving {
+                self.consecutive_quiet_frames = 0;
+                self.state = MotionState::Moving;
+            } else if !is_keyframe {
+                self.consecutive_quiet_frames = self.consecutive_quiet_frames.saturating_add(1);
+                if self.consecutive_quiet_frames >= self.config.settle_frames {
+                    self.state = MotionState::Settled;
+                }
+            }
             let reading = MotionReading {
                 state: self.state,
                 frame_bytes,
                 floor_bytes,
                 threshold_bytes,
                 is_keyframe,
-                frame_is_moving: false,
-                consecutive_quiet_frames: 0,
+                frame_is_moving,
+                consecutive_quiet_frames: self.consecutive_quiet_frames,
                 total_frames: self.total_frames,
             };
             self.last_reading = Some(reading);
             return reading;
         }
 
-        let frame_is_moving = if is_keyframe {
+        let mut floor_bytes = self.floor_bytes();
+        let mut threshold_bytes = self.threshold_bytes();
+        let mut frame_is_moving = if is_keyframe {
             false
         } else {
             frame_bytes >= threshold_bytes
         };
+
+        if frame_is_moving {
+            // Freeze `self.window` while moving so sustained scrolling never drifts the floor.
+            // Track elevated frames only to detect a genuinely steady low-variance static scene.
+            let reanchor_cap = self.reanchor_frames();
+            if self.recent_moving.len() >= reanchor_cap {
+                self.recent_moving.pop_front();
+            }
+            self.recent_moving.push_back(frame_bytes);
+
+            if self.recent_moving.len() >= reanchor_cap {
+                let min_b = self.recent_moving.iter().copied().min().unwrap_or(0);
+                let max_b = self.recent_moving.iter().copied().max().unwrap_or(0);
+                // Re-anchor only when peak-to-peak spread across the entire sustained
+                // window is <= 5% (steady static scene, not dynamic scroll variance).
+                if max_b > 0 && max_b.saturating_sub(min_b).saturating_mul(20) <= max_b {
+                    self.window.clear();
+                    for &sample in self
+                        .recent_moving
+                        .iter()
+                        .rev()
+                        .take(self.config.window_size)
+                        .rev()
+                    {
+                        self.window.push_back(sample);
+                    }
+                    self.recent_moving.clear();
+                    floor_bytes = self.floor_bytes();
+                    threshold_bytes = self.threshold_bytes();
+                    frame_is_moving = frame_bytes >= threshold_bytes;
+                }
+            }
+        } else if !is_keyframe {
+            self.recent_moving.clear();
+            self.push_baseline(frame_bytes);
+            floor_bytes = self.floor_bytes();
+            threshold_bytes = self.threshold_bytes();
+        }
 
         if frame_is_moving {
             self.consecutive_quiet_frames = 0;
@@ -229,6 +318,7 @@ impl MotionMeter {
     /// Reset all rolling history and state.
     pub fn reset(&mut self) {
         self.window.clear();
+        self.recent_moving.clear();
         self.state = MotionState::WarmingUp;
         self.consecutive_quiet_frames = 0;
         self.total_frames = 0;
@@ -286,5 +376,75 @@ mod tests {
         let jitter = meter.observe(200, false);
         assert!(!jitter.frame_is_moving);
         assert_eq!(jitter.state, MotionState::Settled);
+    }
+
+    #[test]
+    fn continuous_60hz_scroll_freezes_floor_and_never_emits_false_settled() {
+        let mut meter = MotionMeter::default();
+
+        // 5 calm baseline frames @ 4KB (plus 1 to cross settle_frames=3 after warmup).
+        for _ in 0..6 {
+            meter.observe(4_000, false);
+        }
+        assert_eq!(meter.floor_bytes(), 4_000);
+        assert_eq!(meter.state(), MotionState::Settled);
+
+        // 60 continuous moving frames @ 40KB–55KB (realistic scroll byte-size variation).
+        let scroll_pattern = [40_000, 44_500, 52_000, 48_200, 41_800, 55_000];
+        for i in 0..60 {
+            let size = scroll_pattern[i % scroll_pattern.len()];
+            let r = meter.observe(size, false);
+            assert!(
+                r.frame_is_moving,
+                "frame {i} ({size} B) must remain classified as moving (floor={})",
+                r.floor_bytes
+            );
+            assert_eq!(
+                r.state,
+                MotionState::Moving,
+                "false Settled detected mid-scroll at frame {i}"
+            );
+            assert_eq!(
+                r.floor_bytes, 4_000,
+                "scroll frames must not drift calm baseline floor"
+            );
+        }
+
+        // 10 calm frames @ 4KB -> settles promptly after `settle_frames` (3) frames.
+        assert_eq!(meter.observe(4_000, false).state, MotionState::Moving);
+        assert_eq!(meter.observe(4_000, false).state, MotionState::Moving);
+        assert_eq!(meter.observe(4_000, false).state, MotionState::Settled);
+        for _ in 0..7 {
+            let r = meter.observe(4_000, false);
+            assert_eq!(r.state, MotionState::Settled);
+            assert!(!r.frame_is_moving);
+        }
+    }
+
+    #[test]
+    fn static_higher_entropy_scene_reanchors_and_settles_without_getting_stuck() {
+        let mut meter = MotionMeter::default();
+
+        // Dark screen baseline @ 200B.
+        for _ in 0..6 {
+            meter.observe(200, false);
+        }
+        assert_eq!(meter.state(), MotionState::Settled);
+
+        // Transition to a steady higher-entropy static scene @ ~900B (+/- 1% jitter).
+        let mut settled_at = None;
+        for i in 0..40 {
+            let size = 900 + (i % 3) * 5;
+            let r = meter.observe(size, false);
+            if r.state == MotionState::Settled {
+                settled_at = Some(i);
+                break;
+            }
+        }
+        assert!(
+            settled_at.is_some(),
+            "steady low-variance static scene must eventually re-anchor and settle"
+        );
+        assert!(meter.floor_bytes() >= 900);
     }
 }

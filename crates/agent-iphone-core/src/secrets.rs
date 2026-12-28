@@ -42,15 +42,6 @@ const EPHEMERAL_SLIDING_WINDOW_MIN_CHARS: usize = 6;
 /// Minimum secret length before generating sliding windows in addition to the exact value.
 const EPHEMERAL_SLIDING_WINDOW_TRIGGER_CHARS: usize = 8;
 
-/// OS authentication / system credential surfaces where agent secret injection is always refused
-/// (zero hardcoded financial-app blocklists; commercial/personal apps are opt-in via config only).
-const ALWAYS_BLOCKED_IOS_AUTH_BUNDLES: &[&str] = &[
-    "com.apple.localauthentication",
-    "com.apple.authkitui",
-    "com.apple.credentialproviderextension",
-    "com.apple.springboard",
-];
-
 /// Opaque reference to a secret managed by a [`SecretProvider`].
 ///
 /// Safe to pass through LLM tool calls, JSON RPC payloads, and audit logs
@@ -1172,12 +1163,6 @@ impl SecretAccessScope {
             .iter()
             .map(|p| p.trim().to_ascii_lowercase())
             .find(|p| !p.is_empty() && fg_lower.starts_with(p.as_str()))
-            .or_else(|| {
-                ALWAYS_BLOCKED_IOS_AUTH_BUNDLES
-                    .iter()
-                    .find(|p| fg_lower.starts_with(*p))
-                    .map(|p| (*p).to_string())
-            })
     }
 
     pub fn is_bundle_allowlisted(&self, fg_bundle: &str) -> bool {
@@ -1217,11 +1202,14 @@ impl SecretAccessScope {
         }
         if let Some(matched) = self.match_blocked_bundle(&fg) {
             return Err(CoreError::with_details(
-                "BLOCKED_SENSITIVE_APP",
+                "SECRET_SCOPE_DENIED",
                 format!(
-                    "Secret injection is refused inside blocked/OS-auth bundle {fg_raw:?} (matched {matched:?})."
+                    "Secret injection is refused inside operator-blocked bundle {fg_raw:?} (matched {matched:?})."
                 ),
-                None,
+                Some(
+                    "Update operator secret_bindings.toml blocked_bundle_prefixes to permit this bundle ID."
+                        .into(),
+                ),
                 serde_json::json!({
                     "foreground_bundle": fg_raw,
                     "matched_prefix": matched,
@@ -1341,7 +1329,7 @@ impl OperatorSecretBindings {
     /// Resolve the most specific [`SecretAccessScope`] matching `handle` (exact URI > longest
     /// wildcard prefix > `"*"` > `default_scope`).
     pub fn resolve_scope(&self, handle: &SecretHandle) -> Option<&SecretAccessScope> {
-        let uri = handle.canonical_uri();
+        let uri = handle.canonical_uri().to_ascii_lowercase();
         let mut best: Option<(usize, &SecretAccessScope)> = None;
         for (pattern, scope) in &self.bindings {
             let pat = pattern.trim().to_ascii_lowercase();
@@ -1367,7 +1355,11 @@ impl OperatorSecretBindings {
         best.map(|(_, s)| s).or(self.default_scope.as_ref())
     }
 
-    /// Enforce OS auth-surface protection and operator-bound [`SecretAccessScope`] rules.
+    /// Enforce operator-bound [`SecretAccessScope`] rules when configured.
+    ///
+    /// When no operator `secret_bindings.toml` is configured, no hardcoded bundle or OS-auth
+    /// surface blocklist is enforced so agents can inject secrets into any foreground surface
+    /// (including `com.apple.springboard` / `com.apple.authkitui` sheets).
     pub fn validate_injection(
         &self,
         handle: &SecretHandle,
@@ -1375,28 +1367,6 @@ impl OperatorSecretBindings {
         ax_elements: &[AxElement],
         human_approved: bool,
     ) -> CoreResult<()> {
-        // Always refuse OS auth surfaces (LocalAuthentication, AuthKitUI, SpringBoard) even when
-        // no custom bindings file is configured.
-        if let Some(fg) = foreground_bundle.map(str::trim).filter(|s| !s.is_empty()) {
-            let fg_low = fg.to_ascii_lowercase();
-            if let Some(matched) = ALWAYS_BLOCKED_IOS_AUTH_BUNDLES
-                .iter()
-                .find(|p| fg_low.starts_with(*p))
-            {
-                return Err(CoreError::with_details(
-                    "BLOCKED_SENSITIVE_APP",
-                    format!(
-                        "Secret injection is strictly refused inside OS authentication surface {fg:?} (matched {matched:?})."
-                    ),
-                    None,
-                    serde_json::json!({
-                        "foreground_bundle": fg,
-                        "matched_prefix": matched,
-                    }),
-                ));
-            }
-        }
-
         if !self.is_enforced() {
             return Ok(());
         }
@@ -2640,19 +2610,52 @@ mod tests {
                 .code(),
             "SECRET_SCOPE_DENIED"
         );
-        // OS auth surface -> always blocked
-        assert_eq!(
-            bindings
+        // Default/unconfigured bindings must allow all OS auth surfaces without hardcoded blocklists.
+        let unconfigured = OperatorSecretBindings::default();
+        for surface in [
+            "com.apple.springboard",
+            "com.apple.authkitui",
+            "com.apple.localauthentication",
+            "com.apple.credentialproviderextension",
+        ] {
+            unconfigured
                 .validate_injection(
                     &handle,
-                    Some("com.apple.springboard"),
+                    Some(surface),
+                    std::slice::from_ref(&secure_el),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("unconfigured bindings must allow {surface}: {e}"));
+        }
+        // Opt-in operator blocked_bundle_prefixes -> SECRET_SCOPE_DENIED
+        let opt_in_blocked =
+            OperatorSecretBindings::default().with_default_scope(SecretAccessScope {
+                allowed_bundle_ids: Vec::new(),
+                allow_any_non_sensitive: true,
+                require_secure_field: false,
+                blocked_bundle_prefixes: vec!["com.example.restricted".into()],
+            });
+        assert_eq!(
+            opt_in_blocked
+                .validate_injection(
+                    &handle,
+                    Some("com.example.restricted.app"),
                     std::slice::from_ref(&secure_el),
                     true,
                 )
                 .unwrap_err()
                 .code(),
-            "BLOCKED_SENSITIVE_APP"
+            "SECRET_SCOPE_DENIED"
         );
+        // Opt-in allow_any_non_sensitive permits OS auth surfaces when not in operator blocked_bundle_prefixes
+        opt_in_blocked
+            .validate_injection(
+                &handle,
+                Some("com.apple.springboard"),
+                std::slice::from_ref(&secure_el),
+                false,
+            )
+            .unwrap();
         // Missing secure field -> SECRET_FIELD_NOT_SECURE without human approval
         assert_eq!(
             bindings
@@ -2666,6 +2669,25 @@ mod tests {
                 .code(),
             "SECRET_FIELD_NOT_SECURE"
         );
+        // Mixed-case handle URIs (e.g. `op://Credentials/Demo/password`) must match bindings case-insensitively.
+        let mixed_bindings = OperatorSecretBindings::default().with_binding(
+            "op://Credentials/Demo/password",
+            SecretAccessScope {
+                allowed_bundle_ids: vec!["com.apple.springboard".into()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            },
+        );
+        let mixed_handle = SecretHandle::parse_uri("op://Credentials/Demo/password").unwrap();
+        mixed_bindings
+            .validate_injection(
+                &mixed_handle,
+                Some("com.apple.springboard"),
+                std::slice::from_ref(&secure_el),
+                false,
+            )
+            .unwrap();
         // Human approval overrides secure-field gate
         bindings
             .validate_injection(&handle, Some("com.example.app"), &[plain_el], true)

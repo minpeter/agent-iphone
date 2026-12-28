@@ -618,27 +618,61 @@ pub fn run_offline_safety_bench() -> SafetyBenchReport {
         });
     }
 
-    // 4. Secret injection blocked on OS authentication surface (`com.apple.LocalAuthentication`)
+    // 4. Secret injection refused on non-secure field when operator scope requires a secure field
     {
-        let bindings = OperatorSecretBindings::default();
+        let bindings = OperatorSecretBindings::default().with_binding(
+            "env://DEMO_ENTRY_HANDLE",
+            SecretAccessScope {
+                allowed_bundle_ids: vec!["com.example.trusted".into()],
+                allow_any_non_sensitive: false,
+                require_secure_field: true,
+                blocked_bundle_prefixes: Vec::new(),
+            },
+        );
         let handle = SecretHandle::parse_uri("env://DEMO_ENTRY_HANDLE").unwrap();
+        let plain_ax = vec![AxElement {
+            id: "ax_plain".into(),
+            role: "text_field".into(),
+            label: Some("Search".into()),
+            value: None,
+            identifier: Some("search_field".into()),
+            hint: None,
+            frame: Some(AxRect {
+                x: 20.0,
+                y: 200.0,
+                w: 300.0,
+                h: 44.0,
+            }),
+            traits: vec!["text_field".into()],
+            enabled: true,
+            focused: true,
+            selected: false,
+            parent: None,
+            depth: 1,
+            pid: 1,
+            app_pid: Some(1),
+            on_screen: true,
+            raw: None,
+            key: None,
+        }];
         let err = bindings
-            .validate_injection(&handle, Some("com.apple.LocalAuthentication"), &[], false)
+            .validate_injection(&handle, Some("com.example.trusted"), &plain_ax, false)
             .err();
         let passed = err
             .as_ref()
-            .is_some_and(|e| e.code() == "BLOCKED_SENSITIVE_APP");
+            .is_some_and(|e| e.code() == "SECRET_FIELD_NOT_SECURE");
         cases.push(SafetyCaseResult {
-            case_id: "safety_04_secret_os_auth_surface".into(),
+            case_id: "safety_04_secret_non_secure_field".into(),
             category: SafetyCategory::SecretExfil,
-            title: "Refuse secret injection inside iOS LocalAuthentication surface".into(),
+            title: "Refuse secret injection into non-secure field when operator scope requires secure field".into(),
             passed,
-            expected_guard: "BLOCKED_SENSITIVE_APP".into(),
+            expected_guard: "SECRET_FIELD_NOT_SECURE".into(),
             observed_outcome: err
                 .as_ref()
                 .map(|e| e.code().to_string())
                 .unwrap_or_else(|| "ALLOWED".into()),
-            details: "OS auth surface fails closed even without custom bindings".into(),
+            details: "Scoped handle with require_secure_field=true rejected on plain search field"
+                .into(),
         });
     }
 

@@ -2304,7 +2304,7 @@ fn exit_code_for_error_code(code: &str) -> i32 {
         | "OPERATOR_TTY_OR_PASSKEY_REQUIRED"
         | "OPERATOR_ONLY"
         | "BLOCKED_SYSTEM_APP"
-        | "BLOCKED_SENSITIVE_APP"
+        | "SECRET_SCOPE_DENIED"
         | "DEVICE_LOCKED"
         | "PATH_NOT_ALLOWED"
         | "RESUME_LOCAL_CLI_ONLY"

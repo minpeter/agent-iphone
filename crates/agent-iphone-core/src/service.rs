@@ -3061,7 +3061,7 @@ impl PhoneClient {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        // Pre-check operator-bound bundle allowlist & OS-auth blocklist BEFORE consuming any
+        // Pre-check operator-bound bundle scope BEFORE consuming any
         // single-use approval card (`B-P0-2`).
         {
             let bindings = self
@@ -30180,6 +30180,62 @@ mod wait_ready_tests {
             "clipboard_get must scrub registered ephemeral secret: {clip_text}"
         );
         assert!(clip_text.contains(crate::secrets::EPHEMERAL_SCRUB_PLACEHOLDER));
+    }
+
+    #[tokio::test]
+    async fn fill_secret_allows_os_auth_surfaces_without_hardcoded_blocklist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockPhoneBackend::default());
+        let mem = Arc::new(crate::secrets::InMemorySecretProvider::new());
+        mem.insert("apple_unlock", b"abcd1239wxyz".to_vec());
+        let provider =
+            Arc::new(CompositeSecretProvider::default_production().with_memory(Arc::clone(&mem)));
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(mock.clone(), policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_secret_provider(provider);
+
+        client
+            .control_lock(
+                "acquire",
+                Some("sess-os-auth-surface"),
+                Some("tester"),
+                Some("fill-secret-os-auth"),
+                Some(60),
+                false,
+            )
+            .await
+            .unwrap();
+
+        for surface in [
+            "com.apple.springboard",
+            "com.apple.authkitui",
+            "com.apple.localauthentication",
+            "com.apple.credentialproviderextension",
+        ] {
+            {
+                let mut scr = mock.ax_screen.lock().await;
+                scr.apps[0].name = Some(surface.into());
+                scr.apps[0].bundle_id = Some(surface.into());
+                scr.elements[0].label = Some(surface.into());
+                scr.elements[0].identifier = Some(surface.into());
+            }
+            let filled = client
+                .fill_secret(&FillSecretRequest {
+                    handle: crate::secrets::SecretHandle::memory("apple_unlock"),
+                    clear: false,
+                    submit: false,
+                    type_method: None,
+                    session_key: Some("sess-os-auth-surface".into()),
+                    approval_card_id: None,
+                    require_human_approval: false,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("fill_secret must succeed on {surface}: {e}"));
+            assert_eq!(filled["ok"], true);
+            assert!(!filled.to_string().contains("abcd1239wxyz"));
+        }
     }
 
     #[tokio::test]

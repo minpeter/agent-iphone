@@ -1253,7 +1253,14 @@ pub fn detect_tesseract_info(explicit: Option<&str>) -> TesseractInfo {
         },
         Some(bin) => {
             let mut langs = Vec::new();
-            if let Ok(out) = Command::new(&bin).arg("--list-langs").output() {
+            let mut list_cmd = Command::new(&bin);
+            list_cmd.arg("--list-langs");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                list_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            if let Ok(out) = list_cmd.output() {
                 let combined = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -1519,16 +1526,21 @@ impl TesseractEngine {
         lang: &str,
         min_confidence: f64,
     ) -> Vec<UiElement> {
-        let out = Command::new(binary)
-            .arg(image_path)
+        let mut cmd = Command::new(binary);
+        cmd.arg(image_path)
             .arg("stdout")
             .arg("-l")
             .arg(lang)
             .arg("--psm")
             .arg("11")
             .arg("tsv")
-            .env("OMP_THREAD_LIMIT", "1")
-            .output();
+            .env("OMP_THREAD_LIMIT", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let out = cmd.output();
         let Ok(out) = out else {
             return Vec::new();
         };

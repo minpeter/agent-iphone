@@ -19,6 +19,10 @@ Rules enforced:
      `src/lib.rs` must have >= 1 non-test production `.rs` consumer outside itself and `*/src/lib.rs`.
   6. Semantic anti-stub gate: production Rust code (outside `#[cfg(test)]`) must not
      re-introduce known DDI/Keychain/Passkey/SecretProvider stubs.
+  7. Subprocess & release workflow invariants: no unguarded `setsid` outside `#[cfg(unix)]`,
+     no `DETACHED_PROCESS | CREATE_NO_WINDOW` combinations, pinned macOS runners,
+     draft-first release promotion, macOS fallback handling runner cancellation, and
+     `scripts/verify-release-assets.sh` wired in `.github/workflows/release.yml`.
 """
 
 from __future__ import annotations
@@ -327,6 +331,98 @@ def audit_no_production_stubs(repo_root: Path) -> tuple[list[dict[str, Any]], li
     return findings, violations
 
 
+SETSID_SPAWN_RE = re.compile(
+    r'(?:Command::new|OsString::from|spawn)\s*\(\s*(?:OsString::from\s*\(\s*)?"(?:[^"]*/)?setsid"'
+)
+DETACHED_FLAG_RE = re.compile(
+    r"\b(?:DETACHED_PROCESS|CreationFlags::DETACHED)\b|0x0*8\b"
+)
+NO_WINDOW_FLAG_RE = re.compile(
+    r"\b(?:CREATE_NO_WINDOW|CreationFlags::NO_WINDOW)\b|0x0*800_?0000\b"
+)
+UNIX_CFG_RE = re.compile(r"#\s*\[\s*cfg\s*\([^)]*\bunix\b")
+
+
+def audit_process_and_workflow_guards(repo_root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Enforce detached-process hygiene and resilient release workflow invariants."""
+    checks: list[dict[str, Any]] = []
+    violations: list[str] = []
+
+    crates_dir = repo_root / "crates"
+    for rs_path in sorted(crates_dir.glob("*/src/**/*.rs")):
+        rel = rs_path.relative_to(repo_root).as_posix()
+        raw_text = rs_path.read_text(encoding="utf-8")
+        prod_text = strip_non_test_production_rust_with_strings(raw_text)
+        prod_lines = prod_text.splitlines()
+
+        for m in SETSID_SPAWN_RE.finditer(prod_text):
+            lineno = prod_text.count("\n", 0, m.start()) + 1
+            window_start = max(0, lineno - 25)
+            window_text = "\n".join(prod_lines[window_start:lineno])
+            if not UNIX_CFG_RE.search(window_text):
+                violations.append(
+                    f"Unguarded `setsid` invocation in {rel}:{lineno}: must be gated under #[cfg(unix)] "
+                    f"with a non-setsid fallback."
+                )
+
+        for idx, line in enumerate(prod_lines, start=1):
+            if "|" in line and DETACHED_FLAG_RE.search(line) and NO_WINDOW_FLAG_RE.search(line):
+                violations.append(
+                    f"Forbidden Windows creation flag mix in {rel}:{idx}: never OR DETACHED_PROCESS "
+                    f"with CREATE_NO_WINDOW (Windows ignores CREATE_NO_WINDOW)."
+                )
+
+    checks.append({"id": "rust_subprocess_hygiene", "checked": True})
+
+    workflows_dir = repo_root / ".github" / "workflows"
+    for wf_name in ("release.yml", "rust-ci.yml"):
+        wf_path = workflows_dir / wf_name
+        if not wf_path.is_file():
+            continue
+        wf_text = wf_path.read_text(encoding="utf-8")
+        if re.search(r"['\"]macos-latest['\"]|runs-on:\s*macos-latest\b", wf_text):
+            violations.append(
+                f"Unpinned `macos-latest` runner in .github/workflows/{wf_name}: pin an explicit macOS runner (e.g. `macos-15`)."
+            )
+
+    release_wf = workflows_dir / "release.yml"
+    if release_wf.is_file():
+        rel_text = release_wf.read_text(encoding="utf-8")
+        if "concurrency:" not in rel_text or "cancel-in-progress: false" not in rel_text:
+            violations.append(
+                "Release workflow (.github/workflows/release.yml) must declare per-tag `concurrency` with `cancel-in-progress: false`."
+            )
+        if "build-darwin-fallback:" not in rel_text:
+            violations.append(
+                "Release workflow (.github/workflows/release.yml) must include a `build-darwin-fallback` job for macOS runner starvation."
+            )
+        else:
+            fallback_section = rel_text.split("build-darwin-fallback:", 1)[1].split("publish:", 1)[0]
+            if (
+                "!cancelled()" not in fallback_section
+                or "needs.build-darwin-primary.result == 'cancelled'" not in fallback_section
+            ):
+                violations.append(
+                    "Release workflow `build-darwin-fallback` `if:` must include `!cancelled()` and `needs.build-darwin-primary.result == 'cancelled'`."
+                )
+        if "--draft" not in rel_text or "--draft=false" not in rel_text:
+            violations.append(
+                "Release workflow (.github/workflows/release.yml) must use draft-first creation (`--draft`) and atomic promotion (`--draft=false`)."
+            )
+        if "scripts/verify-release-assets.sh" not in rel_text:
+            violations.append(
+                "Release workflow (.github/workflows/release.yml) must invoke `scripts/verify-release-assets.sh` before promoting drafts."
+            )
+        checks.append({"id": "release_workflow_invariants", "checked": True})
+
+    verify_script = repo_root / "scripts" / "verify-release-assets.sh"
+    if not verify_script.is_file():
+        violations.append("Missing required release verification gate script: scripts/verify-release-assets.sh")
+    checks.append({"id": "verify_release_assets_script", "checked": verify_script.is_file()})
+
+    return checks, violations
+
+
 def strip_non_test_production_rust(raw_text: str) -> str:
     """Strip comments/strings, remove `#[cfg(test)] use ...;`, and truncate at `#[cfg(test)] mod ... {`."""
     cleaned = "\n".join(strip_rust_comments_and_strings(raw_text))
@@ -617,6 +713,10 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
     stub_findings, stub_violations = audit_no_production_stubs(repo_root)
     violations.extend(stub_violations)
 
+    # Seventh pass: subprocess & release workflow invariants
+    guard_checks, guard_violations = audit_process_and_workflow_guards(repo_root)
+    violations.extend(guard_violations)
+
     return {
         "ok": len(violations) == 0,
         "layers": [
@@ -634,6 +734,7 @@ def check_layers(repo_root: Path) -> dict[str, Any]:
         "module_wiring": module_wiring,
         "stub_rules_checked": len(PRODUCTION_STUB_RULES),
         "stub_findings": stub_findings,
+        "guard_checks": guard_checks,
         "violations": violations,
     }
 

@@ -11,7 +11,8 @@ agent-iphone is installed. There is no daemon to start and no usbmuxd needed.
   agent-iphone devices                     # list connected iPhones
   agent-iphone doctor                      # check USB, pairing and mux backend
   agent-iphone pair                        # one-time pairing (unlock the iPhone)
-  agent-iphone --allow-control observe     # screenshot + labelled UI elements
+  agent-iphone observe                     # screenshot + labelled UI elements (read-only)
+  agent-iphone --allow-control tap @e1     # mutating actions require --allow-control (both daemon and CLI)
 
 If `agent-iphone devices` reports no device, unplug and replug the cable so the
 new udev rule applies, and make sure the iPhone shows "Trust This Computer".

@@ -313,7 +313,13 @@ fn system_hostname() -> String {
             return t.to_string();
         }
     }
-    if let Ok(out) = std::process::Command::new("hostname").output() {
+    let mut hostname_cmd = std::process::Command::new("hostname");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        hostname_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Ok(out) = hostname_cmd.output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {

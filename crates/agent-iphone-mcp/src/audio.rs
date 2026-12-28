@@ -717,6 +717,8 @@ async fn ensure_resident_whisper_server(
     drop(probe_listener);
 
     let mut cmd = tokio::process::Command::new(server_bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
@@ -1057,6 +1059,8 @@ impl AudioTranscriber {
             .ok_or(AudioError::WhisperBinaryNotFound)?;
         let mut cmd = tokio::process::Command::new(bin);
         cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if let Some(ref model) = self.config.model_path {
             cmd.arg("-m").arg(model);
         }

@@ -40,6 +40,9 @@ ureq.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-spawn = "0.1"
+
 [dev-dependencies]
 agent-iphone-core = { path = "../agent-iphone-core", features = ["test-util"] }
 tempfile.workspace = true

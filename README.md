@@ -27,7 +27,7 @@ No Xcode. No Apple Developer account. No WebDriverAgent. No jailbreak. No root. 
 flowchart LR
     Agent["AI Agent (Claude Code / Codex / Cursor / CLI)"]
     MCP["agent-iphone-mcp / agent-iphone CLI"]
-    Daemon["Persistent Daemon (0600 Unix Socket + Keep-Awake)"]
+    Daemon["Persistent Daemon (0600 Unix Socket / Windows Named Pipe + Keep-Awake)"]
     RSD["No-Root Userspace RSD Tunnel (USB or Wi-Fi)"]
     Phone["Physical iPhone (iOS 27+ CoreDevice)"]
 
@@ -144,10 +144,25 @@ claude mcp add agent-iphone -- agent-iphone-mcp --allow-control
 
 ### 1. Install
 
-Install from [crates.io](https://crates.io/crates/agent-iphone):
+Install prebuilt binaries via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) or compile from [crates.io](https://crates.io/crates/agent-iphone):
 
 ```bash
-cargo install agent-iphone
+cargo binstall agent-iphone   # fast prebuilt binary from GitHub Releases (Linux / macOS / Windows)
+cargo install agent-iphone    # or build from source via crates.io
+```
+
+On **Linux / macOS**, you can also use the standalone installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/minpeter/agent-iphone/main/scripts/install.sh | sh
+```
+
+On **Windows (PowerShell)**, download the `windows-x86_64.zip` (or `windows-arm64.zip`) and `SHA256SUMS` from [GitHub Releases](https://github.com/minpeter/agent-iphone/releases/latest) and verify the checksum:
+
+```powershell
+# Verify downloaded archive against SHA256SUMS, then extract with built-in tar.exe
+(Get-FileHash .\agent-iphone-vX.Y.Z-windows-x86_64.zip -Algorithm SHA256).Hash
+tar -xf .\agent-iphone-vX.Y.Z-windows-x86_64.zip
 ```
 
 Or build directly from source:
@@ -172,12 +187,15 @@ agent-iphone devices
 
 ### 3. Use via CLI
 
+> **Dual Control Gate (`--allow-control` on both daemon and CLI):**
+> Both the persistent daemon and every mutating CLI invocation default to read-only. Start the daemon with `--allow-control` **and** pass `--allow-control` on mutating commands — or set `AGENT_IPHONE_ALLOW_CONTROL=1` (`$env:AGENT_IPHONE_ALLOW_CONTROL="1"` in PowerShell) once in your shell to satisfy both.
+
 ```bash
 # Start persistent background daemon (also ships with contrib/agent-iphone.service & agent-iphone@.service)
 agent-iphone --allow-control daemon start            # foreground
-agent-iphone --allow-control daemon start --detach   # fork, return once the socket answers
+agent-iphone --allow-control daemon start --detach   # background daemon (Unix socket / Windows Named Pipe)
 
-# Observe, read AX tree, & act
+# Observe, read AX tree, & act (read-only commands need no --allow-control)
 agent-iphone observe --som
 agent-iphone read --app-only
 agent-iphone --allow-control tap @e3 --observe-after
@@ -186,6 +204,15 @@ agent-iphone --allow-control type "hello 안녕"
 agent-iphone --allow-control launch com.apple.Preferences
 agent-iphone --allow-control home
 agent-iphone wait-auth --until-unlocked --timeout 120
+```
+
+In **PowerShell (Windows)**, export once for the session so you do not have to repeat `--allow-control`:
+
+```powershell
+$env:AGENT_IPHONE_ALLOW_CONTROL = "1"
+agent-iphone daemon start --detach
+agent-iphone observe --som
+agent-iphone home
 ```
 
 Example `agent-iphone observe` JSON output:
@@ -228,7 +255,7 @@ claude mcp add agent-iphone -- agent-iphone-mcp --allow-control
 }
 ```
 
-When `agent-iphone daemon` is running, both the CLI and `agent-iphone-mcp` automatically proxy through its private Unix socket (`$XDG_RUNTIME_DIR/agent-iphone/daemon.sock`) for sub-second calls with zero tunnel churn. If an MCP server is registered **without** `--allow-control`, it enforces read-only mode locally even when proxying to a control-enabled daemon.
+When `agent-iphone daemon` is running, both the CLI and `agent-iphone-mcp` automatically proxy through its private local IPC endpoint (`$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` on Unix, `\\.\pipe\agent-iphone-<user>` on Windows) for sub-second calls with zero tunnel churn. Both ends enforce read-only mode independently: an MCP server or CLI command invoked **without** `--allow-control` stays read-only even when proxying to a control-enabled daemon, and a daemon started **without** `--allow-control` rejects mutations even if the client passes `--allow-control`.
 
 ---
 
@@ -268,12 +295,10 @@ The lock coordinates updated clients sharing the same user's runtime directory o
 | `AGENT_IPHONE_WIFI_PORT` | RemotePairing Wi-Fi port (default `49152`) |
 | `AGENT_IPHONE_UDID` | Target device UDID (auto-detected when a single device/pairing exists) |
 | `AGENT_IPHONE_RUNTIME_DIR` | Override private runtime directory (default `$XDG_RUNTIME_DIR/agent-iphone` or `~/.cache/agent-iphone`) |
-| `AGENT_IPHONE_SOCKET` | Override daemon Unix socket path |
+| `AGENT_IPHONE_SOCKET` | Override daemon IPC endpoint (Unix socket path or Windows Named Pipe `\\.\pipe\...`) |
 | `AGENT_IPHONE_HTTP_TOKEN` | Bearer token for experimental localhost HTTP `/mcp` (auto-generated into `0600` `http.token` if omitted) |
 | `AGENT_IPHONE_IDLE_STREAM_TIMEOUT` | Seconds of inactivity before putting `DisplayService`/virtual HID to sleep so Camera and software keyboard recover automatically even after an unclean exit (does not stop screen keep-awake; default `45`; `0` disables) |
 | `AGENT_IPHONE_IDLE_KEEP_AWAKE_TIMEOUT` | Optional seconds of inactivity before automatically stopping machine-wide IndigoHID screen keep-awake (default `0` = stays awake until explicit `daemon sleep` / `lock release --end-keep-awake`) |
-| `AGENT_IPHONE_IDLE_EXIT_TIMEOUT` | Optional seconds of inactivity before the daemon exits cleanly (suppressed during recording, syslog capture, active requests, or control locks; default `0` = disabled) |
-| `AGENT_IPHONE_AUTO_DAEMON=1` | Automatically start the background daemon if stopped and replace older daemon `build_stamp` builds transparently |
 | `AGENT_IPHONE_CONFIG` | Path to `config.toml` (default `$XDG_CONFIG_HOME/agent-iphone/config.toml` or `~/.config/agent-iphone/config.toml`) |
 | `AGENT_IPHONE_LANG` | Override language (`ko` or `en`) for `--human` output and error hints (default: OS locale) |
 | `AGENT_IPHONE_AETHER_CONF` | Override AetherUI ONNX confidence threshold (defaults: `0.60` for `aether-nano-v1`, `0.48` for `aether-omega-s-v2`) |

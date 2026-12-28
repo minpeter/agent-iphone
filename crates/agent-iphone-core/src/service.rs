@@ -5805,6 +5805,8 @@ impl PhoneClient {
         let tmp_dir = tempfile::tempdir().ok()?;
         let out_path = tmp_dir.path().join(format!("stream_frame.{ext}"));
         let mut cmd = tokio::process::Command::new("ffmpeg");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.args([
             "-hide_banner",
             "-loglevel",

@@ -245,8 +245,10 @@ fn try_keychain_load_seal_key(account: &str) -> Option<Zeroizing<[u8; 32]>> {
              $c.RetrievePassword(); \
              Write-Output $c.Password"
         );
+        use std::os::windows::process::CommandExt as _;
         let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         run_cmd_with_timeout(&mut cmd, None, timeout)
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -337,8 +339,10 @@ fn try_keychain_store_seal_key(account: &str, key: &[u8; 32]) -> bool {
              $c = New-Object Windows.Security.Credentials.PasswordCredential('{APPROVAL_KEYCHAIN_SERVICE}', '{account}', $secret); \
              $v.Add($c)"
         );
+        use std::os::windows::process::CommandExt as _;
         let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         run_cmd_with_timeout(&mut cmd, Some(hex_key.as_bytes()), timeout)
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

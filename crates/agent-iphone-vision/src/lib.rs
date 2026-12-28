@@ -40,8 +40,9 @@ pub use diff::{
 };
 pub use error::{VisionError, VisionResult};
 pub use fusion::{
-    DEFAULT_FUSION_IOU_THRESHOLD, DEFAULT_FUSION_ROW_BAND_PX, DEFAULT_MAX_CONTAINMENT_AREA_RATIO,
-    ElementProvenance, FusedElement, FusionOptions, FusionResult, fuse_ax_and_ocr,
+    DEFAULT_FUSION_CONTAINMENT_THRESHOLD, DEFAULT_FUSION_IOU_THRESHOLD, DEFAULT_FUSION_ROW_BAND_PX,
+    DEFAULT_MAX_CONTAINMENT_AREA_RATIO, ElementProvenance, FusedElement, FusionOptions,
+    FusionResult, estimate_ax_canvas_coverage, fuse_ax_and_ocr,
 };
 pub use glimpse::{
     DEFAULT_GLIMPSE_MAX_DIM, DEFAULT_GLIMPSE_PADDING_PX, DEFAULT_GLIMPSE_POINT_RADIUS_PX,

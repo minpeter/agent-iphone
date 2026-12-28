@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.1 - 2026-12-28
+
+### Safety & Protocol Hardening, Vision Tile/Fusion/Ref Upgrades, Detached Daemon Isolation & Draft-First Releases
+
+- **AOD Lock Gate, Unknown-Outcome Wire Contract, Fleet Router & MCP `structuredContent` (`#54`)**:
+  - Prevented stale `AxProbeSignal::AvailableUnlocked` snapshots from overriding non-interactive Always-On Display states (`InactiveOn`, `ActiveDimmed`, `Off`) to `Unlocked`, added `EffectiveLockClassification::input_safe()`, and hardened `ensure_input_unlocked_with_preflight` to fail closed on cached lock/AOD telemetry across mutating actions while preserving unlocked `PasswordProtected=true` usability.
+  - Preserved `"outcome": "unknown"`, `"retryable": false`, `"side_effect": "uncertain"`, and observe-first hints across `ProtocolError::Timeout`, `IPC_TIMEOUT`, `ACTION_OUTCOME_UNKNOWN`, and post-dispatch `act`/`fill_secret` failures instead of advising blind retry.
+  - Fixed `DeviceFleetRouter` split-brain by binding the configured initial UDID so implicit (`None`) and explicit (`Some(udid)`) calls share one `PhoneClient` and session taint state, and added MCP `structuredContent` JSON objects alongside compact single-line `content[0].text`.
+  - Pinned `idevice = "=0.1.68"` to guard fresh lockfile resolution against `0.1.69` trait breaks and added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
+- **Protocol DoS Bounds, Scroll-Safe Motion Meter, 2-Tier Syslog, IPC/USB Recovery & QuickJS Limits (`#55`)**:
+  - Added cumulative decoded byte budgets (`DEFAULT_MAX_DECODED_BYTES = 16 MiB`), `DecodeLimits`, and `TruncationReport` (`max_depth_hits`, `cycle_hits`) to `ax_archive.rs`, blocking DAG `NSData` fanout OOMs before cloning.
+  - Froze `MotionMeter` floor-baseline updates while `frame_is_moving` (with a bounded low-variance static-scene re-anchor guard) so continuous 60Hz scrolling never drifts the floor into false `Settled` transitions.
+  - Upgraded `SyslogRingBuffer` to a 2-tier priority ring reserving 25% of capacity/bytes for `error`/`fault`/`critical`/`fatal` entries merged by monotonic `seq` on `read()`.
+  - Added Unix IPC live-socket connect probing (`DAEMON_ALREADY_RUNNING`) and `(dev, ino)`-checked shutdown unlink alongside 32 MiB bounded `read_bounded_ipc_line` client reads on both Unix and Windows.
+  - Added bulk IN/OUT `TransferError::Stall` recovery (`clear_halt().await` + bounded retry) and `EngineTaskGuard` / `WeakSender` task cleanup in `agent-iphone-mux`.
+  - Enforced `rt.set_max_stack_size(1 MiB)` across one-shot and persistent QuickJS REPL VMs, captured core JSON/Object builtins in the shim IIFE, and forced an uncatchable interrupt on `__taint_abort`.
+- **1024px Vision Tile Pareto, Leaf-Priority `IoA_ocr` Fusion, Scroll-`dy` Refs, Non-Occluding SoM & Landmark AX DSL (`#56`)**:
+  - Lowered `DEFAULT_BUDGET_MAX_DIM` from `1280` to `1024`, fitting `1179×2556` iPhone Pro captures into `472×1024` (`2` OpenAI 512px tiles = 425 tokens vs `6` tiles = 1,105 tokens, `-61.5%` tokens).
+  - Enabled `DEFAULT_FUSION_CONTAINMENT_THRESHOLD = 0.75` by default in `FusionOptions` with leaf-priority scoring, multi-line reading-order OCR deduplication/joining, and exact sweep-line `estimate_ax_canvas_coverage()`.
+  - Added median+MAD vertical `scroll_dy` compensation and same-row sibling context tiebreaking in `stabilize_element_refs` to prevent cross-row `@eN` swaps on repeated buttons while scrolling.
+  - Added small-target non-occluding external anchor search in `draw_som_markup_v2_rgba` and landmark-protected truncation (`Focused > Modal > EditableInput > Chrome > Cta` + ancestor headers) in `ax_dsl.rs`.
+- **Windows & Cross-Platform Detached Daemon Isolation (`#57`, fixes `#52`)**:
+  - Replaced raw `std::process::Command` in Windows `daemon start --detach` with `windows-spawn` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limiting handle inheritance strictly to `NUL` + optional `daemon.log`, combined with `NO_WINDOW | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB` and automatic `ERROR_ACCESS_DENIED (5)` fallback), eliminating Win32-OpenSSH / PowerShell / `cmd /c` pipe hangs and redirected-file sharing locks.
+  - Gated `setsid` strictly under `#[cfg(unix)]` with `process_group(0)` + hidden `--detached-child` (`serve_ipc_detached` ignoring `SIGHUP`) fallback on macOS and minimal containers.
+  - Hardened Windows Named Pipe binding (`first_pipe_instance(true)` + `reject_remote_clients(true)` on initial bind, `reject_remote_clients(true)` on loop re-arm, deadline-bounded `ERROR_PIPE_BUSY`), added preflight singleton & policy-mismatch (`DAEMON_ALREADY_RUNNING`) detection, 10s readiness deadline with `try_wait()` + `daemon.log` tail diagnostics, silent `daemon stop` `taskkill`/`kill` (`Stdio::null()`, `CREATE_NO_WINDOW`), `CREATE_NO_WINDOW` across background Windows helpers, and Windows `agent-iphone upgrade` (`tar -xf` / `Expand-Archive` + `.old` swap).
+- **Resilient Draft-First Release Pipeline & Asset Verification Gate (`#57`)**:
+  - Added `scripts/verify-release-assets.sh` verifying all 5 target archives + `SHA256SUMS` + GitHub API SHA-256 digests (`--require-published` hard gate before `crates.io` publish).
+  - Upgraded `.github/workflows/release.yml` with per-tag concurrency, target-selective backfill (`targets` / `promote_draft` inputs), `macos-15` primary + `macos-15-intel` arm64 cross-compile fallback, partial-upload preservation, and atomic draft promotion (`--draft=false`) only after 5/5 archives verify.
+- **Dual `--allow-control` Boundary Diagnostics, Docs & CI Stabilization (`#53`, `#57`)**:
+  - Enriched `CONTROL_DISABLED` with structured `details.gate` (`daemon_only`, `client_only`, `both`, `client_no_daemon`) and localized EN/KO recovery hints; updated `README.md`, `SKILL.md`, and guides for Windows PowerShell/Named Pipe parity and removed phantom env var docs.
+  - Guarded platform-specific CI helpers and Tier-0 MCP read lease (`#53`), added `detached_pipe_eof` cross-platform regression tests and `check-layers.py` static guards, and stabilized `canvas_observe_and_act_with_failure_isolation` under parallel workspace test load.
+
 ## 0.5.0 - 2026-12-25
 
 ### Waves 1–4: Protocol & Safety Hardening, Aside AX-DSL, Vision v2, Interactive Studio, Sticky QuickJS REPL, FIDES-Lite Taint & Trajectory Flywheel

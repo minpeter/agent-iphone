@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2 - 2026-12-28
+
+### Zero-Touch Secret Injection on OS Auth Surfaces & Case-Insensitive Binding Scope Matching
+
+- **Remove Hardcoded OS Authentication Surface Blocklist (`#59`)**:
+  - Removed hardcoded `ALWAYS_BLOCKED_IOS_AUTH_BUNDLES` (`com.apple.springboard`, `com.apple.authkitui`, `com.apple.localauthentication`, `com.apple.credentialproviderextension`) and the `BLOCKED_SENSITIVE_APP` refusal path from `agent-iphone-core` (`secrets.rs`, `eval_harness.rs`, `flows.rs`, `service.rs`) and `agent-iphone-cli` (`main.rs`).
+  - `fill_secret` / `phone_fill_secret` now succeeds on iOS system authentication sheets (such as Apple account unlock password prompts under `com.apple.springboard`) when no operator `secret_bindings.toml` restricts them, while preserving full secret hygiene (`ZeroizingSecret`, `EphemeralSecretScrubber`, HID-only injection, and zero plaintext in logs/MCP outputs) and opt-in operator `secret_bindings.toml` scope checks (`SECRET_SCOPE_DENIED` / `SECRET_FIELD_NOT_SECURE`).
+  - Fixed case-insensitive handle URI matching in `OperatorSecretBindings::resolve_scope` so mixed-case handles (e.g. `op://Credentials/.../password`) match configured operator binding patterns reliably.
+  - Added static guardrails in `scripts/check-layers.py` and `AGENTS.md` to prevent reintroducing hardcoded sensitive-app or OS-auth blocklists.
+
 ## 0.5.1 - 2026-12-28
 
 ### Safety & Protocol Hardening, Vision Tile/Fusion/Ref Upgrades, Detached Daemon Isolation & Draft-First Releases

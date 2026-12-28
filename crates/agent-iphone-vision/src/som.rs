@@ -466,6 +466,17 @@ fn estimate_box_halo_color(canvas: &RgbaImage, x0: i32, y0: i32, x1: i32, y1: i3
     }
 }
 
+fn rect_inter_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+    let ix = (a.2.min(b.2) - a.0.max(b.0)).max(0);
+    let iy = (a.3.min(b.3) - a.1.max(b.1)).max(0);
+    i64::from(ix) * i64::from(iy)
+}
+
+fn overlaps_own_interior(cand: (i32, i32, i32, i32), own: (i32, i32, i32, i32)) -> f64 {
+    let own_area = i64::from((own.2 - own.0).max(1)) * i64::from((own.3 - own.1).max(1));
+    rect_inter_area(cand, own) as f64 / own_area as f64
+}
+
 /// Adaptive SoM v2 renderer supporting compact `1..N` indexing, `InteractiveOnly` filtering,
 /// `covers_other` occlusion reporting, optional 1px adaptive contrast halos, and `focus_refs`.
 pub fn draw_som_markup_v2_rgba(
@@ -651,6 +662,22 @@ pub fn draw_som_markup_v2_rgba(
             measure_text(&switch_badge_text, font_size, mono.as_ref(), ko.as_ref());
         let (sww, swh) = (tw_sw + pad_x * 2, th_sw + pad_y * 2);
 
+        let own_interior = (
+            el.bounds.x,
+            el.bounds.y,
+            el.bounds.x + el.bounds.width,
+            el.bounds.y + el.bounds.height,
+        );
+        let small_thresh = ((width.min(height) as f32) * 0.075)
+            .round()
+            .clamp(28.0, 48.0) as i32;
+        let own_area = i64::from(el.bounds.width.max(1)) * i64::from(el.bounds.height.max(1));
+        let compact_badge_area = i64::from(cw.max(1)) * i64::from(ch_h.max(1));
+        let is_small_target = !is_switch_like(el)
+            && (el.bounds.width <= small_thresh
+                || el.bounds.height <= small_thresh
+                || compact_badge_area * 10 >= own_area * 4);
+
         let tx_f = x0.min((width - fw - 1).max(1));
         let tx_c = x0.min((width - cw - 1).max(1));
         let ty_top_f = if y0 - fh >= 1 { y0 - fh } else { y0 };
@@ -658,8 +685,53 @@ pub fn draw_som_markup_v2_rgba(
         let ty_bot_f = y1.min(height - fh - 1);
         let ty_bot_c = y1.min(height - ch_h - 1);
 
-        let mut candidates = Vec::with_capacity(12);
-        if is_switch_like(el) && switch_state.is_some() {
+        let mut candidates = Vec::with_capacity(24);
+        if is_small_target {
+            // For small icon targets, expand strictly non-occluding external compact anchors
+            // around the outside of the box so the icon glyph remains 100% visible to VLMs.
+            let cx_c = ((x0 + x1 - cw) / 2).clamp(1, (width - cw - 1).max(1));
+            let rx_c = (x1 - cw).clamp(1, (width - cw - 1).max(1));
+            let mid_y = (((y0 + y1) - ch_h) / 2).clamp(1, (height - ch_h - 1).max(1));
+            let raw_ext: Vec<(i32, i32, i32, i32)> = vec![
+                // Above (left, center, right)
+                (tx_c, y0 - ch_h, tx_c + cw, y0),
+                (cx_c, y0 - ch_h, cx_c + cw, y0),
+                (rx_c, y0 - ch_h, rx_c + cw, y0),
+                // Below (left, center, right)
+                (tx_c, y1 + 1, tx_c + cw, y1 + 1 + ch_h),
+                (cx_c, y1 + 1, cx_c + cw, y1 + 1 + ch_h),
+                (rx_c, y1 + 1, rx_c + cw, y1 + 1 + ch_h),
+                // Right and left vertically centered
+                (x1 + 2, mid_y, x1 + 2 + cw, mid_y + ch_h),
+                (x0 - cw - 2, mid_y, x0 - 2, mid_y + ch_h),
+                // Outer diagonal corners
+                (x1 + 1, y0 - ch_h, x1 + 1 + cw, y0),
+                (x0 - cw - 1, y0 - ch_h, x0 - 1, y0),
+                (x1 + 1, y1 + 1, x1 + 1 + cw, y1 + 1 + ch_h),
+                (x0 - cw - 1, y1 + 1, x0 - 1, y1 + 1 + ch_h),
+                // Staggered second-tier above/below rows for tight horizontal icon bars
+                (cx_c, y0 - 2 * ch_h - 2, cx_c + cw, y0 - ch_h - 2),
+                (cx_c, y1 + ch_h + 3, cx_c + cw, y1 + 2 * ch_h + 3),
+                (tx_c, y0 - 2 * ch_h - 2, tx_c + cw, y0 - ch_h - 2),
+                (tx_c, y1 + ch_h + 3, tx_c + cw, y1 + 2 * ch_h + 3),
+            ];
+            let valid_ext: Vec<(i32, i32, i32, i32)> = raw_ext
+                .into_iter()
+                .filter(|&c| {
+                    c.0 >= 1
+                        && c.1 >= 1
+                        && c.2 < width
+                        && c.3 < height
+                        && overlaps_own_interior(c, own_interior) == 0.0
+                })
+                .collect();
+            for &cbox in &valid_ext {
+                candidates.push((compact_text.as_str(), cbox, true));
+            }
+            for &cbox in &valid_ext {
+                candidates.push((compact_text.as_str(), cbox, false));
+            }
+        } else if is_switch_like(el) && switch_state.is_some() {
             let cy_mid = ((y0 + y1) - swh) / 2;
             let ty_mid = cy_mid.clamp(1, (height - swh - 1).max(1));
             let tx_sw = x0.min((width - sww - 1).max(1));
@@ -708,37 +780,39 @@ pub fn draw_som_markup_v2_rgba(
                 true,
             ));
         }
-        candidates.extend([
-            (
-                full_text.as_str(),
-                (tx_f, ty_top_f, tx_f + fw, ty_top_f + fh),
-                true,
-            ),
-            (
-                compact_text.as_str(),
-                (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
-                true,
-            ),
-            (
-                full_text.as_str(),
-                (tx_f, ty_bot_f, tx_f + fw, ty_bot_f + fh),
-                true,
-            ),
-            (
-                compact_text.as_str(),
-                (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h),
-                true,
-            ),
-        ]);
-        if !is_switch_like(el) && x0 >= cw + 3 {
-            candidates.push((compact_text.as_str(), (x0 - cw, y0, x0, y0 + ch_h), true));
-        }
-        if !is_switch_like(el) && x1 + cw + 3 < width {
-            candidates.push((
-                compact_text.as_str(),
-                (x1 + 2, y0, x1 + 2 + cw, y0 + ch_h),
-                true,
-            ));
+        if !is_small_target {
+            candidates.extend([
+                (
+                    full_text.as_str(),
+                    (tx_f, ty_top_f, tx_f + fw, ty_top_f + fh),
+                    true,
+                ),
+                (
+                    compact_text.as_str(),
+                    (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
+                    true,
+                ),
+                (
+                    full_text.as_str(),
+                    (tx_f, ty_bot_f, tx_f + fw, ty_bot_f + fh),
+                    true,
+                ),
+                (
+                    compact_text.as_str(),
+                    (tx_c, ty_bot_c, tx_c + cw, ty_bot_c + ch_h),
+                    true,
+                ),
+            ]);
+            if !is_switch_like(el) && x0 >= cw + 3 {
+                candidates.push((compact_text.as_str(), (x0 - cw, y0, x0, y0 + ch_h), true));
+            }
+            if !is_switch_like(el) && x1 + cw + 3 < width {
+                candidates.push((
+                    compact_text.as_str(),
+                    (x1 + 2, y0, x1 + 2 + cw, y0 + ch_h),
+                    true,
+                ));
+            }
         }
         candidates.push((
             compact_text.as_str(),
@@ -760,6 +834,9 @@ pub fn draw_som_markup_v2_rgba(
             if check_box && covers_other(cbox, own_idx) {
                 continue;
             }
+            if is_small_target && check_box && overlaps_own_interior(cbox, own_interior) > 0.0 {
+                continue;
+            }
             chosen = Some((txt, cbox));
             break;
         }
@@ -768,17 +845,35 @@ pub fn draw_som_markup_v2_rgba(
                 compact_text.as_str(),
                 (tx_c, ty_top_c, tx_c + cw, ty_top_c + ch_h),
             );
-            let mut best_overlap = i64::MAX;
+            let mut best_cost = (i64::MAX, i64::MAX, i64::MAX);
             for &(txt, cbox, _) in &candidates {
-                let (cx0, cy0, cx1, cy1) = cbox;
-                let mut overlap = 0i64;
-                for &(px0, py0, px1, py1) in &placed_tabs {
-                    let ix = (cx1.min(px1) - cx0.max(px0)).max(0);
-                    let iy = (cy1.min(py1) - cy0.max(py0)).max(0);
-                    overlap += i64::from(ix) * i64::from(iy);
+                let own_overlap = if is_small_target {
+                    rect_inter_area(cbox, own_interior)
+                } else {
+                    0
+                };
+                let mut other_overlap = 0i64;
+                if is_small_target {
+                    for (idx, &(oel, _, _, _, _)) in box_coords.iter().enumerate() {
+                        if idx == own_idx {
+                            continue;
+                        }
+                        let orect = (
+                            oel.bounds.x,
+                            oel.bounds.y,
+                            oel.bounds.x + oel.bounds.width,
+                            oel.bounds.y + oel.bounds.height,
+                        );
+                        other_overlap += rect_inter_area(cbox, orect);
+                    }
                 }
-                if overlap < best_overlap {
-                    best_overlap = overlap;
+                let mut badge_overlap = 0i64;
+                for &pbox in &placed_tabs {
+                    badge_overlap += rect_inter_area(cbox, pbox);
+                }
+                let cost = (own_overlap, other_overlap, badge_overlap);
+                if cost < best_cost {
+                    best_cost = cost;
                     best = (txt, cbox);
                 }
             }
@@ -1346,5 +1441,61 @@ mod tests {
         assert_eq!(report.placements[1].badge_text, "3");
         assert!(!report.placements[0].covers_other);
         assert!(!report.placements[1].covers_other);
+    }
+
+    #[test]
+    fn small_icon_row_badges_do_not_occlude_icon_interiors() {
+        let png = synthetic_png(390, 844);
+        // Row of 5 small 20x20 icons near the top edge (where naive top-placement clamps
+        // straight onto the icon interior!) plus a mid-screen dense row of 5 small 20x20 icons.
+        let mut els = Vec::new();
+        for i in 0..5 {
+            els.push(UiElement::new(
+                format!("@e{}", i + 1),
+                "ICON",
+                Bounds {
+                    x: 24 + i * 36,
+                    y: 10,
+                    width: 20,
+                    height: 20,
+                },
+                "button",
+                Some(92.0),
+                "aether",
+            ));
+        }
+        for i in 0..5 {
+            els.push(UiElement::new(
+                format!("@e{}", i + 6),
+                "ICON",
+                Bounds {
+                    x: 24 + i * 36,
+                    y: 220,
+                    width: 20,
+                    height: 20,
+                },
+                "button",
+                Some(92.0),
+                "aether",
+            ));
+        }
+
+        let opts = SomRenderOptions::adaptive_v2_interactive();
+        let (_, report) = draw_som_markup_v2(&png, &els, &opts).unwrap();
+        assert_eq!(report.drawn_count, 10);
+
+        for p in &report.placements {
+            let b = p.badge_bounds;
+            let e = p.element_bounds;
+            let inter = rect_inter_area(
+                (b.x, b.y, b.x + b.width, b.y + b.height),
+                (e.x, e.y, e.x + e.width, e.y + e.height),
+            );
+            assert_eq!(
+                inter, 0,
+                "badge for {} ({:?}) occluded its own 20x20 icon interior ({:?})",
+                p.ref_id, b, e
+            );
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Screenshot size budget enforcement (`<= 1.4 MiB` raw, `< 2 MiB` base64),
-//! aspect-preserving `1280px` box pre-downscaling, and fast lightweight encoding.
+//! aspect-preserving `1024px` vision-tile Pareto pre-downscaling, and fast lightweight encoding.
 
 use std::io::Cursor;
 
@@ -22,8 +22,13 @@ pub const MAX_RAW_SCREENSHOT_BYTES: usize = 1_468_006;
 /// Hard upper bound on base64-encoded screenshot payload (`2 MiB`).
 pub const MAX_BASE64_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default maximum bounding box dimension (`1280px` longest edge) for pre-downscaling.
-pub const DEFAULT_BUDGET_MAX_DIM: u32 = 1280;
+/// Default maximum bounding box dimension (`1024px` longest edge) for pre-downscaling.
+///
+/// On iPhone 9:19.5 screenshots (e.g. `1179x2556`), `1024px` fits cleanly into `472x1024`
+/// (`1x2 = 2` OpenAI 512px vision tiles = 425 tokens) instead of crossing the 512px tile
+/// boundary at `1280px` (`3x2 = 6` tiles = 1,105 tokens, a `-61.5%` token reduction),
+/// matching [`crate::som::DEFAULT_INLINE_IMAGE_MAX_DIM`].
+pub const DEFAULT_BUDGET_MAX_DIM: u32 = 1024;
 
 /// Default JPEG quality for fast lightweight screenshot encoding.
 pub const DEFAULT_FAST_JPEG_QUALITY: u8 = 82;
@@ -184,7 +189,7 @@ fn encode_jpeg_rgb_bytes(rgb: &image::RgbImage, quality: u8) -> VisionResult<Vec
 
 /// Enforce the screenshot size budget on an already-decoded [`DynamicImage`].
 ///
-/// 1. Pre-downscales to `config.max_dim` (preserving aspect ratio, default `1280px`).
+/// 1. Pre-downscales to `config.max_dim` (preserving aspect ratio, default `1024px`).
 /// 2. If `preferred_format == Png`, encodes as PNG and returns immediately if `<= max_bytes`.
 ///    Otherwise falls back to adaptive JPEG.
 /// 3. Encodes as JPEG using a single RGB conversion per scale step and binary search over the
@@ -365,7 +370,7 @@ pub fn enforce_screenshot_budget(
     enforce_image_budget(&img, config)
 }
 
-/// Fast lightweight screenshot-only encoder: aspect-preserving `1280px` box downscale
+/// Fast lightweight screenshot-only encoder: aspect-preserving `1024px` box downscale
 /// with fast triangle filtering and direct JPEG encoding guaranteed `<= 1.4 MiB` raw
 /// (`< 2 MiB` base64).
 pub fn encode_fast_screenshot(
@@ -461,7 +466,8 @@ mod tests {
         assert_eq!(encoded.mime_type, "image/png");
         assert!(!encoded.fell_back_to_jpeg);
         assert!(encoded.downscaled);
-        assert_eq!(encoded.height, 1280);
+        assert_eq!(encoded.height, DEFAULT_BUDGET_MAX_DIM);
+        assert_eq!(encoded.height, 1024);
         assert!(encoded.raw_bytes_len <= MAX_RAW_SCREENSHOT_BYTES);
         assert!(encoded.base64_len < MAX_BASE64_SCREENSHOT_BYTES);
 
@@ -546,7 +552,7 @@ mod tests {
             .write_to(&mut Cursor::new(&mut raw_16bit_png), ImageFormat::Png)
             .unwrap();
 
-        // PNG preferred: must downscale to <=1280px, convert to 8-bit, and fit budget.
+        // PNG preferred: must downscale to <=1024px, convert to 8-bit, and fit budget.
         let png_cfg = ScreenshotBudgetConfig {
             max_bytes: MAX_RAW_SCREENSHOT_BYTES,
             max_dim: DEFAULT_BUDGET_MAX_DIM,
@@ -560,5 +566,26 @@ mod tests {
         assert!(encoded.base64_len < MAX_BASE64_SCREENSHOT_BYTES);
         let decoded = image::load_from_memory(&encoded.bytes).unwrap();
         assert!(!is_high_bit_depth_image(&decoded));
+    }
+
+    #[test]
+    fn default_budget_1024px_fits_iphone_pro_in_two_512px_tiles() {
+        // iPhone 15/16 Pro native portrait resolution (1179 x 2556).
+        let png = make_flat_png(1179, 2556);
+        let encoded = encode_fast_screenshot(&png, None, None).unwrap();
+        assert_eq!(DEFAULT_BUDGET_MAX_DIM, 1024);
+        assert!(encoded.downscaled);
+        assert_eq!(encoded.width, 472);
+        assert_eq!(encoded.height, 1024);
+        assert!(encoded.width.max(encoded.height) <= 1024);
+
+        // OpenAI 512px vision tile grid: ceil(472/512) * ceil(1024/512) = 1 * 2 = 2 tiles.
+        let tiles_x = encoded.width.div_ceil(512);
+        let tiles_y = encoded.height.div_ceil(512);
+        assert_eq!(tiles_x * tiles_y, 2);
+
+        // ScreenshotBudgetConfig::default() must produce identical tile-optimal dimensions.
+        let budgeted = enforce_screenshot_budget(&png, &ScreenshotBudgetConfig::default()).unwrap();
+        assert_eq!((budgeted.width, budgeted.height), (472, 1024));
     }
 }

@@ -379,12 +379,74 @@ fn center_dist_f64(a: &Point2i, b: &Point2i) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
+fn median_f64(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+fn compute_row_sibling_contexts(elements: &[UiElement], row_tol: f64) -> Vec<Option<String>> {
+    let mut key_counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::with_capacity(elements.len());
+    for el in elements {
+        let lbl = el.label.trim().to_ascii_lowercase();
+        if !lbl.is_empty() {
+            *key_counts.entry((el.role.clone(), lbl)).or_insert(0) += 1;
+        }
+    }
+
+    elements
+        .iter()
+        .enumerate()
+        .map(|(i, el)| {
+            let own_lbl = el.label.trim();
+            let mut best: Option<(bool, i32, String)> = None;
+            for (j, other) in elements.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if f64::from((other.center.y - el.center.y).abs()) > row_tol {
+                    continue;
+                }
+                let olbl = other.label.trim();
+                if olbl.is_empty() || olbl.eq_ignore_ascii_case(own_lbl) {
+                    continue;
+                }
+                let olbl_lc = olbl.to_ascii_lowercase();
+                let is_unique = key_counts
+                    .get(&(other.role.clone(), olbl_lc.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    == 1;
+                let dx = (other.center.x - el.center.x).abs();
+                let better = best.as_ref().is_none_or(|(b_uniq, b_dx, _)| {
+                    (is_unique && !*b_uniq) || (is_unique == *b_uniq && dx < *b_dx)
+                });
+                if better {
+                    best = Some((is_unique, dx, olbl_lc));
+                }
+            }
+            best.map(|(_, _, lbl)| lbl)
+        })
+        .collect()
+}
+
 /// Preserve stable `@eN` refs across consecutive observations on the same screen.
 ///
 /// Matches each element in `curr` against `prev` using order-independent best-score
-/// bipartite matching with DPI-adaptive spatial tolerances:
-/// 1. Same `(identifier, role)` + nearest center (`<= tol_id`)
-/// 2. Same `(role, label)` + spatial proximity (`IoU >= 0.25` or center distance `<= tol_lbl`)
+/// bipartite matching with DPI-adaptive spatial tolerances and scroll-`dy` compensation:
+/// 0. Estimates coherent vertical scroll displacement (`scroll_dy`) from globally unique
+///    `(identifier, role)` and `(role, label)` anchor pairs when `>= 2` moving anchors agree
+///    within a tight MAD tolerance.
+/// 1. Same `(identifier, role)` + nearest (stationary or scroll-compensated) center (`<= tol_id`)
+/// 2. Same `(role, label)` + scroll-compensated proximity with stationary chrome fallback
+///    and same-row sibling context tiebreaking
 /// 3. Same `role` + strong geometric overlap (`IoU >= 0.60`, catching in-place value/label edits)
 ///
 /// Computes `max_seen` over ALL `prev` elements so newly added elements never collide
@@ -415,12 +477,120 @@ pub fn stabilize_element_refs(
         .unwrap_or(1000) as f64;
     let tol_id = (max_extent * 0.09).clamp(60.0, 220.0);
     let tol_lbl = (max_extent * 0.065).clamp(45.0, 160.0);
+    let tol_x = (max_extent * 0.03).clamp(24.0, 64.0);
+    let row_tol = (max_extent * 0.025).clamp(16.0, 48.0);
+    let min_scroll_dy = 12.0;
+
+    // Pre-pass: estimate coherent vertical scroll displacement `scroll_dy` from globally unique
+    // `(identifier, role)` and `(role, label)` anchor pairs that moved vertically.
+    let mut prev_id_map: std::collections::HashMap<(&str, &str), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut curr_id_map: std::collections::HashMap<(&str, &str), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut prev_lbl_map: std::collections::HashMap<(String, String), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut curr_lbl_map: std::collections::HashMap<(String, String), Vec<usize>> =
+        std::collections::HashMap::new();
+
+    for (pi, pel) in prev.iter().enumerate() {
+        if let Some(id) = pel.identifier.as_deref().filter(|s| !s.is_empty()) {
+            prev_id_map
+                .entry((id, pel.role.as_str()))
+                .or_default()
+                .push(pi);
+        }
+        let lbl = pel.label.trim().to_ascii_lowercase();
+        if !lbl.is_empty() {
+            prev_lbl_map
+                .entry((pel.role.clone(), lbl))
+                .or_default()
+                .push(pi);
+        }
+    }
+    for (ci, cel) in curr.iter().enumerate() {
+        if let Some(id) = cel.identifier.as_deref().filter(|s| !s.is_empty()) {
+            curr_id_map
+                .entry((id, cel.role.as_str()))
+                .or_default()
+                .push(ci);
+        }
+        let lbl = cel.label.trim().to_ascii_lowercase();
+        if !lbl.is_empty() {
+            curr_lbl_map
+                .entry((cel.role.clone(), lbl))
+                .or_default()
+                .push(ci);
+        }
+    }
+
+    let mut anchor_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut anchor_samples: Vec<(f64, i32)> = Vec::new(); // (dy, prev_center_y)
+    for (key, c_idxs) in &curr_id_map {
+        if c_idxs.len() == 1
+            && let Some(p_idxs) = prev_id_map.get(key)
+            && p_idxs.len() == 1
+        {
+            let ci = c_idxs[0];
+            let pi = p_idxs[0];
+            let dx = f64::from((curr[ci].center.x - prev[pi].center.x).abs());
+            let dy = f64::from(curr[ci].center.y - prev[pi].center.y);
+            if dx <= tol_x && dy.abs() >= min_scroll_dy && dy.abs() <= max_extent * 0.90 {
+                if anchor_pairs.insert((ci, pi)) {
+                    anchor_samples.push((dy, prev[pi].center.y));
+                }
+            }
+        }
+    }
+    for (key, c_idxs) in &curr_lbl_map {
+        if c_idxs.len() == 1
+            && let Some(p_idxs) = prev_lbl_map.get(key)
+            && p_idxs.len() == 1
+        {
+            let ci = c_idxs[0];
+            let pi = p_idxs[0];
+            let dx = f64::from((curr[ci].center.x - prev[pi].center.x).abs());
+            let dy = f64::from(curr[ci].center.y - prev[pi].center.y);
+            if dx <= tol_x && dy.abs() >= min_scroll_dy && dy.abs() <= max_extent * 0.90 {
+                if anchor_pairs.insert((ci, pi)) {
+                    anchor_samples.push((dy, prev[pi].center.y));
+                }
+            }
+        }
+    }
+
+    let mut scroll_dy: Option<f64> = None;
+    let mut scroll_prev_y_span: Option<(i32, i32)> = None;
+    if anchor_samples.len() >= 2 {
+        let mut dys: Vec<f64> = anchor_samples.iter().map(|&(dy, _)| dy).collect();
+        dys.sort_by(f64::total_cmp);
+        let med = median_f64(&dys);
+        let mut abs_devs: Vec<f64> = dys.iter().map(|&d| (d - med).abs()).collect();
+        abs_devs.sort_by(f64::total_cmp);
+        let mad = median_f64(&abs_devs);
+        let mad_tol = (max_extent * 0.02).max(18.0);
+        if mad <= mad_tol && med.abs() >= min_scroll_dy {
+            scroll_dy = Some(med);
+            let coherent_ys: Vec<i32> = anchor_samples
+                .iter()
+                .filter(|&&(dy, _)| (dy - med).abs() <= mad_tol * 1.5)
+                .map(|&(_, py)| py)
+                .collect();
+            if let (Some(&ymin), Some(&ymax)) = (coherent_ys.iter().min(), coherent_ys.iter().max())
+            {
+                let pad = (row_tol * 2.0).round() as i32;
+                scroll_prev_y_span = Some((ymin - pad, ymax + pad));
+            }
+        }
+    }
+
+    let prev_row_sib = compute_row_sibling_contexts(prev, row_tol);
+    let curr_row_sib = compute_row_sibling_contexts(curr, row_tol);
 
     let mut used_prev = vec![false; prev.len()];
     let mut matched: Vec<Option<usize>> = vec![None; curr.len()];
 
     // Pass 1: exact (identifier, role) — sorted globally by smallest distance (order-independent).
-    let mut pass1: Vec<(f64, usize, usize)> = Vec::new();
+    let mut pass1: Vec<(u8, f64, usize, usize)> = Vec::new();
     for (ci, cel) in curr.iter().enumerate() {
         let Some(cid) = cel.identifier.as_deref().filter(|s| !s.is_empty()) else {
             continue;
@@ -429,29 +599,45 @@ pub fn stabilize_element_refs(
             if pel.role != cel.role || pel.identifier.as_deref() != Some(cid) {
                 continue;
             }
-            let dist = center_dist_f64(&cel.center, &pel.center);
-            if dist <= tol_id {
-                pass1.push((dist, ci, pi));
+            let raw_dist = center_dist_f64(&cel.center, &pel.center);
+            let raw_iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
+            if let Some(sdy) = scroll_dy {
+                let shifted_dx = f64::from(cel.center.x - pel.center.x);
+                let shifted_dy = f64::from(cel.center.y) - (f64::from(pel.center.y) + sdy);
+                let shifted_dist = (shifted_dx * shifted_dx + shifted_dy * shifted_dy).sqrt();
+                if shifted_dist <= tol_id {
+                    pass1.push((0, shifted_dist, ci, pi));
+                } else if raw_iou >= 0.50 || raw_dist <= 16.0 || raw_dist <= tol_id {
+                    pass1.push((1, raw_dist, ci, pi));
+                }
+            } else if raw_dist <= tol_id {
+                pass1.push((0, raw_dist, ci, pi));
             }
         }
     }
     pass1.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| (a.2, a.3).cmp(&(b.2, b.3)))
     });
-    for (_, ci, pi) in pass1 {
+    for (_, _, ci, pi) in pass1 {
         if matched[ci].is_none() && !used_prev[pi] {
             matched[ci] = Some(pi);
             used_prev[pi] = true;
         }
     }
 
-    // Pass 2: exact (role, label) + spatial proximity — sorted globally by smallest distance.
-    let mut pass2: Vec<(f64, usize, usize)> = Vec::new();
+    // Pass 2: exact (role, label) + scroll-compensated spatial proximity + row-context tiebreaker.
+    // Tuple: (match_tier, sibling_status, eff_dist, ci, pi)
+    let mut pass2: Vec<(u8, u8, f64, usize, usize)> = Vec::new();
     for (ci, cel) in curr.iter().enumerate() {
         if matched[ci].is_some() || cel.label.trim().is_empty() {
             continue;
         }
+        let lbl_key = (cel.role.clone(), cel.label.trim().to_ascii_lowercase());
+        let is_duplicate_label = curr_lbl_map.get(&lbl_key).is_some_and(|v| v.len() > 1)
+            || prev_lbl_map.get(&lbl_key).is_some_and(|v| v.len() > 1);
+
         for (pi, pel) in prev.iter().enumerate() {
             if used_prev[pi]
                 || pel.role != cel.role
@@ -459,18 +645,55 @@ pub fn stabilize_element_refs(
             {
                 continue;
             }
-            let iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
-            let dist = center_dist_f64(&cel.center, &pel.center);
-            if iou >= 0.25 || dist <= tol_lbl {
-                pass2.push((dist, ci, pi));
+            let sibling_status: u8 =
+                match (curr_row_sib[ci].as_deref(), prev_row_sib[pi].as_deref()) {
+                    (Some(sc), Some(sp)) if sc == sp => 0,
+                    (Some(_), Some(_)) => 2,
+                    _ => 1,
+                };
+            let raw_iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
+            let raw_dist = center_dist_f64(&cel.center, &pel.center);
+
+            if let Some(sdy) = scroll_dy {
+                let shifted_dx = f64::from(cel.center.x - pel.center.x);
+                let shifted_dy = f64::from(cel.center.y) - (f64::from(pel.center.y) + sdy);
+                let shifted_dist = (shifted_dx * shifted_dx + shifted_dy * shifted_dy).sqrt();
+                let shifted_bounds = pel.bounds.offset(0, sdy.round() as i32);
+                let shifted_iou = bounds_iou_f64(&cel.bounds, &shifted_bounds);
+
+                let scrolled_ok = shifted_iou >= 0.25 || shifted_dist <= tol_lbl;
+                let stationary_ok = (raw_iou >= 0.50 || raw_dist <= 16.0) && sibling_status != 2;
+
+                if scrolled_ok {
+                    // Reject duplicate-label cross-row matches whose row sibling conflicts.
+                    if !(is_duplicate_label && sibling_status == 2 && shifted_dist > 12.0) {
+                        pass2.push((0, sibling_status, shifted_dist, ci, pi));
+                    }
+                } else if stationary_ok {
+                    // Preserve stationary chrome (NavBar/TabBar) that did not move with the scroll.
+                    let in_scroll_band = scroll_prev_y_span
+                        .is_some_and(|(ymin, ymax)| pel.center.y >= ymin && pel.center.y <= ymax);
+                    if !(is_duplicate_label && in_scroll_band) {
+                        pass2.push((1, sibling_status, raw_dist, ci, pi));
+                    }
+                }
+            } else if raw_iou >= 0.25 || raw_dist <= tol_lbl {
+                let tier = if is_duplicate_label && sibling_status == 2 {
+                    1
+                } else {
+                    0
+                };
+                pass2.push((tier, sibling_status, raw_dist, ci, pi));
             }
         }
     }
     pass2.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| (a.3, a.4).cmp(&(b.3, b.4)))
     });
-    for (_, ci, pi) in pass2 {
+    for (_, _, _, ci, pi) in pass2 {
         if matched[ci].is_none() && !used_prev[pi] {
             matched[ci] = Some(pi);
             used_prev[pi] = true;
@@ -487,9 +710,28 @@ pub fn stabilize_element_refs(
             if used_prev[pi] || pel.role != cel.role {
                 continue;
             }
-            let iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
-            if iou >= 0.60 {
-                pass3.push((iou, ci, pi));
+            if let Some(sdy) = scroll_dy {
+                let shifted_bounds = pel.bounds.offset(0, sdy.round() as i32);
+                let shifted_iou = bounds_iou_f64(&cel.bounds, &shifted_bounds);
+                if shifted_iou >= 0.60 {
+                    pass3.push((shifted_iou, ci, pi));
+                    continue;
+                }
+                // Only allow unshifted in-place mutation outside the scrolled list band
+                // (e.g. a stationary NavBar title changing while a list scrolls below).
+                let in_scroll_band = scroll_prev_y_span
+                    .is_some_and(|(ymin, ymax)| pel.center.y >= ymin && pel.center.y <= ymax);
+                if !in_scroll_band {
+                    let raw_iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
+                    if raw_iou >= 0.60 {
+                        pass3.push((raw_iou, ci, pi));
+                    }
+                }
+            } else {
+                let iou = bounds_iou_f64(&cel.bounds, &pel.bounds);
+                if iou >= 0.60 {
+                    pass3.push((iou, ci, pi));
+                }
             }
         }
     }
@@ -2459,5 +2701,145 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(v2["depth"], 3);
         let rt2: UiElement = serde_json::from_value(v2).unwrap();
         assert_eq!(rt2, disabled);
+    }
+
+    #[test]
+    fn stabilize_refs_scroll_dy_preserves_repeated_row_buttons_without_swaps() {
+        let mk_row = |label: &str, y: i32| -> [UiElement; 2] {
+            [
+                UiElement::new(
+                    "@tmp",
+                    label,
+                    Bounds {
+                        x: 20,
+                        y,
+                        width: 180,
+                        height: 40,
+                    },
+                    "text",
+                    Some(98.0),
+                    "ax",
+                ),
+                UiElement::new(
+                    "@tmp",
+                    "삭제",
+                    Bounds {
+                        x: 280,
+                        y,
+                        width: 72,
+                        height: 40,
+                    },
+                    "button",
+                    Some(98.0),
+                    "ax",
+                ),
+            ]
+        };
+
+        // Frame 1: stationary NavBar + 5 rows ("항목 1".."항목 5", spaced 80px apart) + stationary TabBar.
+        let mut frame1 = vec![UiElement::new(
+            "@tmp",
+            "목록",
+            Bounds {
+                x: 140,
+                y: 24,
+                width: 110,
+                height: 36,
+            },
+            "text",
+            Some(99.0),
+            "ax",
+        )];
+        for i in 1..=5 {
+            frame1.extend(mk_row(&format!("항목 {i}"), 120 + (i - 1) * 80));
+        }
+        frame1.push(UiElement::new(
+            "@tmp",
+            "홈",
+            Bounds {
+                x: 40,
+                y: 780,
+                width: 80,
+                height: 44,
+            },
+            "tab",
+            Some(99.0),
+            "ax",
+        ));
+
+        let mut seq = 1u64;
+        stabilize_element_refs(None, &mut frame1, &mut seq);
+
+        let nav_ref = frame1[0].ref_id.clone();
+        let tab_ref = frame1.last().unwrap().ref_id.clone();
+        let row2_del_ref = frame1[4].ref_id.clone();
+        let row3_lbl_ref = frame1[5].ref_id.clone();
+        let row3_del_ref = frame1[6].ref_id.clone();
+        let row4_del_ref = frame1[8].ref_id.clone();
+        let row5_del_ref = frame1[10].ref_id.clone();
+        let orig_refs: HashSet<String> = frame1.iter().map(|e| e.ref_id.clone()).collect();
+
+        // Frame 2: scrolled upward by 160px (`dy = -160`).
+        // "항목 1" exits viewport; "항목 2".."항목 5" shift by -160px (so "항목 3" now occupies
+        // "항목 1"'s former y=120 slot!); "항목 6" enters at y=360.
+        let mut frame2 = vec![UiElement::new(
+            "@tmp",
+            "목록",
+            Bounds {
+                x: 140,
+                y: 24,
+                width: 110,
+                height: 36,
+            },
+            "text",
+            Some(99.0),
+            "ax",
+        )];
+        for i in 2..=6 {
+            let y = 120 + (i - 1) * 80 - 160;
+            frame2.extend(mk_row(&format!("항목 {i}"), y));
+        }
+        frame2.push(UiElement::new(
+            "@tmp",
+            "홈",
+            Bounds {
+                x: 40,
+                y: 780,
+                width: 80,
+                height: 44,
+            },
+            "tab",
+            Some(99.0),
+            "ax",
+        ));
+
+        stabilize_element_refs(Some(&frame1), &mut frame2, &mut seq);
+
+        // Stationary chrome keeps its original refs.
+        assert_eq!(frame2[0].ref_id, nav_ref);
+        assert_eq!(frame2.last().unwrap().ref_id, tab_ref);
+
+        // Surviving rows keep their EXACT original @eN refs (zero cross-row swaps!).
+        assert_eq!(frame2[2].ref_id, row2_del_ref, "항목 2 삭제 must keep ref");
+        assert_eq!(frame2[3].ref_id, row3_lbl_ref, "항목 3 label must keep ref");
+        assert_eq!(
+            frame2[4].ref_id, row3_del_ref,
+            "항목 3 삭제 at y=120 must keep its original ref and NOT steal 항목 1's ref"
+        );
+        assert_eq!(frame2[6].ref_id, row4_del_ref, "항목 4 삭제 must keep ref");
+        assert_eq!(frame2[8].ref_id, row5_del_ref, "항목 5 삭제 must keep ref");
+
+        // Newly entered "항목 6" and its "삭제" button must get brand-new refs.
+        let row6_lbl_ref = &frame2[9].ref_id;
+        let row6_del_ref = &frame2[10].ref_id;
+        assert!(
+            !orig_refs.contains(row6_lbl_ref),
+            "항목 6 label must get brand-new ref, got {row6_lbl_ref}"
+        );
+        assert!(
+            !orig_refs.contains(row6_del_ref),
+            "항목 6 삭제 must get brand-new ref, got {row6_del_ref}"
+        );
+        assert_ne!(row6_lbl_ref, row6_del_ref);
     }
 }

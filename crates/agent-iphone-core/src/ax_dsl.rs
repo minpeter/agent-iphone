@@ -1107,12 +1107,83 @@ pub fn format_dsl_node_line(node: &AxDslNode, include_bounds: bool) -> String {
     parts.join(" ")
 }
 
-fn render_tree_lines(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LandmarkPriority {
+    None = 0,
+    /// Primary/sticky CTA buttons (bottom-band buttons or buttons inside tabbar/toolbar/alert/sheet).
+    Cta = 1,
+    /// Navigation/tab/toolbar chrome (`navbar`, `tabbar`, `toolbar`).
+    Chrome = 2,
+    /// Editable inputs (`input`, `secure_input`, `search`, `textarea`).
+    EditableInput = 3,
+    /// Active modal/alert/sheet containers.
+    Modal = 4,
+    /// Currently focused element.
+    Focused = 5,
+}
+
+#[derive(Debug, Clone)]
+struct TaggedLine {
+    text: String,
+    priority: LandmarkPriority,
+    parent_line_idx: Option<usize>,
+}
+
+fn classify_landmark_priority(
+    node: &AxDslNode,
+    screen_height: f64,
+    in_chrome_or_modal: bool,
+) -> LandmarkPriority {
+    if node.focused {
+        return LandmarkPriority::Focused;
+    }
+    let role = node.role.as_str();
+    if matches!(role, "alert" | "sheet" | "dialog") {
+        return LandmarkPriority::Modal;
+    }
+    if node.editable
+        || matches!(
+            role,
+            "input"
+                | "secure_input"
+                | "search"
+                | "textarea"
+                | "text_field"
+                | "secure_text_field"
+                | "search_field"
+                | "text_view"
+        )
+    {
+        return LandmarkPriority::EditableInput;
+    }
+    if matches!(
+        role,
+        "navbar" | "tabbar" | "toolbar" | "navigation_bar" | "tab_bar"
+    ) {
+        return LandmarkPriority::Chrome;
+    }
+    if matches!(role, "button" | "tab") {
+        let is_bottom_band = screen_height > 0.0
+            && node
+                .frame
+                .is_some_and(|f| f.h > 0.0 && (f.y + f.h) >= screen_height * 0.78);
+        if in_chrome_or_modal || is_bottom_band {
+            return LandmarkPriority::Cta;
+        }
+    }
+    LandmarkPriority::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tagged_tree_lines(
     nodes: &[AxDslNode],
     depth: usize,
     max_depth: Option<usize>,
     include_bounds: bool,
-    lines: &mut Vec<String>,
+    screen_height: f64,
+    in_chrome_or_modal: bool,
+    parent_line_idx: Option<usize>,
+    lines: &mut Vec<TaggedLine>,
     focused_ref: &mut Option<String>,
 ) {
     let indent = "  ".repeat(depth);
@@ -1120,6 +1191,12 @@ fn render_tree_lines(
         if node.focused && focused_ref.is_none() {
             *focused_ref = node.ref_id.clone();
         }
+        let priority = classify_landmark_priority(node, screen_height, in_chrome_or_modal);
+        let child_in_chrome_or_modal = in_chrome_or_modal
+            || matches!(
+                node.role.as_str(),
+                "tabbar" | "toolbar" | "alert" | "sheet" | "dialog" | "tab_bar"
+            );
         let mut line = format!("{indent}{}", format_dsl_node_line(node, include_bounds));
         if let Some(md) = max_depth
             && depth >= md
@@ -1127,21 +1204,182 @@ fn render_tree_lines(
         {
             let hidden = count_tree_nodes(&node.children);
             line.push_str(&format!(" (+{hidden} children)"));
-            lines.push(line);
+            lines.push(TaggedLine {
+                text: line,
+                priority,
+                parent_line_idx,
+            });
             continue;
         }
-        lines.push(line);
+        let my_idx = lines.len();
+        lines.push(TaggedLine {
+            text: line,
+            priority,
+            parent_line_idx,
+        });
         if !node.children.is_empty() {
-            render_tree_lines(
+            render_tagged_tree_lines(
                 &node.children,
                 depth + 1,
                 max_depth,
                 include_bounds,
+                screen_height,
+                child_in_chrome_or_modal,
+                Some(my_idx),
                 lines,
                 focused_ref,
             );
         }
     }
+}
+
+/// Landmark-protected 80/20 head-tail truncation:
+/// 1. Reserves budget for protected landmarks (`Focused > Modal > EditableInput > Chrome > Cta`)
+///    and their minimal ancestor indentation headers.
+/// 2. Fills remaining budget with an 80% head / 20% tail allocation over non-landmark lines.
+/// 3. Emits selected lines in original document order with concise `... (N lines omitted) ...`
+///    markers at each omitted contiguous gap, strictly honoring `out.len() <= max_lines`
+///    (when `max_lines >= 3`) and returning the exact count of omitted original lines.
+fn truncate_with_landmarks(lines: Vec<TaggedLine>, max_lines: usize) -> (Vec<String>, usize) {
+    let n = lines.len();
+    if max_lines == 0 || n <= max_lines {
+        return (lines.into_iter().map(|l| l.text).collect(), 0);
+    }
+    if max_lines < 3 {
+        let mut idxs: Vec<usize> = (0..n).collect();
+        idxs.sort_by(|&a, &b| {
+            lines[b]
+                .priority
+                .cmp(&lines[a].priority)
+                .then_with(|| a.cmp(&b))
+        });
+        idxs.truncate(max_lines);
+        idxs.sort_unstable();
+        let omitted = n.saturating_sub(idxs.len());
+        let out = idxs.into_iter().map(|i| lines[i].text.clone()).collect();
+        return (out, omitted);
+    }
+
+    let mut selected = vec![false; n];
+    let mut selected_count = 0usize;
+    // Initially all `n` lines are unselected -> 1 contiguous omitted gap.
+    let mut gap_count = 1usize;
+
+    let try_select = |idx: usize,
+                      selected: &mut [bool],
+                      selected_count: &mut usize,
+                      gap_count: &mut usize|
+     -> bool {
+        if selected[idx] {
+            return true;
+        }
+        let left_false = idx > 0 && !selected[idx - 1];
+        let right_false = idx + 1 < n && !selected[idx + 1];
+        let delta_gaps: isize = match (left_false, right_false) {
+            (true, true) => 1,
+            (false, false) => -1,
+            _ => 0,
+        };
+        let next_gaps = (*gap_count as isize + delta_gaps) as usize;
+        let next_rendered = (*selected_count + 1) + next_gaps;
+        if next_rendered <= max_lines {
+            selected[idx] = true;
+            *selected_count += 1;
+            *gap_count = next_gaps;
+            true
+        } else {
+            false
+        }
+    };
+
+    // Phase 1: Reserve protected landmarks in strict priority order.
+    let mut landmark_idxs: Vec<usize> = (0..n)
+        .filter(|&i| lines[i].priority > LandmarkPriority::None)
+        .collect();
+    landmark_idxs.sort_by(|&a, &b| {
+        lines[b]
+            .priority
+            .cmp(&lines[a].priority)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut chosen_landmarks: Vec<usize> = Vec::new();
+    for idx in landmark_idxs {
+        if try_select(idx, &mut selected, &mut selected_count, &mut gap_count) {
+            chosen_landmarks.push(idx);
+        }
+    }
+
+    // Also include minimal ancestor headers for selected landmarks while budget permits.
+    for idx in chosen_landmarks {
+        let mut chain = Vec::new();
+        let mut cur = lines[idx].parent_line_idx;
+        while let Some(p) = cur {
+            chain.push(p);
+            cur = lines[p].parent_line_idx;
+        }
+        for p in chain.into_iter().rev() {
+            let _ = try_select(p, &mut selected, &mut selected_count, &mut gap_count);
+        }
+    }
+
+    // Phase 2: Fill remaining budget using 80/20 head-tail allocation from non-landmark lines.
+    let remaining = max_lines.saturating_sub(selected_count + gap_count);
+    let head_budget = ((remaining as f64) * 0.80).floor() as usize;
+    let tail_budget = remaining.saturating_sub(head_budget);
+
+    let mut head_added = 0usize;
+    for i in 0..n {
+        if head_added >= head_budget || selected_count + gap_count >= max_lines {
+            break;
+        }
+        if !selected[i] && try_select(i, &mut selected, &mut selected_count, &mut gap_count) {
+            head_added += 1;
+        }
+    }
+
+    let mut tail_added = 0usize;
+    for i in (0..n).rev() {
+        if tail_added >= tail_budget || selected_count + gap_count >= max_lines {
+            break;
+        }
+        if !selected[i] && try_select(i, &mut selected, &mut selected_count, &mut gap_count) {
+            tail_added += 1;
+        }
+    }
+
+    // Use any leftover slots (e.g. reclaimed when bridging a 1-line gap) from head outward.
+    if selected_count + gap_count < max_lines {
+        for i in 0..n {
+            if selected_count + gap_count >= max_lines {
+                break;
+            }
+            if !selected[i] {
+                let _ = try_select(i, &mut selected, &mut selected_count, &mut gap_count);
+            }
+        }
+    }
+
+    // Phase 3: Emit selected lines in original document order with omission markers per gap.
+    let mut out = Vec::with_capacity(selected_count + gap_count);
+    let mut omitted_total = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if selected[i] {
+            out.push(lines[i].text.clone());
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && !selected[i] {
+                i += 1;
+            }
+            let run_len = i - start;
+            omitted_total += run_len;
+            out.push(format!("... ({run_len} lines omitted) ..."));
+        }
+    }
+
+    (out, omitted_total)
 }
 
 /// Apply 80% head / 20% tail truncation when `body_lines.len() > max_lines` so bottom CTAs,
@@ -1246,19 +1484,30 @@ pub fn render_distilled_nodes(
     let mut ref_map = Vec::new();
     collect_ref_entries(&filtered, &mut ref_map);
 
-    let mut body_lines = Vec::new();
+    let mut tagged_lines = Vec::new();
     let mut focused_ref = None;
-    render_tree_lines(
+    render_tagged_tree_lines(
         &filtered,
         0,
         opts.max_depth,
         opts.include_bounds,
-        &mut body_lines,
+        f64::from(height),
+        false,
+        None,
+        &mut tagged_lines,
         &mut focused_ref,
     );
 
     let max_lines = opts.max_lines.unwrap_or(DEFAULT_AX_DSL_MAX_LINES);
-    let (body_lines, truncated_lines) = truncate_head_tail(body_lines, max_lines);
+    let overhead = 1 + usize::from(focused_ref.is_some());
+    let body_budget = if max_lines == 0 {
+        0
+    } else if max_lines > overhead {
+        max_lines - overhead
+    } else {
+        1
+    };
+    let (body_lines, truncated_lines) = truncate_with_landmarks(tagged_lines, body_budget);
 
     let mut all_lines = Vec::with_capacity(body_lines.len() + 2);
     let app_str = foreground_app.as_deref().unwrap_or("unknown");
@@ -1760,5 +2009,140 @@ mod tests {
             element_count: 1,
         };
         assert_eq!(detect_loading_indicators(&busy).len(), 1);
+    }
+
+    #[test]
+    fn landmark_protected_truncation_preserves_mid_list_focused_input_cta_and_tabbar() {
+        // 2,000-node UICollectionView with a focused text_field at index 950,
+        // a sticky bottom CTA button, and a bottom tab_bar.
+        let mut elements = Vec::with_capacity(2008);
+        elements.push(ax(
+            "app",
+            "application",
+            Some("Catalog"),
+            None,
+            0,
+            [0.0, 0.0, 393.0, 852.0],
+        ));
+        elements.push(ax(
+            "cv",
+            "XCUIElementTypeCollectionView",
+            None,
+            Some("app"),
+            1,
+            [0.0, 60.0, 393.0, 660.0],
+        ));
+        for i in 0..2000usize {
+            let y = 64.0 + (i as f64) * 40.0;
+            if i == 950 {
+                let mut field = ax(
+                    "focused_input",
+                    "XCUIElementTypeTextField",
+                    Some("Promo Code"),
+                    Some("cv"),
+                    2,
+                    [16.0, 360.0, 361.0, 44.0],
+                );
+                field.focused = true;
+                elements.push(field);
+            } else {
+                elements.push(ax(
+                    &format!("item_{i}"),
+                    "static_text",
+                    Some(&format!("Catalog Entry {i}")),
+                    Some("cv"),
+                    2,
+                    [16.0, y, 361.0, 36.0],
+                ));
+            }
+        }
+        // Sticky bottom CTA button (bottom band >= 78% of 852pt)
+        elements.push(ax(
+            "sticky_cta",
+            "button",
+            Some("Checkout Now"),
+            Some("app"),
+            1,
+            [16.0, 710.0, 361.0, 52.0],
+        ));
+        // Bottom tab bar
+        elements.push(ax(
+            "tabs",
+            "XCUIElementTypeTabBar",
+            None,
+            Some("app"),
+            1,
+            [0.0, 770.0, 393.0, 82.0],
+        ));
+        elements.push(ax(
+            "tab_home",
+            "tab",
+            Some("Home"),
+            Some("tabs"),
+            2,
+            [16.0, 776.0, 80.0, 48.0],
+        ));
+        elements.push(ax(
+            "tab_cart",
+            "tab",
+            Some("Cart"),
+            Some("tabs"),
+            2,
+            [296.0, 776.0, 80.0, 48.0],
+        ));
+
+        let screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("Catalog".into()),
+                pid: 100,
+                bundle_id: Some("com.example.catalog".into()),
+            }],
+            element_count: elements.len(),
+            elements,
+        };
+
+        let max_lines = 80usize;
+        let res = render_ax_dsl(
+            &screen,
+            None,
+            &AxDslOptions {
+                max_lines: Some(max_lines),
+                ..Default::default()
+            },
+        );
+        let rendered_lines = res.text.lines().count();
+        assert!(
+            rendered_lines <= max_lines,
+            "expected rendered lines <= {max_lines}, got {rendered_lines}:\n{}",
+            res.text
+        );
+        assert!(
+            res.truncated_lines > 1900,
+            "expected >1900 omitted lines, got {}",
+            res.truncated_lines
+        );
+        assert!(
+            res.text
+                .contains("input (focused, editable) \"Promo Code\""),
+            "focused text_field at index 950 must survive truncation:\n{}",
+            res.text
+        );
+        assert!(
+            res.text.contains("button \"Checkout Now\""),
+            "sticky bottom CTA button must survive truncation:\n{}",
+            res.text
+        );
+        assert!(
+            res.text.contains("tabbar"),
+            "bottom tab_bar must survive truncation:\n{}",
+            res.text
+        );
+        assert!(
+            res.text.contains("lines omitted"),
+            "expected concise omission markers in truncated output:\n{}",
+            res.text
+        );
     }
 }

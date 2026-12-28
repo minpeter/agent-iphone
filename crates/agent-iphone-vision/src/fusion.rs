@@ -12,6 +12,10 @@ use crate::ocr::{Bounds, UiElement};
 /// Default IoU threshold for matching an OCR detection onto an AX element.
 pub const DEFAULT_FUSION_IOU_THRESHOLD: f64 = 0.35;
 
+/// Default directional containment (`IoA_ocr = inter_area / ocr_area`) threshold for fusing
+/// smaller OCR detections inside a non-container AX element (e.g. text inside a wide button).
+pub const DEFAULT_FUSION_CONTAINMENT_THRESHOLD: f64 = 0.75;
+
 /// Default vertical row-band quantization (in pixels) for reading-order sorting.
 pub const DEFAULT_FUSION_ROW_BAND_PX: i32 = 16;
 
@@ -41,6 +45,7 @@ pub struct FusionOptions {
     /// Defaults to [`DEFAULT_FUSION_IOU_THRESHOLD`] (`0.35`).
     pub iou_threshold: f64,
     /// Optional directional containment threshold (`inter_area / ocr_area`).
+    /// Defaults to `Some(DEFAULT_FUSION_CONTAINMENT_THRESHOLD)` (`Some(0.75)`).
     /// When `Some(t)`, an OCR box heavily contained inside a non-container AX element
     /// (e.g. a small text label inside a wide button) is also matched if its directional
     /// containment `>= t` and `ax_area / ocr_area <= max_containment_area_ratio`.
@@ -58,7 +63,7 @@ impl Default for FusionOptions {
     fn default() -> Self {
         Self {
             iou_threshold: DEFAULT_FUSION_IOU_THRESHOLD,
-            containment_threshold: None,
+            containment_threshold: Some(DEFAULT_FUSION_CONTAINMENT_THRESHOLD),
             max_containment_area_ratio: DEFAULT_MAX_CONTAINMENT_AREA_RATIO,
             backfill_empty_ax_label: true,
             row_band_px: DEFAULT_FUSION_ROW_BAND_PX,
@@ -127,6 +132,131 @@ fn is_generic_ax_role(role: &str) -> bool {
     stripped.is_empty() || matches!(stripped, "other" | "unknown" | "element" | "any")
 }
 
+fn is_wrapper_ax_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    let stripped = r.strip_prefix("xcuielementtype").unwrap_or(&r);
+    is_generic_ax_role(role) || matches!(stripped, "cell" | "row" | "card" | "container")
+}
+
+/// Leaf-priority rank for resolving nested AX matches on the same OCR box:
+/// - `2`: specific leaf element (`button`, `static_text`, `link`, `switch`, `tab`, etc.)
+/// - `1`: generic or row/card wrapper (`other`, `cell`, `row`, `unknown`)
+/// - `0`: structural container (`group`, `window`, `scrollview`, `collectionview`, etc.)
+fn ax_leaf_priority_rank(role: &str) -> u8 {
+    if is_structural_container_role(role) {
+        0
+    } else if is_wrapper_ax_role(role) {
+        1
+    } else {
+        2
+    }
+}
+
+fn normalize_ocr_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Estimate the fraction `[0.0, 1.0]` of the viewport covered by meaningful
+/// (non-full-screen-wrapper) AX leaf elements using an exact rectangle-union sweep line
+/// so overlapping siblings are never double-counted.
+///
+/// Useful for detecting opaque game/WebView canvases where AX coverage is near zero.
+pub fn estimate_ax_canvas_coverage(
+    ax_elements: &[UiElement],
+    screen_width: i32,
+    screen_height: i32,
+) -> f64 {
+    if screen_width <= 0 || screen_height <= 0 || ax_elements.is_empty() {
+        return 0.0;
+    }
+    let screen_area = f64::from(screen_width) * f64::from(screen_height);
+
+    // Clamped non-empty leaf rectangles `(x1, y1, x2, y2)`.
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut xs: Vec<i32> = Vec::new();
+
+    for el in ax_elements {
+        if is_structural_container_role(&el.role) {
+            continue;
+        }
+        let x1 = el.bounds.x.clamp(0, screen_width);
+        let y1 = el.bounds.y.clamp(0, screen_height);
+        let x2 = el
+            .bounds
+            .x
+            .saturating_add(el.bounds.width)
+            .clamp(0, screen_width);
+        let y2 = el
+            .bounds
+            .y
+            .saturating_add(el.bounds.height)
+            .clamp(0, screen_height);
+        if x2 <= x1 || y2 <= y1 {
+            continue;
+        }
+        let area = f64::from(x2 - x1) * f64::from(y2 - y1);
+        // Exclude full-screen / near-full-screen opaque wrappers (e.g. WebView/game canvas host).
+        if area / screen_area >= 0.85 {
+            continue;
+        }
+        // Exclude unlabeled, non-interactive generic placeholder boxes.
+        let has_semantic_text = !el.label.trim().is_empty()
+            || el.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if is_generic_ax_role(&el.role) && !el.is_interactive() && !has_semantic_text {
+            continue;
+        }
+        rects.push((x1, y1, x2, y2));
+        xs.push(x1);
+        xs.push(x2);
+    }
+
+    if rects.is_empty() {
+        return 0.0;
+    }
+
+    // Sort rectangles once by `(y1, y2)` so each X strip merges Y intervals in linear time.
+    rects.sort_unstable_by_key(|&(x1, y1, x2, y2)| (y1, y2, x1, x2));
+    xs.sort_unstable();
+    xs.dedup();
+
+    let mut union_area: i64 = 0;
+    for pair in xs.windows(2) {
+        let x_lo = pair[0];
+        let x_hi = pair[1];
+        if x_hi <= x_lo {
+            continue;
+        }
+        let mut cur_y1: Option<i32> = None;
+        let mut cur_y2: i32 = 0;
+        let mut covered_y: i64 = 0;
+
+        for &(rx1, ry1, rx2, ry2) in &rects {
+            if rx1 <= x_lo && rx2 >= x_hi {
+                match cur_y1 {
+                    Some(_) if ry1 <= cur_y2 => {
+                        cur_y2 = cur_y2.max(ry2);
+                    }
+                    Some(start) => {
+                        covered_y += i64::from(cur_y2 - start);
+                        cur_y1 = Some(ry1);
+                        cur_y2 = ry2;
+                    }
+                    None => {
+                        cur_y1 = Some(ry1);
+                        cur_y2 = ry2;
+                    }
+                }
+            }
+        }
+        if let Some(start) = cur_y1 {
+            covered_y += i64::from(cur_y2 - start);
+        }
+        union_area += i64::from(x_hi - x_lo) * covered_y;
+    }
+
+    (union_area as f64 / screen_area).clamp(0.0, 1.0)
+}
+
 /// Directional containment of `ocr` inside `ax` (`inter_area / ocr_area`), returning `0.0`
 /// if `ax` is a structural container, degenerate, smaller than `ocr` beyond IoU, or exceeds
 /// `max_area_ratio`.
@@ -192,8 +322,19 @@ pub fn fuse_ax_and_ocr(
         (0..ax_elements.len()).map(|_| Vec::new()).collect();
     let mut unmatched_ocr: Vec<FusedElement> = Vec::new();
 
+    #[derive(Clone, Copy)]
+    struct AxMatchCandidate {
+        ax_idx: usize,
+        leaf_rank: u8,
+        score: f64,
+        iou: f64,
+        contain: f64,
+        ax_area: f64,
+        depth: usize,
+    }
+
     for ocr in ocr_elements {
-        let mut best_ax: Option<(usize, f64, f64)> = None;
+        let mut best_ax: Option<AxMatchCandidate> = None;
         for (ax_idx, ax) in ax_elements.iter().enumerate() {
             if ax.bounds.width <= 0 || ax.bounds.height <= 0 {
                 continue;
@@ -212,16 +353,56 @@ pub fn fuse_ax_and_ocr(
             if !matched_by_iou && !matched_by_contain {
                 continue;
             }
-            let is_better = best_ax.is_none_or(|(_, best_iou, best_contain)| {
-                iou > best_iou || ((iou - best_iou).abs() < 1e-9 && contain > best_contain)
+            let leaf_rank = ax_leaf_priority_rank(&ax.role);
+            let ax_area = f64::from(ax.bounds.width) * f64::from(ax.bounds.height);
+            // Leaf-priority composite score: concrete leaf elements get a slight boost over
+            // generic wrappers so nested buttons win over enclosing cards/containers while
+            // tight IoU matches still dominate loose overlaps.
+            let leaf_bonus = match leaf_rank {
+                2 => 0.05,
+                1 => 0.0,
+                _ => -0.25,
+            };
+            let cand = AxMatchCandidate {
+                ax_idx,
+                leaf_rank,
+                score: iou + leaf_bonus,
+                iou,
+                contain,
+                ax_area,
+                depth: ax.depth.unwrap_or(0),
+            };
+            let is_better = best_ax.is_none_or(|best| {
+                // Non-structural elements always beat structural containers.
+                let cand_non_struct = cand.leaf_rank > 0;
+                let best_non_struct = best.leaf_rank > 0;
+                if cand_non_struct != best_non_struct {
+                    return cand_non_struct;
+                }
+                if (cand.score - best.score).abs() > 1e-9 {
+                    return cand.score > best.score;
+                }
+                if cand.leaf_rank != best.leaf_rank {
+                    return cand.leaf_rank > best.leaf_rank;
+                }
+                if (cand.iou - best.iou).abs() > 1e-9 {
+                    return cand.iou > best.iou;
+                }
+                if (cand.contain - best.contain).abs() > 1e-9 {
+                    return cand.contain > best.contain;
+                }
+                if (cand.ax_area - best.ax_area).abs() > 1e-9 {
+                    return cand.ax_area < best.ax_area;
+                }
+                cand.depth > best.depth
             });
             if is_better {
-                best_ax = Some((ax_idx, iou, contain));
+                best_ax = Some(cand);
             }
         }
 
-        if let Some((ax_idx, iou, _)) = best_ax {
-            ax_matches[ax_idx].push(MatchedOcrSpan { iou, ocr });
+        if let Some(best) = best_ax {
+            ax_matches[best.ax_idx].push(MatchedOcrSpan { iou: best.iou, ocr });
         } else {
             let mut el = ocr.clone();
             if el.source.trim().is_empty() {
@@ -277,15 +458,15 @@ pub fn fuse_ax_and_ocr(
             });
             let mut joined_parts: Vec<(i32, String)> = Vec::new();
             for s in &spans {
-                let lbl = s.ocr.label.trim();
-                if lbl.is_empty() {
+                let norm = normalize_ocr_line(&s.ocr.label);
+                if norm.is_empty() {
                     continue;
                 }
                 if !joined_parts
                     .iter()
-                    .any(|(_, prev)| prev.eq_ignore_ascii_case(lbl))
+                    .any(|(_, prev)| prev.eq_ignore_ascii_case(&norm))
                 {
-                    joined_parts.push((s.ocr.bounds.y.div_euclid(row_band), lbl.to_string()));
+                    joined_parts.push((s.ocr.bounds.y.div_euclid(row_band), norm));
                 }
             }
             let combined_ocr_lbl = if joined_parts.len() <= 1 {
@@ -564,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_containment_matches_small_label_inside_wide_ax_button() {
+    fn default_containment_matches_small_label_inside_wide_ax_button_with_zero_ghosts() {
         let ax = vec![make_ax(
             "Continue",
             Some("cta.btn"),
@@ -576,33 +757,46 @@ mod tests {
                 height: 56,
             },
         )];
-        // Small centered text box inside wide button (IoU ~ 0.12, containment = 1.0)
+        // Small centered text box inside wide button (IoU ~ 0.14, IoA_ocr = 1.0)
         let ocr = vec![make_ocr(
             "Continue",
             Bounds {
-                x: 150,
+                x: 135,
                 y: 516,
-                width: 90,
+                width: 112,
                 height: 24,
             },
             95.0,
         )];
+        let iou = ax[0].bounds.iou(&ocr[0].bounds);
+        assert!(iou > 0.10 && iou < 0.20, "expected IoU ~0.14, got {iou}");
 
-        let without_contain = fuse_ax_and_ocr(&ax, &ocr, &FusionOptions::default());
-        assert_eq!(without_contain.elements.len(), 2);
-
-        let with_contain = fuse_ax_and_ocr(
+        // Explicit opt-out (`containment_threshold: None`) keeps them separate.
+        let without_contain = fuse_ax_and_ocr(
             &ax,
             &ocr,
             &FusionOptions {
-                containment_threshold: Some(0.80),
+                containment_threshold: None,
                 ..Default::default()
             },
         );
-        assert_eq!(with_contain.elements.len(), 1);
-        assert_eq!(with_contain.fused_count, 1);
+        assert_eq!(without_contain.elements.len(), 2);
+
+        // Default options enable directional IoA_ocr >= 0.75 -> Fused with 0 OcrOnly ghosts.
+        let with_default = fuse_ax_and_ocr(&ax, &ocr, &FusionOptions::default());
         assert_eq!(
-            with_contain.elements[0].element.identifier.as_deref(),
+            FusionOptions::default().containment_threshold,
+            Some(DEFAULT_FUSION_CONTAINMENT_THRESHOLD)
+        );
+        assert_eq!(with_default.elements.len(), 1);
+        assert_eq!(with_default.fused_count, 1);
+        assert_eq!(with_default.ocr_only_count, 0);
+        assert_eq!(
+            with_default.elements[0].provenance,
+            ElementProvenance::Fused
+        );
+        assert_eq!(
+            with_default.elements[0].element.identifier.as_deref(),
             Some("cta.btn")
         );
     }
@@ -771,5 +965,215 @@ mod tests {
         let res2 = fuse_ax_and_ocr(&[sw_ax], &[sw_ocr], &FusionOptions::default());
         assert_eq!(res2.elements[0].element.value.as_deref(), Some("on"));
         assert_eq!(res2.elements[0].element.role, "switch");
+    }
+
+    #[test]
+    fn many_to_one_multiline_ocr_in_unlabeled_card_conserves_order_and_dedups_whitespace() {
+        let card = make_ax(
+            "",
+            Some("promo.card"),
+            "other",
+            Bounds {
+                x: 20,
+                y: 200,
+                width: 320,
+                height: 92,
+            },
+        );
+        // Deliberately pass bottom line first + duplicate with extra internal whitespace.
+        let ocr = vec![
+            make_ocr(
+                "Expires tomorrow",
+                Bounds {
+                    x: 32,
+                    y: 252,
+                    width: 190,
+                    height: 26,
+                },
+                93.0,
+            ),
+            make_ocr(
+                "Special  Offer",
+                Bounds {
+                    x: 32,
+                    y: 212,
+                    width: 170,
+                    height: 28,
+                },
+                96.0,
+            ),
+            make_ocr(
+                "Special Offer",
+                Bounds {
+                    x: 34,
+                    y: 213,
+                    width: 168,
+                    height: 26,
+                },
+                92.0,
+            ),
+        ];
+
+        let res = fuse_ax_and_ocr(&[card], &ocr, &FusionOptions::default());
+        assert_eq!(res.elements.len(), 1);
+        assert_eq!(res.fused_count, 1);
+        assert_eq!(res.ocr_only_count, 0);
+        assert_eq!(
+            res.elements[0].element.label,
+            "Special Offer — Expires tomorrow"
+        );
+        assert_eq!(
+            res.elements[0].ocr_label.as_deref(),
+            Some("Special Offer — Expires tomorrow")
+        );
+    }
+
+    #[test]
+    fn leaf_priority_prefers_inner_button_over_outer_container_or_card() {
+        let mut outer_card = make_ax(
+            "",
+            Some("outer.card"),
+            "cell",
+            Bounds {
+                x: 20,
+                y: 100,
+                width: 240,
+                height: 80,
+            },
+        );
+        outer_card.depth = Some(2);
+        let mut inner_btn = make_ax(
+            "",
+            Some("inner.buy.btn"),
+            "button",
+            Bounds {
+                x: 130,
+                y: 120,
+                width: 110,
+                height: 44,
+            },
+        );
+        inner_btn.depth = Some(4);
+        let ocr = vec![make_ocr(
+            "Buy Now",
+            Bounds {
+                x: 145,
+                y: 130,
+                width: 80,
+                height: 24,
+            },
+            97.0,
+        )];
+
+        // Outer card listed first in pre-order AX traversal, but inner leaf button must win.
+        let res = fuse_ax_and_ocr(&[outer_card, inner_btn], &ocr, &FusionOptions::default());
+        assert_eq!(res.fused_count, 1);
+        assert_eq!(res.ocr_only_count, 0);
+        let fused = res
+            .elements
+            .iter()
+            .find(|e| e.provenance == ElementProvenance::Fused)
+            .expect("expected one fused element");
+        assert_eq!(
+            fused.element.identifier.as_deref(),
+            Some("inner.buy.btn"),
+            "OCR must fuse into inner leaf button, not outer wrapper card"
+        );
+        assert_eq!(fused.element.label, "Buy Now");
+
+        let outer = res
+            .elements
+            .iter()
+            .find(|e| e.element.identifier.as_deref() == Some("outer.card"))
+            .expect("outer card preserved as AxOnly");
+        assert_eq!(outer.provenance, ElementProvenance::AxOnly);
+        assert!(outer.element.label.is_empty());
+    }
+
+    #[test]
+    fn estimate_ax_canvas_coverage_distinguishes_normal_ui_from_opaque_canvas() {
+        // 1. Opaque WebView/game canvas: full-screen window + webview + empty other wrapper -> 0.0
+        let opaque_canvas = vec![
+            make_ax(
+                "App",
+                None,
+                "XCUIElementTypeApplication",
+                Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 800,
+                },
+            ),
+            make_ax(
+                "",
+                None,
+                "XCUIElementTypeWebView",
+                Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 800,
+                },
+            ),
+            make_ax(
+                "",
+                None,
+                "other",
+                Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 800,
+                },
+            ),
+        ];
+        assert_eq!(estimate_ax_canvas_coverage(&opaque_canvas, 400, 800), 0.0);
+
+        // 2. Normal UI with overlapping siblings: union area is exact and never exceeds 1.0.
+        let normal_ui = vec![
+            make_ax(
+                "Header",
+                None,
+                "button",
+                Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 200,
+                },
+            ),
+            // Overlaps first half of Header (0..400 x 100..200) + extends to y=400.
+            make_ax(
+                "Body",
+                None,
+                "button",
+                Bounds {
+                    x: 0,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                },
+            ),
+            // Exact duplicate overlapping sibling — must NOT double-count.
+            make_ax(
+                "BodyDup",
+                None,
+                "static_text",
+                Bounds {
+                    x: 0,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                },
+            ),
+        ];
+        // Exact union is 400 x 400 = 160,000 out of 400 x 800 = 320,000 -> 0.50.
+        let cov = estimate_ax_canvas_coverage(&normal_ui, 400, 800);
+        assert!(
+            (cov - 0.50).abs() < 1e-6,
+            "expected 0.50 coverage, got {cov}"
+        );
+        assert!(cov <= 1.0);
     }
 }

@@ -26,11 +26,11 @@ use agent_iphone_core::{
     PreflightReport, ScriptRunOptions, SecretHandle, SecretProvider, SyslogFilter, TargetPlatform,
     UnlockRequest, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, WdaHttpBackend,
     X86SimDriver, build_agent_stop_confirmation_error, build_agent_stop_reason_required_error,
-    call_ipc, default_ipc_endpoint, detect_agent_caller, device_runtime_dir_for, find_script,
-    has_controlling_tty, is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
-    register_cli_agent_invocation_in_dir, run_script, serve_ipc,
-    verify_current_process_not_agent_descendant_in_dir, verify_interactive_operator_tty_or_passkey,
-    verify_interactive_operator_tty_with,
+    call_ipc, call_ipc_with_timeout, default_ipc_endpoint, detect_agent_caller,
+    device_runtime_dir_for, find_script, has_controlling_tty, is_daemon_unreachable, list_scripts,
+    parse_canvas_device_specs, register_cli_agent_invocation_in_dir, run_script, serve_ipc,
+    serve_ipc_detached, verify_current_process_not_agent_descendant_in_dir,
+    verify_interactive_operator_tty_or_passkey, verify_interactive_operator_tty_with,
 };
 use agent_iphone_mcp::{
     AudioTranscriber, AudioTranscriberConfig, DEFAULT_SILENCE_GATE_DBFS, HttpMcpConfig, McpServer,
@@ -854,6 +854,9 @@ enum Commands {
         /// Keeps `syslog`, keep-awake and control-lock state alive across CLI invocations.
         #[arg(long)]
         detach: bool,
+        /// Internal marker passed to detached daemon children so Unix daemons ignore SIGHUP.
+        #[arg(long, hide = true)]
+        detached_child: bool,
         /// For `daemon sleep`: also stop screen keep-awake so normal Auto-Lock resumes.
         #[arg(long)]
         end_keep_awake: bool,
@@ -3794,6 +3797,7 @@ async fn async_main() -> Result<()> {
             action,
             socket,
             detach,
+            detached_child,
             end_keep_awake,
             operator_uid,
         } => {
@@ -3801,33 +3805,171 @@ async fn async_main() -> Result<()> {
             match action.trim().to_ascii_lowercase().as_str() {
                 "start" | "serve" => {
                     if detach {
-                        let spawned = spawn_detached_daemon(
+                        // Preflight: avoid spawning a duplicate daemon (which would fail on
+                        // Windows `first_pipe_instance(true)` or clobber a Unix socket) and
+                        // surface read-only vs control-enabled policy mismatches immediately.
+                        if let Ok(existing) = call_ipc_with_timeout(
+                            &endpoint,
+                            "daemon_status",
+                            Value::Object(Map::new()),
+                            Duration::from_millis(500),
+                        )
+                        .await
+                            && existing.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            let existing_control = existing
+                                .get("control_enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let existing_pid = existing.get("pid").and_then(Value::as_u64);
+                            if existing_control == effective_allow_control {
+                                let out = serde_json::json!({
+                                    "ok": true,
+                                    "detached": true,
+                                    "already_running": true,
+                                    "pid": existing_pid,
+                                    "socket": endpoint.display().to_string(),
+                                    "allow_control": existing_control,
+                                    "keep_awake": existing
+                                        .get("keep_awake_active")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(effective_allow_control),
+                                });
+                                print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
+                                return Ok(());
+                            }
+                            let desired_label = if effective_allow_control {
+                                "control-enabled (--allow-control)"
+                            } else {
+                                "read-only"
+                            };
+                            let current_label = if existing_control {
+                                "control-enabled (--allow-control)"
+                            } else {
+                                "read-only"
+                            };
+                            let restart_cmd = if effective_allow_control {
+                                "agent-iphone daemon stop && agent-iphone --allow-control daemon start --detach"
+                            } else {
+                                "agent-iphone daemon stop && agent-iphone daemon start --detach"
+                            };
+                            let err = agent_iphone_core::CoreError::with_details(
+                                "DAEMON_ALREADY_RUNNING",
+                                format!(
+                                    "A {current_label} daemon is already running at {} (pid={:?}), but {desired_label} mode was requested.",
+                                    endpoint.display(),
+                                    existing_pid
+                                ),
+                                Some(format!("Restart the daemon with `{restart_cmd}`.")),
+                                serde_json::json!({
+                                    "socket": endpoint.display().to_string(),
+                                    "pid": existing_pid,
+                                    "running_allow_control": existing_control,
+                                    "requested_allow_control": effective_allow_control,
+                                }),
+                            );
+                            print_cli_error(&err, human_mode, effective_lang)?;
+                            std::process::exit(exit_code_for_error(&err));
+                        }
+
+                        let log_path = client.base_runtime_dir().join("daemon.log");
+                        let log_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                        let mut spawned = spawn_detached_daemon(
                             &detached_cli_snapshot,
                             &endpoint,
                             effective_allow_control,
                             operator_uid.or(DaemonConfig::from_env().operator_uid),
+                            Some(&log_path),
                         )?;
+
+                        let deadline = Instant::now() + Duration::from_secs(10);
                         let mut health = serde_json::json!({ "ok": false, "running": false });
-                        for _ in 0..60 {
-                            if let Ok(val) =
-                                call_ipc(&endpoint, "daemon_status", Value::Object(Map::new()))
-                                    .await
+                        let mut early_exit: Option<std::process::ExitStatus> = None;
+                        loop {
+                            if let Ok(val) = call_ipc_with_timeout(
+                                &endpoint,
+                                "daemon_status",
+                                Value::Object(Map::new()),
+                                Duration::from_millis(500),
+                            )
+                            .await
+                                && val.get("ok").and_then(Value::as_bool) == Some(true)
                             {
                                 health = val;
-                                if health.get("ok").and_then(Value::as_bool) == Some(true) {
+                                break;
+                            }
+                            if let Ok(Some(status)) = spawned.try_wait() {
+                                // `setsid` on Linux may fork and exit 0 when the caller is
+                                // already a process group leader; only treat non-zero wrapper
+                                // exits (or any direct child exit) as premature termination.
+                                if !spawned.used_setsid_wrapper || !status.success() {
+                                    early_exit = Some(status);
                                     break;
                                 }
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let wait = (deadline - now).min(Duration::from_millis(100));
+                            tokio::time::sleep(wait).await;
                         }
+
                         let running = health.get("ok").and_then(Value::as_bool) == Some(true);
-                        let out = serde_json::json!({
-                            "ok": running,
-                            "detached": true,
-                            "pid": spawned,
-                            "socket": endpoint.display().to_string(),
-                            "keep_awake": effective_allow_control,
-                        });
+                        let daemon_pid = health
+                            .get("pid")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u64::from(spawned.pid));
+                        let mut out = Map::new();
+                        out.insert("ok".into(), Value::Bool(running));
+                        out.insert("detached".into(), Value::Bool(true));
+                        out.insert("already_running".into(), Value::Bool(false));
+                        out.insert("pid".into(), Value::Number(daemon_pid.into()));
+                        out.insert(
+                            "socket".into(),
+                            Value::String(endpoint.display().to_string()),
+                        );
+                        out.insert(
+                            "allow_control".into(),
+                            Value::Bool(
+                                health
+                                    .get("control_enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(effective_allow_control),
+                            ),
+                        );
+                        out.insert("keep_awake".into(), Value::Bool(effective_allow_control));
+                        if let Some(ref lp) = spawned.log_path {
+                            out.insert("log_path".into(), Value::String(lp.display().to_string()));
+                        }
+                        if let Some(jb) = spawned.job_breakaway {
+                            out.insert("job_breakaway".into(), Value::Bool(jb));
+                            if !jb {
+                                out.insert(
+                                    "warnings".into(),
+                                    serde_json::json!([
+                                        "Host Windows Job Object denied CREATE_BREAKAWAY_FROM_JOB (ERROR_ACCESS_DENIED); daemon detached without inheriting caller stdio pipes, but may stop when the host session job closes."
+                                    ]),
+                                );
+                            }
+                        }
+                        if !running {
+                            let err_code = if early_exit.is_some() {
+                                "DAEMON_START_FAILED"
+                            } else {
+                                "DAEMON_START_TIMEOUT"
+                            };
+                            out.insert("error".into(), Value::String(err_code.into()));
+                            if let Some(st) = early_exit {
+                                out.insert("exit_status".into(), Value::String(st.to_string()));
+                            }
+                            if let Some(ref lp) = spawned.log_path
+                                && let Some(tail) = read_log_tail_since(lp, log_offset, 2048)
+                            {
+                                out.insert("daemon_log_tail".into(), Value::String(tail));
+                            }
+                        }
+                        let out = Value::Object(out);
                         print_cli_output(cmd_tag, &out, human_mode, effective_lang)?;
                         let code = exit_code_for_payload(&out);
                         if code != 0 {
@@ -3897,21 +4039,29 @@ async fn async_main() -> Result<()> {
                         daemon_cfg.idle_keep_awake_timeout_s,
                     );
                     let traj_st = daemon_client.trajectory_status();
-                    eprintln!(
-                        "agent-iphone rust multi-device daemon listening at {} (platform={}, idle_stream={}s, idle_keep_awake={}s, keep_awake={}, operator_uid={:?}, trajectory_capture={})",
-                        endpoint.display(),
-                        parsed_platform.as_str(),
-                        daemon_cfg.idle_stream_timeout_s,
-                        daemon_cfg.idle_keep_awake_timeout_s,
-                        effective_allow_control,
-                        effective_op_uid,
-                        if traj_st.enabled {
-                            format!("enabled({})", traj_st.root_dir.as_deref().unwrap_or(""))
-                        } else {
-                            "disabled".to_string()
-                        },
-                    );
-                    let res = serve_ipc(endpoint, fleet_router.clone()).await;
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "agent-iphone rust multi-device daemon listening at {} (platform={}, idle_stream={}s, idle_keep_awake={}s, keep_awake={}, operator_uid={:?}, trajectory_capture={})",
+                            endpoint.display(),
+                            parsed_platform.as_str(),
+                            daemon_cfg.idle_stream_timeout_s,
+                            daemon_cfg.idle_keep_awake_timeout_s,
+                            effective_allow_control,
+                            effective_op_uid,
+                            if traj_st.enabled {
+                                format!("enabled({})", traj_st.root_dir.as_deref().unwrap_or(""))
+                            } else {
+                                "disabled".to_string()
+                            },
+                        );
+                    }
+                    let res = if detached_child {
+                        serve_ipc_detached(endpoint, fleet_router.clone()).await
+                    } else {
+                        serve_ipc(endpoint, fleet_router.clone()).await
+                    };
                     watchdog.abort();
                     fleet_router.finalize_trajectories_on_shutdown();
                     let _ = tokio::time::timeout(
@@ -3979,12 +4129,20 @@ async fn async_main() -> Result<()> {
                             if let Some(p) = pid.filter(|&p| p > 1) {
                                 let _ = std::process::Command::new("kill")
                                     .args(["-TERM", &p.to_string()])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
                                     .status();
                             }
                             #[cfg(windows)]
                             if let Some(p) = pid.filter(|&p| p > 1) {
+                                use std::os::windows::process::CommandExt as _;
                                 let _ = std::process::Command::new("taskkill")
                                     .args(["/PID", &p.to_string(), "/F"])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                                     .status();
                             }
                             let mut actually_stopped = false;
@@ -4120,6 +4278,13 @@ async fn async_main() -> Result<()> {
                     }
                 }
                 Err(err) => {
+                    let err = enrich_control_disabled_error(
+                        err,
+                        effective_allow_control,
+                        &default_ipc_endpoint(),
+                        cli.mock || cli.no_daemon,
+                    )
+                    .await;
                     print_cli_error(&err, human_mode, effective_lang)?;
                     std::process::exit(exit_code_for_error(&err));
                 }
@@ -7634,6 +7799,7 @@ fn build_detached_daemon_args(
     }
     args.push("daemon".into());
     args.push("start".into());
+    args.push("--detached-child".into());
     args.push("--socket".into());
     args.push(endpoint.as_os_str().to_os_string());
     if let Some(uid) = operator_uid {
@@ -7643,38 +7809,214 @@ fn build_detached_daemon_args(
     args
 }
 
+enum DetachedChildHandle {
+    #[cfg(not(windows))]
+    Std(std::process::Child),
+    #[cfg(windows)]
+    Windows(windows_spawn::Child),
+}
+
+struct SpawnedDetachedDaemon {
+    child: DetachedChildHandle,
+    pid: u32,
+    used_setsid_wrapper: bool,
+    job_breakaway: Option<bool>,
+    log_path: Option<PathBuf>,
+}
+
+impl SpawnedDetachedDaemon {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match &mut self.child {
+            #[cfg(not(windows))]
+            DetachedChildHandle::Std(c) => c.try_wait(),
+            #[cfg(windows)]
+            DetachedChildHandle::Windows(c) => c.try_wait(),
+        }
+    }
+}
+
+fn open_daemon_log_file(path: &std::path::Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if std::fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(file)
+}
+
+fn read_log_tail_since(path: &std::path::Path, offset: u64, max_bytes: usize) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= offset {
+        return None;
+    }
+    let start = if len.saturating_sub(offset) > max_bytes as u64 {
+        len - max_bytes as u64
+    } else {
+        offset
+    };
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+#[cfg(windows)]
 fn spawn_detached_daemon(
     flags: &DetachedDaemonFlags,
     endpoint: &std::path::Path,
     allow_control: bool,
     operator_uid: Option<u32>,
-) -> anyhow::Result<u32> {
+    log_path: Option<&std::path::Path>,
+) -> anyhow::Result<SpawnedDetachedDaemon> {
+    use windows_spawn::{Command as WinCommand, CreationFlags, DropPolicy, SpawnOptions, Stdio};
+
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    let exe = std::env::current_exe()?;
+    let direct = build_detached_daemon_args(flags, endpoint, allow_control, operator_uid);
+
+    let try_spawn = |creation_flags: CreationFlags| -> std::io::Result<(windows_spawn::Child, Option<PathBuf>)> {
+        let mut cmd = WinCommand::new(&exe);
+        cmd.args(&direct);
+        let mut actual_log_path = None;
+        let stderr_cfg = if let Some(lp) = log_path
+            && let Some(file) = open_daemon_log_file(lp)
+        {
+            actual_log_path = Some(lp.to_path_buf());
+            Stdio::from(file)
+        } else {
+            Stdio::null()
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_cfg);
+        let opts = SpawnOptions::new()
+            .creation_flags(creation_flags)
+            .drop_policy(DropPolicy::Detach);
+        // `windows-spawn` constructs a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY
+        // the 3 stdio handles configured above (`NUL` + optional `daemon.log`), so the detached
+        // daemon never inherits caller stdout/stderr pipes (e.g. Win32-OpenSSH / PowerShell)
+        // and never leaks caller handles.
+        let child = cmd.spawn_with(opts)?;
+        Ok((child, actual_log_path))
+    };
+
+    let base_flags = CreationFlags::NO_WINDOW | CreationFlags::NEW_PROCESS_GROUP;
+    let (child, actual_log_path, job_breakaway) =
+        match try_spawn(base_flags | CreationFlags::BREAKAWAY_FROM_JOB) {
+            Ok((child, lp)) => (child, lp, true),
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                // Restricted parent Job Objects (e.g. certain SSH/service wrappers without
+                // JOB_OBJECT_LIMIT_BREAKAWAY_OK) reject `CREATE_BREAKAWAY_FROM_JOB` with
+                // ERROR_ACCESS_DENIED (5). Retry without breakaway: stdio handle isolation
+                // via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` still prevents pipe hangs.
+                let (child, lp) = try_spawn(base_flags)?;
+                (child, lp, false)
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+    let pid = child.id();
+    Ok(SpawnedDetachedDaemon {
+        child: DetachedChildHandle::Windows(child),
+        pid,
+        used_setsid_wrapper: false,
+        job_breakaway: Some(job_breakaway),
+        log_path: actual_log_path,
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_detached_daemon(
+    flags: &DetachedDaemonFlags,
+    endpoint: &std::path::Path,
+    allow_control: bool,
+    operator_uid: Option<u32>,
+    log_path: Option<&std::path::Path>,
+) -> anyhow::Result<SpawnedDetachedDaemon> {
     use std::ffi::OsString;
 
     let exe = std::env::current_exe()?;
     let direct = build_detached_daemon_args(flags, endpoint, allow_control, operator_uid);
 
-    let spawn = |program: OsString, args: Vec<OsString>| -> std::io::Result<std::process::Child> {
+    let spawn = |program: OsString,
+                 args: Vec<OsString>,
+                 set_pgroup: bool|
+     -> std::io::Result<(std::process::Child, Option<PathBuf>)> {
         let mut cmd = std::process::Command::new(program);
+        let mut actual_log_path = None;
+        let stderr_cfg = if let Some(lp) = log_path
+            && let Some(file) = open_daemon_log_file(lp)
+        {
+            actual_log_path = Some(lp.to_path_buf());
+            std::process::Stdio::from(file)
+        } else {
+            std::process::Stdio::null()
+        };
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.spawn()
+            .stderr(stderr_cfg);
+        #[cfg(unix)]
+        if set_pgroup {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        Ok((cmd.spawn()?, actual_log_path))
     };
 
-    // `setsid` puts the daemon in its own session, so closing the terminal or
-    // Ctrl-C in the parent shell cannot take it down. Fall back to a plain child
-    // on hosts without util-linux.
-    let mut via_setsid: Vec<OsString> = vec![exe.as_os_str().to_os_string()];
-    via_setsid.extend(direct.clone());
-
-    let child = match spawn(OsString::from("setsid"), via_setsid) {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => spawn(exe.into(), direct)?,
-        Err(err) => return Err(err.into()),
+    // On Unix hosts with `setsid` (Linux), put the daemon in its own session so terminal
+    // hangup or Ctrl-C cannot reach it. On Unix hosts without `setsid` (stock macOS, minimal
+    // containers), isolate it via `process_group(0)` and ignore `SIGHUP` via `--detached-child`.
+    #[cfg(unix)]
+    let (child, actual_log_path, used_setsid_wrapper) = {
+        let mut via_setsid: Vec<OsString> = vec![exe.as_os_str().to_os_string()];
+        via_setsid.extend(direct.clone());
+        match spawn(OsString::from("setsid"), via_setsid, false) {
+            Ok((child, lp)) => (child, lp, true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let (child, lp) = spawn(exe.into(), direct, true)?;
+                (child, lp, false)
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
-    Ok(child.id())
+    #[cfg(not(unix))]
+    let (child, actual_log_path, used_setsid_wrapper) = {
+        let (child, lp) = spawn(exe.into(), direct, false)?;
+        (child, lp, false)
+    };
+
+    let pid = child.id();
+    Ok(SpawnedDetachedDaemon {
+        child: DetachedChildHandle::Std(child),
+        pid,
+        used_setsid_wrapper,
+        job_breakaway: None,
+        log_path: actual_log_path,
+    })
 }
 
 fn explain_read_only_daemon(
@@ -7685,13 +8027,134 @@ fn explain_read_only_daemon(
     if !allow_control || err.code() != "CONTROL_DISABLED" {
         return err;
     }
-    CoreError::with_hint(
+    let message = match &err {
+        CoreError::Coded { message, .. } => message.clone(),
+        _ => err.to_string(),
+    };
+    CoreError::with_details(
         "CONTROL_DISABLED",
-        err.to_string(),
-        "This request went to the running `agent-iphone` daemon, which owns the control \
-         policy and was started read-only. Restart it with `agent-iphone --allow-control \
-         daemon start`, or bypass it for this command with `--no-daemon`.",
+        message,
+        Some(
+            "Control is enforced at two boundaries (daemon and CLI). You passed --allow-control \
+             to this CLI command, but the running `agent-iphone` daemon was started read-only. \
+             Restart it with `agent-iphone daemon stop && agent-iphone --allow-control daemon \
+             start --detach`, or bypass it for this command with `--no-daemon`."
+                .into(),
+        ),
+        serde_json::json!({
+            "gate": "daemon_only",
+            "client_allow_control": true,
+            "daemon_running": true,
+            "daemon_control_enabled": false,
+        }),
     )
+}
+
+fn enrich_control_disabled_with_probe(
+    err: agent_iphone_core::CoreError,
+    allow_control: bool,
+    daemon_control_enabled: Option<bool>,
+) -> agent_iphone_core::CoreError {
+    use agent_iphone_core::CoreError;
+    if err.code() != "CONTROL_DISABLED" || allow_control {
+        return err;
+    }
+    let env = err.to_json_envelope();
+    if env
+        .get("details")
+        .and_then(|d| d.get("gate"))
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        return err;
+    }
+    let message = match &err {
+        CoreError::Coded { message, .. } => message.clone(),
+        _ => err.to_string(),
+    };
+    match daemon_control_enabled {
+        Some(true) => CoreError::with_details(
+            "CONTROL_DISABLED",
+            message,
+            Some(
+                "Control is enforced at two boundaries (daemon and CLI). The running daemon \
+                 already has control enabled, but this CLI call is read-only. Pass \
+                 `--allow-control` on this command or set `AGENT_IPHONE_ALLOW_CONTROL=1`."
+                    .into(),
+            ),
+            serde_json::json!({
+                "gate": "client_only",
+                "client_allow_control": false,
+                "daemon_running": true,
+                "daemon_control_enabled": true,
+            }),
+        ),
+        Some(false) => CoreError::with_details(
+            "CONTROL_DISABLED",
+            message,
+            Some(
+                "Control is enforced at two boundaries (daemon and CLI), and neither has control \
+                 enabled. Restart the daemon with `agent-iphone daemon stop && agent-iphone \
+                 --allow-control daemon start --detach` AND pass `--allow-control` (or set \
+                 `AGENT_IPHONE_ALLOW_CONTROL=1`) on mutating commands, or bypass the daemon with \
+                 `--no-daemon --allow-control`."
+                    .into(),
+            ),
+            serde_json::json!({
+                "gate": "both",
+                "client_allow_control": false,
+                "daemon_running": true,
+                "daemon_control_enabled": false,
+            }),
+        ),
+        None => CoreError::with_details(
+            "CONTROL_DISABLED",
+            message,
+            Some(
+                "Pass `--allow-control` on this command or set `AGENT_IPHONE_ALLOW_CONTROL=1`. \
+                 When using a persistent daemon, both the daemon (`agent-iphone --allow-control \
+                 daemon start --detach`) and each mutating CLI command require `--allow-control` \
+                 (or export `AGENT_IPHONE_ALLOW_CONTROL=1` once for both)."
+                    .into(),
+            ),
+            serde_json::json!({
+                "gate": "client_no_daemon",
+                "client_allow_control": false,
+                "daemon_running": false,
+            }),
+        ),
+    }
+}
+
+async fn enrich_control_disabled_error(
+    err: agent_iphone_core::CoreError,
+    allow_control: bool,
+    endpoint: &std::path::Path,
+    skip_probe: bool,
+) -> agent_iphone_core::CoreError {
+    if err.code() != "CONTROL_DISABLED" || allow_control {
+        return err;
+    }
+    let daemon_control_enabled = if skip_probe {
+        None
+    } else {
+        match call_ipc_with_timeout(
+            endpoint,
+            "daemon_status",
+            Value::Object(Map::new()),
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => Some(
+                val.get("control_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            _ => None,
+        }
+    };
+    enrich_control_disabled_with_probe(err, allow_control, daemon_control_enabled)
 }
 
 async fn daemon_matches_trajectory_root(
@@ -9404,6 +9867,9 @@ fn run_upgrade_command(check: bool, target_version: Option<&str>, repo: &str) ->
         "homebrew" => "brew upgrade agent-iphone".to_string(),
         "cargo" => "cargo binstall agent-iphone || cargo install agent-iphone --locked".to_string(),
         "npm" => "npm install -g agent-iphone@latest".to_string(),
+        _ if cfg!(windows) => format!(
+            "cargo binstall agent-iphone --version {latest_ver}  # or download the Windows zip from https://github.com/{repo}/releases/tag/{tag}"
+        ),
         _ => format!(
             "curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/install.sh | sh -s -- --version {tag}"
         ),
@@ -9490,19 +9956,78 @@ fn run_upgrade_command(check: bool, target_version: Option<&str>, repo: &str) ->
     std::fs::write(&archive_path, &archive_bytes)?;
 
     let extract_status = if ext == "tar.gz" {
-        std::process::Command::new("tar")
-            .args(["-xzf"])
+        let mut cmd = std::process::Command::new("tar");
+        cmd.args(["-xzf"])
             .arg(&archive_path)
             .arg("-C")
             .arg(&tmp_dir)
-            .status()
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status()
+    } else if cfg!(windows) {
+        // Windows 10 1803+ and Windows 11 ship bsdtar (`tar.exe`), which extracts `.zip`
+        // archives natively without GNU `unzip`. Fall back to PowerShell `Expand-Archive`.
+        let mut tar_cmd = std::process::Command::new("tar");
+        tar_cmd
+            .args(["-xf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            tar_cmd.creation_flags(0x0800_0000);
+        }
+        match tar_cmd.status() {
+            Ok(st) if st.success() => Ok(st),
+            _ => {
+                let mut ps_cmd = std::process::Command::new("powershell");
+                ps_cmd
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &format!(
+                            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                            archive_path.display().to_string().replace('\'', "''"),
+                            tmp_dir.display().to_string().replace('\'', "''"),
+                        ),
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    ps_cmd.creation_flags(0x0800_0000);
+                }
+                ps_cmd.status()
+            }
+        }
     } else {
-        std::process::Command::new("unzip")
+        match std::process::Command::new("unzip")
             .arg("-q")
             .arg(&archive_path)
             .arg("-d")
             .arg(&tmp_dir)
             .status()
+        {
+            Ok(st) => Ok(st),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::process::Command::new("tar")
+                .args(["-xf"])
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&tmp_dir)
+                .status(),
+            Err(e) => Err(e),
+        }
     };
     let status =
         extract_status.map_err(|e| anyhow::anyhow!("Failed to extract {archive_name}: {e}"))?;
@@ -9535,6 +10060,22 @@ fn run_upgrade_command(check: bool, target_version: Option<&str>, repo: &str) ->
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&tmp_dst, std::fs::Permissions::from_mode(0o755));
             }
+            #[cfg(windows)]
+            {
+                // On Windows a running executable cannot be overwritten directly, but it can
+                // be renamed aside before moving the new binary into place.
+                let backup_dst = install_dir.join(format!("{bin_name}.old"));
+                let _ = std::fs::remove_file(&backup_dst);
+                if dst.exists() {
+                    let _ = std::fs::rename(&dst, &backup_dst);
+                }
+                if let Err(err) = std::fs::rename(&tmp_dst, &dst) {
+                    let _ = std::fs::rename(&backup_dst, &dst);
+                    return Err(err.into());
+                }
+                let _ = std::fs::remove_file(&backup_dst);
+            }
+            #[cfg(not(windows))]
             std::fs::rename(&tmp_dst, &dst)?;
             replaced.push(dst.display().to_string());
         }
@@ -10097,6 +10638,9 @@ mod daemon_hint_tests {
         let hint = envelope["hint"].as_str().expect("hint present");
         assert!(hint.contains("daemon"));
         assert!(hint.contains("--no-daemon"));
+        assert_eq!(envelope["details"]["gate"], "daemon_only");
+        assert_eq!(envelope["details"]["client_allow_control"], true);
+        assert_eq!(envelope["details"]["daemon_control_enabled"], false);
 
         // Without the flag the plain message is right: the caller really did not ask.
         let plain = CoreError::coded("CONTROL_DISABLED", "blocked");
@@ -10106,6 +10650,60 @@ mod daemon_hint_tests {
         // Unrelated errors are never rewritten.
         let other = CoreError::coded("TIMEOUT", "timed out");
         assert!(explain_read_only_daemon(other, true).to_json_envelope()["hint"].is_null());
+    }
+
+    #[test]
+    fn dual_boundary_control_disabled_enrichment_covers_all_four_gates() {
+        // 1. client_only: daemon allows control, CLI omitted --allow-control
+        let client_only = enrich_control_disabled_with_probe(
+            CoreError::coded("CONTROL_DISABLED", "blocked"),
+            false,
+            Some(true),
+        );
+        let env1 = client_only.to_json_envelope();
+        assert_eq!(env1["details"]["gate"], "client_only");
+        assert_eq!(env1["details"]["daemon_control_enabled"], true);
+        assert!(
+            env1["hint"]
+                .as_str()
+                .unwrap()
+                .contains("already has control enabled")
+        );
+
+        // 2. both: daemon read-only AND CLI omitted --allow-control
+        let both = enrich_control_disabled_with_probe(
+            CoreError::coded("CONTROL_DISABLED", "blocked"),
+            false,
+            Some(false),
+        );
+        let env2 = both.to_json_envelope();
+        assert_eq!(env2["details"]["gate"], "both");
+        assert_eq!(env2["details"]["daemon_control_enabled"], false);
+        let h2 = env2["hint"].as_str().unwrap();
+        assert!(h2.contains("daemon stop"));
+        assert!(h2.contains("--allow-control"));
+
+        // 3. client_no_daemon: no daemon reachable
+        let no_daemon = enrich_control_disabled_with_probe(
+            CoreError::coded("CONTROL_DISABLED", "blocked"),
+            false,
+            None,
+        );
+        let env3 = no_daemon.to_json_envelope();
+        assert_eq!(env3["details"]["gate"], "client_no_daemon");
+        assert_eq!(env3["details"]["daemon_running"], false);
+        assert!(
+            env3["hint"]
+                .as_str()
+                .unwrap()
+                .contains("AGENT_IPHONE_ALLOW_CONTROL=1")
+        );
+
+        // 4. Already-classified daemon_only error is never overwritten
+        let daemon_only =
+            explain_read_only_daemon(CoreError::coded("CONTROL_DISABLED", "blocked"), true);
+        let kept = enrich_control_disabled_with_probe(daemon_only, true, Some(false));
+        assert_eq!(kept.to_json_envelope()["details"]["gate"], "daemon_only");
     }
 }
 

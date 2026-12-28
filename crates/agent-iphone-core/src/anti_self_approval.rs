@@ -1928,9 +1928,11 @@ fn collect_ancestor_cmdlines_for_pid(start_pid: u32) -> CoreResult<Vec<(u32, Str
 
 #[cfg(target_os = "windows")]
 fn collect_ancestor_cmdlines_for_pid(start_pid: u32) -> CoreResult<Vec<(u32, String)>> {
+    use std::os::windows::process::CommandExt as _;
     let script = "Get-CimInstance Win32_Process | ForEach-Object { $c = if ($_.CommandLine) { $_.CommandLine } elseif ($_.ExecutablePath) { $_.ExecutablePath } else { $_.Name }; Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$c\" }";
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|_| {
             CoreError::with_details(

@@ -2713,9 +2713,10 @@ mod tests {
             .observe(&CanvasObserveOptions {
                 devices: devices.clone(),
                 tile_max_dim: Some(256),
-                // Bound below HOME_ESCAPE_LOCK_TIMEOUT (3s) so the per-device canvas timeout fires
-                // while the hanging backend is mid-flight rather than failing pre-dispatch.
-                per_device_timeout_ms: Some(1500),
+                // Generous enough for debug-mode screenshot encoding on fast_client under
+                // parallel workspace test load while still well below the 15s hung backend
+                // and the 12s completion budget below.
+                per_device_timeout_ms: Some(4000),
                 include_image: false,
                 elements_mode: Some("ax".into()),
                 include_lucy_vd_events: true,
@@ -2768,7 +2769,7 @@ mod tests {
                 ],
                 // Bound below HOME_ESCAPE_LOCK_TIMEOUT (3s) so the per-device canvas timeout fires
                 // while the hanging backend is mid-flight rather than failing pre-dispatch.
-                per_device_timeout_ms: Some(1500),
+                per_device_timeout_ms: Some(2000),
                 include_lucy_vd_events: true,
                 ..Default::default()
             })

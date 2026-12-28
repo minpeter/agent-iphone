@@ -1387,7 +1387,10 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                 .map_err(|e| {
                     ProtocolError::InvalidArgument(format!("Ogg write task failed: {e}"))
                 })??;
-            let status = Command::new("ffmpeg")
+            let mut ffmpeg = Command::new("ffmpeg");
+            #[cfg(windows)]
+            ffmpeg.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let status = ffmpeg
                 .args([
                     "-y",
                     "-hide_banner",
@@ -1468,7 +1471,10 @@ pub async fn transcode_dynamic_rtp_to_wav_0600(
                     .map_err(|e| {
                         ProtocolError::InvalidArgument(format!("Ogg write task failed: {e}"))
                     })??;
-                let status = Command::new("ffmpeg")
+                let mut ffmpeg = Command::new("ffmpeg");
+                #[cfg(windows)]
+                ffmpeg.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                let status = ffmpeg
                     .args([
                         "-y",
                         "-hide_banner",
@@ -1523,7 +1529,10 @@ async fn transcode_adts_file_to_wav(
     }
 
     // 2. `ffmpeg` fed the packetized `.adts.aac` container.
-    let status = Command::new("ffmpeg")
+    let mut ffmpeg = Command::new("ffmpeg");
+    #[cfg(windows)]
+    ffmpeg.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let status = ffmpeg
         .args([
             "-y",
             "-hide_banner",

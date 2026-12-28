@@ -25,6 +25,8 @@ jobs:
           set -euo pipefail
           sh -n scripts/install.sh
           bash -n scripts/install.sh
+          sh -n scripts/verify-release-assets.sh
+          bash -n scripts/verify-release-assets.sh
           python3 -m py_compile scripts/check-layers.py scripts/bench_suite.py
 
       - name: Run mock benchmark harness smoke check
@@ -43,7 +45,7 @@ jobs:
             platform: macos
           - name: Windows x86_64 (Named Pipe IPC + QuickJS)
             platform: windows
-    runs-on: ${{ (matrix.platform == 'linux' && (vars.RUNNER_LINUX || 'ubuntu-latest')) || (matrix.platform == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_WINDOWS || 'windows-latest') }}
+    runs-on: ${{ (matrix.platform == 'linux' && (vars.RUNNER_LINUX || 'ubuntu-latest')) || (matrix.platform == 'macos' && (vars.RUNNER_MACOS || 'macos-15')) || (vars.RUNNER_WINDOWS || 'windows-latest') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

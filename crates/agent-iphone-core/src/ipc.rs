@@ -439,10 +439,53 @@ pub async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Wait for a detached daemon termination signal (`SIGINT` or `SIGTERM` on Unix; `Ctrl+C` on
+/// non-Unix) while keeping a `SIGHUP` handler installed on Unix so closing the originating
+/// terminal or SSH session cannot kill a daemon spawned via `process_group(0)` (e.g. macOS
+/// hosts without `setsid`).
+pub async fn wait_for_detached_daemon_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        // Keep the `SIGHUP` stream alive for the entire daemon lifetime so Tokio's installed
+        // signal handler ignores hangup instead of terminating the process.
+        let _sighup_ignore = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Run the Unix domain socket JSON-RPC 2.0 daemon until `SIGTERM`, `SIGINT`, or `SIGHUP`.
 #[cfg(unix)]
 pub async fn serve_ipc(endpoint: PathBuf, dispatcher: Arc<dyn RpcDispatcher>) -> CoreResult<()> {
     serve_ipc_until(endpoint, dispatcher, wait_for_shutdown_signal()).await
+}
+
+/// Run the Unix domain socket JSON-RPC 2.0 daemon in detached mode (ignoring `SIGHUP`)
+/// until `SIGTERM` or `SIGINT`.
+#[cfg(unix)]
+pub async fn serve_ipc_detached(
+    endpoint: PathBuf,
+    dispatcher: Arc<dyn RpcDispatcher>,
+) -> CoreResult<()> {
+    serve_ipc_until(
+        endpoint,
+        dispatcher,
+        wait_for_detached_daemon_shutdown_signal(),
+    )
+    .await
 }
 
 /// Run the Unix domain socket JSON-RPC 2.0 daemon until `shutdown` resolves, then cancel all
@@ -573,9 +616,20 @@ pub async fn call_ipc_with_timeout(
 
 #[cfg(windows)]
 pub async fn serve_ipc(endpoint: PathBuf, dispatcher: Arc<dyn RpcDispatcher>) -> CoreResult<()> {
-    serve_ipc_until(endpoint, dispatcher, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    serve_ipc_until(endpoint, dispatcher, wait_for_shutdown_signal()).await
+}
+
+/// Run the Windows Named Pipe JSON-RPC 2.0 daemon in detached mode until `Ctrl+C`.
+#[cfg(windows)]
+pub async fn serve_ipc_detached(
+    endpoint: PathBuf,
+    dispatcher: Arc<dyn RpcDispatcher>,
+) -> CoreResult<()> {
+    serve_ipc_until(
+        endpoint,
+        dispatcher,
+        wait_for_detached_daemon_shutdown_signal(),
+    )
     .await
 }
 
@@ -590,7 +644,13 @@ where
 {
     use tokio::net::windows::named_pipe::ServerOptions;
     let pipe_name = endpoint.to_string_lossy().to_string();
-    let mut server = ServerOptions::new().create(&pipe_name)?;
+    // Enforce single-owner local Named Pipe binding:
+    // - `first_pipe_instance(true)` fails closed if another daemon already owns `pipe_name`.
+    // - `reject_remote_clients(true)` blocks SMB/network clients (matching Unix `0600` locality).
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&pipe_name)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
@@ -605,8 +665,11 @@ where
         }
         let connected = server;
         // Pre-create the next Named Pipe instance before spawning so consecutive clients
-        // never hit a gap between accepted connections.
-        server = ServerOptions::new().create(&pipe_name)?;
+        // never hit a gap between accepted connections. Do NOT set `first_pipe_instance(true)`
+        // here because `connected` still holds the existing pipe instance open.
+        server = ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(&pipe_name)?;
         let disp = Arc::clone(&dispatcher);
         let rx = shutdown_rx.clone();
         tasks.spawn(async move {
@@ -636,17 +699,26 @@ pub async fn call_ipc_with_timeout(
     const ERROR_PIPE_BUSY: i32 = 231;
 
     let pipe_name = endpoint.to_string_lossy().to_string();
-    let client = {
-        let mut attempts = 0usize;
-        loop {
-            match ClientOptions::new().open(&pipe_name) {
-                Ok(c) => break c,
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
-                    attempts += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let total_deadline = tokio::time::Instant::now() + timeout;
+    let connect_deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(5));
+    let client = loop {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let now = tokio::time::Instant::now();
+                if now >= connect_deadline {
+                    return Err(CoreError::coded(
+                        "IPC_TIMEOUT",
+                        format!(
+                            "Timed out waiting for busy daemon pipe {} for '{method}'",
+                            endpoint.display()
+                        ),
+                    ));
                 }
-                Err(e) => return Err(e.into()),
+                let wait = (connect_deadline - now).min(Duration::from_millis(20));
+                tokio::time::sleep(wait).await;
             }
+            Err(e) => return Err(e.into()),
         }
     };
     let (read_half, mut write_half) = tokio::io::split(client);
@@ -660,7 +732,8 @@ pub async fn call_ipc_with_timeout(
     raw.push('\n');
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    let io_res = tokio::time::timeout(timeout, async {
+    let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let io_res = tokio::time::timeout(remaining, async {
         write_half.write_all(raw.as_bytes()).await?;
         write_half.flush().await?;
         let n = reader.read_line(&mut line).await?;

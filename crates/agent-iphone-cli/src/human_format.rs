@@ -90,14 +90,37 @@ pub fn format_human_error(err: &CoreError, lang: Lang) -> String {
     }
 
     let mut out = format!("[{}] {}: {}", lang.t("ERROR", "오류"), code, message);
-    if let Some(h) = hint {
+    if code == "CONTROL_DISABLED" && lang == Lang::Ko {
+        let gate = env
+            .get("details")
+            .and_then(|d| d.get("gate"))
+            .and_then(Value::as_str);
+        let ko_hint = match gate {
+            Some("daemon_only") => {
+                "제어 권한은 데몬과 CLI 양쪽 경계에서 모두 확인합니다. CLI에는 `--allow-control`을 전달했지만 실행 중인 데몬이 읽기 전용으로 시작되었습니다. `agent-iphone daemon stop && agent-iphone --allow-control daemon start --detach`로 데몬을 재시작하거나, 이번 명령만 `--no-daemon`으로 우회하세요."
+            }
+            Some("client_only") => {
+                "제어 권한은 데몬과 CLI 양쪽 경계에서 모두 확인합니다. 실행 중인 데몬에는 이미 제어 권한이 켜져 있지만 이번 CLI 호출이 읽기 전용입니다. 이 명령에 `--allow-control`을 추가하거나 `AGENT_IPHONE_ALLOW_CONTROL=1`을 설정하세요."
+            }
+            Some("both") => {
+                "제어 권한은 데몬과 CLI 양쪽 경계에서 모두 확인하며 현재 둘 다 읽기 전용입니다. `agent-iphone daemon stop && agent-iphone --allow-control daemon start --detach`로 데몬을 재시작하고, 제어 명령에도 `--allow-control`(또는 `AGENT_IPHONE_ALLOW_CONTROL=1`)을 함께 전달하세요."
+            }
+            Some("client_no_daemon") | None => {
+                "`--allow-control` 플래그를 추가하거나 `AGENT_IPHONE_ALLOW_CONTROL=1`을 설정하세요. 백그라운드 데몬을 사용할 때는 데몬 시작과 제어 CLI 호출 양쪽 모두 `--allow-control`이 필요합니다."
+            }
+            Some(_) => hint.unwrap_or(
+                "`--allow-control` 플래그를 추가하거나 `AGENT_IPHONE_ALLOW_CONTROL=1`을 설정하세요.",
+            ),
+        };
+        out.push_str(&format!("\n  해결 방법: {ko_hint}"));
+    } else if let Some(h) = hint {
         out.push_str(&format!("\n  {}: {}", lang.t("Hint", "해결 방법"), h));
     } else if code == "CONTROL_DISABLED" {
         out.push_str(&format!(
             "\n  {}: {}",
             lang.t("Hint", "해결 방법"),
             lang.t(
-                "Pass --allow-control or set AGENT_IPHONE_ALLOW_CONTROL=1.",
+                "Pass --allow-control or set AGENT_IPHONE_ALLOW_CONTROL=1 (both the daemon and mutating CLI calls require it).",
                 "--allow-control 플래그를 추가하거나 AGENT_IPHONE_ALLOW_CONTROL=1을 설정하세요.",
             )
         ));
@@ -606,5 +629,26 @@ mod tests {
         let ko_mr = format_human_error(&mr_err, Lang::Ko);
         assert!(ko_mr.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
         assert!(ko_mr.contains("--reason"));
+
+        for (gate, expected_ko) in [
+            ("daemon_only", "실행 중인 데몬이 읽기 전용"),
+            ("client_only", "데몬에는 이미 제어 권한이 켜져"),
+            ("both", "현재 둘 다 읽기 전용"),
+            ("client_no_daemon", "양쪽 모두 `--allow-control`"),
+        ] {
+            let err = CoreError::with_details(
+                "CONTROL_DISABLED",
+                "blocked",
+                Some("English hint".into()),
+                serde_json::json!({ "gate": gate }),
+            );
+            let ko_out = format_human_error(&err, Lang::Ko);
+            assert!(
+                ko_out.contains(expected_ko),
+                "gate={gate} expected {expected_ko:?}, got: {ko_out}"
+            );
+            let en_out = format_human_error(&err, Lang::En);
+            assert!(en_out.contains("English hint"));
+        }
     }
 }

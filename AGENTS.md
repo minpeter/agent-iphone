@@ -9,6 +9,8 @@ Instructions for coding agents working in this repository.
 - **Single human halt latch**: Keep `agent-iphone stop` / `agent-iphone resume` (`OPERATOR_ONLY`) as the sole manual halt mechanism. Never re-introduce automatic `HardwareKillSwitch` or `HIDInputQuarantine` latches.
 - **HID & capture invariants**: Keep `AudioOnly` as the default HID gate (`UIScreen.main.isCaptured == false`). Never auto-retry on `outcome: "unknown"`, and do not hardcode default financial-app blocklists (opt-in via env/config only).
 - **Unsafe budget**: Do not add new `unsafe` code outside the existing allowlisted FFI files (`check-layers.py` enforces this).
+- **Detached daemon & subprocess hygiene**: Isolate Windows `daemon start --detach` stdio via `windows-spawn` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `NO_WINDOW | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB` with `ERROR_ACCESS_DENIED` fallback); gate `setsid` strictly under `#[cfg(unix)]` with `process_group(0)` + `SIGHUP`-ignore fallback; never combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`; keep `daemon stop` helpers silent (`Stdio::null()`) and background Windows helpers using `CREATE_NO_WINDOW` (`check-layers.py` and `detached_pipe_eof` enforce this).
+- **Dual control-gate & doc parity**: Daemon and CLI/MCP enforce `--allow-control` (`AGENT_IPHONE_ALLOW_CONTROL=1`) independently; preserve structured `CONTROL_DISABLED` `details.gate` diagnostics and never document unimplemented environment variables.
 - **MCP payload contract**: Keep `agent-iphone-mcp` `tools/call` responses compact single-line JSON (`serde_json::to_string`, zero newlines).
 
 ## Local Verification Gates
@@ -33,18 +35,26 @@ When asked to release a new version `vX.Y.Z`, execute **every step below as one 
    - Run all local verification gates above (plus `cargo publish --dry-run --workspace` when modifying crate manifests/packaging).
 3. **Merge to `main`**:
    - Open or update the PR, squash-merge into `main`, and `git fetch origin main --tags`.
-4. **Git Tag & GitHub Release**:
+4. **Git Tag & Draft-First GitHub Release (Zero Empty Releases)**:
    - Create and push an annotated tag on the merged `origin/main` commit:
      ```bash
      git tag -a vX.Y.Z origin/main -m "Release agent-iphone vX.Y.Z"
      git push origin vX.Y.Z
      ```
-   - Create the GitHub Release immediately with curated release notes from `CHANGELOG.md`:
+   - Create the GitHub Release as a **draft** (`--draft --verify-tag`) with curated notes from `CHANGELOG.md` (never publish an empty `Latest` release before binaries exist):
      ```bash
-     gh release create vX.Y.Z --repo minpeter/agent-iphone --title "agent-iphone vX.Y.Z" --notes-file <notes.md>
+     gh release create vX.Y.Z --repo minpeter/agent-iphone --draft --verify-tag --title "agent-iphone vX.Y.Z" --notes-file <notes.md>
      ```
-   - Pushing `v*` triggers `.github/workflows/release.yml`, which builds all 5 targets (`darwin-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, `windows-arm64`) + `SHA256SUMS` and attaches them to the release (`gh release upload --clobber`).
-5. **`crates.io` Workspace Publish** *(Mandatory part of every release)*:
+   - Pushing `v*` triggers `.github/workflows/release.yml`, which builds all 5 targets (`darwin-arm64` native `macos-15` with `macos-15-intel` cross-compile fallback, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, `windows-arm64`) + `SHA256SUMS`, preserves partial uploads, verifies digests, and atomically promotes `--draft=false` only when 5/5 archives + `SHA256SUMS` pass.
+   - **Hard Release Gate**: Before marking the release done or publishing to `crates.io`, confirm all 5 archives + `SHA256SUMS` are live and published:
+     ```bash
+     sh scripts/verify-release-assets.sh vX.Y.Z --repo minpeter/agent-iphone --require-published
+     ```
+     If any target failed or was starved, backfill only the missing target(s) without rebuilding the rest:
+     ```bash
+     gh workflow run release.yml --repo minpeter/agent-iphone --ref main -f tag=vX.Y.Z -f targets=<missing_csv>
+     ```
+5. **`crates.io` Workspace Publish** *(Mandatory part of every release — run ONLY after Step 4 `verify-release-assets.sh --require-published` passes so `cargo-binstall` never resolves a version without release binaries)*:
    - Publish all 6 workspace crates in topological order (`agent-iphone-mux`, `agent-iphone-vision`, `agent-iphone-protocol`, `agent-iphone-core`, `agent-iphone-mcp`, `agent-iphone`) from a clean tree:
      ```bash
      cargo publish --workspace --dry-run

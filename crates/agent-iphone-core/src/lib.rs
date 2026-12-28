@@ -220,7 +220,8 @@ pub use ipc::{
     DaemonConfig, IDLE_KEEP_AWAKE_TIMEOUT_ENV, IDLE_STREAM_TIMEOUT_ENV, OPERATOR_UID_ENV,
     PeerCredentials, RpcDispatcher, RpcRequest, RpcResponse, SOCKET_ENV_VAR, call_ipc,
     call_ipc_with_timeout, default_ipc_endpoint, is_daemon_unreachable, recommended_ipc_timeout,
-    serve_ipc, serve_ipc_until, wait_for_shutdown_signal,
+    serve_ipc, serve_ipc_detached, serve_ipc_until, wait_for_detached_daemon_shutdown_signal,
+    wait_for_shutdown_signal,
 };
 pub use journal::{
     ActionEffect, DEFAULT_JOURNAL_CAPACITY, ExecutionJournal, JournalEntry, SESSION_TAINT_FILENAME,

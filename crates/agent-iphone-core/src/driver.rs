@@ -221,11 +221,14 @@ pub fn probe_adb_available() -> bool {
     let Some(bin) = resolve_adb_binary() else {
         return false;
     };
-    StdCommand::new(bin)
-        .arg("version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut cmd = StdCommand::new(bin);
+    cmd.arg("version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 /// Probe whether `xcrun simctl` is installed and runnable on this host (macOS only).
@@ -474,6 +477,8 @@ impl SubprocessRunner for TokioSubprocessRunner {
     ) -> CoreResult<SubprocessOutput> {
         let mut cmd = tokio::process::Command::new(program);
         cmd.kill_on_drop(true).args(args);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if !env.is_empty() {
             cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
@@ -521,6 +526,8 @@ impl SubprocessRunner for TokioSubprocessRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if !env.is_empty() {
             cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
@@ -5030,6 +5037,8 @@ impl PhoneBackend for AndroidAdbDriver {
             None
         } else {
             let mut cmd = tokio::process::Command::new(&self.adb_bin);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             if let Some(ref serial) = self.serial {
                 cmd.args(["-s", serial.as_str()]);
             }

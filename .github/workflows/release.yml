@@ -10,60 +10,149 @@ on:
         description: "Existing vX.Y.Z tag to build and package"
         required: true
         type: string
+      targets:
+        description: "Comma-separated subset of targets (darwin-arm64,linux-x86_64,linux-arm64,windows-x86_64,windows-arm64) or 'all'"
+        required: false
+        default: "all"
+        type: string
+      promote_draft:
+        description: "Promote a draft release to published once all 5 archives + SHA256SUMS verify"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  plan:
+    name: Plan Release Matrix
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      should_run: ${{ steps.plan.outputs.should_run }}
+      build_darwin: ${{ steps.plan.outputs.build_darwin }}
+      has_linux_windows: ${{ steps.plan.outputs.has_linux_windows }}
+      linux_windows_matrix: ${{ steps.plan.outputs.linux_windows_matrix }}
+      promote_draft: ${{ steps.plan.outputs.promote_draft }}
+    steps:
+      - name: Resolve release tag and target matrix
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_PROMOTE_DRAFT: ${{ inputs.promote_draft }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_dispatch":
+              tag = os.environ.get("INPUT_TAG", "").strip()
+              should_run = True
+              raw_targets = os.environ.get("INPUT_TARGETS", "all").strip() or "all"
+              promote_draft = os.environ.get("INPUT_PROMOTE_DRAFT", "true").strip().lower() != "false"
+          else:
+              tag = os.environ.get("REF_NAME", "").strip()
+              ref = os.environ.get("REF", "")
+              should_run = ref.startswith("refs/tags/v") and "python-final" not in tag
+              raw_targets = "all"
+              promote_draft = True
+
+          if should_run and not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?", tag):
+              print(f"ERROR: Invalid release tag format: {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          all_non_darwin = [
+              {
+                  "artifact_id": "linux-x86_64",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "build_mode": "native",
+                  "cargo_features": "--features onnx",
+                  "ext": "tar.gz",
+                  "bin_ext": "",
+              },
+              {
+                  "artifact_id": "linux-arm64",
+                  "target": "aarch64-unknown-linux-gnu",
+                  "build_mode": "linux-cross",
+                  "cargo_features": "--features onnx",
+                  "ext": "tar.gz",
+                  "bin_ext": "",
+              },
+              {
+                  "artifact_id": "windows-x86_64",
+                  "target": "x86_64-pc-windows-msvc",
+                  "build_mode": "xwin",
+                  "cargo_features": "--features onnx",
+                  "ext": "zip",
+                  "bin_ext": ".exe",
+              },
+              {
+                  "artifact_id": "windows-arm64",
+                  "target": "aarch64-pc-windows-msvc",
+                  "build_mode": "xwin",
+                  "cargo_features": "--features onnx",
+                  "ext": "zip",
+                  "bin_ext": ".exe",
+              },
+          ]
+          valid_ids = {"darwin-arm64"} | {item["artifact_id"] for item in all_non_darwin}
+
+          if raw_targets.lower() == "all":
+              selected = valid_ids
+          else:
+              selected = {t.strip() for t in raw_targets.split(",") if t.strip()}
+              unknown = sorted(selected - valid_ids)
+              if unknown or not selected:
+                  print(
+                      f"ERROR: Unknown or empty targets {raw_targets!r}; allowed: {sorted(valid_ids)}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          non_darwin = [item for item in all_non_darwin if item["artifact_id"] in selected]
+          build_darwin = "darwin-arm64" in selected
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"should_run={'true' if should_run else 'false'}\n")
+              fh.write(f"build_darwin={'true' if build_darwin else 'false'}\n")
+              fh.write(f"has_linux_windows={'true' if bool(non_darwin) else 'false'}\n")
+              fh.write(f"linux_windows_matrix={json.dumps(non_darwin, separators=(',', ':'))}\n")
+              fh.write(f"promote_draft={'true' if promote_draft else 'false'}\n")
+          PY
+
+  build-linux-windows:
     name: Build ${{ matrix.artifact_id }} (${{ matrix.target }})
+    needs: plan
+    if: ${{ needs.plan.outputs.should_run == 'true' && needs.plan.outputs.has_linux_windows == 'true' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - artifact_id: darwin-arm64
-            target: aarch64-apple-darwin
-            runner_kind: macos
-            build_mode: native
-            cargo_features: "--features onnx"
-            ext: tar.gz
-            bin_ext: ""
-          - artifact_id: linux-x86_64
-            target: x86_64-unknown-linux-gnu
-            runner_kind: linux
-            build_mode: native
-            cargo_features: "--features onnx"
-            ext: tar.gz
-            bin_ext: ""
-          - artifact_id: linux-arm64
-            target: aarch64-unknown-linux-gnu
-            runner_kind: linux
-            build_mode: linux-cross
-            cargo_features: "--features onnx"
-            ext: tar.gz
-            bin_ext: ""
-          - artifact_id: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            runner_kind: linux
-            build_mode: xwin
-            cargo_features: "--features onnx"
-            ext: zip
-            bin_ext: ".exe"
-          - artifact_id: windows-arm64
-            target: aarch64-pc-windows-msvc
-            runner_kind: linux
-            build_mode: xwin
-            cargo_features: "--features onnx"
-            ext: zip
-            bin_ext: ".exe"
-    runs-on: ${{ (matrix.runner_kind == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_LINUX || 'ubuntu-latest') }}
+        include: ${{ fromJSON(needs.plan.outputs.linux_windows_matrix) }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -126,12 +215,16 @@ jobs:
 
       - name: Package release archive
         shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          NAME="agent-iphone-${TAG}-${{ matrix.artifact_id }}"
-          BIN_DIR="target/${{ matrix.target }}/release"
-          BIN_EXT="${{ matrix.bin_ext }}"
+          NAME="agent-iphone-${TAG}-${ARTIFACT_ID}"
+          BIN_DIR="target/${TARGET}/release"
 
           mkdir -p "dist/${NAME}"
           cp "${BIN_DIR}/agent-iphone${BIN_EXT}" "dist/${NAME}/"
@@ -141,7 +234,7 @@ jobs:
             cp SKILL.md "dist/${NAME}/"
           fi
 
-          if [[ "${{ matrix.ext }}" == "tar.gz" ]]; then
+          if [[ "${EXT}" == "tar.gz" ]]; then
             tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           else
             if command -v zip >/dev/null 2>&1; then
@@ -160,7 +253,7 @@ jobs:
           ' "dist/${NAME}" "dist/${NAME}.zip"
             fi
           fi
-          ls -lh "dist/${NAME}.${{ matrix.ext }}"
+          ls -lh "dist/${NAME}.${EXT}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -168,22 +261,170 @@ jobs:
           path: dist/*.${{ matrix.ext }}
           if-no-files-found: error
 
-  publish:
-    needs: build
-    if: (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'python-final')) || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+  build-darwin-primary:
+    name: Build darwin-arm64 (native macos-15)
+    needs: plan
+    if: ${{ needs.plan.outputs.should_run == 'true' && needs.plan.outputs.build_darwin == 'true' }}
+    runs-on: ${{ vars.RUNNER_MACOS || 'macos-15' }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7
         with:
-          path: dist
-          merge-multiple: true
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
 
-      - name: Verify all 5 target archives & generate SHA256SUMS
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-darwin-arm64-primary-aarch64-apple-darwin
+
+      - name: Build native darwin-arm64 release binaries
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          cd dist
+          cargo build --release --locked --features onnx --target aarch64-apple-darwin -p agent-iphone --bins
+
+      - name: Verify Mach-O arm64 slice & package release archive
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/aarch64-apple-darwin/release"
+          for bin in agent-iphone agent-iphone-mcp; do
+            archs="$(lipo -archs "${BIN_DIR}/${bin}")"
+            echo "${bin} Mach-O archs: ${archs}"
+            [[ "${archs}" == "arm64" ]] || { echo "ERROR: Expected arm64 for ${bin}, got ${archs}" >&2; exit 1; }
+          done
+
+          NAME="agent-iphone-${TAG}-darwin-arm64"
+          mkdir -p "dist/${NAME}"
+          cp "${BIN_DIR}/agent-iphone" "dist/${NAME}/"
+          cp "${BIN_DIR}/agent-iphone-mcp" "dist/${NAME}/"
+          cp LICENSE LICENSE-MIT THIRD_PARTY_NOTICES README.md "dist/${NAME}/"
+          if [[ -f SKILL.md ]]; then
+            cp SKILL.md "dist/${NAME}/"
+          fi
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-darwin-arm64-primary
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-darwin-fallback:
+    name: Build darwin-arm64 (cross fallback on macos-15-intel)
+    needs: [plan, build-darwin-primary]
+    # Explicit status check overrides GHA's implicit `success()` wrapper so macOS arm64
+    # runner-acquisition cancellations automatically trigger the Intel cross-compile fallback,
+    # while `!cancelled()` prevents running on manual workflow cancellation.
+    if: >-
+      ${{
+        !cancelled()
+        && needs.plan.result == 'success'
+        && needs.plan.outputs.should_run == 'true'
+        && needs.plan.outputs.build_darwin == 'true'
+        && (needs.build-darwin-primary.result == 'cancelled' || needs.build-darwin-primary.result == 'failure')
+      }}
+    runs-on: ${{ vars.RUNNER_MACOS_FALLBACK || 'macos-15-intel' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-darwin-arm64-fallback-aarch64-apple-darwin
+
+      - name: Cross-build darwin-arm64 release binaries using Apple SDK clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export SDKROOT
+          export MACOSX_DEPLOYMENT_TARGET=12.0
+          export CMAKE_OSX_ARCHITECTURES=arm64
+          export CC_aarch64_apple_darwin="$(xcrun --find clang)"
+          export CXX_aarch64_apple_darwin="$(xcrun --find clang++)"
+          export AR_aarch64_apple_darwin="$(xcrun --find ar)"
+          export CFLAGS_aarch64_apple_darwin="-arch arm64 -isysroot ${SDKROOT} -mmacosx-version-min=12.0"
+          export CXXFLAGS_aarch64_apple_darwin="-arch arm64 -isysroot ${SDKROOT} -mmacosx-version-min=12.0"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin="--target=arm64-apple-macos12.0 -isysroot ${SDKROOT}"
+          cargo build --release --locked --features onnx --target aarch64-apple-darwin -p agent-iphone --bins
+
+      - name: Verify cross-built Mach-O arm64 slice & package release archive
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/aarch64-apple-darwin/release"
+          for bin in agent-iphone agent-iphone-mcp; do
+            archs="$(lipo -archs "${BIN_DIR}/${bin}")"
+            echo "${bin} Mach-O archs: ${archs}"
+            [[ "${archs}" == "arm64" ]] || { echo "ERROR: Expected arm64 for ${bin}, got ${archs}" >&2; exit 1; }
+          done
+
+          NAME="agent-iphone-${TAG}-darwin-arm64"
+          mkdir -p "dist/${NAME}"
+          cp "${BIN_DIR}/agent-iphone" "dist/${NAME}/"
+          cp "${BIN_DIR}/agent-iphone-mcp" "dist/${NAME}/"
+          cp LICENSE LICENSE-MIT THIRD_PARTY_NOTICES README.md "dist/${NAME}/"
+          if [[ -f SKILL.md ]]; then
+            cp SKILL.md "dist/${NAME}/"
+          fi
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-darwin-arm64-fallback
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Upload, Verify & Promote GitHub Release
+    needs: [plan, build-linux-windows, build-darwin-primary, build-darwin-fallback]
+    # Run even when a build leg fails so completed target archives are preserved on the
+    # draft release (never discarded) and the workflow reports exact backfill instructions.
+    if: >-
+      ${{
+        !cancelled()
+        && needs.plan.result == 'success'
+        && needs.plan.outputs.should_run == 'true'
+      }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout workflow tooling scripts
+        uses: actions/checkout@v7
+
+      - name: Download all completed target artifacts from this run
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload built assets, verify completeness & promote draft atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
+          PROMOTE_DRAFT: ${{ needs.plan.outputs.promote_draft }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
 
           EXPECTED=(
             "agent-iphone-${TAG}-darwin-arm64.tar.gz"
@@ -193,30 +434,79 @@ jobs:
             "agent-iphone-${TAG}-windows-arm64.zip"
           )
 
+          # 1. Ensure a GitHub Release exists (create as DRAFT so empty ghost releases never go public).
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "Using existing GitHub Release for ${TAG}."
+          else
+            echo "Creating draft GitHub Release for ${TAG}..."
+            gh release create "${TAG}" \
+              --repo "${REPO}" \
+              --draft \
+              --verify-tag \
+              --title "agent-iphone ${TAG}" \
+              --generate-notes
+          fi
+
+          # 2. Upload every archive built in this run immediately so partial work is preserved.
+          shopt -s nullglob
+          BUILT_FILES=(dist/*.tar.gz dist/*.zip)
+          shopt -u nullglob
+          if [[ "${#BUILT_FILES[@]}" -gt 0 ]]; then
+            echo "Uploading ${#BUILT_FILES[@]} newly built archive(s) to ${TAG}..."
+            gh release upload "${TAG}" "${BUILT_FILES[@]}" --repo "${REPO}" --clobber
+          else
+            echo "No new archives were produced by this run."
+          fi
+
+          # 3. For target-selective backfills or partial retries, pull any already-uploaded
+          #    expected archives from the release so SHA256SUMS covers all 5 targets.
+          MISSING_TARGETS=()
           for archive in "${EXPECTED[@]}"; do
-            if [[ ! -f "${archive}" ]]; then
-              echo "ERROR: Missing expected release archive: ${archive}" >&2
-              exit 1
+            if [[ ! -f "dist/${archive}" ]]; then
+              gh release download "${TAG}" --repo "${REPO}" -p "${archive}" -D dist >/dev/null 2>&1 || true
+            fi
+            if [[ ! -s "dist/${archive}" ]]; then
+              target_id="${archive#agent-iphone-${TAG}-}"
+              target_id="${target_id%.tar.gz}"
+              target_id="${target_id%.zip}"
+              MISSING_TARGETS+=("${target_id}")
             fi
           done
 
-          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS
-          sha256sum -c SHA256SUMS
-          cat SHA256SUMS
+          if [[ "${#MISSING_TARGETS[@]}" -gt 0 ]]; then
+            MISSING_CSV="$(IFS=,; echo "${MISSING_TARGETS[*]}")"
+            {
+              echo "### Incomplete Release Assets for \`${TAG}\`"
+              echo ""
+              echo "Completed archives were uploaded and preserved on the release, but the following target(s) are still missing:"
+              echo "- Missing targets: \`${MISSING_CSV}\`"
+              echo ""
+              echo "Draft release was **not** promoted. Re-run only the missing target(s) with:"
+              echo '```bash'
+              echo "gh workflow run release.yml --repo ${REPO} --ref main -f tag=${TAG} -f targets=${MISSING_CSV}"
+              echo '```'
+            } >>"${GITHUB_STEP_SUMMARY}"
+            echo "ERROR: Missing expected archive(s) for ${TAG}: ${MISSING_CSV}" >&2
+            echo "Backfill command: gh workflow run release.yml --repo ${REPO} --ref main -f tag=${TAG} -f targets=${MISSING_CSV}" >&2
+            exit 1
+          fi
 
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          REPO="${{ github.repository }}"
-          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --repo "${REPO}" --clobber
-          else
-            gh release create "${TAG}" dist/* \
-              --repo "${REPO}" \
-              --title "agent-iphone ${TAG}" \
-              --generate-notes
+          # 4. Generate canonical SHA256SUMS over all 5 verified archives and upload it.
+          (
+            cd dist
+            LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+          gh release upload "${TAG}" dist/SHA256SUMS --repo "${REPO}" --clobber
+
+          # 5. Verify uploaded release assets + SHA256SUMS digests via GitHub Release API.
+          sh scripts/verify-release-assets.sh "${TAG}" --repo "${REPO}"
+
+          # 6. Atomically promote draft -> published only after 5/5 archives + SHA256SUMS pass.
+          IS_DRAFT="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq '.isDraft')"
+          if [[ "${IS_DRAFT}" == "true" && "${PROMOTE_DRAFT}" == "true" ]]; then
+            echo "All 5 archives + SHA256SUMS verified; promoting draft release ${TAG} to published..."
+            gh release edit "${TAG}" --repo "${REPO}" --draft=false
+            sh scripts/verify-release-assets.sh "${TAG}" --repo "${REPO}" --require-published
           fi

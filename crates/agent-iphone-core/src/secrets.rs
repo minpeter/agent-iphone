@@ -336,6 +336,8 @@ impl SecretCommandRunner for TokioSecretCommandRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }

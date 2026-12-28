@@ -137,6 +137,13 @@ PRODUCTION_STUB_RULES: list[dict[str, Any]] = [
         "description": "ONNX models must use live commit-pinned SHA-256 URLs, not 404 placeholder",
         "pattern": re.compile(r"releases/download/vision-models-v1"),
     },
+    {
+        "id": "no_hardcoded_sensitive_app_blocklist",
+        "description": "Hardcoded OS-auth/sensitive-app blocklists in fill_secret are forbidden",
+        "pattern": re.compile(
+            r"\bALWAYS_BLOCKED_" + r"IOS_AUTH_BUNDLES\b|\"BLOCKED_" + r"SENSITIVE_APP\""
+        ),
+    },
 ]
 
 

@@ -12,14 +12,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_iphone_protocol::{
-    ActiveAlertInfo, AlertButtonKind, AppInfoEntry, AxAction, AxElement, AxScreen,
+    ActiveAlertInfo, AlertButtonKind, AppInfoEntry, AxAction, AxElement, AxProbeSignal, AxScreen,
     ClipboardContent, ConnectionConfig, DEFAULT_INPUT_READBACK_TIMEOUT, DEFAULT_TAP_HOLD_SECS,
-    DarwinPushEvent, DdiMountMechanism, DeviceClass, DiscoveredDevice, FileDomain, FileTransport,
+    DarwinPushEvent, DarwinPushSnapshot, DdiMountMechanism, DeviceClass, DiscoveredDevice,
+    DisplayAodState, EffectiveLockClassification, EffectiveLockInputs, FileDomain, FileTransport,
     HardwareButton, IconEntry, InputOutcome, InputWarning, InputWarningCode, IosOsVersion,
     LiveActivityInfo, LoopbackVpnDescriptor, MAX_TAP_HOLD_SECS, MAX_TRAFFIC_CAPTURE_PACKETS,
     MitmCertificateAuthority, MitmProxyConfig, MitmProxyHandle, MitmTrafficProxy, RowAnchorRef,
     SavedWifiEndpoint, SignIpaOptions, SigningIdentity, SliderConfig, SliderController,
-    SliderOrientation, SliderStepAction, SyslogFilter, TransportStrategy, classify_lock_from_ax,
+    SliderOrientation, SliderStepAction, SyslogFilter, TransportStrategy,
+    classify_effective_lock_state, classify_lock_from_ax,
     ddi::{
         discover_personalized_ddi_assets, ensure_auto_ddi_bundle_for_build,
         is_cryptex1_build_manifest,
@@ -840,6 +842,12 @@ struct ClientState {
     last_observation_at: Option<Instant>,
     last_geometry: Option<ScreenGeometry>,
     last_device_info: Option<agent_iphone_protocol::PhysicalDeviceInfo>,
+    last_device_info_at: Option<Instant>,
+    last_aod_state: DisplayAodState,
+    last_aod_state_at: Option<Instant>,
+    last_darwin_push: Option<DarwinPushSnapshot>,
+    last_password_protected: Option<bool>,
+    last_lock_observed_at: Option<Instant>,
     last_udid: Option<String>,
     last_foreground_bundle: Option<String>,
     last_ax_elements: Vec<AxElement>,
@@ -1033,10 +1041,91 @@ impl PhoneClient {
             .clone()
             .filter(|u| !u.trim().is_empty() && u.trim() != "default")
             .or_else(|| {
+                self.connection_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.udid.clone())
+                    .filter(|u| !u.trim().is_empty() && u.trim() != "default")
+            })
+            .or_else(|| {
                 self.backend
                     .known_udid()
                     .filter(|u| !u.trim().is_empty() && u.trim() != "default")
             })
+    }
+
+    /// Update cached AOD / Darwin push / `PasswordProtected` telemetry used by the
+    /// fail-closed preflight lock gate (`ensure_input_unlocked_with_preflight`).
+    pub async fn update_cached_lock_telemetry(
+        &self,
+        aod_state: DisplayAodState,
+        darwin_push: Option<DarwinPushSnapshot>,
+        password_protected: Option<bool>,
+    ) {
+        let mut st = self.state.lock().await;
+        if aod_state != DisplayAodState::Unknown {
+            st.last_aod_state = aod_state;
+            st.last_aod_state_at = Some(Instant::now());
+            if aod_state.is_non_interactive() {
+                st.last_lock_observed_at = Some(Instant::now());
+            } else if aod_state == DisplayAodState::Active {
+                st.last_lock_observed_at = None;
+            }
+        }
+        if let Some(push) = darwin_push {
+            if push.aod_state != DisplayAodState::Unknown {
+                st.last_aod_state = push.aod_state;
+                st.last_aod_state_at = Some(Instant::now());
+            }
+            if push.springboard_locked == Some(true)
+                || push.keybag_locked == Some(true)
+                || push.screen_blanked == Some(true)
+                || push.aod_state.is_non_interactive()
+            {
+                st.last_lock_observed_at = Some(Instant::now());
+            } else if push.springboard_locked == Some(false) && !push.aod_state.is_non_interactive()
+            {
+                st.last_lock_observed_at = None;
+            }
+            st.last_darwin_push = Some(push);
+        }
+        if let Some(pp) = password_protected {
+            st.last_password_protected = Some(pp);
+        }
+    }
+
+    fn record_device_info_lock_state(
+        st: &mut ClientState,
+        info: &agent_iphone_protocol::PhysicalDeviceInfo,
+    ) {
+        st.last_device_info = Some(info.clone());
+        st.last_device_info_at = Some(Instant::now());
+        match info.locked {
+            Some(true) => {
+                st.last_lock_observed_at = Some(Instant::now());
+                if info.lock_state_source.as_deref() == Some("darwin_push_aod")
+                    && !st.last_aod_state.is_non_interactive()
+                {
+                    st.last_aod_state = DisplayAodState::InactiveOn;
+                    st.last_aod_state_at = Some(Instant::now());
+                }
+            }
+            Some(false) => {
+                st.last_lock_observed_at = None;
+                if st.last_aod_state.is_non_interactive() {
+                    st.last_aod_state = DisplayAodState::Active;
+                    st.last_aod_state_at = Some(Instant::now());
+                }
+                if let Some(ref mut push) = st.last_darwin_push {
+                    push.springboard_locked = Some(false);
+                    push.keybag_locked = Some(false);
+                    push.screen_blanked = Some(false);
+                    if push.aod_state.is_non_interactive() {
+                        push.aod_state = DisplayAodState::Active;
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// Override the operator-configured [`OperatorSecretBindings`] for `fill_secret` (`B-P0-2`).
@@ -3175,6 +3264,7 @@ impl PhoneClient {
                             format!("fill_secret failed: {}", err.code()),
                             Some(entry.id),
                         );
+                        return Err(err.into_unknown_outcome());
                     }
                     return Err(err);
                 }
@@ -3620,7 +3710,7 @@ impl PhoneClient {
         }
         {
             let mut st = self.state.lock().await;
-            st.last_device_info = Some(info.clone());
+            Self::record_device_info_lock_state(&mut st, &info);
         }
         if self.trajectory.is_enabled() {
             let meta = infer_ios_device_metadata(
@@ -4074,9 +4164,27 @@ impl PhoneClient {
                     }
                 }
             }
+            let ax_is_lock_screen = classify_lock_from_ax(&AxScreen {
+                width: screen.width,
+                height: screen.height,
+                apps: screen.apps.clone(),
+                elements: screen.elements.clone(),
+                element_count: screen.elements.len(),
+            }) == Some(true);
             let elements = screen.elements;
             {
                 let mut st = self.state.lock().await;
+                if ax_is_lock_screen {
+                    st.last_lock_observed_at = Some(Instant::now());
+                } else if !elements.is_empty()
+                    && !st.last_aod_state.is_non_interactive()
+                    && !st
+                        .last_darwin_push
+                        .as_ref()
+                        .is_some_and(|p| p.aod_state.is_non_interactive())
+                {
+                    st.last_lock_observed_at = None;
+                }
                 if !elements.is_empty() {
                     st.last_ax_elements = elements.clone();
                 }
@@ -8114,7 +8222,7 @@ impl PhoneClient {
         // never stalls on a 400ms timeout followed immediately by a second 800ms timeout.
         let needs_lock_ax_budget = !self.policy.dry_run
             && !req.allow_while_locked
-            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
+            && action_requires_unlocked_device(action, req)
             && {
                 let st = self.state.lock().await;
                 !(st.last_observation_at
@@ -8309,7 +8417,8 @@ impl PhoneClient {
         }
 
         if !self.policy.dry_run
-            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
+            && action_requires_unlocked_device(action, req)
+            && !(action == "home" && home_escape_verified)
         {
             if let Err(err) = self
                 .ensure_input_unlocked_with_preflight(
@@ -10326,7 +10435,7 @@ impl PhoneClient {
                         format!("{action} ended in unknown state: {err}"),
                         Some(entry.id),
                     );
-                    return Err(err);
+                    return Err(err.into_unknown_outcome());
                 }
                 let target_hint = req
                     .label
@@ -13615,12 +13724,20 @@ impl PhoneClient {
         Some(ax_screen_signature(&after_scr) != pre_sig)
     }
 
-    /// Refuse pointer/keyboard input while the iPhone is locked.
+    /// Refuse pointer/keyboard/app-mutating input while the iPhone is locked or in a
+    /// non-interactive Always-On Display (AOD) state.
     ///
-    /// Nothing good comes from typing at a lock screen: the passcode keypad is one
-    /// stray tap away, and a wrong code sequence burns an attempt. The check is a
-    /// single AX read that only ever *denies* when the lock screen is positively
-    /// identified, so an unreadable tree cannot block normal work.
+    /// Nothing good comes from driving a locked or AOD screen: stale AX snapshots can keep
+    /// reporting the previous foreground app while the display is dimmed, and blind HID taps
+    /// can land on the lock screen or passcode keypad.
+    ///
+    /// - Positive AX CoverSheet or non-interactive AOD (`ActiveDimmed` / `InactiveOn` / `Off`)
+    ///   ALWAYS fails closed with `DEVICE_LOCKED`.
+    /// - When AX is empty/timed out/unavailable, cached lock/AOD/recent-CoverSheet telemetry on
+    ///   `self.state` fails closed with `DEVICE_LOCKED` unless a bounded live `status()` probe
+    ///   explicitly confirms `locked == Some(false)`.
+    /// - When `self.state` has no evidence of lock/AOD (including unlocked devices with
+    ///   `PasswordProtected=true` or fresh mock backends), normal work proceeds unblocked.
     async fn ensure_input_unlocked_with_preflight(
         &self,
         operation: &str,
@@ -13634,14 +13751,21 @@ impl PhoneClient {
         }
         // Fast path 1: reuse the live AX tree just fetched by `resolve_foreground_context_*()`
         // milliseconds earlier instead of firing a redundant second AX probe on every `act()`.
-        let locked = if live_ax_ok {
-            classify_lock_from_ax(&AxScreen {
+        let ax_signal = if live_ax_ok {
+            let screen = AxScreen {
                 width: 0.0,
                 height: 0.0,
                 apps: Vec::new(),
                 elements: preflight_ax_elements.to_vec(),
                 element_count: preflight_ax_elements.len(),
-            })
+            };
+            if classify_lock_from_ax(&screen) == Some(true) {
+                AxProbeSignal::CoverSheetDetected
+            } else if !preflight_ax_elements.is_empty() {
+                AxProbeSignal::AvailableUnlocked
+            } else {
+                AxProbeSignal::EmptyTree
+            }
         } else {
             // Fast path 2: when a fresh observation (< 5s) already captured non-empty AX elements,
             // classify directly without stalling 800-1500ms on another preflight AX probe.
@@ -13658,18 +13782,23 @@ impl PhoneClient {
                 }
             };
             if let Some(elements) = recent_obs_ax {
-                classify_lock_from_ax(&AxScreen {
+                let screen = AxScreen {
                     width: 0.0,
                     height: 0.0,
                     apps: Vec::new(),
-                    elements: elements.clone(),
                     element_count: elements.len(),
-                })
+                    elements,
+                };
+                if classify_lock_from_ax(&screen) == Some(true) {
+                    AxProbeSignal::CoverSheetDetected
+                } else {
+                    AxProbeSignal::AvailableUnlocked
+                }
             } else if preflight_attempted {
                 // `act()` / `fill_secret()` already ran a full 800ms live preflight AX probe
                 // milliseconds ago and it was unreadable/timed out; avoid burning another 800ms
                 // on an identical duplicate probe.
-                None
+                AxProbeSignal::TimedOut
             } else {
                 // Bounded below `AX_CIRCUIT_BREAKER_MIN_BUDGET` (1500ms) so best-effort preflight
                 // lock checks never tear down `ax_conn` or arm the session AX circuit breaker.
@@ -13678,17 +13807,95 @@ impl PhoneClient {
                     .probe_ax_fast(Some(Duration::from_secs(3)), Duration::from_millis(800))
                     .await
                 {
-                    Ok((_, screen)) => classify_lock_from_ax(&screen),
-                    Err(_) => None,
+                    Ok((_, screen)) => {
+                        if classify_lock_from_ax(&screen) == Some(true) {
+                            AxProbeSignal::CoverSheetDetected
+                        } else if !screen.elements.is_empty() {
+                            AxProbeSignal::AvailableUnlocked
+                        } else {
+                            AxProbeSignal::EmptyTree
+                        }
+                    }
+                    Err(_) => AxProbeSignal::Unavailable,
                 }
             }
         };
-        if locked != Some(true) {
+
+        let (effective_inputs, recent_cached_lock_evidence, cached_aod_non_interactive) = {
+            let mut st = self.state.lock().await;
+            let aod_non_interactive = st.last_aod_state.is_non_interactive()
+                || st
+                    .last_darwin_push
+                    .as_ref()
+                    .is_some_and(|p| p.aod_state.is_non_interactive());
+            if ax_signal == AxProbeSignal::CoverSheetDetected {
+                st.last_lock_observed_at = Some(Instant::now());
+            } else if ax_signal == AxProbeSignal::AvailableUnlocked && !aod_non_interactive {
+                st.last_lock_observed_at = None;
+            }
+
+            let cached_getlockstate = if ax_signal == AxProbeSignal::AvailableUnlocked {
+                None
+            } else {
+                st.last_device_info.as_ref().and_then(|info| info.locked)
+            };
+            let inputs = EffectiveLockInputs {
+                getlockstate: cached_getlockstate,
+                password_protected: st.last_password_protected,
+                darwin_push: st.last_darwin_push.clone(),
+                aod_state: st.last_aod_state,
+                ax_probe: ax_signal,
+            };
+            let recent_lock = ax_signal != AxProbeSignal::AvailableUnlocked
+                && (st
+                    .last_lock_observed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                    || (!st.last_ax_elements.is_empty()
+                        && classify_lock_from_ax(&AxScreen {
+                            width: 0.0,
+                            height: 0.0,
+                            apps: Vec::new(),
+                            elements: st.last_ax_elements.clone(),
+                            element_count: st.last_ax_elements.len(),
+                        }) == Some(true)));
+            (inputs, recent_lock, aod_non_interactive)
+        };
+
+        let classification = classify_effective_lock_state(&effective_inputs);
+        if !classification.should_fail_fast_locked() && !recent_cached_lock_evidence {
             return Ok(());
         }
+
+        // If the lock evidence came only from cached state (not a live CoverSheet or active
+        // non-interactive AOD state), give a bounded live `status()` probe one chance to confirm
+        // that the user unlocked the device since the cached observation. If `status()` returns
+        // `locked == Some(true)`, `None` (unimplemented), or times out, fail CLOSED.
+        if ax_signal != AxProbeSignal::CoverSheetDetected
+            && !cached_aod_non_interactive
+            && classification != EffectiveLockClassification::AodLocked
+            && let Ok(Ok(info)) =
+                tokio::time::timeout(Duration::from_millis(400), self.backend.status()).await
+        {
+            let mut st = self.state.lock().await;
+            Self::record_device_info_lock_state(&mut st, &info);
+            if info.locked == Some(false) {
+                st.last_ax_elements.clear();
+                return Ok(());
+            }
+        }
+
+        let reason_detail = match classification {
+            EffectiveLockClassification::AodLocked => {
+                "the iPhone display is in a non-interactive AOD/blanked lock state"
+            }
+            EffectiveLockClassification::Locked => {
+                "the iPhone is locked or showing its lock screen"
+            }
+            _ => "cached lock-screen evidence is active and the AX probe could not confirm unlock",
+        };
         Err(CoreError::with_hint(
             "DEVICE_LOCKED",
-            format!("{operation} refused: the iPhone is showing its lock screen"),
+            format!("{operation} refused: {reason_detail}"),
             "Unlock the iPhone (Face ID or passcode) and retry. If you really do mean to \
              interact with the lock screen, pass allow_while_locked (CLI: \
              --allow-while-locked).",
@@ -17561,6 +17768,29 @@ fn is_hid_touch_or_key_action(action: &str) -> bool {
             | "fill"
             | "ax_press"
     )
+}
+
+/// Actions in `PhoneClient::act` that require an unlocked, interactive device unless
+/// `allow_while_locked` is explicitly granted.
+///
+/// Pressing the side/power button (`press_button` with `HardwareButton::Lock`) remains
+/// permitted while locked so operators can wake the screen.
+fn action_requires_unlocked_device(action: &str, req: &PhoneAction) -> bool {
+    if is_hid_touch_or_key_action(action) {
+        return true;
+    }
+    match action {
+        "launch_app" | "open_url" | "webview_eval" | "ax_action" | "handle_alert"
+        | "clipboard_set" | "terminate_app" | "install_app" | "uninstall_app" | "rotate"
+        | "set_location" | "clear_location" | "set_appearance" | "home" => true,
+        "press_button" => !matches!(
+            req.button
+                .as_deref()
+                .and_then(|b| HardwareButton::parse(b).ok()),
+            Some(HardwareButton::Lock)
+        ),
+        _ => false,
+    }
 }
 
 fn parse_webview_target_ident(raw: Option<&str>) -> (Option<String>, Option<u64>) {
@@ -30236,5 +30466,163 @@ deny = ["delete"]
             .unwrap();
         assert!(r2.ok);
         assert_eq!(r2.read_leases.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn lock_gate_fails_closed_on_cached_locked_or_aod_state_and_allows_password_protected_unlocked()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let secret_provider = Arc::new(crate::InMemorySecretProvider::new());
+        secret_provider.insert("sample_code", b"abcd1239".to_vec());
+        let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_secret_provider(secret_provider)
+            .with_skip_ambient_harness_check_for_test(true);
+
+        // (a) Cached locked status + empty AX probe + unavailable/None live getlockstate -> fail CLOSED.
+        *backend.locked.lock().await = Some(true);
+        let _ = client.status().await.unwrap();
+        // Simulate iOS 27.3 beta where subsequent status returns `locked: None` and AX is empty.
+        *backend.locked.lock().await = None;
+        backend.ax_screen.lock().await.elements.clear();
+
+        let tap_err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                ..Default::default()
+            })
+            .await
+            .expect_err("cached locked state + empty AX probe must fail closed");
+        assert_eq!(tap_err.code(), "DEVICE_LOCKED");
+
+        // Expanded mutating actions (`webview_eval`, `clipboard_set`, non-lock `press_button`)
+        // are also consistently lock-gated, while `press_button(lock)` stays permitted to wake.
+        let wv_err = client
+            .act(&PhoneAction {
+                action: Some("webview_eval".into()),
+                text: Some("1 + 1".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("webview_eval must be lock-gated");
+        assert_eq!(wv_err.code(), "DEVICE_LOCKED");
+
+        let clip_err = client
+            .act(&PhoneAction {
+                action: Some("clipboard_set".into()),
+                text: Some("example-test-placeholder".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("clipboard_set must be lock-gated");
+        assert_eq!(clip_err.code(), "DEVICE_LOCKED");
+
+        let siri_err = client
+            .act(&PhoneAction {
+                action: Some("press_button".into()),
+                button: Some("siri".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("non-wake hardware button must be lock-gated");
+        assert_eq!(siri_err.code(), "DEVICE_LOCKED");
+
+        let wake_ok = client
+            .act(&PhoneAction {
+                action: Some("press_button".into()),
+                button: Some("lock".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("side lock/wake button remains permitted while locked");
+        assert_eq!(wake_ok["ok"], true);
+
+        // (b) Non-interactive AOD (`ActiveDimmed`) + stale unlocked AX elements:
+        // BOTH `act` and `fill_secret` MUST fail closed with DEVICE_LOCKED!
+        backend.ax_screen.lock().await.elements = vec![AxElement {
+            id: "ax_messages".into(),
+            role: "AXButton".into(),
+            label: Some("Messages".into()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: None,
+            traits: Vec::new(),
+            enabled: true,
+            selected: false,
+            focused: false,
+            parent: None,
+            depth: 1,
+            pid: 1,
+            app_pid: None,
+            on_screen: true,
+            raw: None,
+            key: None,
+        }];
+        client
+            .update_cached_lock_telemetry(DisplayAodState::ActiveDimmed, None, Some(true))
+            .await;
+
+        let aod_tap_err = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                ..Default::default()
+            })
+            .await
+            .expect_err("non-interactive AOD must override stale unlocked AX elements");
+        assert_eq!(aod_tap_err.code(), "DEVICE_LOCKED");
+
+        let aod_secret_err = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::SecretHandle::new("memory", "sample_code"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: None,
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .expect_err("fill_secret must fail closed in non-interactive AOD");
+        assert_eq!(aod_secret_err.code(), "DEVICE_LOCKED");
+
+        // (c) Unlocked active display with `PasswordProtected=true` -> ALLOWED!
+        *backend.locked.lock().await = Some(false);
+        let _ = client.status().await.unwrap();
+        client
+            .update_cached_lock_telemetry(DisplayAodState::Active, None, Some(true))
+            .await;
+
+        let unlocked_tap = client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                ..Default::default()
+            })
+            .await
+            .expect("unlocked device with PasswordProtected=true must be allowed");
+        assert_eq!(unlocked_tap["ok"], true);
+
+        let unlocked_secret = client
+            .fill_secret(&FillSecretRequest {
+                handle: crate::SecretHandle::new("memory", "sample_code"),
+                clear: false,
+                submit: false,
+                type_method: None,
+                session_key: None,
+                approval_card_id: None,
+                require_human_approval: false,
+            })
+            .await
+            .expect("fill_secret must succeed on unlocked device with PasswordProtected=true");
+        assert_eq!(unlocked_secret["ok"], true);
     }
 }

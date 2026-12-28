@@ -6,6 +6,11 @@ use thiserror::Error;
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Observe-first recovery hint emitted whenever an operation ends with an uncertain side-effect
+/// outcome (`outcome: "unknown"`, `retryable: false`).
+pub const UNKNOWN_OUTCOME_HINT: &str =
+    "Do not blindly retry; call observe/read first to verify whether the action took effect.";
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("{code}: {message}")]
@@ -66,6 +71,77 @@ impl CoreError {
         }
     }
 
+    /// Construct a coded error representing an uncertain side-effect outcome on the wire
+    /// (`outcome: "unknown"`, `retryable: false`, `side_effect: "uncertain"`).
+    pub fn unknown_outcome(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<String>,
+        details: Value,
+    ) -> Self {
+        let mut details_map = match details {
+            Value::Object(m) => m,
+            Value::Null => Map::new(),
+            other => {
+                let mut m = Map::new();
+                m.insert("detail".into(), other);
+                m
+            }
+        };
+        details_map.insert("outcome".into(), Value::String("unknown".into()));
+        details_map.insert("retryable".into(), Value::Bool(false));
+        details_map.insert("side_effect".into(), Value::String("uncertain".into()));
+        let resolved_hint = match hint {
+            Some(h) if !h.trim().is_empty() && !h.contains("Unlock it and retry") => h,
+            _ => UNKNOWN_OUTCOME_HINT.to_owned(),
+        };
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+            hint: Some(resolved_hint),
+            details: Value::Object(details_map),
+        }
+    }
+
+    /// Convert any post-dispatch failure into an explicit unknown-outcome error while preserving
+    /// its error code, message, and any existing structured details.
+    pub fn into_unknown_outcome(self) -> Self {
+        let code = self.code().to_owned();
+        match self {
+            Self::Coded {
+                code,
+                message,
+                hint,
+                details,
+            } => Self::unknown_outcome(code, message, hint, details),
+            other => {
+                Self::unknown_outcome(code, other.to_string(), None, Value::Object(Map::new()))
+            }
+        }
+    }
+
+    /// True when this error represents an uncertain side-effect outcome that MUST NOT be
+    /// auto-retried blindly.
+    pub fn is_unknown_outcome(&self) -> bool {
+        match self {
+            Self::Protocol(agent_iphone_protocol::ProtocolError::Timeout(_)) => true,
+            Self::Coded { code, details, .. } => {
+                let explicit_outcome = details.get("outcome").and_then(Value::as_str);
+                if matches!(explicit_outcome, Some("not_applied" | "not_sent")) {
+                    return false;
+                }
+                if explicit_outcome == Some("unknown") {
+                    return true;
+                }
+                matches!(
+                    code.as_str(),
+                    "IPC_TIMEOUT" | "ACTION_OUTCOME_UNKNOWN" | "UNKNOWN_OUTCOME"
+                )
+            }
+            _ => false,
+        }
+    }
+
     pub fn code(&self) -> &str {
         match self {
             Self::Coded { code, .. } => code.as_str(),
@@ -107,11 +183,42 @@ impl CoreError {
                 map.insert("ok".into(), Value::Bool(false));
                 map.insert("error".into(), Value::String(code.clone()));
                 map.insert("message".into(), Value::String(message.clone()));
-                if let Some(h) = hint {
-                    map.insert("hint".into(), Value::String(h.clone()));
-                }
-                if !details.is_null() && details.as_object().is_none_or(|o| !o.is_empty()) {
-                    map.insert("details".into(), details.clone());
+                let is_unknown = self.is_unknown_outcome();
+                if is_unknown {
+                    map.insert("outcome".into(), Value::String("unknown".into()));
+                    map.insert("retryable".into(), Value::Bool(false));
+                    map.insert("side_effect".into(), Value::String("uncertain".into()));
+                    let resolved_hint = match hint.as_deref() {
+                        Some(h) if !h.trim().is_empty() && !h.contains("Unlock it and retry") => {
+                            h.to_owned()
+                        }
+                        _ => UNKNOWN_OUTCOME_HINT.to_owned(),
+                    };
+                    map.insert("hint".into(), Value::String(resolved_hint));
+                    let mut details_map = match details {
+                        Value::Object(m) => m.clone(),
+                        Value::Null => Map::new(),
+                        other => {
+                            let mut m = Map::new();
+                            m.insert("detail".into(), other.clone());
+                            m
+                        }
+                    };
+                    details_map
+                        .entry("outcome".to_owned())
+                        .or_insert_with(|| Value::String("unknown".into()));
+                    details_map.insert("retryable".into(), Value::Bool(false));
+                    details_map
+                        .entry("side_effect".to_owned())
+                        .or_insert_with(|| Value::String("uncertain".into()));
+                    map.insert("details".into(), Value::Object(details_map));
+                } else {
+                    if let Some(h) = hint {
+                        map.insert("hint".into(), Value::String(h.clone()));
+                    }
+                    if !details.is_null() && details.as_object().is_none_or(|o| !o.is_empty()) {
+                        map.insert("details".into(), details.clone());
+                    }
                 }
                 Value::Object(map)
             }
@@ -126,15 +233,21 @@ impl CoreError {
                 Set AGENT_IPHONE_WAIT_UNLOCK_SECS=<secs> to wait for the unlock automatically.",
                 })
             }
-            // A timeout is where a locked phone usually lands when the build
-            // exposes no lock query, so name the possibility and the fix.
+            // Protocol timeouts leave device side-effects uncertain: never instruct blind retry.
             Self::Protocol(agent_iphone_protocol::ProtocolError::Timeout(_)) => {
                 serde_json::json!({
                     "ok": false,
                     "error": "TIMEOUT",
                     "message": self.to_string(),
-                    "hint": "If the iPhone is on its lock screen or its display is off, iOS stops answering \
-                             app and accessibility services. Unlock it and retry, or run `agent-iphone wait-auth`.",
+                    "outcome": "unknown",
+                    "retryable": false,
+                    "side_effect": "uncertain",
+                    "hint": UNKNOWN_OUTCOME_HINT,
+                    "details": {
+                        "outcome": "unknown",
+                        "retryable": false,
+                        "side_effect": "uncertain",
+                    },
                 })
             }
             Self::Protocol(agent_iphone_protocol::ProtocolError::AppLaunchFailed {
@@ -169,6 +282,50 @@ impl CoreError {
                 "message": other.to_string(),
             }),
         }
+    }
+
+    /// Serialize a mutating-call error envelope, ensuring any ambiguous timeout without explicit
+    /// `outcome: "not_applied"` / `"not_sent"` is stamped with `outcome: "unknown"`,
+    /// `retryable: false`, `side_effect: "uncertain"`, and an observe-first hint.
+    pub fn to_json_envelope_for_mutation(&self) -> Value {
+        let mut env = self.to_json_envelope();
+        if let Some(obj) = env.as_object_mut() {
+            let code = self.code();
+            let explicit_outcome = obj
+                .get("details")
+                .and_then(|d| d.get("outcome"))
+                .and_then(Value::as_str);
+            let is_ambiguous_timeout =
+                matches!(
+                    code,
+                    "TIMEOUT" | "AX_TIMEOUT" | "UPSTREAM_TIMEOUT" | "IPC_TIMEOUT"
+                ) && !matches!(explicit_outcome, Some("not_applied" | "not_sent"));
+            if self.is_unknown_outcome() || is_ambiguous_timeout {
+                obj.insert("outcome".into(), Value::String("unknown".into()));
+                obj.insert("retryable".into(), Value::Bool(false));
+                obj.insert("side_effect".into(), Value::String("uncertain".into()));
+                let needs_hint = obj
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .is_none_or(|h| h.trim().is_empty() || h.contains("Unlock it and retry"));
+                if needs_hint || is_ambiguous_timeout {
+                    obj.insert("hint".into(), Value::String(UNKNOWN_OUTCOME_HINT.into()));
+                }
+                let details_slot = obj
+                    .entry("details".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(details_obj) = details_slot.as_object_mut() {
+                    details_obj
+                        .entry("outcome".to_owned())
+                        .or_insert_with(|| Value::String("unknown".into()));
+                    details_obj.insert("retryable".into(), Value::Bool(false));
+                    details_obj
+                        .entry("side_effect".to_owned())
+                        .or_insert_with(|| Value::String("uncertain".into()));
+                }
+            }
+        }
+        env
     }
 }
 
@@ -222,5 +379,90 @@ mod tests {
         assert_eq!(envelope["ok"], false);
         let hint = envelope["hint"].as_str().expect("hint present");
         assert!(hint.contains("developer session"));
+    }
+
+    #[test]
+    fn protocol_timeout_emits_unknown_outcome_non_retryable_and_observe_first_hint() {
+        let err = CoreError::Protocol(ProtocolError::Timeout("hid_tap timed out after 5s".into()));
+        assert_eq!(err.code(), "TIMEOUT");
+        assert!(err.is_unknown_outcome());
+
+        let env = err.to_json_envelope();
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"], "TIMEOUT");
+        assert_eq!(env["outcome"], "unknown");
+        assert_eq!(env["retryable"], false);
+        assert_eq!(env["side_effect"], "uncertain");
+        assert_eq!(env["details"]["outcome"], "unknown");
+        assert_eq!(env["details"]["retryable"], false);
+        assert_eq!(env["details"]["side_effect"], "uncertain");
+        let hint = env["hint"].as_str().expect("hint must be present");
+        assert!(
+            !hint.contains("Unlock it and retry"),
+            "must never emit blind-retry hint: {hint}"
+        );
+        assert!(
+            hint.contains("Do not blindly retry") && hint.contains("observe"),
+            "expected observe-first hint, got: {hint}"
+        );
+    }
+
+    #[test]
+    fn ipc_timeout_and_unknown_outcome_errors_preserve_wire_invariants() {
+        for code in ["IPC_TIMEOUT", "ACTION_OUTCOME_UNKNOWN", "UNKNOWN_OUTCOME"] {
+            let err = CoreError::coded(code, "post-dispatch transport failure");
+            assert!(err.is_unknown_outcome(), "{code} must be unknown outcome");
+            let env = err.to_json_envelope();
+            assert_eq!(env["error"], code);
+            assert_eq!(env["outcome"], "unknown");
+            assert_eq!(env["retryable"], false);
+            assert_eq!(env["side_effect"], "uncertain");
+            assert_eq!(env["details"]["outcome"], "unknown");
+            assert_eq!(env["details"]["retryable"], false);
+            let hint = env["hint"].as_str().expect("observe-first hint");
+            assert!(hint.contains("Do not blindly retry"));
+        }
+
+        // Explicit constructor preserves custom details while stamping unknown-outcome fields.
+        let custom = CoreError::unknown_outcome(
+            "HID_DISPATCH_ERROR",
+            "connection reset mid-tap",
+            None,
+            serde_json::json!({ "action": "tap" }),
+        );
+        assert!(custom.is_unknown_outcome());
+        let custom_env = custom.to_json_envelope();
+        assert_eq!(custom_env["outcome"], "unknown");
+        assert_eq!(custom_env["retryable"], false);
+        assert_eq!(custom_env["side_effect"], "uncertain");
+        assert_eq!(custom_env["details"]["action"], "tap");
+        assert_eq!(custom_env["details"]["outcome"], "unknown");
+
+        // Converting an arbitrary CoreError preserves its code and tags unknown outcome.
+        let converted = CoreError::coded("PROTOCOL_ERROR", "broken pipe").into_unknown_outcome();
+        assert_eq!(converted.code(), "PROTOCOL_ERROR");
+        assert!(converted.is_unknown_outcome());
+        let conv_env = converted.to_json_envelope();
+        assert_eq!(conv_env["outcome"], "unknown");
+        assert_eq!(conv_env["retryable"], false);
+
+        // Mutating timeout without `outcome: "not_applied"` gets stamped by `to_json_envelope_for_mutation`.
+        let mut_timeout =
+            CoreError::coded("AX_TIMEOUT", "ax timed out").to_json_envelope_for_mutation();
+        assert_eq!(mut_timeout["outcome"], "unknown");
+        assert_eq!(mut_timeout["retryable"], false);
+        assert_eq!(mut_timeout["side_effect"], "uncertain");
+
+        // Explicit `outcome: "not_applied"` is NOT misclassified as unknown outcome.
+        let pre_dispatch = CoreError::with_details(
+            "TIMEOUT",
+            "timed out before dispatch",
+            None,
+            serde_json::json!({ "outcome": "not_applied" }),
+        );
+        assert!(!pre_dispatch.is_unknown_outcome());
+        let pre_env = pre_dispatch.to_json_envelope_for_mutation();
+        assert!(pre_env.get("outcome").is_none());
+        assert_eq!(pre_env["details"]["outcome"], "not_applied");
     }
 }

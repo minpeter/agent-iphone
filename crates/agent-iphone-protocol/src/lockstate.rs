@@ -207,6 +207,11 @@ impl EffectiveLockClassification {
     pub const fn should_fail_fast_locked(self) -> bool {
         matches!(self, Self::Locked | Self::AodLocked)
     }
+
+    /// True only when the device is confirmed unlocked and safe to accept HID/UI input.
+    pub const fn input_safe(self) -> bool {
+        matches!(self, Self::Unlocked)
+    }
 }
 
 /// Inputs to [`evaluate_effective_lock_state`].
@@ -273,22 +278,20 @@ pub fn classify_effective_lock_state(inputs: &EffectiveLockInputs) -> EffectiveL
         }
     }
 
-    // 4. AOD / blanked screen states (`InactiveOn`, `ActiveDimmed`, `Off`) fail-fast as AOD-locked
-    //    when corroborated by `PasswordProtected` or non-available AX (`EmptyTree`/`TimedOut`/`Unavailable`).
+    // 4. Non-interactive AOD / blanked screen states (`InactiveOn`, `ActiveDimmed`, `Off`)
+    //    ALWAYS fail-fast as `AodLocked`. On iOS 16-27 Always-On Display, stale AX snapshots
+    //    can still report `AvailableUnlocked` while the screen is dimmed or inactive, so
+    //    non-interactive AOD strictly takes precedence over `AxProbeSignal::AvailableUnlocked`.
     if effective_aod.is_non_interactive() {
-        if inputs.ax_probe == AxProbeSignal::AvailableUnlocked {
-            return EffectiveLockClassification::Unlocked;
-        }
         return EffectiveLockClassification::AodLocked;
     }
 
-    // 5. Positive unlocked AX screen confirms unlocked.
+    // 5. Positive unlocked AX screen confirms unlocked when the display is interactive/unknown.
     if inputs.ax_probe == AxProbeSignal::AvailableUnlocked {
         return EffectiveLockClassification::Unlocked;
     }
 
     // 6. `PasswordProtected` alone MUST NEVER classify the device as locked!
-    //    Only when combined with an AX empty-tree/timeout AND blanked/AOD state above does it fail-fast.
     EffectiveLockClassification::Unknown
 }
 
@@ -344,11 +347,16 @@ pub fn evaluate_effective_lock_state(inputs: &EffectiveLockInputs) -> LockStateR
             } else {
                 ""
             };
+            let stale_ax_note = if inputs.ax_probe == AxProbeSignal::AvailableUnlocked {
+                "; non-interactive AOD takes precedence over stale AX probe"
+            } else {
+                ""
+            };
             LockStateResult {
                 locked: Some(true),
                 source: "darwin_push_aod".to_owned(),
                 warning: Some(format!(
-                    "Device display is in non-interactive AOD/blanked state ({aod:?}){pp_note}; failing fast as Locked to avoid 14s AX_TIMEOUT."
+                    "Device display is in non-interactive AOD/blanked state ({aod:?}){pp_note}{stale_ax_note}; failing fast as Locked to avoid 14s AX_TIMEOUT."
                 )),
             }
         }
@@ -558,5 +566,59 @@ mod tests {
         assert_eq!(res.locked, None);
         let warning = res.warning.expect("warning must be present");
         assert!(warning.contains("..."));
+    }
+
+    #[test]
+    fn non_interactive_aod_never_overridden_by_stale_ax_available_unlocked() {
+        for aod in [
+            DisplayAodState::ActiveDimmed,
+            DisplayAodState::InactiveOn,
+            DisplayAodState::Off,
+        ] {
+            let inputs = EffectiveLockInputs {
+                aod_state: aod,
+                ax_probe: AxProbeSignal::AvailableUnlocked,
+                password_protected: Some(true),
+                ..Default::default()
+            };
+            let cls = classify_effective_lock_state(&inputs);
+            assert_eq!(
+                cls,
+                EffectiveLockClassification::AodLocked,
+                "{aod:?} + AvailableUnlocked must stay AodLocked"
+            );
+            assert!(
+                !cls.input_safe(),
+                "{aod:?} + AvailableUnlocked must not be input_safe"
+            );
+            assert!(cls.should_fail_fast_locked());
+
+            let res = evaluate_effective_lock_state(&inputs);
+            assert_eq!(res.locked, Some(true));
+            assert_eq!(res.source, "darwin_push_aod");
+            let warning = res.warning.as_deref().expect("AOD warning must be present");
+            assert!(
+                warning.contains("non-interactive AOD takes precedence over stale AX probe"),
+                "expected stale AX precedence note, got: {warning}"
+            );
+        }
+
+        // Lit/active display + AvailableUnlocked + PasswordProtected=true MUST remain Unlocked
+        // (zero false positives on unlocked devices with passcodes configured).
+        let lit_inputs = EffectiveLockInputs {
+            aod_state: DisplayAodState::Active,
+            ax_probe: AxProbeSignal::AvailableUnlocked,
+            password_protected: Some(true),
+            ..Default::default()
+        };
+        let lit_cls = classify_effective_lock_state(&lit_inputs);
+        assert_eq!(lit_cls, EffectiveLockClassification::Unlocked);
+        assert!(lit_cls.input_safe());
+        assert!(!lit_cls.should_fail_fast_locked());
+
+        let lit_res = evaluate_effective_lock_state(&lit_inputs);
+        assert_eq!(lit_res.locked, Some(false));
+        assert_eq!(lit_res.source, "ax_probe");
+        assert!(lit_res.warning.is_none());
     }
 }

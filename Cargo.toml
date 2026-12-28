@@ -26,8 +26,9 @@ agent-iphone-core = { path = "crates/agent-iphone-core", version = "0.5.0" }
 agent-iphone-mcp = { path = "crates/agent-iphone-mcp", version = "0.5.0" }
 
 # iOS CoreDevice / RemotePairing / DTX / usbmuxd / AFC / Syslog protocol stack
-# Uses the latest crates.io release (0.1.68) so all workspace crates can publish to crates.io.
-idevice = { version = "0.1.68", default-features = false, features = [
+# Exact pin to 0.1.68: idevice 0.1.69 adds `fn get_socket` to `IdeviceService`, which breaks
+# `app_package.rs` on fresh `Cargo.lock` resolution.
+idevice = { version = "=0.1.68", default-features = false, features = [
     "aws-lc",
     "usbmuxd",
     "rsd",
@@ -138,6 +139,11 @@ opus-pure = "0.2"
 
 # Dynamic ONNX vision runtime (loads libonnxruntime at runtime; zero build-time downloads/linking)
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.clippy]
 # Keep compatibility across Rust 1.88+ and Rust 1.100+ let-chains clippy style

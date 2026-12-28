@@ -291,8 +291,13 @@ impl McpServer {
             };
             Ok(Arc::new(factory_parent.for_fleet_device(backend, dev_dir)))
         });
+        let initial_udid = client
+            .connection_config()
+            .and_then(|cfg| cfg.udid)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u != "default");
         let fleet = Arc::new(
-            DeviceFleetRouter::new(Arc::clone(&client), None)
+            DeviceFleetRouter::new(Arc::clone(&client), initial_udid)
                 .with_base_runtime_dir(base_runtime_dir)
                 .with_factory(factory),
         );
@@ -1809,10 +1814,13 @@ impl McpServer {
                     }));
                 }
                 let is_error = payload.get("ok").and_then(Value::as_bool) == Some(false);
-                serde_json::json!({
-                    "content": content,
-                    "isError": is_error,
-                })
+                let mut result = Map::new();
+                result.insert("content".into(), Value::Array(content));
+                if payload.is_object() {
+                    result.insert("structuredContent".into(), payload);
+                }
+                result.insert("isError".into(), Value::Bool(is_error));
+                Value::Object(result)
             }
             Err(err) => tool_error_result_for_tool(&err, is_mutating),
         }
@@ -4756,15 +4764,24 @@ fn is_ambiguous_mutation_timeout(code: &str, details: Option<&Value>, is_mutatin
     let outcome = details
         .and_then(|d| d.get("outcome"))
         .and_then(Value::as_str);
-    matches!(code, "TIMEOUT" | "AX_TIMEOUT" | "UPSTREAM_TIMEOUT") && outcome != Some("not_applied")
+    matches!(
+        code,
+        "TIMEOUT" | "AX_TIMEOUT" | "UPSTREAM_TIMEOUT" | "IPC_TIMEOUT"
+    ) && !matches!(outcome, Some("not_applied" | "not_sent"))
 }
 
 fn is_error_code_retryable(code: &str, details: Option<&Value>, is_mutating: bool) -> bool {
     // Hard safety invariant: never mark `outcome: "unknown"` as auto-retryable.
-    if details
+    let explicit_outcome = details
         .and_then(|d| d.get("outcome"))
-        .and_then(Value::as_str)
-        == Some("unknown")
+        .and_then(Value::as_str);
+    if explicit_outcome == Some("unknown") {
+        return false;
+    }
+    if matches!(
+        code,
+        "IPC_TIMEOUT" | "ACTION_OUTCOME_UNKNOWN" | "UNKNOWN_OUTCOME"
+    ) && !matches!(explicit_outcome, Some("not_applied" | "not_sent"))
     {
         return false;
     }
@@ -4846,11 +4863,13 @@ fn tool_validation_error_result(err: &ArgumentValidationError) -> Value {
     if let Some(ref allowed) = err.allowed_values {
         env.insert("allowed_values".into(), serde_json::json!(allowed));
     }
+    let env_val = Value::Object(env);
     serde_json::json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string(&Value::Object(env)).unwrap_or_else(|_| err.message.clone()),
+            "text": serde_json::to_string(&env_val).unwrap_or_else(|_| err.message.clone()),
         }],
+        "structuredContent": env_val,
         "isError": true,
     })
 }
@@ -4865,7 +4884,11 @@ fn tool_error_result_for_call(tool_name: &str, args: &Value, err: &CoreError) ->
 }
 
 fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
-    let mut env = err.to_json_envelope();
+    let mut env = if is_mutating {
+        err.to_json_envelope_for_mutation()
+    } else {
+        err.to_json_envelope()
+    };
     if let Some(obj) = env.as_object_mut() {
         let code = obj
             .get("error")
@@ -4882,9 +4905,21 @@ fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
                 Value::String(sanitize_untrusted_text(&msg, 512)),
             );
         }
+        let unknown_outcome = err.is_unknown_outcome()
+            || obj.get("outcome").and_then(Value::as_str) == Some("unknown")
+            || obj
+                .get("details")
+                .and_then(|d| d.get("outcome"))
+                .and_then(Value::as_str)
+                == Some("unknown");
         let ambiguous_timeout =
             is_ambiguous_mutation_timeout(&code, obj.get("details"), is_mutating);
-        if ambiguous_timeout {
+        if unknown_outcome || ambiguous_timeout {
+            obj.insert("outcome".to_owned(), Value::String("unknown".to_owned()));
+            obj.insert(
+                "side_effect".to_owned(),
+                Value::String("uncertain".to_owned()),
+            );
             let details_slot = obj
                 .entry("details".to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -4892,9 +4927,17 @@ fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
                 details_obj
                     .entry("outcome".to_owned())
                     .or_insert_with(|| Value::String("unknown".to_owned()));
+                details_obj.insert("retryable".to_owned(), Value::Bool(false));
+                details_obj
+                    .entry("side_effect".to_owned())
+                    .or_insert_with(|| Value::String("uncertain".to_owned()));
             }
         }
-        let retryable = is_error_code_retryable(&code, obj.get("details"), is_mutating);
+        let retryable = if unknown_outcome || ambiguous_timeout {
+            false
+        } else {
+            is_error_code_retryable(&code, obj.get("details"), is_mutating)
+        };
         obj.insert("retryable".to_owned(), Value::Bool(retryable));
         let existing_hint = obj
             .get("hint")
@@ -4915,13 +4958,19 @@ fn tool_error_result_for_tool(err: &CoreError, is_mutating: bool) -> Value {
                 .or_insert_with(|| Value::String(hint_text));
         }
     }
-    serde_json::json!({
-        "content": [{
+    let mut result = Map::new();
+    result.insert(
+        "content".into(),
+        serde_json::json!([{
             "type": "text",
             "text": serde_json::to_string(&env).unwrap_or_else(|_| err.to_string()),
-        }],
-        "isError": true,
-    })
+        }]),
+    );
+    if env.is_object() {
+        result.insert("structuredContent".into(), env);
+    }
+    result.insert("isError".into(), Value::Bool(true));
+    Value::Object(result)
 }
 
 fn strip_inline_image_field(val: &mut Value) {
@@ -11262,5 +11311,130 @@ mod tests {
         let read_lock_json = parse_tool_json(&read_lock);
         assert_eq!(read_lock_json["ok"], true);
         assert_eq!(read_lock_json["read_leases"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fleet_router_prevents_split_brain_and_shares_taint_state() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Configured UDID passed into `McpServer` binds `fleet().default_udid()` directly.
+        let cfg = agent_iphone_core::ConnectionConfig {
+            udid: Some("00008140-CONFIGURED01".into()),
+            ..agent_iphone_core::ConnectionConfig::default()
+        };
+        let ios_client =
+            Arc::new(PhoneClient::ios(cfg, true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let ios_srv = McpServer::new(Arc::clone(&ios_client), None);
+        assert_eq!(
+            ios_srv.fleet().default_udid(),
+            Some("00008140-CONFIGURED01")
+        );
+        let by_none = ios_srv.fleet().resolve(None).unwrap();
+        let by_udid = ios_srv
+            .fleet()
+            .resolve(Some("00008140-configured01"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&by_none, &by_udid));
+        assert!(Arc::ptr_eq(&by_none, &ios_client));
+
+        // 2. Lazy resolution (`default_udid == None` on mock client): resolving `None` and
+        //    `Some(same_udid)` MUST return the exact same `Arc<PhoneClient>` and share session taint.
+        let mock_client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let mock_srv = McpServer::new(Arc::clone(&mock_client), None);
+        let known = mock_client
+            .known_udid()
+            .expect("mock client exposes known_udid");
+
+        let resolved_default = mock_srv.fleet().resolve(None).unwrap();
+        let resolved_explicit = mock_srv.fleet().resolve(Some(&known)).unwrap();
+        assert!(
+            Arc::ptr_eq(&resolved_default, &resolved_explicit),
+            "resolve(None) and resolve(Some(same_udid)) must share identical PhoneClient"
+        );
+        resolved_default
+            .taint_tracker()
+            .mark_tainted("simulated post-dispatch uncertainty", None);
+        assert!(
+            resolved_explicit.taint_tracker().is_tainted(),
+            "session taint must be shared across default and explicit same-UDID resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_call_emits_compact_single_line_text_and_matching_structured_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(true, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let server = McpServer::new(client, None);
+
+        // 1. Success response via JSON-RPC `tools/call`: compact single-line `content[0].text`
+        //    AND identical `structuredContent` JSON object.
+        let rpc_ok = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}"#,
+            )
+            .await
+            .expect("tools/call must return a JSON-RPC response");
+        let ok_res = &rpc_ok["result"];
+        assert_eq!(ok_res["isError"], false);
+        let ok_text = ok_res["content"][0]["text"]
+            .as_str()
+            .expect("text content block");
+        assert!(
+            !ok_text.contains('\n'),
+            "content[0].text must remain compact single-line JSON: {ok_text}"
+        );
+        let parsed_ok: Value = serde_json::from_str(ok_text).unwrap();
+        assert!(parsed_ok.is_object());
+        assert_eq!(
+            ok_res["structuredContent"], parsed_ok,
+            "structuredContent must match parsed compact text payload"
+        );
+
+        // 2. Validation error also emits compact single-line text + matching `structuredContent`.
+        let val_err = server
+            .call_tool(
+                "phone_observe",
+                serde_json::json!({ "elements_mode": "invalid_mode" }),
+            )
+            .await;
+        assert_eq!(val_err["isError"], true);
+        let val_text = val_err["content"][0]["text"].as_str().unwrap();
+        assert!(!val_text.contains('\n'));
+        let parsed_val: Value = serde_json::from_str(val_text).unwrap();
+        assert_eq!(val_err["structuredContent"], parsed_val);
+
+        // 3. Unknown-outcome error (`ProtocolError::Timeout` and `IPC_TIMEOUT`) preserves
+        //    `outcome: "unknown"`, `retryable: false`, `side_effect: "uncertain"` in BOTH
+        //    compact single-line `content[0].text` AND `structuredContent`.
+        for err in [
+            CoreError::Protocol(agent_iphone_protocol::ProtocolError::Timeout(
+                "hid_tap timed out".into(),
+            )),
+            CoreError::coded("IPC_TIMEOUT", "daemon IPC timed out"),
+        ] {
+            let err_res = tool_error_result_for_call(
+                "phone_act",
+                &serde_json::json!({ "action": "tap", "x": 100, "y": 200 }),
+                &err,
+            );
+            assert_eq!(err_res["isError"], true);
+            let err_text = err_res["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !err_text.contains('\n'),
+                "error text must be compact single-line JSON: {err_text}"
+            );
+            let parsed_err: Value = serde_json::from_str(err_text).unwrap();
+            assert_eq!(err_res["structuredContent"], parsed_err);
+            assert_eq!(err_res["structuredContent"]["outcome"], "unknown");
+            assert_eq!(err_res["structuredContent"]["retryable"], false);
+            assert_eq!(err_res["structuredContent"]["side_effect"], "uncertain");
+            assert_eq!(
+                err_res["structuredContent"]["details"]["outcome"],
+                "unknown"
+            );
+            assert_eq!(err_res["structuredContent"]["details"]["retryable"], false);
+        }
     }
 }

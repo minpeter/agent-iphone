@@ -274,7 +274,11 @@ pub fn extract_live_activities(
         } else {
             continue;
         };
-        let subtitle = descriptive.get(1).cloned();
+        let subtitle = if descriptive.len() > 1 {
+            Some(descriptive[1..].join("\n"))
+        } else {
+            None
+        };
 
         // Resolve owning bundle ID, correlating syslog when AX reports SpringBoard / Chrono.
         let ax_bundle = pid_bundle_map.get(&root.pid).cloned();
@@ -1162,6 +1166,113 @@ mod tests {
         );
         assert_eq!(act.title, "Driver arriving");
         assert_eq!(act.subtitle.as_deref(), Some("White Hyundai Ioniq 5"));
+        assert_eq!(act.trailing_or_timer.as_deref(), Some("3 min away"));
+    }
+
+    #[test]
+    fn preserves_multiline_subtitle_when_platter_has_three_or_more_descriptive_lines() {
+        let elements = vec![
+            make_el(
+                "ls_platter",
+                "other",
+                None,
+                None,
+                Some("PLPlatterView"),
+                AxRect {
+                    x: 16.0,
+                    y: 520.0,
+                    w: 361.0,
+                    h: 140.0,
+                },
+                None,
+                55,
+            ),
+            make_el(
+                "ls_title",
+                "text",
+                Some("Driver arriving"),
+                None,
+                None,
+                AxRect {
+                    x: 32.0,
+                    y: 536.0,
+                    w: 210.0,
+                    h: 24.0,
+                },
+                Some("ls_platter"),
+                55,
+            ),
+            make_el(
+                "ls_eta",
+                "text",
+                Some("3 min away"),
+                None,
+                None,
+                AxRect {
+                    x: 260.0,
+                    y: 536.0,
+                    w: 96.0,
+                    h: 24.0,
+                },
+                Some("ls_platter"),
+                55,
+            ),
+            make_el(
+                "ls_sub_1",
+                "text",
+                Some("White Hyundai Ioniq 5"),
+                None,
+                None,
+                AxRect {
+                    x: 32.0,
+                    y: 568.0,
+                    w: 260.0,
+                    h: 20.0,
+                },
+                Some("ls_platter"),
+                55,
+            ),
+            make_el(
+                "ls_sub_2",
+                "text",
+                Some("Plate 12가 3456"),
+                None,
+                None,
+                AxRect {
+                    x: 32.0,
+                    y: 592.0,
+                    w: 260.0,
+                    h: 20.0,
+                },
+                Some("ls_platter"),
+                55,
+            ),
+            make_el(
+                "ls_sub_3",
+                "text",
+                Some("Pickup at Gate 3"),
+                None,
+                None,
+                AxRect {
+                    x: 32.0,
+                    y: 616.0,
+                    w: 260.0,
+                    h: 20.0,
+                },
+                Some("ls_platter"),
+                55,
+            ),
+        ];
+
+        let screen = springboard_screen(elements);
+        let activities = extract_live_activities(&screen, &[]);
+        assert_eq!(activities.len(), 1);
+        let act = &activities[0];
+        assert_eq!(act.title, "Driver arriving");
+        assert_eq!(
+            act.subtitle.as_deref(),
+            Some("White Hyundai Ioniq 5\nPlate 12가 3456\nPickup at Gate 3")
+        );
         assert_eq!(act.trailing_or_timer.as_deref(), Some("3 min away"));
     }
 }

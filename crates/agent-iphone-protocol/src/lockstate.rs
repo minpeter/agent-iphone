@@ -115,41 +115,188 @@ pub fn fallback_on_lockstate_error(
     }
 }
 
+const LOCK_APP_NAMES: &[&str] = &["잠금 화면", "Lock Screen", "CoverSheet"];
+
+fn is_lock_app_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    LOCK_APP_NAMES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_springboard_or_lock_app_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("springboard") || is_lock_app_name(trimmed)
+}
+
+fn is_springboard_bundle_id(bundle: &str) -> bool {
+    let trimmed = bundle.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("com.apple.springboard")
+}
+
+fn has_non_springboard_app(screen: &AxScreen) -> bool {
+    for app in &screen.apps {
+        if let Some(bundle) = app.bundle_id.as_deref() {
+            if !is_springboard_bundle_id(bundle) {
+                return true;
+            }
+        } else if let Some(name) = app.name.as_deref() {
+            if !is_springboard_or_lock_app_name(name) {
+                return true;
+            }
+        }
+    }
+    for el in &screen.elements {
+        if !el.role.eq_ignore_ascii_case("application") {
+            continue;
+        }
+        if let Some(id) = el.identifier.as_deref() {
+            if !is_springboard_bundle_id(id) && !is_springboard_or_lock_app_name(id) {
+                return true;
+            }
+        }
+        if let Some(label) = el.label.as_deref() {
+            if !is_springboard_or_lock_app_name(label) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_control_center_screen(screen: &AxScreen) -> bool {
+    const CC_ID_MARKERS: &[&str] = &[
+        "control-center",
+        "control_center",
+        "controlcenter",
+        "ccui",
+        "cc-module",
+        "cc_module",
+    ];
+    const CC_EXACT_LABELS: &[&str] = &[
+        "control center",
+        "제어 센터",
+        "airplane mode",
+        "에어플레인 모드",
+        "screen mirroring",
+        "화면 미러링",
+        "orientation lock",
+        "화면 방향 고정",
+        "rotation lock",
+        "brightness",
+        "밝기",
+        "screen recording",
+        "화면 기록",
+    ];
+
+    for app in &screen.apps {
+        for candidate in [app.name.as_deref(), app.bundle_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let lower = candidate.trim().to_ascii_lowercase();
+            if CC_ID_MARKERS.iter().any(|m| lower.contains(m))
+                || lower == "control center"
+                || candidate.trim() == "제어 센터"
+            {
+                return true;
+            }
+        }
+    }
+
+    for el in &screen.elements {
+        if let Some(id) = el.identifier.as_deref() {
+            let lower = id.to_ascii_lowercase();
+            if CC_ID_MARKERS.iter().any(|m| lower.contains(m)) {
+                return true;
+            }
+        }
+        if let Some(label) = el.label.as_deref() {
+            let trimmed = label.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if CC_EXACT_LABELS
+                .iter()
+                .any(|cc| lower == *cc || trimmed == *cc)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_explicit_coversheet_identifier(lower: &str) -> bool {
+    lower.contains("coversheet")
+        || lower.contains("lockscreen")
+        || lower.contains("sbuipasscode")
+        || lower == "swipe-up-to-unlock"
+}
+
+fn is_springboard_passcode_identifier(lower: &str) -> bool {
+    lower.contains("passcodelock")
+        || lower.contains("passcode-lock")
+        || lower.contains("passcode_lock")
+        || lower.contains("passcodeentry")
+        || lower.contains("passcode-entry")
+        || lower.contains("passcode_entry")
+        || lower.contains("passcodekeypad")
+        || lower.contains("passcode-keypad")
+        || lower.contains("passcode_keypad")
+        || lower.contains("cs-passcode")
+        || lower.contains("cs_passcode")
+}
+
 /// Auxiliary LockScreen / CoverSheet detector from an `AxScreen` reading.
 ///
 /// Returns `Some(true)` only when positive LockScreen / CoverSheet identifiers or
-/// app names are present; returns `None` when ambiguous so unlocked screens are not
-/// falsely marked locked.
+/// app names are present; returns `None` when ambiguous so unlocked screens (such as
+/// Settings `com.apple.Preferences` or unlocked Control Center) are not falsely marked locked.
 pub fn classify_lock_from_ax(screen: &AxScreen) -> Option<bool> {
-    const LOCK_APP_NAMES: &[&str] = &["잠금 화면", "Lock Screen", "CoverSheet"];
     for app in &screen.apps {
         if let Some(name) = app.name.as_deref() {
-            if LOCK_APP_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            if is_lock_app_name(name) {
                 return Some(true);
             }
         }
     }
+    for el in &screen.elements {
+        if el.role.eq_ignore_ascii_case("application")
+            && el.label.as_deref().is_some_and(is_lock_app_name)
+        {
+            return Some(true);
+        }
+    }
+
+    let in_control_center = is_control_center_screen(screen);
+    let in_non_springboard_app = has_non_springboard_app(screen);
+    let allow_heuristics = !in_non_springboard_app && !in_control_center;
+
     let mut flashlight = false;
     let mut camera = false;
     for el in &screen.elements {
         if let Some(id) = el.identifier.as_deref() {
             let lower = id.to_ascii_lowercase();
-            if lower.contains("coversheet")
-                || lower.contains("lockscreen")
-                || lower.contains("passcode")
-                || lower == "swipe-up-to-unlock"
-            {
+            if !in_control_center && is_explicit_coversheet_identifier(&lower) {
+                return Some(true);
+            }
+            if allow_heuristics && is_springboard_passcode_identifier(&lower) {
                 return Some(true);
             }
         }
         if let Some(label) = el.label.as_deref() {
             let lower = label.to_ascii_lowercase();
-            if lower == "face id"
-                || lower.contains("swipe up to unlock")
-                || lower.contains("press home to unlock")
-                || label.contains("위로 쓸어올려 열기")
-                || label.contains("홈 버튼 눌러서")
+            if !in_control_center
+                && (lower.contains("swipe up to unlock")
+                    || lower.contains("press home to unlock")
+                    || label.contains("위로 쓸어올려 열기")
+                    || label.contains("홈 버튼 눌러서"))
             {
+                return Some(true);
+            }
+            if !allow_heuristics {
+                continue;
+            }
+            if lower == "face id" {
                 return Some(true);
             }
             // A lock screen offers to show its notifications, and nothing else in
@@ -158,8 +305,8 @@ pub fn classify_lock_from_ax(screen: &AxScreen) -> Option<bool> {
                 return Some(true);
             }
             // Its flashlight and camera buttons are separate elements; both
-            // visible at once means the lock screen, since Control Center has to
-            // be opened deliberately otherwise.
+            // visible at once means the lock screen (when not inside Control Center
+            // or a foreground non-SpringBoard app).
             if label.contains("손전등") || lower.contains("flashlight") {
                 flashlight = true;
             }
@@ -168,7 +315,7 @@ pub fn classify_lock_from_ax(screen: &AxScreen) -> Option<bool> {
             }
         }
     }
-    if flashlight && camera {
+    if allow_heuristics && flashlight && camera {
         return Some(true);
     }
     None
@@ -498,6 +645,139 @@ mod tests {
         // Camera app of its own.
         assert_eq!(classify_lock_from_ax(&ax_screen(&["손전등"])), None);
         assert_eq!(classify_lock_from_ax(&ax_screen(&["카메라"])), None);
+    }
+
+    #[test]
+    fn unlocked_settings_with_passcode_id_and_face_id_label_is_not_lock_screen() {
+        use crate::ax_tree::AxAppInfo;
+
+        let mut passcode_cell = ax_element("Face ID & Passcode");
+        passcode_cell.identifier = Some("PASSCODE".to_string());
+        let face_id_label = ax_element("Face ID");
+        let mut settings_app_el = ax_element("Settings");
+        settings_app_el.role = "application".to_string();
+        settings_app_el.identifier = Some("com.apple.Preferences".to_string());
+
+        // Case 1: Full AxScreen with `com.apple.Preferences` in `apps`.
+        let settings_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![
+                AxAppInfo {
+                    name: Some("SpringBoard".to_string()),
+                    pid: 55,
+                    bundle_id: Some("com.apple.springboard".to_string()),
+                },
+                AxAppInfo {
+                    name: Some("Settings".to_string()),
+                    pid: 200,
+                    bundle_id: Some("com.apple.Preferences".to_string()),
+                },
+            ],
+            elements: vec![
+                settings_app_el.clone(),
+                passcode_cell.clone(),
+                face_id_label.clone(),
+            ],
+            element_count: 3,
+        };
+        assert_eq!(classify_lock_from_ax(&settings_screen), None);
+
+        // Case 2: Synthetic AxScreen without `apps` (as built from cached `last_ax_elements`),
+        // still carrying the `application` element or bare `PASSCODE` identifier.
+        let synthetic_settings = AxScreen {
+            width: 0.0,
+            height: 0.0,
+            apps: Vec::new(),
+            elements: vec![settings_app_el, passcode_cell.clone(), face_id_label],
+            element_count: 3,
+        };
+        assert_eq!(classify_lock_from_ax(&synthetic_settings), None);
+
+        // Case 3: Bare `PASSCODE` identifier alone (no `apps`, no `application` root) must not
+        // false-positive as a CoverSheet passcode prompt.
+        let bare_passcode_id = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![passcode_cell],
+            element_count: 1,
+        };
+        assert_eq!(classify_lock_from_ax(&bare_passcode_id), None);
+    }
+
+    #[test]
+    fn unlocked_control_center_with_flashlight_and_camera_is_not_lock_screen() {
+        use crate::ax_tree::AxAppInfo;
+
+        let mut cc_container = ax_element("Control Center");
+        cc_container.identifier = Some("control-center-root".to_string());
+        let cc_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("SpringBoard".to_string()),
+                pid: 55,
+                bundle_id: Some("com.apple.springboard".to_string()),
+            }],
+            elements: vec![cc_container, ax_element("Flashlight"), ax_element("Camera")],
+            element_count: 3,
+        };
+        assert_eq!(classify_lock_from_ax(&cc_screen), None);
+
+        // Also detect Control Center via `ccui` module identifiers even without the title label.
+        let mut ccui_module = ax_element("Brightness");
+        ccui_module.identifier = Some("ccui-brightness-module".to_string());
+        let ccui_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![ccui_module, ax_element("손전등"), ax_element("카메라")],
+            element_count: 3,
+        };
+        assert_eq!(classify_lock_from_ax(&ccui_screen), None);
+    }
+
+    #[test]
+    fn real_coversheet_and_springboard_passcode_screens_still_classify_locked() {
+        use crate::ax_tree::AxAppInfo;
+
+        let mut sbuipasscode = ax_element("Enter Passcode");
+        sbuipasscode.identifier = Some("SBUIPasscodeEntryField".to_string());
+        let passcode_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: vec![AxAppInfo {
+                name: Some("SpringBoard".to_string()),
+                pid: 55,
+                bundle_id: Some("com.apple.springboard".to_string()),
+            }],
+            elements: vec![sbuipasscode],
+            element_count: 1,
+        };
+        assert_eq!(classify_lock_from_ax(&passcode_screen), Some(true));
+
+        let mut coversheet = ax_element("Lock");
+        coversheet.identifier = Some("coversheet-main-view".to_string());
+        let cs_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![coversheet],
+            element_count: 1,
+        };
+        assert_eq!(classify_lock_from_ax(&cs_screen), Some(true));
+
+        let mut ls_passcode = ax_element("Passcode");
+        ls_passcode.identifier = Some("lockscreen-passcode".to_string());
+        let ls_passcode_screen = AxScreen {
+            width: 393.0,
+            height: 852.0,
+            apps: Vec::new(),
+            elements: vec![ls_passcode],
+            element_count: 1,
+        };
+        assert_eq!(classify_lock_from_ax(&ls_passcode_screen), Some(true));
     }
 
     #[test]

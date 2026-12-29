@@ -511,12 +511,12 @@ enum Commands {
         #[arg(long)]
         device: String,
     },
-    /// Inspect, trip, or reset the `<0.01ms` atomic hardware kill-switch (`--reset` requires local operator outside agent subtree).
+    /// Inspect or reset the legacy hardware kill-switch (`--trip` is disabled — use `agent-iphone stop` / `agent-iphone resume` (`OPERATOR_ONLY`); status and operator-only `--reset` remain active).
     KillSwitch {
-        /// Reset a tripped hardware kill-switch as a local human operator.
+        /// Reset a tripped hardware kill-switch as a local human operator (operator-only; through the daemon also clears session taint).
         #[arg(long)]
         reset: bool,
-        /// Trip the hardware kill-switch immediately with the given reason.
+        /// Disabled no-op flag (`--trip` is disabled; use `agent-iphone stop` (`OPERATOR_ONLY`) to halt AI control).
         #[arg(long)]
         trip: Option<String>,
     },

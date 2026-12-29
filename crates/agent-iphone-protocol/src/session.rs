@@ -5862,7 +5862,9 @@ impl ProtocolSession {
         &mut self,
     ) -> ProtocolResult<crate::pasteboard_pool::ClipboardContent> {
         let timeout = self.io_timeout.min(Duration::from_secs(10));
-        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let reused_cached_pool = self.pasteboard_pool.is_some();
+        let pool = match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
             Ok(Ok(pool)) => pool,
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
@@ -5876,8 +5878,8 @@ impl ProtocolSession {
                 )));
             }
         };
-        match tokio::time::timeout(
-            timeout,
+        match tokio::time::timeout_at(
+            deadline,
             pool.pull_snapshot(
                 idevice::services::core_device::DataInclusionPolicy::PromiseSecondary,
             ),
@@ -5887,6 +5889,50 @@ impl ProtocolSession {
             Ok(Ok(snap)) => Ok(crate::pasteboard_pool::ClipboardContent::from_snapshot(
                 &snap,
             )),
+            Ok(Err(err)) if should_retry_stale_pasteboard_pool(reused_cached_pool, &err) => {
+                debug!(
+                    "PasteboardPool get_clipboard failed on cached pool ({err}); reconnecting pool once"
+                );
+                self.pasteboard_pool = None;
+                let fresh_pool =
+                    match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
+                        Ok(Ok(pool)) => pool,
+                        Ok(Err(reconn_err)) => {
+                            self.pasteboard_pool = None;
+                            return Err(reconn_err);
+                        }
+                        Err(_) => {
+                            self.pasteboard_pool = None;
+                            return Err(ProtocolError::Timeout(format!(
+                                "get_clipboard(reconnect) timed out after {:.1}s",
+                                timeout.as_secs_f64()
+                            )));
+                        }
+                    };
+                match tokio::time::timeout_at(
+                    deadline,
+                    fresh_pool.pull_snapshot(
+                        idevice::services::core_device::DataInclusionPolicy::PromiseSecondary,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(snap)) => Ok(crate::pasteboard_pool::ClipboardContent::from_snapshot(
+                        &snap,
+                    )),
+                    Ok(Err(retry_err)) => {
+                        self.pasteboard_pool = None;
+                        Err(retry_err)
+                    }
+                    Err(_) => {
+                        self.pasteboard_pool = None;
+                        Err(ProtocolError::Timeout(format!(
+                            "get_clipboard(pull) timed out after {:.1}s",
+                            timeout.as_secs_f64()
+                        )))
+                    }
+                }
+            }
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
                 Err(err)
@@ -5908,7 +5954,9 @@ impl ProtocolSession {
         text: &str,
     ) -> ProtocolResult<crate::pasteboard_pool::PasteboardWriteReceipt> {
         let timeout = self.io_timeout.min(Duration::from_secs(10));
-        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let reused_cached_pool = self.pasteboard_pool.is_some();
+        let pool = match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
             Ok(Ok(pool)) => pool,
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
@@ -5922,8 +5970,43 @@ impl ProtocolSession {
                 )));
             }
         };
-        match tokio::time::timeout(timeout, pool.set_and_verify(text)).await {
+        match tokio::time::timeout_at(deadline, pool.set_and_verify(text)).await {
             Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(err)) if should_retry_stale_pasteboard_pool(reused_cached_pool, &err) => {
+                debug!(
+                    "PasteboardPool set_clipboard_text failed on cached pool ({err}); reconnecting pool once"
+                );
+                self.pasteboard_pool = None;
+                let fresh_pool =
+                    match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
+                        Ok(Ok(pool)) => pool,
+                        Ok(Err(reconn_err)) => {
+                            self.pasteboard_pool = None;
+                            return Err(reconn_err);
+                        }
+                        Err(_) => {
+                            self.pasteboard_pool = None;
+                            return Err(ProtocolError::Timeout(format!(
+                                "set_clipboard_text(reconnect) timed out after {:.1}s",
+                                timeout.as_secs_f64()
+                            )));
+                        }
+                    };
+                match tokio::time::timeout_at(deadline, fresh_pool.set_and_verify(text)).await {
+                    Ok(Ok(receipt)) => Ok(receipt),
+                    Ok(Err(retry_err)) => {
+                        self.pasteboard_pool = None;
+                        Err(retry_err)
+                    }
+                    Err(_) => {
+                        self.pasteboard_pool = None;
+                        Err(ProtocolError::Timeout(format!(
+                            "set_clipboard_text(write) timed out after {:.1}s",
+                            timeout.as_secs_f64()
+                        )))
+                    }
+                }
+            }
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
                 Err(err)
@@ -5958,7 +6041,9 @@ impl ProtocolSession {
             )));
         }
         let timeout = self.io_timeout.min(Duration::from_secs(15));
-        let pool = match tokio::time::timeout(timeout, self.ensure_pasteboard_pool()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let reused_cached_pool = self.pasteboard_pool.is_some();
+        let pool = match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
             Ok(Ok(pool)) => pool,
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
@@ -5972,9 +6057,48 @@ impl ProtocolSession {
                 )));
             }
         };
-        let item = crate::pasteboard_pool::PasteboardWriteItem::from_image(bytes, uti);
-        match tokio::time::timeout(timeout, pool.set_items_and_verify(&[item])).await {
+        let items = [crate::pasteboard_pool::PasteboardWriteItem::from_image(
+            bytes, uti,
+        )];
+        match tokio::time::timeout_at(deadline, pool.set_items_and_verify(&items)).await {
             Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(err)) if should_retry_stale_pasteboard_pool(reused_cached_pool, &err) => {
+                debug!(
+                    "PasteboardPool set_clipboard_image failed on cached pool ({err}); reconnecting pool once"
+                );
+                self.pasteboard_pool = None;
+                let fresh_pool =
+                    match tokio::time::timeout_at(deadline, self.ensure_pasteboard_pool()).await {
+                        Ok(Ok(pool)) => pool,
+                        Ok(Err(reconn_err)) => {
+                            self.pasteboard_pool = None;
+                            return Err(reconn_err);
+                        }
+                        Err(_) => {
+                            self.pasteboard_pool = None;
+                            return Err(ProtocolError::Timeout(format!(
+                                "set_clipboard_image(reconnect) timed out after {:.1}s",
+                                timeout.as_secs_f64()
+                            )));
+                        }
+                    };
+                match tokio::time::timeout_at(deadline, fresh_pool.set_items_and_verify(&items))
+                    .await
+                {
+                    Ok(Ok(receipt)) => Ok(receipt),
+                    Ok(Err(retry_err)) => {
+                        self.pasteboard_pool = None;
+                        Err(retry_err)
+                    }
+                    Err(_) => {
+                        self.pasteboard_pool = None;
+                        Err(ProtocolError::Timeout(format!(
+                            "set_clipboard_image(write) timed out after {:.1}s",
+                            timeout.as_secs_f64()
+                        )))
+                    }
+                }
+            }
             Ok(Err(err)) => {
                 self.pasteboard_pool = None;
                 Err(err)
@@ -6044,6 +6168,7 @@ impl ProtocolSession {
         let mut backup_lossy = false;
         let mut early_paste_err: Option<ProtocolError> = None;
         if want_paste {
+            let reused_cached_pool = self.pasteboard_pool.is_some();
             let mut pool = match tokio::time::timeout_at(op_deadline, self.ensure_pasteboard_pool())
                 .await
             {
@@ -6058,27 +6183,65 @@ impl ProtocolSession {
             };
             // Lossless multi-item snapshot of prior clipboard (images, HTML, RTF, plain text)
             // on the dedicated Read channel so photos/rich-text survive temporary typing.
-            match tokio::time::timeout_at(op_deadline, pool.read_full_backup()).await {
-                Ok(Ok(backup)) => {
+            // If we reused a cached pool and hit a non-timeout stream/I/O error before mutating
+            // any device state, reconnect once and retry cleanly.
+            let backup_res = match tokio::time::timeout_at(op_deadline, pool.read_full_backup())
+                .await
+            {
+                Ok(Ok(backup)) => Ok(backup),
+                Ok(Err(err)) if should_retry_stale_pasteboard_pool(reused_cached_pool, &err) => {
+                    debug!(
+                        "PasteboardPool read_full_backup failed on cached pool ({err}); reconnecting pool once"
+                    );
+                    self.pasteboard_pool = None;
+                    let now = tokio::time::Instant::now();
+                    let reconnect_deadline = now
+                        + pasteboard_backup_reconnect_budget(
+                            op_deadline.saturating_duration_since(now),
+                        );
+                    match tokio::time::timeout_at(reconnect_deadline, self.ensure_pasteboard_pool())
+                        .await
+                    {
+                        Ok(Ok(fresh_pool)) => {
+                            pool = fresh_pool;
+                            match tokio::time::timeout_at(
+                                reconnect_deadline,
+                                pool.read_full_backup(),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(ProtocolError::Timeout(
+                                    "pasteboard read_full_backup retry timed out within reconnect budget"
+                                        .into(),
+                                )),
+                            }
+                        }
+                        Ok(Err(reconn_err)) => Err(reconn_err),
+                        Err(_) => Err(ProtocolError::Timeout(
+                            "pasteboard reconnect during read_full_backup timed out within reconnect budget"
+                                .into(),
+                        )),
+                    }
+                }
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(ProtocolError::Timeout(
+                    "pasteboard read_full_backup timed out before operation deadline".into(),
+                )),
+            };
+            match backup_res {
+                Ok(backup) => {
                     backup_succeeded = true;
                     backup_lossy =
                         backup.had_non_restorable_promised_items || backup.truncated_by_size_limit;
                     prior_backup = Some(backup);
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     // An internal timeout or stream error inside `read_full_backup()` can leave
                     // the cached reader out of sync; drop the pool so the next backup reconnects cleanly.
                     self.pasteboard_pool = None;
                     warn!(
                         "PasteboardPool read_full_backup failed ({err}); pool reset to avoid stale reads and destructive clipboard overwrite"
-                    );
-                }
-                Err(_) => {
-                    // Cancelling an in-flight `PULL` can leave the reader half-desynchronized;
-                    // drop the cached pool so the next backup/write opens a clean channel.
-                    self.pasteboard_pool = None;
-                    warn!(
-                        "PasteboardPool read_full_backup timed out before operation deadline; pool reset to avoid stale reads and destructive clipboard overwrite"
                     );
                 }
             }
@@ -6110,12 +6273,23 @@ impl ProtocolSession {
                         Err(first_err) if !matches!(first_err, ProtocolError::Timeout(_)) => {
                             debug!("PasteboardPool set_and_verify failed ({first_err}); reconnecting pool once");
                             self.pasteboard_pool = None;
-                            match self.ensure_pasteboard_pool().await {
-                                Ok(fresh_pool) => {
-                                    pool = fresh_pool;
-                                    pool.set_and_verify(text).await
-                                }
-                                Err(reconn_err) => Err(reconn_err),
+                            let now = tokio::time::Instant::now();
+                            let reconn_deadline = now
+                                + pasteboard_backup_reconnect_budget(
+                                    op_deadline.saturating_duration_since(now),
+                                );
+                            match tokio::time::timeout_at(reconn_deadline, async {
+                                let fresh_pool = self.ensure_pasteboard_pool().await?;
+                                pool = fresh_pool;
+                                pool.set_and_verify(text).await
+                            })
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(ProtocolError::Timeout(
+                                    "pasteboard reconnect during set_and_verify timed out within reconnect budget"
+                                        .into(),
+                                )),
                             }
                         }
                         Err(err) => Err(err),
@@ -9609,6 +9783,28 @@ impl PendingPushProbe {
     }
 }
 
+/// Cap the time spent reconnecting a stale `PasteboardPool` and retrying backup/write
+/// (`min(remaining / 2, 2s)`) so a hanging reconnect cannot starve ASCII HID typing fallback
+/// down to the 500ms floor.
+fn pasteboard_backup_reconnect_budget(remaining: Duration) -> Duration {
+    (remaining / 2).min(Duration::from_secs(2))
+}
+
+/// Returns `true` when an operation on a previously cached `PasteboardPool` failed with a
+/// non-timeout stream/transport/service error that is safe to recover by dropping the stale
+/// cached pool and reconnecting once (before any HID input has been dispatched).
+fn should_retry_stale_pasteboard_pool(reused_cached_pool: bool, err: &ProtocolError) -> bool {
+    reused_cached_pool
+        && !matches!(
+            err,
+            ProtocolError::Timeout(_)
+                | ProtocolError::AxTimeout(_)
+                | ProtocolError::InvalidArgument(_)
+                | ProtocolError::Unsupported(_)
+                | ProtocolError::DeviceLocked { .. }
+        )
+}
+
 fn evaluate_temp_pasteboard_write_decision(
     write_result: ProtocolResult<PasteboardWriteReceipt>,
     type_method: &str,
@@ -11846,5 +12042,62 @@ mod tests {
         let (nx, ny) = hid_u16_to_indigo_normalized(55_243, 61_559);
         assert!((nx - 0.84295).abs() < 1e-4, "nx={nx}");
         assert!((ny - 0.93933).abs() < 1e-4, "ny={ny}");
+    }
+
+    #[test]
+    fn stale_pasteboard_pool_retry_predicate_retries_cached_stream_errors_only() {
+        let io_err = ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stale stream",
+        ));
+        let conn_err = ProtocolError::Connection("xpc stream closed".into());
+        let svc_err = ProtocolError::Service {
+            service: "com.apple.coredevice.pasteboardservice".into(),
+            message: "EOF".into(),
+        };
+        let timeout_err = ProtocolError::Timeout("pull timed out".into());
+        let invalid_err = ProtocolError::InvalidArgument("too large".into());
+        let unsupported_err = ProtocolError::Unsupported("not supported".into());
+        let locked_err = ProtocolError::DeviceLocked {
+            operation: "pasteboard".into(),
+        };
+
+        // Cached pool + non-timeout stream/service/connection error -> reconnect once.
+        assert!(should_retry_stale_pasteboard_pool(true, &io_err));
+        assert!(should_retry_stale_pasteboard_pool(true, &conn_err));
+        assert!(should_retry_stale_pasteboard_pool(true, &svc_err));
+
+        // Freshly opened pool -> never loop/retry again.
+        assert!(!should_retry_stale_pasteboard_pool(false, &io_err));
+        assert!(!should_retry_stale_pasteboard_pool(false, &conn_err));
+        assert!(!should_retry_stale_pasteboard_pool(false, &svc_err));
+
+        // Timeouts / argument / policy / lock errors -> never retry even if cached.
+        assert!(!should_retry_stale_pasteboard_pool(true, &timeout_err));
+        assert!(!should_retry_stale_pasteboard_pool(true, &invalid_err));
+        assert!(!should_retry_stale_pasteboard_pool(true, &unsupported_err));
+        assert!(!should_retry_stale_pasteboard_pool(true, &locked_err));
+    }
+
+    #[test]
+    fn pasteboard_backup_reconnect_budget_caps_at_two_seconds_and_reserves_hid_headroom() {
+        // Large remaining deadline is capped at 2s.
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_secs(10)),
+            Duration::from_secs(2)
+        );
+        // Tight remaining deadline reserves half for ASCII HID fallback.
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_millis(3000)),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_millis(800)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::ZERO),
+            Duration::ZERO
+        );
     }
 }

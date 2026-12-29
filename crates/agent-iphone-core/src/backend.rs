@@ -35,6 +35,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tracing::debug;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -3312,6 +3313,7 @@ impl PhoneBackend for MockPhoneBackend {
 pub struct WdaHttpBackend {
     config: WdaClientConfig,
     session_id: Mutex<Option<String>>,
+    session_create_lock: Mutex<()>,
     point_size: Mutex<(f64, f64)>,
     ax_seq: AtomicU64,
 }
@@ -3321,6 +3323,7 @@ impl WdaHttpBackend {
         Self {
             config,
             session_id: Mutex::new(None),
+            session_create_lock: Mutex::new(()),
             point_size: Mutex::new((393.0, 852.0)),
             ax_seq: AtomicU64::new(0),
         }
@@ -3449,23 +3452,47 @@ impl WdaHttpBackend {
         };
 
         if !(200..300).contains(&status_code) {
-            let msg = parsed
+            let wda_error = parsed
                 .get("value")
-                .and_then(|v| v.get("message").or_else(|| v.get("error")))
+                .and_then(|v| v.get("error"))
                 .and_then(Value::as_str)
-                .unwrap_or(status_line);
-            return Err(CoreError::coded(
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let wda_message = parsed
+                .get("value")
+                .and_then(|v| v.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let msg = match (wda_error.as_deref(), wda_message.as_deref()) {
+                (Some(e), Some(m)) if !m.to_ascii_lowercase().contains(&e.to_ascii_lowercase()) => {
+                    format!("{e}: {m}")
+                }
+                (_, Some(m)) => m.to_string(),
+                (Some(e), None) => e.to_string(),
+                (None, None) => status_line.to_string(),
+            };
+            let mut details = serde_json::Map::new();
+            details.insert("http_status".into(), Value::from(status_code));
+            if let Some(e) = wda_error {
+                details.insert("wda_error".into(), Value::String(e));
+            }
+            if let Some(m) = wda_message {
+                details.insert("wda_message".into(), Value::String(m));
+            }
+            return Err(CoreError::with_details(
                 "WDA_HTTP_ERROR",
                 format!("WDA HTTP {status_code} on {verb} {}: {msg}", req.url),
+                None,
+                Value::Object(details),
             ));
         }
         Ok(parsed)
     }
 
-    async fn ensure_session(&self) -> CoreResult<String> {
-        if let Some(existing) = self.session_id.lock().await.clone() {
-            return Ok(existing);
-        }
+    async fn create_session_locked(&self) -> CoreResult<String> {
         let req = build_wda_create_session_request(&self.config, None);
         let resp = self.execute_http(&req).await?;
         let sid = resp
@@ -3487,6 +3514,191 @@ impl WdaHttpBackend {
         Ok(sid)
     }
 
+    /// Return `(session_id, reused_cached)` using single-flight locking so concurrent
+    /// cold callers create only a single WDA session.
+    async fn ensure_session_with_origin(&self) -> CoreResult<(String, bool)> {
+        if let Some(existing) = self.session_id.lock().await.clone() {
+            return Ok((existing, true));
+        }
+        let _create_guard = self.session_create_lock.lock().await;
+        if let Some(existing) = self.session_id.lock().await.clone() {
+            return Ok((existing, true));
+        }
+        let sid = self.create_session_locked().await?;
+        Ok((sid, false))
+    }
+
+    /// Single-flight compare-and-replace recovery for a stale `session_id`:
+    /// acquires `session_create_lock`, clears the cache only if it still holds `stale_sid`,
+    /// and reuses a freshly created session if another task already replaced it.
+    async fn recreate_session_if_stale(&self, stale_sid: &str) -> CoreResult<String> {
+        let _create_guard = self.session_create_lock.lock().await;
+        {
+            let mut guard = self.session_id.lock().await;
+            if guard.as_deref() == Some(stale_sid) {
+                *guard = None;
+            } else if let Some(fresh) = guard.clone() {
+                return Ok(fresh);
+            }
+        }
+        self.create_session_locked().await
+    }
+
+    /// Execute a session-scoped WDA HTTP request, automatically invalidating a stale
+    /// cached `session_id`, recreating the session once, and retrying once when WDA
+    /// explicitly rejects the session before dispatching any input (`404 invalid session id`).
+    async fn execute_session_http<F>(&self, build_req: F) -> CoreResult<Value>
+    where
+        F: Fn(&str) -> CoreResult<WdaHttpRequest>,
+    {
+        let (sid, reused_cached) = self.ensure_session_with_origin().await?;
+        let req = build_req(&sid)?;
+        match self.execute_http(&req).await {
+            Ok(val) => Ok(val),
+            Err(err) if reused_cached && is_wda_invalid_session_error(&err) => {
+                debug!(
+                    stale_sid = %sid,
+                    error = %err,
+                    "WDA rejected cached session_id before dispatch; recreating session once"
+                );
+                let fresh_sid = self.recreate_session_if_stale(&sid).await?;
+                let retry_req = build_req(&fresh_sid)?;
+                self.execute_http(&retry_req).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fail-closed active-element clear for `type_text(..., clear = true)`.
+    ///
+    /// Never silently falls through to `/wda/keys` if `/element/active` or `/clear` fails.
+    /// If WDA rejects the session with `404 invalid session id` between `/element/active`
+    /// and `/element/{id}/clear`, recreates the session once and re-fetches `/element/active`
+    /// under the fresh session rather than reusing a stale session's element ID.
+    async fn clear_active_element(&self) -> CoreResult<()> {
+        let mut retried_stale_session = false;
+        loop {
+            let (sid, reused_cached) = self.ensure_session_with_origin().await?;
+            let active_req = self.get_json(&format!("/session/{sid}/element/active"));
+            let active_resp = match self.execute_http(&active_req).await {
+                Ok(resp) => resp,
+                Err(err)
+                    if !retried_stale_session
+                        && reused_cached
+                        && is_wda_invalid_session_error(&err) =>
+                {
+                    retried_stale_session = true;
+                    debug!(
+                        stale_sid = %sid,
+                        error = %err,
+                        "WDA session expired before /element/active; recreating session once"
+                    );
+                    let _ = self.recreate_session_if_stale(&sid).await?;
+                    continue;
+                }
+                Err(err) => {
+                    return Err(CoreError::with_details(
+                        "WDA_CLEAR_FAILED",
+                        format!(
+                            "WDA clear=true failed while querying /element/active before typing: {err}"
+                        ),
+                        Some(
+                            "Focus an editable input field first or retry without `clear: true`."
+                                .to_string(),
+                        ),
+                        serde_json::json!({
+                            "stage": "active_element",
+                            "outcome": "not_sent",
+                            "cause_code": err.code(),
+                        }),
+                    ));
+                }
+            };
+
+            let Some(element_id) = extract_wda_element_id(&active_resp) else {
+                return Err(CoreError::with_details(
+                    "WDA_CLEAR_FAILED",
+                    "WDA clear=true failed: /element/active response did not include a valid element ID",
+                    Some(
+                        "Focus an editable input field first or retry without `clear: true`."
+                            .to_string(),
+                    ),
+                    serde_json::json!({
+                        "stage": "active_element",
+                        "outcome": "not_sent",
+                    }),
+                ));
+            };
+
+            let clear_req = self.post_json(
+                &format!("/session/{sid}/element/{element_id}/clear"),
+                serde_json::json!({}),
+            );
+            match self.execute_http(&clear_req).await {
+                Ok(_) => return Ok(()),
+                Err(err) if !retried_stale_session && is_wda_invalid_session_error(&err) => {
+                    retried_stale_session = true;
+                    debug!(
+                        stale_sid = %sid,
+                        stale_element_id = %element_id,
+                        error = %err,
+                        "WDA session expired between /element/active and /clear; recreating session and re-fetching active element"
+                    );
+                    let _ = self.recreate_session_if_stale(&sid).await?;
+                    continue;
+                }
+                Err(err) => {
+                    let uncertain_after_dispatch = matches!(
+                        err.code(),
+                        "WDA_TIMEOUT" | "WDA_CONNECTION_FAILED" | "WDA_PROTOCOL_ERROR"
+                    );
+                    let details = serde_json::json!({
+                        "stage": "element_clear",
+                        "element_id": element_id,
+                        "cause_code": err.code(),
+                    });
+                    if uncertain_after_dispatch {
+                        return Err(CoreError::unknown_outcome(
+                            "WDA_CLEAR_FAILED",
+                            format!(
+                                "WDA clear=true failed after dispatching /element/{element_id}/clear: {err}"
+                            ),
+                            None,
+                            details,
+                        ));
+                    }
+                    return Err(CoreError::with_details(
+                        "WDA_CLEAR_FAILED",
+                        format!(
+                            "WDA clear=true failed on /element/{element_id}/clear before typing: {err}"
+                        ),
+                        Some(
+                            "Inspect the field state with observe/read before retrying."
+                                .to_string(),
+                        ),
+                        details,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn get_json(&self, path: &str) -> WdaHttpRequest {
+        self.get_json_with_timeout(path, self.config.request_timeout)
+    }
+
+    fn get_json_with_timeout(&self, path: &str, timeout: Duration) -> WdaHttpRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("Accept".into(), "application/json".into());
+        WdaHttpRequest {
+            method: WdaHttpMethod::Get,
+            url: self.config.endpoint_url(path),
+            headers,
+            body: None,
+            timeout,
+        }
+    }
+
     fn post_json(&self, path: &str, body: Value) -> WdaHttpRequest {
         let mut headers = BTreeMap::new();
         headers.insert("Accept".into(), "application/json".into());
@@ -3506,6 +3718,47 @@ impl WdaHttpBackend {
         let y = (f64::from(hy) / 65535.0) * ph.max(1.0);
         (x, y)
     }
+}
+
+/// Strictly detect WDA pre-dispatch stale-session rejections:
+/// - HTTP 404 with W3C `value.error == "invalid session id"` (case-insensitive), OR
+/// - Legacy WDA HTTP 404 with NO `value.error` field and exact `value.message == "Session does not exist"`.
+///
+/// Never matches HTTP 500, transport/timeout errors, arbitrary substrings, or HTTP 404
+/// `unknown command` / `no such element` / `stale element reference`.
+fn is_wda_invalid_session_error(err: &CoreError) -> bool {
+    let CoreError::Coded { code, details, .. } = err else {
+        return false;
+    };
+    if code != "WDA_HTTP_ERROR" {
+        return false;
+    }
+    if details.get("http_status").and_then(Value::as_u64) != Some(404) {
+        return false;
+    }
+    let wda_error = details
+        .get("wda_error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(err_code) = wda_error {
+        return err_code.eq_ignore_ascii_case("invalid session id");
+    }
+    details
+        .get("wda_message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("Session does not exist")
+}
+
+fn extract_wda_element_id(resp: &Value) -> Option<String> {
+    let val = resp.get("value")?;
+    val.get("element-6066-11e4-a52e-4f735466cecf")
+        .or_else(|| val.get("ELEMENT"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.contains('/') && !id.contains('?') && !id.contains('#'))
+        .map(ToString::to_string)
 }
 
 fn decode_http_chunked_body(raw: &[u8]) -> Vec<u8> {
@@ -3723,6 +3976,16 @@ impl PhoneBackend for WdaHttpBackend {
             .and_then(Value::as_str)
             .map(ToString::to_string);
         let (pw, ph) = *self.point_size.lock().await;
+        let locked_req = self.get_json_with_timeout("/wda/locked", self.config.connect_timeout);
+        let (locked, lock_state_source) = match self
+            .execute_http(&locked_req)
+            .await
+            .ok()
+            .and_then(|r| r.get("value").and_then(Value::as_bool))
+        {
+            Some(is_locked) => (Some(is_locked), Some("wda_locked".to_string())),
+            None => (None, Some("unavailable".to_string())),
+        };
         Ok(PhysicalDeviceInfo {
             connected: true,
             udid,
@@ -3738,8 +4001,8 @@ impl PhoneBackend for WdaHttpBackend {
             point_height: Some(ph.round() as u32),
             scale: Some(3.0),
             orientation: Orientation::Portrait,
-            locked: Some(false),
-            lock_state_source: Some("wda_status".into()),
+            locked,
+            lock_state_source,
             warnings: Vec::new(),
             developer_mode_enabled: Some(true),
             ddi_mounted: Some(true),
@@ -3750,7 +4013,16 @@ impl PhoneBackend for WdaHttpBackend {
     async fn screenshot(&self, jpeg: bool) -> CoreResult<Vec<u8>> {
         let sid = self.session_id.lock().await.clone();
         let req = build_wda_screenshot_request(&self.config, sid.as_deref())?;
-        let resp = self.execute_http(&req).await?;
+        let resp = match self.execute_http(&req).await {
+            Ok(resp) => resp,
+            Err(err) if sid.is_some() && is_wda_invalid_session_error(&err) => {
+                let stale = sid.as_deref().unwrap_or_default();
+                let fresh_sid = self.recreate_session_if_stale(stale).await?;
+                let retry_req = build_wda_screenshot_request(&self.config, Some(&fresh_sid))?;
+                self.execute_http(&retry_req).await?
+            }
+            Err(err) => return Err(err),
+        };
         let b64 = resp.get("value").and_then(Value::as_str).ok_or_else(|| {
             CoreError::coded("WDA_PROTOCOL_ERROR", "WDA /screenshot missing base64 value")
         })?;
@@ -3793,26 +4065,29 @@ impl PhoneBackend for WdaHttpBackend {
         _kill_existing: bool,
         environment: Option<&HashMap<String, String>>,
     ) -> CoreResult<u32> {
-        let sid = self.ensure_session().await?;
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/apps/launch"),
-            serde_json::json!({
-                "bundleId": bundle_id,
-                "arguments": arguments,
-                "environment": environment.cloned().unwrap_or_default(),
-            }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({
+            "bundleId": bundle_id,
+            "arguments": arguments,
+            "environment": environment.cloned().unwrap_or_default(),
+        });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/wda/apps/launch"), payload.clone()))
+            })
+            .await?;
         Ok(1)
     }
 
     async fn terminate_app(&self, bundle_id: &str) -> CoreResult<Vec<u32>> {
-        let sid = self.ensure_session().await?;
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/apps/terminate"),
-            serde_json::json!({ "bundleId": bundle_id }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "bundleId": bundle_id });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(
+                    &format!("/session/{sid}/wda/apps/terminate"),
+                    payload.clone(),
+                ))
+            })
+            .await?;
         Ok(vec![1])
     }
 
@@ -3833,42 +4108,42 @@ impl PhoneBackend for WdaHttpBackend {
                 ));
             }
         };
-        let sid = self.ensure_session().await?;
-        let req = self.post_json(
-            &format!("/session/{sid}/orientation"),
-            serde_json::json!({ "orientation": orient }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "orientation": orient });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/orientation"), payload.clone()))
+            })
+            .await?;
         Ok(orient.to_string())
     }
 
     async fn tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
-        let sid = self.ensure_session().await?;
         let (x, y) = self.hid_to_points(hx, hy).await;
-        let req = build_wda_tap_request(&self.config, &sid, x, y)?;
-        let _ = self.execute_http(&req).await?;
+        let _ = self
+            .execute_session_http(|sid| Ok(build_wda_tap_request(&self.config, sid, x, y)?))
+            .await?;
         Ok(())
     }
 
     async fn double_tap(&self, hx: u16, hy: u16) -> CoreResult<()> {
-        let sid = self.ensure_session().await?;
         let (x, y) = self.hid_to_points(hx, hy).await;
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/doubleTap"),
-            serde_json::json!({ "x": x, "y": y }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "x": x, "y": y });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/wda/doubleTap"), payload.clone()))
+            })
+            .await?;
         Ok(())
     }
 
     async fn long_press(&self, hx: u16, hy: u16, hold_secs: f64) -> CoreResult<()> {
-        let sid = self.ensure_session().await?;
         let (x, y) = self.hid_to_points(hx, hy).await;
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/touchAndHold"),
-            serde_json::json!({ "x": x, "y": y, "duration": hold_secs.clamp(0.1, 15.0) }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "x": x, "y": y, "duration": hold_secs.clamp(0.1, 15.0) });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/wda/touchAndHold"), payload.clone()))
+            })
+            .await?;
         Ok(())
     }
 
@@ -3881,20 +4156,23 @@ impl PhoneBackend for WdaHttpBackend {
         duration_secs: f64,
         _steps: usize,
     ) -> CoreResult<()> {
-        let sid = self.ensure_session().await?;
         let (fx, fy) = self.hid_to_points(x1, y1).await;
         let (tx, ty) = self.hid_to_points(x2, y2).await;
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/dragfromtoforduration"),
-            serde_json::json!({
-                "fromX": fx,
-                "fromY": fy,
-                "toX": tx,
-                "toY": ty,
-                "duration": duration_secs.clamp(0.05, 10.0),
-            }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({
+            "fromX": fx,
+            "fromY": fy,
+            "toX": tx,
+            "toY": ty,
+            "duration": duration_secs.clamp(0.05, 10.0),
+        });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(
+                    &format!("/session/{sid}/wda/dragfromtoforduration"),
+                    payload.clone(),
+                ))
+            })
+            .await?;
         Ok(())
     }
 
@@ -3917,19 +4195,22 @@ impl PhoneBackend for WdaHttpBackend {
         &self,
         text: &str,
         _type_method: &str,
-        _clear: bool,
+        clear: bool,
         submit: bool,
     ) -> CoreResult<String> {
-        let sid = self.ensure_session().await?;
+        if clear {
+            self.clear_active_element().await?;
+        }
         let mut chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
         if submit {
             chars.push("\n".to_string());
         }
-        let req = self.post_json(
-            &format!("/session/{sid}/wda/keys"),
-            serde_json::json!({ "value": chars }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "value": chars });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/wda/keys"), payload.clone()))
+            })
+            .await?;
         Ok("wda_keys".to_string())
     }
 
@@ -3958,17 +4239,18 @@ impl PhoneBackend for WdaHttpBackend {
                 let _ = self.execute_http(&req).await?;
             }
             HardwareButton::VolumeUp | HardwareButton::VolumeDown => {
-                let sid = self.ensure_session().await?;
                 let name = if matches!(button, HardwareButton::VolumeUp) {
                     "volumeUp"
                 } else {
                     "volumeDown"
                 };
-                let req = self.post_json(
-                    &format!("/session/{sid}/wda/pressButton"),
-                    serde_json::json!({ "name": name }),
-                );
-                let _ = self.execute_http(&req).await?;
+                let payload = serde_json::json!({ "name": name });
+                let _ = self
+                    .execute_session_http(|sid| {
+                        Ok(self
+                            .post_json(&format!("/session/{sid}/wda/pressButton"), payload.clone()))
+                    })
+                    .await?;
             }
             other => {
                 return Err(CoreError::coded(
@@ -4006,7 +4288,20 @@ impl PhoneBackend for WdaHttpBackend {
     ) -> CoreResult<(u64, AxScreen)> {
         let sid = self.session_id.lock().await.clone();
         let req = build_wda_source_request(&self.config, sid.as_deref(), WdaSourceFormat::Json)?;
-        let resp = self.execute_http(&req).await?;
+        let resp = match self.execute_http(&req).await {
+            Ok(resp) => resp,
+            Err(err) if sid.is_some() && is_wda_invalid_session_error(&err) => {
+                let stale = sid.as_deref().unwrap_or_default();
+                let fresh_sid = self.recreate_session_if_stale(stale).await?;
+                let retry_req = build_wda_source_request(
+                    &self.config,
+                    Some(&fresh_sid),
+                    WdaSourceFormat::Json,
+                )?;
+                self.execute_http(&retry_req).await?
+            }
+            Err(err) => return Err(err),
+        };
         let screen = parse_wda_json_tree_into_ax(&resp);
         if screen.width > 0.0 && screen.height > 0.0 {
             *self.point_size.lock().await = (screen.width, screen.height);
@@ -4110,12 +4405,12 @@ impl PhoneBackend for WdaHttpBackend {
 
     async fn open_url(&self, url: &str, bundle_id: Option<&str>) -> CoreResult<(String, u32)> {
         validate_url(url)?;
-        let sid = self.ensure_session().await?;
-        let req = self.post_json(
-            &format!("/session/{sid}/url"),
-            serde_json::json!({ "url": url }),
-        );
-        let _ = self.execute_http(&req).await?;
+        let payload = serde_json::json!({ "url": url });
+        let _ = self
+            .execute_session_http(|sid| {
+                Ok(self.post_json(&format!("/session/{sid}/url"), payload.clone()))
+            })
+            .await?;
         Ok((
             bundle_id
                 .map(str::trim)
@@ -4387,5 +4682,734 @@ mod session_guard_tests {
         // Second call must not duplicate the entry.
         backend.append_configured_wifi_device(&mut devices);
         assert_eq!(devices.len(), 2);
+    }
+
+    async fn spawn_mock_wda_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_bg);
+                let handler_req = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let mut lines = hdr_str.lines();
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut req_parts = req_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or_default().to_string();
+                    let path = req_parts.next().unwrap_or_default().to_string();
+                    let content_len = lines
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let mut body_bytes = raw[hdr_end + 4..].to_vec();
+                    while body_bytes.len() < content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body_bytes.extend_from_slice(&tmp[..n]);
+                    }
+                    body_bytes.truncate(content_len);
+                    let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+                    recorded_req.lock().await.push((
+                        method.clone(),
+                        path.clone(),
+                        body_str.clone(),
+                    ));
+                    let (status, resp_body) = handler_req(&method, &path, &body_str);
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn wda_status_queries_locked_endpoint_and_reports_unavailable_on_404() {
+        let mode = Arc::new(AtomicU64::new(0)); // 0=locked true, 1=locked false, 2=404
+        let mode_bg = Arc::clone(&mode);
+        let (url, _calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "GET" && path == "/status" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "value": {
+                            "os": { "name": "iOS", "version": "27.2.1" },
+                            "udid": "wda-mock-udid"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/wda/locked" {
+                return match mode_bg.load(Ordering::SeqCst) {
+                    0 => (200, serde_json::json!({ "value": true }).to_string()),
+                    1 => (200, serde_json::json!({ "value": false }).to_string()),
+                    _ => (
+                        404,
+                        serde_json::json!({
+                            "value": { "error": "unknown command", "message": "not found" }
+                        })
+                        .to_string(),
+                    ),
+                };
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+
+        let s_locked = PhoneBackend::status(&wda).await.unwrap();
+        assert_eq!(s_locked.locked, Some(true));
+        assert_eq!(s_locked.lock_state_source.as_deref(), Some("wda_locked"));
+
+        mode.store(1, Ordering::SeqCst);
+        let s_unlocked = PhoneBackend::status(&wda).await.unwrap();
+        assert_eq!(s_unlocked.locked, Some(false));
+        assert_eq!(s_unlocked.lock_state_source.as_deref(), Some("wda_locked"));
+
+        mode.store(2, Ordering::SeqCst);
+        let s_unavail = PhoneBackend::status(&wda).await.unwrap();
+        assert_eq!(s_unavail.locked, None);
+        assert_eq!(s_unavail.lock_state_source.as_deref(), Some("unavailable"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_recovers_once_when_cached_session_id_expires_with_404_invalid_session() {
+        let session_counter = Arc::new(AtomicU64::new(0));
+        let counter_bg = Arc::clone(&session_counter);
+        let (url, calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "POST" && path == "/session" {
+                let n = counter_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    serde_json::json!({ "sessionId": format!("sid-{n}"), "value": {} }).to_string(),
+                );
+            }
+            if method == "POST" && path == "/session/sid-1/wda/tap/0" {
+                return (
+                    404,
+                    serde_json::json!({
+                        "value": {
+                            "error": "invalid session id",
+                            "message": "Session does not exist"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/session/sid-2/wda/tap/0" {
+                return (200, serde_json::json!({ "value": null }).to_string());
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+        // Seed a stale cached session `sid-1`.
+        *wda.session_id.lock().await = Some("sid-1".to_string());
+        // Advance counter so newly created session is `sid-2`.
+        session_counter.store(1, Ordering::SeqCst);
+
+        PhoneBackend::tap(&wda, 32768, 32768).await.unwrap();
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-2"));
+
+        let paths: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "POST /session/sid-1/wda/tap/0",
+                "POST /session",
+                "POST /session/sid-2/wda/tap/0",
+            ]
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_type_text_honors_clear_via_active_element_before_keys() {
+        let active_missing = Arc::new(AtomicU64::new(0));
+        let active_missing_bg = Arc::clone(&active_missing);
+        let (url, calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "POST" && path == "/session" {
+                return (
+                    200,
+                    serde_json::json!({ "sessionId": "sid-clear", "value": {} }).to_string(),
+                );
+            }
+            if method == "GET" && path == "/session/sid-clear/element/active" {
+                if active_missing_bg.load(Ordering::SeqCst) == 1 {
+                    return (
+                        404,
+                        serde_json::json!({
+                            "value": {
+                                "error": "no such element",
+                                "message": "No active element"
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "value": { "element-6066-11e4-a52e-4f735466cecf": "elem-42" }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/session/sid-clear/element/elem-42/clear" {
+                return (200, serde_json::json!({ "value": null }).to_string());
+            }
+            if method == "POST" && path == "/session/sid-clear/wda/keys" {
+                return (200, serde_json::json!({ "value": null }).to_string());
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+
+        // 1. clear=true queries active element and clears it before posting /wda/keys.
+        PhoneBackend::type_text(&wda, "hi", "auto", true, false)
+            .await
+            .unwrap();
+        let reqs_clear: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            reqs_clear,
+            vec![
+                "POST /session",
+                "GET /session/sid-clear/element/active",
+                "POST /session/sid-clear/element/elem-42/clear",
+                "POST /session/sid-clear/wda/keys",
+            ]
+        );
+
+        // 2. clear=false skips /element/active and /clear and posts /wda/keys directly.
+        calls.lock().await.clear();
+        PhoneBackend::type_text(&wda, "ok", "auto", false, true)
+            .await
+            .unwrap();
+        let reqs_no_clear: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(reqs_no_clear, vec!["POST /session/sid-clear/wda/keys"]);
+
+        // 3. clear=true fails closed with WDA_CLEAR_FAILED when /element/active returns
+        //    404 no such element: /wda/keys must NOT be called and the live session stays cached.
+        calls.lock().await.clear();
+        active_missing.store(1, Ordering::SeqCst);
+        let err = PhoneBackend::type_text(&wda, "fb", "auto", true, false)
+            .await
+            .expect_err("clear=true must fail closed when no active element exists");
+        assert_eq!(err.code(), "WDA_CLEAR_FAILED");
+        let reqs_fallback: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(reqs_fallback, vec!["GET /session/sid-clear/element/active"]);
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-clear"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_stale_session_retry_is_strict_about_404_invalid_session_id() {
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let session_counter = Arc::new(AtomicU64::new(1));
+        let counter_bg = Arc::clone(&session_counter);
+
+        let (url, calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "POST" && path == "/session" {
+                let n = counter_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    serde_json::json!({ "sessionId": format!("sid-{n}"), "value": {} }).to_string(),
+                );
+            }
+            match mode_bg.load(Ordering::SeqCst) {
+                // 0: HTTP 500 with misleading "session does not exist" substring after dispatch
+                0 => (
+                    500,
+                    serde_json::json!({
+                        "value": {
+                            "error": "unknown error",
+                            "message": "after dispatch: testmanagerd session does not exist"
+                        }
+                    })
+                    .to_string(),
+                ),
+                // 1: HTTP 404 unknown command (e.g. unsupported /wda/doubleTap)
+                1 => (
+                    404,
+                    serde_json::json!({
+                        "value": {
+                            "error": "unknown command",
+                            "message": "Unhandled endpoint /wda/doubleTap"
+                        }
+                    })
+                    .to_string(),
+                ),
+                // 2: HTTP 404 W3C invalid session id on sid-1 -> succeeds on sid-2
+                2 if path.starts_with("/session/sid-1/") => (
+                    404,
+                    serde_json::json!({
+                        "value": {
+                            "error": "invalid session id",
+                            "message": "Session does not exist"
+                        }
+                    })
+                    .to_string(),
+                ),
+                // 3: Legacy HTTP 404 with NO value.error and exact "Session does not exist"
+                3 if path.starts_with("/session/sid-2/") => (
+                    404,
+                    serde_json::json!({
+                        "value": {
+                            "message": "Session does not exist"
+                        }
+                    })
+                    .to_string(),
+                ),
+                _ => (200, serde_json::json!({ "value": null }).to_string()),
+            }
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+        *wda.session_id.lock().await = Some("sid-1".to_string());
+
+        // 1. HTTP 500 with "session does not exist" substring -> ZERO retry (exactly one POST).
+        let err_500 = PhoneBackend::tap(&wda, 1000, 1000)
+            .await
+            .expect_err("HTTP 500 must not retry");
+        assert_eq!(err_500.code(), "WDA_HTTP_ERROR");
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-1"));
+        let paths_500: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(paths_500, vec!["POST /session/sid-1/wda/tap/0"]);
+
+        // 2. HTTP 404 unknown command -> ZERO retry and cached session preserved.
+        calls.lock().await.clear();
+        mode.store(1, Ordering::SeqCst);
+        let err_404_cmd = PhoneBackend::double_tap(&wda, 1000, 1000)
+            .await
+            .expect_err("404 unknown command must not retry");
+        assert_eq!(err_404_cmd.code(), "WDA_HTTP_ERROR");
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-1"));
+        let paths_404_cmd: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(paths_404_cmd, vec!["POST /session/sid-1/wda/doubleTap"]);
+
+        // 3. HTTP 404 W3C "invalid session id" -> invalidates, recreates sid-2, retries once.
+        calls.lock().await.clear();
+        mode.store(2, Ordering::SeqCst);
+        PhoneBackend::tap(&wda, 1000, 1000).await.unwrap();
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-2"));
+        let paths_404_inv: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            paths_404_inv,
+            vec![
+                "POST /session/sid-1/wda/tap/0",
+                "POST /session",
+                "POST /session/sid-2/wda/tap/0",
+            ]
+        );
+
+        // 4. Legacy HTTP 404 with no value.error and exact "Session does not exist" -> recreates sid-3.
+        calls.lock().await.clear();
+        mode.store(3, Ordering::SeqCst);
+        PhoneBackend::tap(&wda, 1000, 1000).await.unwrap();
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-3"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_concurrent_stale_session_recovery_creates_only_one_session() {
+        let session_creates = Arc::new(AtomicU64::new(0));
+        let creates_bg = Arc::clone(&session_creates);
+        let (url, calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "POST" && path == "/session" {
+                let n = creates_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::sleep(Duration::from_millis(40));
+                return (
+                    200,
+                    serde_json::json!({ "sessionId": format!("sid-fresh-{n}"), "value": {} })
+                        .to_string(),
+                );
+            }
+            if path.starts_with("/session/sid-stale/") {
+                return (
+                    404,
+                    serde_json::json!({
+                        "value": {
+                            "error": "invalid session id",
+                            "message": "Session does not exist"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/session/sid-fresh-1/") {
+                return (200, serde_json::json!({ "value": null }).to_string());
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = Arc::new(WdaHttpBackend::from_url(&url).unwrap());
+        *wda.session_id.lock().await = Some("sid-stale".to_string());
+
+        let (r1, r2) = tokio::join!(
+            PhoneBackend::tap(wda.as_ref(), 1000, 1000),
+            PhoneBackend::tap(wda.as_ref(), 2000, 2000),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        assert_eq!(
+            session_creates.load(Ordering::SeqCst),
+            1,
+            "two concurrent stale-session recoveries must create only ONE fresh session"
+        );
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-fresh-1"));
+
+        let session_posts = calls
+            .lock()
+            .await
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/session")
+            .count();
+        assert_eq!(session_posts, 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_type_text_clear_fails_closed_on_errors_and_refetches_active_element_on_session_expiry()
+     {
+        // 0 = /clear returns 500
+        // 1 = /element/active returns 500
+        // 2 = session expires between /element/active (sid-1 -> elem-old) and /clear -> re-fetches elem-new on sid-2
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let session_counter = Arc::new(AtomicU64::new(1));
+        let counter_bg = Arc::clone(&session_counter);
+
+        let (url, calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "POST" && path == "/session" {
+                let n = counter_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    serde_json::json!({ "sessionId": format!("sid-{n}"), "value": {} }).to_string(),
+                );
+            }
+            match mode_bg.load(Ordering::SeqCst) {
+                0 => {
+                    if method == "GET" && path == "/session/sid-1/element/active" {
+                        return (
+                            200,
+                            serde_json::json!({
+                                "value": { "element-6066-11e4-a52e-4f735466cecf": "elem-1" }
+                            })
+                            .to_string(),
+                        );
+                    }
+                    if method == "POST" && path == "/session/sid-1/element/elem-1/clear" {
+                        return (
+                            500,
+                            serde_json::json!({
+                                "value": { "error": "unknown error", "message": "clear failed" }
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                1 => {
+                    if method == "GET" && path == "/session/sid-1/element/active" {
+                        return (
+                            500,
+                            serde_json::json!({
+                                "value": { "error": "unknown error", "message": "ax crashed" }
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                2 => {
+                    if method == "GET" && path == "/session/sid-1/element/active" {
+                        return (
+                            200,
+                            serde_json::json!({
+                                "value": { "element-6066-11e4-a52e-4f735466cecf": "elem-old" }
+                            })
+                            .to_string(),
+                        );
+                    }
+                    if method == "POST" && path == "/session/sid-1/element/elem-old/clear" {
+                        return (
+                            404,
+                            serde_json::json!({
+                                "value": {
+                                    "error": "invalid session id",
+                                    "message": "Session does not exist"
+                                }
+                            })
+                            .to_string(),
+                        );
+                    }
+                    if method == "GET" && path == "/session/sid-2/element/active" {
+                        return (
+                            200,
+                            serde_json::json!({
+                                "value": { "element-6066-11e4-a52e-4f735466cecf": "elem-new" }
+                            })
+                            .to_string(),
+                        );
+                    }
+                    if method == "POST" && path == "/session/sid-2/element/elem-new/clear" {
+                        return (200, serde_json::json!({ "value": null }).to_string());
+                    }
+                    if method == "POST" && path == "/session/sid-2/wda/keys" {
+                        return (200, serde_json::json!({ "value": null }).to_string());
+                    }
+                }
+                _ => {}
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+        *wda.session_id.lock().await = Some("sid-1".to_string());
+
+        // 1. /element/{id}/clear returns HTTP 500 -> WDA_CLEAR_FAILED, /wda/keys NOT called.
+        let err_clear_500 = PhoneBackend::type_text(&wda, "hello", "auto", true, false)
+            .await
+            .expect_err("/clear 500 must fail closed");
+        assert_eq!(err_clear_500.code(), "WDA_CLEAR_FAILED");
+        let reqs_1: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            reqs_1,
+            vec![
+                "GET /session/sid-1/element/active",
+                "POST /session/sid-1/element/elem-1/clear",
+            ]
+        );
+        assert!(
+            !reqs_1.iter().any(|r| r.contains("/wda/keys")),
+            "/wda/keys must never be called after failed clear"
+        );
+
+        // 2. /element/active returns HTTP 500 -> WDA_CLEAR_FAILED, /wda/keys NOT called.
+        calls.lock().await.clear();
+        mode.store(1, Ordering::SeqCst);
+        let err_active_500 = PhoneBackend::type_text(&wda, "hello", "auto", true, false)
+            .await
+            .expect_err("/element/active 500 must fail closed");
+        assert_eq!(err_active_500.code(), "WDA_CLEAR_FAILED");
+        let reqs_2: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(reqs_2, vec!["GET /session/sid-1/element/active"]);
+
+        // 3. Session expires between /element/active and /clear -> re-fetches /element/active
+        //    under fresh sid-2 and clears elem-new before /wda/keys.
+        calls.lock().await.clear();
+        mode.store(2, Ordering::SeqCst);
+        PhoneBackend::type_text(&wda, "fresh", "auto", true, false)
+            .await
+            .unwrap();
+        let reqs_3: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            reqs_3,
+            vec![
+                "GET /session/sid-1/element/active",
+                "POST /session/sid-1/element/elem-old/clear",
+                "POST /session",
+                "GET /session/sid-2/element/active",
+                "POST /session/sid-2/element/elem-new/clear",
+                "POST /session/sid-2/wda/keys",
+            ]
+        );
+        assert_eq!(wda.session_id.lock().await.as_deref(), Some("sid-2"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_type_text_clear_transport_failure_marks_unknown_outcome_and_skips_keys() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_req = Arc::clone(&recorded_bg);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                    let req_line = hdr.lines().next().unwrap_or_default();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let path = parts.next().unwrap_or_default();
+                    recorded_req.lock().await.push(format!("{method} {path}"));
+                    if method == "GET" && path == "/session/sid-1/element/active" {
+                        let body = serde_json::json!({
+                            "value": { "element-6066-11e4-a52e-4f735466cecf": "elem-drop" }
+                        })
+                        .to_string();
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(wire.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    } else {
+                        // Drop connection without HTTP response to simulate post-dispatch transport failure.
+                        drop(stream);
+                    }
+                });
+            }
+        });
+
+        let wda = WdaHttpBackend::from_url(format!("http://{addr}")).unwrap();
+        *wda.session_id.lock().await = Some("sid-1".to_string());
+
+        let err = PhoneBackend::type_text(&wda, "payload", "auto", true, false)
+            .await
+            .expect_err("transport drop on /clear must fail closed");
+        assert_eq!(err.code(), "WDA_CLEAR_FAILED");
+        assert!(
+            err.is_unknown_outcome(),
+            "post-dispatch transport failure on /clear must carry outcome: unknown"
+        );
+        let reqs = recorded.lock().await.clone();
+        assert_eq!(
+            reqs,
+            vec![
+                "GET /session/sid-1/element/active",
+                "POST /session/sid-1/element/elem-drop/clear",
+            ]
+        );
+
+        handle.abort();
     }
 }

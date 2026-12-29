@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.3 - 2026-12-29
+
+### Sibling-Audit Protocol, WDA, Lock-State & Log-Parser Hardening
+
+- **iOS Lock-Screen & Control Center Classification (`lockstate.rs`, `#61`)**:
+  - Scoped heuristic lock-screen signals by `app_pid` (ignoring non-SpringBoard apps such as Settings and Safari while keeping SpringBoard/lock-screen surfaces active even when background apps are listed, and ignoring non-positive Android `pid == 0` placeholders).
+  - Kept Control Center suppression scoped strictly to the ambiguous `flashlight && camera` pair (never overriding explicit CoverSheet/passcode/orb identifiers or unlock prompts), tightened Control Center detection to require an explicit CC identifier or at least two distinct module labels, added real iPhone 16 Pro lock-screen orb identifiers (`flashlight-orb-button`, `system-orb-button-*`), and stopped treating empty bundle IDs as SpringBoard.
+- **WDA Session Recovery, Single-Flight Creation & Fail-Closed `clear=true` (`backend.rs`, `#61`)**:
+  - Hardened `WdaHttpBackend` stale-session retry to match only structured HTTP `404` + W3C `invalid session id` (or exact legacy `404` `Session does not exist` with no `value.error`), eliminating duplicate dispatch on HTTP `500` or `404 unknown command`.
+  - Serialized concurrent WDA session creation (`session_create_lock` + compare-and-replace `recreate_session_if_stale`) and bounded `/wda/locked` health probes to `connect_timeout` (5s).
+  - Implemented fail-closed `clear=true` via `/element/active` + `POST /element/{id}/clear` before `/wda/keys`, returning `WDA_CLEAR_FAILED` (with `outcome: "unknown"` on post-dispatch transport/timeout errors) instead of silently appending/submitting, and re-fetching `/element/active` if the session expires between lookup and clear.
+- **Android ADB Trust/Window, `simctl` Compact Logs, Pasteboard Budget & Live Activity Dedup (`driver.rs`, `session.rs`, `live_activity.rs`, `#61`)**:
+  - Anchored `dumpsys trust` `(current)` parsing across wrapped continuation lines, preferred `KeyguardStateMonitor.mIsShowing` over cached `KeyguardServiceDelegate.showing`, ran `AndroidAdbDriver::status()` probes concurrently with `tokio::join!`, and added `dumpsys window` fallback when `dumpsys window policy` has no lock state.
+  - Tightened `simctl` compact log header parsing to accept optional timezone suffixes and process names containing spaces while keeping timestamped continuation lines attached to the prior entry.
+  - Added stale pasteboard connection recovery with bounded reconnect headroom (`(remaining / 2).min(2s)`) so HID ASCII fallback is never starved, preserved multi-line Live Activity subtitles with title-containment deduplication, and aligned `kill-switch` CLI/docs wording (`--trip` disabled; operator-only `--reset` active).
+
 ## 0.5.2 - 2026-12-28
 
 ### Zero-Touch Secret Injection on OS Auth Surfaces & Case-Insensitive Binding Scope Matching

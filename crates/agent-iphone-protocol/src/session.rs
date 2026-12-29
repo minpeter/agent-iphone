@@ -7487,7 +7487,9 @@ impl ProtocolSession {
                 .await
             }
             FileTransport::Coredevice => {
-                self.push_file_coredevice(&clean_remote, &data, domain, identifier)
+                let metadata = tokio::fs::metadata(local_path).await?;
+                let file_mode = coredevice_file_mode_from_metadata(&metadata);
+                self.push_file_coredevice(&clean_remote, &data, file_mode, domain, identifier)
                     .await?;
                 Ok(size)
             }
@@ -7498,6 +7500,7 @@ impl ProtocolSession {
         &mut self,
         clean_remote: &str,
         data: &[u8],
+        file_mode: u64,
         domain: FileDomain,
         identifier: Option<&str>,
     ) -> ProtocolResult<()> {
@@ -7581,57 +7584,55 @@ impl ProtocolSession {
             })?
             .to_string();
 
-        // Create parent subdirectories best-effort when pushing nested paths.
-        if let Some(parent) = Path::new(clean_remote).parent() {
-            let mut prefix = String::new();
-            for comp in parent.components() {
-                let seg = comp.as_os_str().to_string_lossy();
-                if seg.is_empty() || seg == "/" || seg == "." {
-                    continue;
+        let owner = coredevice_mobile_owner(domain);
+        let mobile_ownership = owner.is_some();
+
+        // Create parent subdirectories with explicit 0o755 mode (omitting UInt64 Mode causes
+        // dtfileserviced to create 0o000 directories) and ensure mobile:mobile ownership.
+        for prefix in coredevice_parent_dir_prefixes(clean_remote) {
+            let mkdir_req =
+                build_coredevice_create_dir_request(&prefix, COREDEVICE_DIR_MODE, &session_id);
+            match fs_rpc(&mut xpc_client, mkdir_req, rpc_timeout).await {
+                Ok(_) => {
+                    if owner.is_some() {
+                        let set_dir_req = build_coredevice_set_attributes_request(
+                            &prefix,
+                            COREDEVICE_DIR_MODE,
+                            owner,
+                            &session_id,
+                        );
+                        fs_rpc(&mut xpc_client, set_dir_req, rpc_timeout).await?;
+                    }
                 }
-                if !prefix.is_empty() {
-                    prefix.push('/');
+                Err(_) => {
+                    let get_req = build_coredevice_get_attributes_request(&prefix, &session_id);
+                    if let Ok(attr_reply) = fs_rpc(&mut xpc_client, get_req, rpc_timeout).await
+                        && let Some(attrs_bytes) =
+                            attr_reply.get("Attributes").and_then(plist::Value::as_data)
+                        && let Some(repair) =
+                            coredevice_existing_dir_repair_attrs(attrs_bytes, mobile_ownership)
+                    {
+                        let set_dir_req = build_coredevice_set_attributes_request(
+                            &prefix,
+                            repair.permissions,
+                            repair.owner,
+                            &session_id,
+                        );
+                        if let Err(err) = fs_rpc(&mut xpc_client, set_dir_req, rpc_timeout).await {
+                            debug!(
+                                "coredevice SetAttributes repair skipped for parent dir {prefix}: {err}"
+                            );
+                        }
+                    }
                 }
-                prefix.push_str(&seg);
-                let mut mkdir_req = xpc::Dictionary::new();
-                mkdir_req.insert(
-                    "Cmd".into(),
-                    xpc::XPCObject::String("FileSystemOperation".into()),
-                );
-                mkdir_req.insert(
-                    "OperationType".into(),
-                    xpc::XPCObject::String("CreateDirectory".into()),
-                );
-                mkdir_req.insert("Path".into(), xpc::XPCObject::String(prefix.clone()));
-                mkdir_req.insert(
-                    "SessionID".into(),
-                    xpc::XPCObject::String(session_id.clone()),
-                );
-                let _ = fs_rpc(&mut xpc_client, mkdir_req, rpc_timeout).await;
             }
         }
 
-        let mut open_req = xpc::Dictionary::new();
-        open_req.insert(
-            "Cmd".into(),
-            xpc::XPCObject::String("FileSystemOperation".into()),
-        );
-        open_req.insert(
-            "OperationType".into(),
-            xpc::XPCObject::String("OpenFile".into()),
-        );
-        open_req.insert(
-            "Path".into(),
-            xpc::XPCObject::String(clean_remote.to_string()),
-        );
-        open_req.insert(
-            "Flags".into(),
-            xpc::XPCObject::Int64(DARWIN_O_WRONLY_CREAT_TRUNC),
-        );
-        open_req.insert("Mode".into(), xpc::XPCObject::UInt64(0o644));
-        open_req.insert(
-            "SessionID".into(),
-            xpc::XPCObject::String(session_id.clone()),
+        let open_req = build_coredevice_open_file_request(
+            clean_remote,
+            DARWIN_O_WRONLY_CREAT_TRUNC,
+            file_mode,
+            &session_id,
         );
         let open_reply = fs_rpc(&mut xpc_client, open_req, rpc_timeout).await?;
         let fd = open_reply
@@ -7681,11 +7682,20 @@ impl ProtocolSession {
             xpc::XPCObject::String("CloseFile".into()),
         );
         close_req.insert("FileDescriptor".into(), xpc::XPCObject::Int64(fd));
-        close_req.insert("SessionID".into(), xpc::XPCObject::String(session_id));
+        close_req.insert(
+            "SessionID".into(),
+            xpc::XPCObject::String(session_id.clone()),
+        );
         let close_res = fs_rpc(&mut xpc_client, close_req, rpc_timeout).await;
 
         write_result?;
         close_res?;
+
+        // dtfileserviced OpenFile creates files owned by uid=0 even when CreateSession passes
+        // User="mobile", and POSIX open(O_CREAT|O_TRUNC) preserves stale mode/owner on overwrite.
+        let set_file_req =
+            build_coredevice_set_attributes_request(clean_remote, file_mode, owner, &session_id);
+        fs_rpc(&mut xpc_client, set_file_req, rpc_timeout).await?;
         Ok(())
     }
 
@@ -10198,6 +10208,206 @@ fn sanitize_remote_path(raw: &str) -> ProtocolResult<String> {
     Ok(trimmed.to_string())
 }
 
+const COREDEVICE_DIR_MODE: u64 = 0o755;
+const COREDEVICE_FILE_MODE_REGULAR: u64 = 0o644;
+const COREDEVICE_FILE_MODE_EXECUTABLE: u64 = 0o755;
+const IOS_MOBILE_UID: u32 = 501;
+const IOS_MOBILE_GID: u32 = 501;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoreDeviceRepairAttrs {
+    permissions: u64,
+    owner: Option<(u32, u32)>,
+}
+
+fn coredevice_uses_mobile_ownership(domain: FileDomain) -> bool {
+    matches!(
+        domain,
+        FileDomain::AppDataContainer | FileDomain::AppGroupDataContainer | FileDomain::Temporary
+    )
+}
+
+fn coredevice_mobile_owner(domain: FileDomain) -> Option<(u32, u32)> {
+    coredevice_uses_mobile_ownership(domain).then_some((IOS_MOBILE_UID, IOS_MOBILE_GID))
+}
+
+#[cfg(any(unix, test))]
+fn coredevice_file_mode_from_unix_permissions(unix_mode: u32) -> u64 {
+    if (unix_mode & 0o111) != 0 {
+        COREDEVICE_FILE_MODE_EXECUTABLE
+    } else {
+        COREDEVICE_FILE_MODE_REGULAR
+    }
+}
+
+#[cfg(unix)]
+fn coredevice_file_mode_from_metadata(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::PermissionsExt;
+    coredevice_file_mode_from_unix_permissions(metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn coredevice_file_mode_from_metadata(_metadata: &std::fs::Metadata) -> u64 {
+    COREDEVICE_FILE_MODE_REGULAR
+}
+
+fn coredevice_parent_dir_prefixes(clean_remote: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let Some(parent) = Path::new(clean_remote).parent() else {
+        return prefixes;
+    };
+    let mut prefix = String::new();
+    for comp in parent.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        if seg.is_empty() || seg == "/" || seg == "." {
+            continue;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&seg);
+        prefixes.push(prefix.clone());
+    }
+    prefixes
+}
+
+fn build_coredevice_create_dir_request(path: &str, mode: u64, session_id: &str) -> xpc::Dictionary {
+    let mut req = xpc::Dictionary::new();
+    req.insert(
+        "Cmd".into(),
+        xpc::XPCObject::String("FileSystemOperation".into()),
+    );
+    req.insert(
+        "OperationType".into(),
+        xpc::XPCObject::String("CreateDirectory".into()),
+    );
+    req.insert("Path".into(), xpc::XPCObject::String(path.to_string()));
+    req.insert("Mode".into(), xpc::XPCObject::UInt64(mode));
+    req.insert(
+        "SessionID".into(),
+        xpc::XPCObject::String(session_id.to_string()),
+    );
+    req
+}
+
+fn build_coredevice_get_attributes_request(path: &str, session_id: &str) -> xpc::Dictionary {
+    let mut req = xpc::Dictionary::new();
+    req.insert(
+        "Cmd".into(),
+        xpc::XPCObject::String("FileSystemOperation".into()),
+    );
+    req.insert(
+        "OperationType".into(),
+        xpc::XPCObject::String("GetAttributes".into()),
+    );
+    req.insert("Path".into(), xpc::XPCObject::String(path.to_string()));
+    req.insert("FollowSymlinks".into(), xpc::XPCObject::Bool(true));
+    req.insert(
+        "SessionID".into(),
+        xpc::XPCObject::String(session_id.to_string()),
+    );
+    req
+}
+
+fn build_coredevice_set_attributes_request(
+    path: &str,
+    permissions: u64,
+    owner: Option<(u32, u32)>,
+    session_id: &str,
+) -> xpc::Dictionary {
+    let payload = match owner {
+        Some((uid, gid)) => serde_json::json!({
+            "permissions": permissions,
+            "uid": uid,
+            "gid": gid,
+        }),
+        None => serde_json::json!({
+            "permissions": permissions,
+        }),
+    };
+    let mut req = xpc::Dictionary::new();
+    req.insert(
+        "Cmd".into(),
+        xpc::XPCObject::String("FileSystemOperation".into()),
+    );
+    req.insert(
+        "OperationType".into(),
+        xpc::XPCObject::String("SetAttributes".into()),
+    );
+    req.insert("Path".into(), xpc::XPCObject::String(path.to_string()));
+    req.insert(
+        "Attributes".into(),
+        xpc::XPCObject::Data(payload.to_string().into_bytes()),
+    );
+    req.insert(
+        "SessionID".into(),
+        xpc::XPCObject::String(session_id.to_string()),
+    );
+    req
+}
+
+fn build_coredevice_open_file_request(
+    path: &str,
+    flags: i64,
+    mode: u64,
+    session_id: &str,
+) -> xpc::Dictionary {
+    let mut req = xpc::Dictionary::new();
+    req.insert(
+        "Cmd".into(),
+        xpc::XPCObject::String("FileSystemOperation".into()),
+    );
+    req.insert(
+        "OperationType".into(),
+        xpc::XPCObject::String("OpenFile".into()),
+    );
+    req.insert("Path".into(), xpc::XPCObject::String(path.to_string()));
+    req.insert("Flags".into(), xpc::XPCObject::Int64(flags));
+    req.insert("Mode".into(), xpc::XPCObject::UInt64(mode));
+    req.insert(
+        "SessionID".into(),
+        xpc::XPCObject::String(session_id.to_string()),
+    );
+    req
+}
+
+fn coredevice_existing_dir_repair_attrs(
+    attrs_json: &[u8],
+    mobile_ownership: bool,
+) -> Option<CoreDeviceRepairAttrs> {
+    let parsed: serde_json::Value = serde_json::from_slice(attrs_json).ok()?;
+    if parsed.get("fileType").and_then(serde_json::Value::as_str) != Some("directory") {
+        return None;
+    }
+    let mode_bits = parsed
+        .get("permissions")
+        .and_then(serde_json::Value::as_u64)?
+        & 0o7777;
+    let uid = parsed.get("uid").and_then(serde_json::Value::as_u64);
+    let gid = parsed.get("gid").and_then(serde_json::Value::as_u64);
+
+    let needs_perm_repair = (mode_bits & 0o700) != 0o700;
+    let needs_owner_repair = mobile_ownership
+        && (uid.is_some_and(|u| u != u64::from(IOS_MOBILE_UID))
+            || gid.is_some_and(|g| g != u64::from(IOS_MOBILE_GID)));
+    if !needs_perm_repair && !needs_owner_repair {
+        return None;
+    }
+
+    let repaired_permissions = if mode_bits == 0 {
+        COREDEVICE_DIR_MODE
+    } else if needs_perm_repair {
+        mode_bits | 0o700
+    } else {
+        mode_bits
+    };
+    let owner = mobile_ownership.then_some((IOS_MOBILE_UID, IOS_MOBILE_GID));
+    Some(CoreDeviceRepairAttrs {
+        permissions: repaired_permissions,
+        owner,
+    })
+}
+
 fn resolve_wifi_target_with_saved(
     config: &ConnectionConfig,
     saved: &[SavedWifiEndpoint],
@@ -12098,6 +12308,217 @@ mod tests {
         assert_eq!(
             pasteboard_backup_reconnect_budget(Duration::ZERO),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn coredevice_file_mode_preserves_executable_bit_and_clamps_permissions() {
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o644), 0o644);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o600), 0o644);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o666), 0o644);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o000), 0o644);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o755), 0o755);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o700), 0o755);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o111), 0o755);
+        assert_eq!(coredevice_file_mode_from_unix_permissions(0o4755), 0o755);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg_path = dir.path().join("Info.plist");
+            let bin_path = dir.path().join("App");
+            std::fs::write(&reg_path, b"plist").expect("write regular");
+            std::fs::write(&bin_path, b"macho").expect("write exec");
+            std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod regular");
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod exec");
+
+            let reg_meta = std::fs::metadata(&reg_path).expect("stat regular");
+            let bin_meta = std::fs::metadata(&bin_path).expect("stat exec");
+            assert_eq!(coredevice_file_mode_from_metadata(&reg_meta), 0o644);
+            assert_eq!(coredevice_file_mode_from_metadata(&bin_meta), 0o755);
+        }
+    }
+
+    #[test]
+    fn coredevice_parent_dir_prefixes_walk_nested_paths_in_order() {
+        assert!(coredevice_parent_dir_prefixes("file.txt").is_empty());
+        assert_eq!(
+            coredevice_parent_dir_prefixes("Documents/file.txt"),
+            vec!["Documents"]
+        );
+        assert_eq!(
+            coredevice_parent_dir_prefixes("Documents/Applications/foo.app/public/index.html"),
+            vec![
+                "Documents",
+                "Documents/Applications",
+                "Documents/Applications/foo.app",
+                "Documents/Applications/foo.app/public",
+            ]
+        );
+        assert_eq!(
+            coredevice_parent_dir_prefixes("./a//b/c.bin"),
+            vec!["a", "a/b"]
+        );
+    }
+
+    #[test]
+    fn coredevice_domain_mobile_ownership_mapping() {
+        assert_eq!(
+            coredevice_mobile_owner(FileDomain::AppDataContainer),
+            Some((IOS_MOBILE_UID, IOS_MOBILE_GID))
+        );
+        assert_eq!(
+            coredevice_mobile_owner(FileDomain::AppGroupDataContainer),
+            Some((IOS_MOBILE_UID, IOS_MOBILE_GID))
+        );
+        assert_eq!(
+            coredevice_mobile_owner(FileDomain::Temporary),
+            Some((IOS_MOBILE_UID, IOS_MOBILE_GID))
+        );
+        assert_eq!(coredevice_mobile_owner(FileDomain::SystemCrashLogs), None);
+    }
+
+    #[test]
+    fn coredevice_wire_requests_encode_expected_mode_and_attributes() {
+        let mkdir = build_coredevice_create_dir_request(
+            "Documents/Applications/foo.app",
+            COREDEVICE_DIR_MODE,
+            "sid-1",
+        );
+        assert!(matches!(
+            mkdir.get("OperationType"),
+            Some(xpc::XPCObject::String(s)) if s == "CreateDirectory"
+        ));
+        assert!(matches!(
+            mkdir.get("Mode"),
+            Some(xpc::XPCObject::UInt64(0o755))
+        ));
+        assert!(matches!(
+            mkdir.get("Path"),
+            Some(xpc::XPCObject::String(s)) if s == "Documents/Applications/foo.app"
+        ));
+
+        let open = build_coredevice_open_file_request(
+            "Documents/Applications/foo.app/App",
+            0x0601,
+            COREDEVICE_FILE_MODE_EXECUTABLE,
+            "sid-1",
+        );
+        assert!(matches!(
+            open.get("OperationType"),
+            Some(xpc::XPCObject::String(s)) if s == "OpenFile"
+        ));
+        assert!(matches!(
+            open.get("Flags"),
+            Some(xpc::XPCObject::Int64(0x0601))
+        ));
+        assert!(matches!(
+            open.get("Mode"),
+            Some(xpc::XPCObject::UInt64(0o755))
+        ));
+
+        let set_with_owner = build_coredevice_set_attributes_request(
+            "Documents/Applications/foo.app/App",
+            0o755,
+            Some((501, 501)),
+            "sid-1",
+        );
+        let Some(xpc::XPCObject::Data(attr_bytes)) = set_with_owner.get("Attributes") else {
+            panic!("expected Attributes Data payload");
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_slice(attr_bytes).expect("valid attributes json");
+        assert_eq!(parsed["permissions"], 0o755);
+        assert_eq!(parsed["uid"], 501);
+        assert_eq!(parsed["gid"], 501);
+
+        let set_without_owner =
+            build_coredevice_set_attributes_request("crash.ips", 0o644, None, "sid-1");
+        let Some(xpc::XPCObject::Data(attr_bytes_no_owner)) = set_without_owner.get("Attributes")
+        else {
+            panic!("expected Attributes Data payload");
+        };
+        let parsed_no_owner: serde_json::Value =
+            serde_json::from_slice(attr_bytes_no_owner).expect("valid attributes json");
+        assert_eq!(parsed_no_owner["permissions"], 0o644);
+        assert!(parsed_no_owner.get("uid").is_none());
+        assert!(parsed_no_owner.get("gid").is_none());
+    }
+
+    #[test]
+    fn coredevice_existing_dir_repair_only_repairs_broken_or_root_owned_dirs() {
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":493,"uid":501,"gid":501}"#,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":448,"uid":501,"gid":501}"#,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":0,"uid":501,"gid":501}"#,
+                true,
+            ),
+            Some(CoreDeviceRepairAttrs {
+                permissions: 0o755,
+                owner: Some((501, 501)),
+            })
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":493,"uid":0,"gid":0}"#,
+                true,
+            ),
+            Some(CoreDeviceRepairAttrs {
+                permissions: 0o755,
+                owner: Some((501, 501)),
+            })
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":493,"uid":0,"gid":0}"#,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":365,"uid":501,"gid":501}"#,
+                true,
+            ),
+            Some(CoreDeviceRepairAttrs {
+                permissions: 0o755,
+                owner: Some((501, 501)),
+            })
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"directory","permissions":16877,"uid":501,"gid":501}"#,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(
+                br#"{"fileType":"regular","permissions":0,"uid":0,"gid":0}"#,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            coredevice_existing_dir_repair_attrs(b"not-json", true),
+            None
         );
     }
 }

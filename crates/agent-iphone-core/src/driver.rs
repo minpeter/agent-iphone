@@ -1913,10 +1913,73 @@ fn is_simctl_compact_time(token: &str) -> bool {
     {
         return false;
     }
-    if bytes.len() == 8 {
+    let mut rest = &token[8..];
+    // Optional fractional seconds: `.ddd...`
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return false;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    // Optional timezone suffix: `Z`, `+HHMM`/`-HHMM`, or `+HH:MM`/`-HH:MM`.
+    if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
         return true;
     }
-    bytes[8] == b'.' && bytes.get(9).is_some_and(u8::is_ascii_digit)
+    let tz = rest.as_bytes();
+    if matches!(tz.first(), Some(b'+' | b'-')) {
+        if tz.len() == 5 {
+            return tz[1..5].iter().all(u8::is_ascii_digit);
+        }
+        if tz.len() == 6 {
+            return tz[3] == b':'
+                && tz[1..3].iter().all(u8::is_ascii_digit)
+                && tz[4..6].iter().all(u8::is_ascii_digit);
+        }
+    }
+    false
+}
+
+fn is_simctl_compact_level(token: &str) -> bool {
+    matches!(
+        token,
+        "Df" | "D"
+            | "Db"
+            | "I"
+            | "In"
+            | "W"
+            | "Wr"
+            | "E"
+            | "Er"
+            | "F"
+            | "Ft"
+            | "A"
+            | "Ac"
+            | "U"
+            | "Us"
+            | "Tr"
+            | "T"
+    )
+}
+
+fn is_simctl_compact_proc_token(token: &str) -> bool {
+    let Some((proc_name, rest)) = token.split_once('[') else {
+        return false;
+    };
+    if proc_name.is_empty() {
+        return false;
+    }
+    let Some(inner) = rest.strip_suffix(']') else {
+        return false;
+    };
+    let Some((pid_str, tid_str)) = inner.split_once(':') else {
+        return false;
+    };
+    let tid_hex = tid_str.strip_prefix("0x").unwrap_or(tid_str);
+    !pid_str.is_empty()
+        && pid_str.bytes().all(|b| b.is_ascii_digit())
+        && !tid_hex.is_empty()
+        && tid_hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_simctl_compact_header(trimmed: &str) -> Option<(&str, &str, &str, &str, &str)> {
@@ -1931,12 +1994,18 @@ fn parse_simctl_compact_header(trimmed: &str) -> Option<(&str, &str, &str, &str,
     }
     let rest = rest.trim_start();
     let (level_tok, rest) = rest.split_once(char::is_whitespace)?;
+    if !is_simctl_compact_level(level_tok) {
+        return None;
+    }
     let rest = rest.trim_start();
     let (proc_token, msg) = match rest.split_once(char::is_whitespace) {
         Some((p, m)) => (p, m.trim_start()),
         None if !rest.is_empty() => (rest, ""),
         None => return None,
     };
+    if !is_simctl_compact_proc_token(proc_token) {
+        return None;
+    }
     Some((date, time, level_tok, proc_token, msg))
 }
 
@@ -3813,9 +3882,13 @@ impl AndroidAdbDriver {
     }
 }
 
-fn is_adb_current_user_trust_line(line: &str) -> bool {
+fn is_adb_user_trust_header(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("User ") && trimmed.contains("(id=") && trimmed.contains("(current):")
+    trimmed.starts_with("User ") && trimmed.contains("(id=")
+}
+
+fn is_adb_current_user_trust_header(line: &str) -> bool {
+    is_adb_user_trust_header(line) && line.contains("(current)")
 }
 
 fn parse_adb_trust_lock_line(line: &str) -> Option<bool> {
@@ -3840,16 +3913,43 @@ fn parse_adb_trust_lock_line(line: &str) -> Option<bool> {
 
 /// Parse lock state from `dumpsys trust` output.
 ///
-/// Profiles (e.g. Samsung Secure Folder / work profile) have their own `User "..."` line and
-/// independent lock state. When an anchored `User "..." (id=..., flags=...) (current):` line is
-/// present, only `(current)` user line(s) are consulted; otherwise fall back to scanning all lines.
+/// Profiles (e.g. Samsung Secure Folder / work profile) have their own `User "..."` block and
+/// independent lock state. When an anchored `User "..." (id=...) (current)` header is present,
+/// scan that header AND its wrapped continuation lines until the next `User ` header or
+/// blank/section line; otherwise fall back to scanning all lines.
 fn parse_adb_trust_lock_state(trust_out: &str) -> Option<bool> {
-    let current_lines: Vec<&str> = trust_out
-        .lines()
-        .filter(|line| is_adb_current_user_trust_line(line))
-        .collect();
-    let lines: Vec<&str> = if !current_lines.is_empty() {
-        current_lines
+    let mut current_block_lines: Vec<&str> = Vec::new();
+    let mut found_current_header = false;
+    let mut in_current_block = false;
+    let mut current_indent = 0usize;
+
+    for raw_line in trust_out.lines() {
+        let trimmed = raw_line.trim();
+        let indent = raw_line.len().saturating_sub(raw_line.trim_start().len());
+        if is_adb_current_user_trust_header(raw_line) {
+            found_current_header = true;
+            in_current_block = true;
+            current_indent = indent;
+            current_block_lines.push(raw_line);
+            continue;
+        }
+        if in_current_block {
+            let is_section_header =
+                indent <= current_indent && trimmed.ends_with(':') && !trimmed.contains('=');
+            if trimmed.is_empty()
+                || is_adb_user_trust_header(raw_line)
+                || indent < current_indent
+                || is_section_header
+            {
+                in_current_block = false;
+            } else {
+                current_block_lines.push(raw_line);
+            }
+        }
+    }
+
+    let lines: Vec<&str> = if found_current_header {
+        current_block_lines
     } else {
         trust_out.lines().collect()
     };
@@ -3864,9 +3964,20 @@ fn parse_adb_trust_lock_state(trust_out: &str) -> Option<bool> {
     if saw_unlocked { Some(false) } else { None }
 }
 
+fn contains_key_value_token(line: &str, token: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '{' | '}'))
+        .any(|part| part == token)
+}
+
 /// Parse lock state from `dumpsys window policy` / `dumpsys window` output.
+///
+/// Prefers explicit window policy flags and `KeyguardStateMonitor`'s authoritative
+/// `mIsShowing=true/false` over `KeyguardServiceDelegate`'s cached `showing=true/false`.
 fn parse_adb_window_lock_state(window_out: &str) -> Option<bool> {
-    let mut saw_unlocked = false;
+    let mut explicit_locked = false;
+    let mut explicit_unlocked = false;
+    let mut monitor_showing: Option<bool> = None;
+    let mut delegate_showing: Option<bool> = None;
     let mut in_keyguard_block = false;
     let mut keyguard_indent = 0usize;
 
@@ -3876,7 +3987,10 @@ fn parse_adb_window_lock_state(window_out: &str) -> Option<bool> {
         if in_keyguard_block && (trimmed.is_empty() || indent <= keyguard_indent) {
             in_keyguard_block = false;
         }
-        if trimmed.contains("KeyguardStateMonitor") || trimmed.contains("KeyguardServiceDelegate") {
+        if !in_keyguard_block
+            && (trimmed.contains("KeyguardStateMonitor")
+                || trimmed.contains("KeyguardServiceDelegate"))
+        {
             in_keyguard_block = true;
             keyguard_indent = indent;
         }
@@ -3890,13 +4004,9 @@ fn parse_adb_window_lock_state(window_out: &str) -> Option<bool> {
         ]
         .iter()
         .any(|marker| trimmed.contains(marker))
-            || (in_keyguard_block
-                && (trimmed.contains("mIsShowing=true") || trimmed.contains("showing=true")))
         {
-            return Some(true);
-        }
-
-        if [
+            explicit_locked = true;
+        } else if [
             "isStatusBarKeyguard=false",
             "mShowingLockscreen=false",
             "isKeyguardLocked=false",
@@ -3904,14 +4014,32 @@ fn parse_adb_window_lock_state(window_out: &str) -> Option<bool> {
         ]
         .iter()
         .any(|marker| trimmed.contains(marker))
-            || (in_keyguard_block
-                && (trimmed.contains("mIsShowing=false") || trimmed.contains("showing=false")))
         {
-            saw_unlocked = true;
+            explicit_unlocked = true;
+        }
+
+        if in_keyguard_block {
+            if trimmed.contains("mIsShowing=true") {
+                monitor_showing = Some(true);
+            } else if trimmed.contains("mIsShowing=false") {
+                monitor_showing = Some(false);
+            } else if contains_key_value_token(trimmed, "showing=true") {
+                delegate_showing = Some(true);
+            } else if contains_key_value_token(trimmed, "showing=false") {
+                delegate_showing = Some(false);
+            }
         }
     }
 
-    if saw_unlocked { Some(false) } else { None }
+    if explicit_locked {
+        Some(true)
+    } else if let Some(showing) = monitor_showing {
+        Some(showing)
+    } else if explicit_unlocked {
+        Some(false)
+    } else {
+        delegate_showing
+    }
 }
 
 /// Resolve Android lock state from `dumpsys window` and `dumpsys trust`.
@@ -4541,15 +4669,18 @@ impl PhoneBackend for AndroidAdbDriver {
         let (w, h) = parse_wm_size(&wm_out.stdout_string()).unwrap_or((1080, 2400));
         *self.screen_dims.lock().await = (w, h);
 
-        let release = self
-            .adb(&["shell", "getprop", "ro.build.version.release"])
-            .await
+        let (release_res, model_res, window_policy_res, trust_res) = tokio::join!(
+            self.adb(&["shell", "getprop", "ro.build.version.release"]),
+            self.adb(&["shell", "getprop", "ro.product.model"]),
+            self.adb(&["shell", "dumpsys", "window", "policy"]),
+            self.adb(&["shell", "dumpsys", "trust"]),
+        );
+
+        let release = release_res
             .map(|o| o.stdout_string().trim().to_string())
             .ok()
             .filter(|s| !s.is_empty());
-        let model = self
-            .adb(&["shell", "getprop", "ro.product.model"])
-            .await
+        let model = model_res
             .map(|o| o.stdout_string().trim().to_string())
             .ok()
             .filter(|s| !s.is_empty());
@@ -4568,16 +4699,16 @@ impl PhoneBackend for AndroidAdbDriver {
         } else {
             TransportKind::Usb
         };
-        let window_out = self
-            .adb(&["shell", "dumpsys", "window", "policy"])
-            .await
-            .ok()
-            .map(|o| o.stdout_string());
-        let trust_out = self
-            .adb(&["shell", "dumpsys", "trust"])
-            .await
-            .ok()
-            .map(|o| o.stdout_string());
+        let mut window_out = window_policy_res.ok().map(|o| o.stdout_string());
+        let trust_out = trust_res.ok().map(|o| o.stdout_string());
+        if window_out
+            .as_deref()
+            .and_then(parse_adb_window_lock_state)
+            .is_none()
+            && let Ok(full_window) = self.adb(&["shell", "dumpsys", "window"]).await
+        {
+            window_out = Some(full_window.stdout_string());
+        }
         let (locked, lock_state_source) =
             parse_adb_lock_state(window_out.as_deref(), trust_out.as_deref());
 
@@ -9688,6 +9819,77 @@ R5CR123456A            unauthorized usb:1-2 transport_id:3
             parse_adb_lock_state(Some(""), Some("")),
             (None, "unavailable".to_string())
         );
+
+        // KeyguardServiceDelegate cached `showing=true` must yield to authoritative
+        // nested KeyguardStateMonitor `mIsShowing=false` when trust reports unlocked.
+        let delegate_stale_showing = concat!(
+            "  KeyguardServiceDelegate\n",
+            "    showing=true\n",
+            "    showingAndNotOccluded=false\n",
+            "    KeyguardStateMonitor\n",
+            "      mIsShowing=false\n",
+            "      mSimSecure=false\n",
+        );
+        assert_eq!(
+            parse_adb_lock_state(Some(delegate_stale_showing), Some("deviceLocked=0")),
+            (Some(false), "adb_dumpsys_trust".to_string())
+        );
+        assert_eq!(
+            parse_adb_window_lock_state(delegate_stale_showing),
+            Some(false)
+        );
+
+        // Wrapped `(current)` user block (with or without trailing colon) carrying
+        // `deviceLocked=1` on a continuation line must report locked (`Some(true)`).
+        let wrapped_trust = concat!(
+            " User \"Owner\" (id=0, flags=0x4c13) (current)\n",
+            "   trustState=UNTRUSTED, trustManaged=0\n",
+            "   deviceLocked=1, isActiveUnlockRunning=0\n",
+            " User \"Folder\" (id=150, flags=0x61010):\n",
+            "   deviceLocked=0\n",
+        );
+        assert_eq!(
+            parse_adb_lock_state(None, Some(wrapped_trust)),
+            (Some(true), "adb_dumpsys_trust".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn adb_status_falls_back_to_dumpsys_window_when_policy_has_no_lock_state() {
+        struct FallbackWindowRunner;
+        #[async_trait]
+        impl SubprocessRunner for FallbackWindowRunner {
+            async fn run(&self, _program: &str, args: &[String]) -> CoreResult<SubprocessOutput> {
+                if args.windows(2).any(|w| w == ["wm", "size"]) {
+                    return Ok(SubprocessOutput::ok(b"Physical size: 1080x2400\n".to_vec()));
+                }
+                if args
+                    .windows(3)
+                    .any(|w| w == ["dumpsys", "window", "policy"])
+                {
+                    return Ok(SubprocessOutput::ok(
+                        b"WINDOW MANAGER POLICY STATE\n".to_vec(),
+                    ));
+                }
+                if args.windows(2).any(|w| w == ["dumpsys", "window"]) {
+                    return Ok(SubprocessOutput::ok(
+                        b"  mShowingLockscreen=true\n".to_vec(),
+                    ));
+                }
+                if args.windows(2).any(|w| w == ["dumpsys", "trust"]) {
+                    return Ok(SubprocessOutput::ok(Vec::new()));
+                }
+                Ok(SubprocessOutput::ok(Vec::new()))
+            }
+        }
+
+        let drv = AndroidAdbDriver::with_runner(
+            Some("ser-fallback".into()),
+            Arc::new(FallbackWindowRunner),
+        );
+        let st = PhoneBackend::status(&drv).await.unwrap();
+        assert_eq!(st.locked, Some(true));
+        assert_eq!(st.lock_state_source.as_deref(), Some("adb_dumpsys_window"));
     }
 
     #[tokio::test]
@@ -9793,5 +9995,43 @@ Timestamp                       Ty Process[PID:TID]
         assert_eq!(entries[1].process, "SpringBoard");
         assert_eq!(entries[1].pid, 55);
         assert_eq!(entries[1].message, "Recovered cleanly");
+    }
+
+    #[test]
+    fn parse_simctl_compact_logs_rejects_timestamp_only_continuations_and_accepts_timezone_suffixes()
+     {
+        let raw = "\
+2026-01-02 12:34:56.789+0900 E  MyApp[1234:5a6b] Socket error details:
+2026-01-02 12:34:56 Connection closed by peer
+2026-01-02 12:34:57Z Df SpringBoard[55:99] Reconnected cleanly
+2026-01-02 12:34:58.123456-0700 I  Preferences[7788:0x1f] Ready
+";
+        let entries = parse_simctl_compact_logs(raw);
+        assert_eq!(
+            entries.len(),
+            3,
+            "timestamp-prefixed continuation must stay attached to entry 1"
+        );
+
+        assert_eq!(entries[0].timestamp, "2026-01-02 12:34:56.789+0900");
+        assert_eq!(entries[0].level, "error");
+        assert_eq!(entries[0].process, "MyApp");
+        assert_eq!(entries[0].pid, 1234);
+        assert_eq!(
+            entries[0].message,
+            "Socket error details:\n2026-01-02 12:34:56 Connection closed by peer"
+        );
+
+        assert_eq!(entries[1].timestamp, "2026-01-02 12:34:57Z");
+        assert_eq!(entries[1].level, "info");
+        assert_eq!(entries[1].process, "SpringBoard");
+        assert_eq!(entries[1].pid, 55);
+        assert_eq!(entries[1].message, "Reconnected cleanly");
+
+        assert_eq!(entries[2].timestamp, "2026-01-02 12:34:58.123456-0700");
+        assert_eq!(entries[2].level, "info");
+        assert_eq!(entries[2].process, "Preferences");
+        assert_eq!(entries[2].pid, 7788);
+        assert_eq!(entries[2].message, "Ready");
     }
 }

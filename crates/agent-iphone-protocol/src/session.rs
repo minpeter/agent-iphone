@@ -6194,23 +6194,33 @@ impl ProtocolSession {
                         "PasteboardPool read_full_backup failed on cached pool ({err}); reconnecting pool once"
                     );
                     self.pasteboard_pool = None;
-                    match tokio::time::timeout_at(op_deadline, self.ensure_pasteboard_pool()).await
+                    let now = tokio::time::Instant::now();
+                    let reconnect_deadline = now
+                        + pasteboard_backup_reconnect_budget(
+                            op_deadline.saturating_duration_since(now),
+                        );
+                    match tokio::time::timeout_at(reconnect_deadline, self.ensure_pasteboard_pool())
+                        .await
                     {
                         Ok(Ok(fresh_pool)) => {
                             pool = fresh_pool;
-                            match tokio::time::timeout_at(op_deadline, pool.read_full_backup())
-                                .await
+                            match tokio::time::timeout_at(
+                                reconnect_deadline,
+                                pool.read_full_backup(),
+                            )
+                            .await
                             {
                                 Ok(res) => res,
                                 Err(_) => Err(ProtocolError::Timeout(
-                                    "pasteboard read_full_backup retry timed out before operation deadline"
+                                    "pasteboard read_full_backup retry timed out within reconnect budget"
                                         .into(),
                                 )),
                             }
                         }
                         Ok(Err(reconn_err)) => Err(reconn_err),
                         Err(_) => Err(ProtocolError::Timeout(
-                            "pasteboard reconnect during read_full_backup timed out".into(),
+                            "pasteboard reconnect during read_full_backup timed out within reconnect budget"
+                                .into(),
                         )),
                     }
                 }
@@ -6263,12 +6273,23 @@ impl ProtocolSession {
                         Err(first_err) if !matches!(first_err, ProtocolError::Timeout(_)) => {
                             debug!("PasteboardPool set_and_verify failed ({first_err}); reconnecting pool once");
                             self.pasteboard_pool = None;
-                            match self.ensure_pasteboard_pool().await {
-                                Ok(fresh_pool) => {
-                                    pool = fresh_pool;
-                                    pool.set_and_verify(text).await
-                                }
-                                Err(reconn_err) => Err(reconn_err),
+                            let now = tokio::time::Instant::now();
+                            let reconn_deadline = now
+                                + pasteboard_backup_reconnect_budget(
+                                    op_deadline.saturating_duration_since(now),
+                                );
+                            match tokio::time::timeout_at(reconn_deadline, async {
+                                let fresh_pool = self.ensure_pasteboard_pool().await?;
+                                pool = fresh_pool;
+                                pool.set_and_verify(text).await
+                            })
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(ProtocolError::Timeout(
+                                    "pasteboard reconnect during set_and_verify timed out within reconnect budget"
+                                        .into(),
+                                )),
                             }
                         }
                         Err(err) => Err(err),
@@ -9762,6 +9783,13 @@ impl PendingPushProbe {
     }
 }
 
+/// Cap the time spent reconnecting a stale `PasteboardPool` and retrying backup/write
+/// (`min(remaining / 2, 2s)`) so a hanging reconnect cannot starve ASCII HID typing fallback
+/// down to the 500ms floor.
+fn pasteboard_backup_reconnect_budget(remaining: Duration) -> Duration {
+    (remaining / 2).min(Duration::from_secs(2))
+}
+
 /// Returns `true` when an operation on a previously cached `PasteboardPool` failed with a
 /// non-timeout stream/transport/service error that is safe to recover by dropping the stale
 /// cached pool and reconnecting once (before any HID input has been dispatched).
@@ -12049,5 +12077,27 @@ mod tests {
         assert!(!should_retry_stale_pasteboard_pool(true, &invalid_err));
         assert!(!should_retry_stale_pasteboard_pool(true, &unsupported_err));
         assert!(!should_retry_stale_pasteboard_pool(true, &locked_err));
+    }
+
+    #[test]
+    fn pasteboard_backup_reconnect_budget_caps_at_two_seconds_and_reserves_hid_headroom() {
+        // Large remaining deadline is capped at 2s.
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_secs(10)),
+            Duration::from_secs(2)
+        );
+        // Tight remaining deadline reserves half for ASCII HID fallback.
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_millis(3000)),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::from_millis(800)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            pasteboard_backup_reconnect_budget(Duration::ZERO),
+            Duration::ZERO
+        );
     }
 }

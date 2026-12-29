@@ -1998,15 +1998,17 @@ fn parse_simctl_compact_header(trimmed: &str) -> Option<(&str, &str, &str, &str,
         return None;
     }
     let rest = rest.trim_start();
-    let (proc_token, msg) = match rest.split_once(char::is_whitespace) {
-        Some((p, m)) => (p, m.trim_start()),
-        None if !rest.is_empty() => (rest, ""),
-        None => return None,
-    };
+    // Locate `Process Name[pid:tid]` (supporting process names with spaces).
+    let close_bracket = rest.find(']')?;
+    let proc_token = &rest[..=close_bracket];
+    let after = &rest[close_bracket + 1..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
     if !is_simctl_compact_proc_token(proc_token) {
         return None;
     }
-    Some((date, time, level_tok, proc_token, msg))
+    Some((date, time, level_tok, proc_token, after.trim_start()))
 }
 
 fn parse_simctl_compact_logs(raw: &str) -> Vec<SyslogEntry> {
@@ -2027,7 +2029,7 @@ fn parse_simctl_compact_logs(raw: &str) -> Vec<SyslogEntry> {
             let timestamp = format!("{date} {time}");
             let level = match level_tok {
                 "E" | "F" | "Er" | "Ft" => "error",
-                "W" => "warn",
+                "W" | "Wr" => "warn",
                 "D" | "Db" => "debug",
                 _ => "info",
             }

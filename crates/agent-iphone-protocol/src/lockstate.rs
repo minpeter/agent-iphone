@@ -168,7 +168,9 @@ fn classify_application_identifier(id: &str) -> PidOwner {
 }
 
 fn merge_pid_owner(map: &mut std::collections::HashMap<i64, PidOwner>, pid: i64, owner: PidOwner) {
-    if owner == PidOwner::Unknown {
+    // Ignore non-positive PIDs (e.g. Android uiautomator nodes with `pid == 0`) so a
+    // synthetic zero PID cannot collapse distinct surfaces onto one NonSpringBoard bucket.
+    if pid <= 0 || owner == PidOwner::Unknown {
         return;
     }
     map.entry(pid)

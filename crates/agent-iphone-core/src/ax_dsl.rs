@@ -311,16 +311,22 @@ fn find_atomic_redaction_token_end(chars: &[char], cut: usize) -> Option<usize> 
         };
         let end = cut + rel_end + 1;
         let token: String = chars[start..end].iter().collect();
+        let is_pseudonym = token.starts_with('<')
+            && token.ends_with('>')
+            && token
+                .get(1..token.len().saturating_sub(1))
+                .and_then(|inner| inner.split_once('#'))
+                .is_some_and(|(prefix, suffix)| {
+                    !prefix.is_empty()
+                        && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                        && suffix.len() == 5
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                });
         let is_marker = (token.starts_with("<redacted:") && token.ends_with('>'))
             || (token.starts_with("[REDACTED:") && token.ends_with(']'))
-            || (token.starts_with('<')
-                && token.ends_with('>')
-                && token.contains('#')
-                && token
-                    .chars()
-                    .skip(1)
-                    .take(token.len().saturating_sub(2))
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '#')));
+            || is_pseudonym;
         if is_marker {
             return Some(end);
         }
@@ -329,7 +335,9 @@ fn find_atomic_redaction_token_end(chars: &[char], cut: usize) -> Option<usize> 
 }
 
 fn escape_quoted(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    // Only materialize at most `max_chars + 49` chars so oversized device-controlled AX strings
+    // cannot trigger unbounded `Vec<char>` allocation while still supporting atomic marker lookahead.
+    let chars: Vec<char> = s.chars().take(max_chars.saturating_add(49)).collect();
     let effective_limit = if chars.len() > max_chars {
         find_atomic_redaction_token_end(&chars, max_chars).unwrap_or(max_chars)
     } else {

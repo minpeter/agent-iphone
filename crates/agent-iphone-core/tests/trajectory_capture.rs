@@ -1459,9 +1459,13 @@ async fn hook_correlation_rejects_unrelated_post_session_transcripts_and_cleans_
         Some(session_dir.clone())
     );
 
-    // 5. Missing/unreadable transcript failure leaves ZERO `.transcript.*.tmp` files behind.
+    // 5. Missing/unreadable AND mid-stream invalid UTF-8 transcript failures leave ZERO
+    //    `.transcript.*.tmp` files behind (exercising both pre-stage failure and RAII `TempFileGuard`).
     let missing = traj_root.path().join("does_not_exist.jsonl");
     assert!(attach_agent_transcript(&session_dir, &missing, None, None, None).is_err());
+    let invalid_utf8 = traj_root.path().join("invalid_utf8.jsonl");
+    fs::write(&invalid_utf8, [0xFFu8, 0xFEu8, b'\n']).unwrap();
+    assert!(attach_agent_transcript(&session_dir, &invalid_utf8, None, None, None).is_err());
     if let Ok(entries) = fs::read_dir(session_dir.join("transcripts")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();

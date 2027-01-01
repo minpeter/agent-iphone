@@ -10495,58 +10495,81 @@ impl PhoneClient {
                 ..Default::default()
             };
             let obs_started = Instant::now();
-            let obs = Box::pin(self.observe(&obs_opts)).await?;
+            let obs_res = Box::pin(self.observe(&obs_opts)).await;
             if self.trajectory.is_enabled() {
                 self.trajectory
                     .stage_step_timing("observe_after", obs_started.elapsed().as_millis() as u64);
             }
-            if action == "launch_app"
-                && obs.elements_engine == "blank_screen"
-                && extra
-                    .get("activation_ms")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|ms| ms >= 5_000)
-            {
-                extra.insert("possible_lock_screen".into(), Value::Bool(true));
-                extra.insert(
-                    "warning".into(),
-                    Value::String(
-                        "launch_app took >=5s and observe_after captured a blank screen; the device may be locked or asleep."
-                            .to_string(),
-                    ),
-                );
-            }
-            if !decision.dry_run
-                && !extra.contains_key("screen_changed")
-                && let Some(ref pre_sig) = pre_ax_sig_for_fb
-            {
-                let post_sig = {
-                    let st = self.state.lock().await;
-                    state_ax_signature(&st)
-                };
-                if let Some(ref post_sig) = post_sig {
-                    let changed = pre_sig != post_sig;
-                    extra.insert("screen_changed".into(), Value::Bool(changed));
-                    extra.insert("ui_changed".into(), Value::Bool(changed));
-                    if !changed
-                        && matches!(
-                            action,
-                            "tap" | "double_tap" | "long_press" | "swipe" | "drag" | "ax_action"
-                        )
-                    {
-                        let diag = self.diagnose_noop_action(req, &obs).await;
-                        extra.insert("noop_diagnosis".into(), diag);
-                        extra.insert(
-                            "ui_unchanged_warning".into(),
-                            Value::String(
-                                "The foreground app's accessibility tree did not change after the action. Some protected/financial iOS apps filter synthetic HID touch events in UIApplication.sendEvent: even when dtuhidd/backboardd delivers them."
-                                    .to_string(),
-                            ),
-                        );
+            let obs = match obs_res {
+                Ok(obs) => Some(obs),
+                Err(err) if action == "open_url" => {
+                    extra.insert(
+                        "observe_after_error".into(),
+                        serde_json::json!({
+                            "code": err.code(),
+                            "message": err.to_string(),
+                        }),
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(obs) = obs {
+                if action == "launch_app"
+                    && obs.elements_engine == "blank_screen"
+                    && extra
+                        .get("activation_ms")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ms| ms >= 5_000)
+                {
+                    extra.insert("possible_lock_screen".into(), Value::Bool(true));
+                    extra.insert(
+                        "warning".into(),
+                        Value::String(
+                            "launch_app took >=5s and observe_after captured a blank screen; the device may be locked or asleep."
+                                .to_string(),
+                        ),
+                    );
+                }
+                if !decision.dry_run
+                    && !extra.contains_key("screen_changed")
+                    && let Some(ref pre_sig) = pre_ax_sig_for_fb
+                {
+                    let post_sig = {
+                        let st = self.state.lock().await;
+                        state_ax_signature(&st)
+                    };
+                    if let Some(ref post_sig) = post_sig {
+                        let changed = pre_sig != post_sig;
+                        extra.insert("screen_changed".into(), Value::Bool(changed));
+                        extra.insert("ui_changed".into(), Value::Bool(changed));
+                        if !changed
+                            && matches!(
+                                action,
+                                "tap"
+                                    | "double_tap"
+                                    | "long_press"
+                                    | "swipe"
+                                    | "drag"
+                                    | "ax_action"
+                            )
+                        {
+                            let diag = self.diagnose_noop_action(req, &obs).await;
+                            extra.insert("noop_diagnosis".into(), diag);
+                            extra.insert(
+                                "ui_unchanged_warning".into(),
+                                Value::String(
+                                    "The foreground app's accessibility tree did not change after the action. Some protected/financial iOS apps filter synthetic HID touch events in UIApplication.sendEvent: even when dtuhidd/backboardd delivers them."
+                                        .to_string(),
+                                ),
+                            );
+                        }
                     }
                 }
+                Some(obs)
+            } else {
+                None
             }
-            Some(obs)
         } else {
             None
         };

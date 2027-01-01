@@ -500,14 +500,26 @@ fn is_ephemeral_cli_wrapper(comm: &str, cmdline: &[String]) -> bool {
         base.as_str(),
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish"
     ) {
-        return cmdline.iter().skip(1).any(|arg| {
-            arg == "-c"
+        let mut iter = cmdline.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--" || arg == "-" || !arg.starts_with(['-', '+']) {
+                break;
+            }
+            if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+                let _ = iter.next();
+                continue;
+            }
+            if arg == "-c"
                 || (arg.starts_with('-')
                     && !arg.starts_with("--")
                     && arg.len() <= 8
                     && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
                     && arg[1..].contains('c'))
-        });
+            {
+                return true;
+            }
+        }
+        return false;
     }
     false
 }

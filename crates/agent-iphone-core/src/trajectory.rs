@@ -3361,7 +3361,10 @@ fn finalize_active_session(
             None,
         ),
     };
-    let file_lock = acquire_session_file_lock(&active.session_dir);
+    let mut file_lock = acquire_session_file_lock(&active.session_dir);
+    if let Some(lock) = file_lock.as_mut() {
+        lock.mark_remove_on_drop();
+    }
     if !refresh_manifest_from_disk_locked(&mut active) {
         // Another process already finalized this session on disk (`status != "active"`).
         // Do NOT append duplicate `control_lock_end` rows or clobber `manifest.json`
@@ -3372,9 +3375,6 @@ fn finalize_active_session(
             &state.device_id,
             &active.manifest.session_id,
         );
-        if let Some(lock) = file_lock {
-            lock.unlink_and_unlock();
-        }
         return;
     }
     let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
@@ -3400,9 +3400,7 @@ fn finalize_active_session(
         &state.device_id,
         &active.manifest.session_id,
     );
-    if let Some(lock) = file_lock {
-        lock.unlink_and_unlock();
-    }
+    drop(file_lock);
     let _ = gc_trajectory_root_from_env(&state.config.root_dir);
 }
 
@@ -4197,27 +4195,46 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Inode-verified exclusive session file lock (`flock`) with race-safe unlink on finalization.
+/// Inode-verified exclusive session file lock (`flock`) with race-safe RAII unlink on drop.
 struct SessionFileLock {
-    file: File,
+    file: Option<File>,
     path: PathBuf,
+    #[cfg(unix)]
+    inode: Option<(u64, u64)>,
+    remove_on_drop: bool,
 }
 
 impl SessionFileLock {
-    /// Remove `.trajectory.lock` while still holding the exclusive `flock`, then release the fd.
-    /// Concurrent acquirers verify `(dev, ino)` after locking and retry if the lock file was
-    /// unlinked out from under them, preventing lost updates while leaving zero stale lock files.
-    fn unlink_and_unlock(self) {
-        #[cfg(unix)]
-        {
-            let _ = fs::remove_file(&self.path);
-            drop(self.file);
+    fn mark_remove_on_drop(&mut self) {
+        self.remove_on_drop = true;
+    }
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some((dev, ino)) = self.inode
+                    && let Ok(meta) = fs::symlink_metadata(&self.path)
+                    && meta.file_type().is_file()
+                    && meta.dev() == dev
+                    && meta.ino() == ino
+                {
+                    let _ = fs::remove_file(&self.path);
+                }
+                drop(self.file.take());
+                return;
+            }
+            #[cfg(not(unix))]
+            {
+                drop(self.file.take());
+                let _ = fs::remove_file(&self.path);
+                return;
+            }
         }
-        #[cfg(not(unix))]
-        {
-            drop(self.file);
-            let _ = fs::remove_file(&self.path);
-        }
+        drop(self.file.take());
     }
 }
 
@@ -4238,6 +4255,7 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
             Ok(m) => m,
             Err(_) => continue,
         };
+        let fd_id = (fd_meta.dev(), fd_meta.ino());
         let path_meta = match fs::symlink_metadata(&lock_path) {
             Ok(m) if !m.file_type().is_symlink() => m,
             _ => {
@@ -4247,12 +4265,14 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
                 continue;
             }
         };
-        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+        if (path_meta.dev(), path_meta.ino()) != fd_id {
             continue;
         }
         return Some(SessionFileLock {
-            file,
+            file: Some(file),
             path: lock_path,
+            inode: Some(fd_id),
+            remove_on_drop: false,
         });
     }
     None
@@ -4271,8 +4291,9 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
         .ok()?;
     file.lock_exclusive().ok()?;
     Some(SessionFileLock {
-        file,
+        file: Some(file),
         path: lock_path,
+        remove_on_drop: false,
     })
 }
 
@@ -5035,8 +5056,15 @@ fn transcript_overlaps_session_window(
             }
             true
         } else {
-            // Active session: transcript must not have finished before the session started.
+            // Active session: transcript must not have finished before the session started, and
+            // if tool timestamps are available at least one positive tool call must fall within
+            // the active session window.
             max_ts >= acq_ms
+                && (corr.positive_tool_timestamps.is_empty()
+                    || corr
+                        .positive_tool_timestamps
+                        .iter()
+                        .any(|&t| t >= acq_ms.saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS)))
         }
     } else if let Some(mtime_ms) = fallback_mtime_ms {
         let end_ok =
@@ -5213,10 +5241,15 @@ pub fn annotate_trajectory_session(
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
+    if manifest.status != "active"
+        && let Some(lock) = file_lock.as_mut()
+    {
+        lock.mark_remove_on_drop();
+    }
     if let Some(prompt) = update
         .user_prompt
         .as_deref()
@@ -5266,11 +5299,6 @@ pub fn annotate_trajectory_session(
         manifest.annotations.taint_reason = Some(redact_trajectory_text(reason));
     }
     write_manifest_atomic(session_dir, &manifest)?;
-    if manifest.status != "active"
-        && let Some(lock) = file_lock
-    {
-        lock.unlink_and_unlock();
-    }
     Ok(manifest)
 }
 
@@ -5282,10 +5310,15 @@ pub fn redact_trajectory_step(
     reason: Option<&str>,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw_manifest = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
+    if manifest.status != "active"
+        && let Some(lock) = file_lock.as_mut()
+    {
+        lock.mark_remove_on_drop();
+    }
 
     let jsonl_path = session_dir.join("trajectory.jsonl");
     let raw_jsonl = fs::read_to_string(&jsonl_path)?;
@@ -5362,11 +5395,6 @@ pub fn redact_trajectory_step(
         manifest.annotations.redacted_steps.sort_unstable();
     }
     write_manifest_atomic(session_dir, &manifest)?;
-    if manifest.status != "active"
-        && let Some(lock) = file_lock
-    {
-        lock.unlink_and_unlock();
-    }
     Ok(manifest)
 }
 
@@ -5693,11 +5721,16 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     // Re-read manifest.json under the session file lock so concurrent finalization or
     // annotation updates cannot be clobbered during streaming transcript processing.
-    let file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
         && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
     {
         manifest = fresh_manifest;
+    }
+    if manifest.status != "active"
+        && let Some(lock) = file_lock.as_mut()
+    {
+        lock.mark_remove_on_drop();
     }
 
     let user_prompt = user_prompt_override
@@ -5761,11 +5794,6 @@ pub fn attach_agent_transcript_with_fallbacks(
     };
     let stitched_full = session_dir.join(&stitched_rel);
     write_private_atomic(&stitched_full, &serde_json::to_vec_pretty(&stitched)?)?;
-    if manifest.status != "active"
-        && let Some(lock) = file_lock
-    {
-        lock.unlink_and_unlock();
-    }
 
     Ok(AttachTranscriptReport {
         ok: true,

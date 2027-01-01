@@ -361,8 +361,16 @@ pub(crate) fn is_false_positive_email_asset_filename(matched: &str) -> bool {
         return false;
     };
     let domain_lower = domain.to_ascii_lowercase();
+    let bytes = domain_lower.as_bytes();
+    if !(bytes.len() >= 3
+        && matches!(bytes[0], b'1'..=b'4')
+        && bytes[1] == b'x'
+        && matches!(bytes[2], b'.' | b'-' | b'_' | b'~'))
+    {
+        return false;
+    }
     let ext = domain_lower.rsplit('.').next().unwrap_or("");
-    const ASSET_EXTENSIONS: &[&str] = &[
+    const SCALE_ASSET_EXTENSIONS: &[&str] = &[
         "png",
         "jpg",
         "jpeg",
@@ -393,38 +401,23 @@ pub(crate) fn is_false_positive_email_asset_filename(matched: &str) -> bool {
         "caf",
         "aiff",
         "wav",
+        "app",
+        "mov",
+        "mp4",
+        "mp3",
+        "m4a",
+        "zip",
+        "bundle",
+        "framework",
+        "dylib",
+        "json",
+        "xml",
+        "css",
+        "js",
+        "html",
+        "txt",
     ];
-    if ASSET_EXTENSIONS.contains(&ext) {
-        return true;
-    }
-    let bytes = domain_lower.as_bytes();
-    if bytes.len() >= 3
-        && matches!(bytes[0], b'1'..=b'4')
-        && bytes[1] == b'x'
-        && matches!(bytes[2], b'.' | b'-' | b'_' | b'~')
-    {
-        const SCALE_BUNDLE_EXTENSIONS: &[&str] = &[
-            "app",
-            "mov",
-            "mp4",
-            "mp3",
-            "m4a",
-            "zip",
-            "bundle",
-            "framework",
-            "dylib",
-            "json",
-            "xml",
-            "css",
-            "js",
-            "html",
-            "txt",
-        ];
-        if SCALE_BUNDLE_EXTENSIONS.contains(&ext) {
-            return true;
-        }
-    }
-    false
+    SCALE_ASSET_EXTENSIONS.contains(&ext)
 }
 
 fn rrn_re() -> &'static Regex {

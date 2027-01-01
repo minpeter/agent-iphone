@@ -14952,6 +14952,14 @@ mod cli_tests {
             .expect("daemon should handle ax");
         assert!(ax_res.is_ok(), "same-owner ax failed: {ax_res:?}");
 
+        let icons_cmd = Cli::try_parse_from(["agent-iphone", "icons"])
+            .unwrap()
+            .command;
+        let icons_res = try_dispatch_via_daemon_at(&owner_ctx, &icons_cmd, &sock_path)
+            .await
+            .expect("daemon should handle icons");
+        assert!(icons_res.is_ok(), "same-owner icons failed: {icons_res:?}");
+
         // Rival session MUST still be blocked with CONTROL_LOCKED (isolation preserved).
         let rival_ctx = DaemonDispatchCtx {
             session: Some("session-owner-b".into()),

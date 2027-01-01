@@ -584,7 +584,7 @@ fn redaction_rules() -> &'static [RedactionRule] {
             // 14. Key-value secret assignments (password=..., token:..., api_key=..., pin=..., session_key=...)
             (
                 "kv_secret",
-                r#"(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|access_key|pin|passcode|session_key|approval_token|resume_token|pairing_code)\s*[:=]\s*["']?[^\s"',;}{>]{3,}["']?"#,
+                r#"(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|access_key|pin|passcode|session_key|approval_token|resume_token|pairing_code)\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?"#,
                 "$1=<redacted:secret>",
             ),
             // 15. OTP / verification codes in explicit auth context
@@ -2121,6 +2121,15 @@ mod tests {
         let handle = redact_for_logging("<secret:env://DEMO_REF>");
         assert_eq!(handle, "<redacted:secret>");
         assert!(!handle.contains("<secret=<redacted:secret>"));
+        assert_eq!(
+            redact_for_logging("token=<secret:env://DEMO_REF>"),
+            "token=<redacted:secret>"
+        );
+        let angled = redact_for_logging("token=example>suffix");
+        assert_eq!(angled, "token=<redacted:secret>");
+
+        // Real emails with asset-like TLDs (e.g. `.car`) must still be redacted.
+        assert_eq!(redact_for_logging("alice@company.car"), "<redacted:email>");
 
         // Parity check: all-zero perceptual hashes must not trigger card-number redaction.
         let dhash = redact_for_logging("frame_dhash 0000000000000000");

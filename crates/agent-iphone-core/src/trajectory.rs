@@ -4221,40 +4221,34 @@ impl SessionFileLock {
     }
 }
 
+#[cfg(unix)]
 fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let lock_path = session_dir.join(".trajectory.lock");
     for _ in 0..64 {
         if reject_symlink(&lock_path).is_err() {
             return None;
         }
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.create(true).write(true).mode(0o600);
         let file = opts.open(&lock_path).ok()?;
         file.lock_exclusive().ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let fd_meta = match file.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let path_meta = match fs::symlink_metadata(&lock_path) {
-                Ok(m) if !m.file_type().is_symlink() => m,
-                _ => {
-                    // The lock file was unlinked (e.g. by a concurrent finalizer) while we waited
-                    // for flock; drop this fd and re-open the live lock path so all active writers
-                    // synchronize on the exact same inode.
-                    continue;
-                }
-            };
-            if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+        let fd_meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let path_meta = match fs::symlink_metadata(&lock_path) {
+            Ok(m) if !m.file_type().is_symlink() => m,
+            _ => {
+                // The lock file was unlinked (e.g. by a concurrent finalizer) while we waited
+                // for flock; drop this fd and re-open the live lock path so all active writers
+                // synchronize on the exact same inode.
                 continue;
             }
+        };
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            continue;
         }
         return Some(SessionFileLock {
             file,
@@ -4262,6 +4256,24 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
         });
     }
     None
+}
+
+#[cfg(not(unix))]
+fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+    let lock_path = session_dir.join(".trajectory.lock");
+    if reject_symlink(&lock_path).is_err() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    file.lock_exclusive().ok()?;
+    Some(SessionFileLock {
+        file,
+        path: lock_path,
+    })
 }
 
 fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> CoreResult<()> {

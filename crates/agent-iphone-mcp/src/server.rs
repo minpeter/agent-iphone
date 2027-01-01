@@ -8909,11 +8909,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let vlm_srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            let mut handled = 0usize;
+            while handled < 2 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let _ = drain_test_http_request(&mut stream).await;
+                let req = drain_test_http_request(&mut stream).await;
+                if req.is_empty() {
+                    continue;
+                }
+                handled += 1;
                 let body = br#"{"choices":[{"message":{"content":"{\"thought\":\"goal already satisfied\",\"status\":\"done\",\"result\":\"complete\"}"}}]}"#;
                 write_test_http_response(&mut stream, Some("application/json"), body).await;
             }
@@ -9083,11 +9088,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let vlm_addr = listener.local_addr().unwrap();
         let vlm_srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            let mut handled = 0usize;
+            while handled < 2 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let _ = drain_test_http_request(&mut stream).await;
+                let req = drain_test_http_request(&mut stream).await;
+                if req.is_empty() {
+                    continue;
+                }
+                handled += 1;
                 let body = br#"{"choices":[{"message":{"content":"{\"thought\":\"daemon pilot done\",\"status\":\"done\",\"result\":\"ipc-ok\"}"}}]}"#;
                 write_test_http_response(&mut stream, Some("application/json"), body).await;
             }

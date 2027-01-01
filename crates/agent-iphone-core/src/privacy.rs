@@ -267,6 +267,9 @@ pub fn luhn_valid(digits: &str) -> bool {
     if !(12..=19).contains(&bytes.len()) {
         return false;
     }
+    if bytes.iter().all(|&d| d == bytes[0]) {
+        return false;
+    }
     let mut sum = 0u32;
     let mut double = false;
     for &d in bytes.iter().rev() {
@@ -349,6 +352,79 @@ pub fn us_ssn_valid(candidate: &str) -> bool {
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,24}\b").unwrap())
+}
+
+/// Returns `true` when an email-shaped match is actually an asset/scale-factor bundle filename
+/// such as `AppIcon60x60@2x.png`, `icon@3x-ipad.png`, or `hero@2x.webp` rather than an email.
+pub(crate) fn is_false_positive_email_asset_filename(matched: &str) -> bool {
+    let Some((_local, domain)) = matched.split_once('@') else {
+        return false;
+    };
+    let domain_lower = domain.to_ascii_lowercase();
+    let ext = domain_lower.rsplit('.').next().unwrap_or("");
+    const ASSET_EXTENSIONS: &[&str] = &[
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "heic",
+        "heif",
+        "svg",
+        "pdf",
+        "bmp",
+        "tif",
+        "tiff",
+        "ico",
+        "icns",
+        "car",
+        "nib",
+        "plist",
+        "strings",
+        "xcassets",
+        "imageset",
+        "appiconset",
+        "lproj",
+        "storyboardc",
+        "ttf",
+        "otf",
+        "woff",
+        "woff2",
+        "caf",
+        "aiff",
+        "wav",
+    ];
+    if ASSET_EXTENSIONS.contains(&ext) {
+        return true;
+    }
+    let bytes = domain_lower.as_bytes();
+    if bytes.len() >= 3
+        && matches!(bytes[0], b'1'..=b'4')
+        && bytes[1] == b'x'
+        && matches!(bytes[2], b'.' | b'-' | b'_' | b'~')
+    {
+        const SCALE_BUNDLE_EXTENSIONS: &[&str] = &[
+            "app",
+            "mov",
+            "mp4",
+            "mp3",
+            "m4a",
+            "zip",
+            "bundle",
+            "framework",
+            "dylib",
+            "json",
+            "xml",
+            "css",
+            "js",
+            "html",
+            "txt",
+        ];
+        if SCALE_BUNDLE_EXTENSIONS.contains(&ext) {
+            return true;
+        }
+    }
+    false
 }
 
 fn rrn_re() -> &'static Regex {
@@ -625,6 +701,9 @@ pub fn detect_pii_spans_fast(text: &str, structural_credential: bool) -> Vec<Pii
         }
     }
     for m in email_re().find_iter(&norm) {
+        if is_false_positive_email_asset_filename(m.as_str()) {
+            continue;
+        }
         if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
             spans.push(PiiSpan {
                 start,
@@ -1508,5 +1587,39 @@ mod tests {
         assert!(fenced.starts_with("<untrusted_screen_content>"));
         assert!(fenced.ends_with("</untrusted_screen_content>"));
         assert_eq!(fenced.matches("</untrusted_screen_content>").count(), 1);
+    }
+
+    #[test]
+    fn email_and_luhn_redaction_skip_ios_asset_filenames_and_all_zero_hashes() {
+        // #013: iOS app-bundle scale-factor filenames must NOT be redacted as email addresses.
+        let assets = "AppIcon60x60@2x.png icon@3x~ipad.png LaunchImage@2x.jpg badge@1x.pdf";
+        let (red_assets, changed_assets) = redact_text_fast(assets, false);
+        assert!(
+            !changed_assets,
+            "expected asset filenames preserved: {red_assets}"
+        );
+        assert_eq!(red_assets, assets);
+
+        // Real email addresses are still redacted.
+        let (red_email, changed_email) =
+            redact_text_fast("Contact alice@example.com for AppIcon60x60@2x.png", false);
+        assert!(changed_email);
+        assert!(red_email.contains("[REDACTED:EMAIL]"));
+        assert!(red_email.contains("AppIcon60x60@2x.png"));
+
+        // Parity check: all-same-digit strings (e.g. perceptual all-zero hash) must NOT pass Luhn.
+        assert!(!luhn_valid("0000000000000000"));
+        assert!(!luhn_valid("1111111111111111"));
+        let (red_hash, changed_hash) = redact_text_fast("frame_dhash 0000000000000000", false);
+        assert!(
+            !changed_hash,
+            "all-zero hash must not be redacted: {red_hash}"
+        );
+        assert!(red_hash.contains("0000000000000000"));
+
+        // Distinct-digit Luhn-valid test card is still redacted.
+        let (red_card, changed_card) = redact_text_fast("card 4532 0151 1283 0366", false);
+        assert!(changed_card);
+        assert!(red_card.contains("[REDACTED:CARD]"));
     }
 }

@@ -303,6 +303,20 @@ impl TrajectoryConfig {
         }
         None
     }
+
+    /// Suppress implicit `config.toml` trajectory capture on mock devices (`--mock` or `MOCK-*`
+    /// UDID) so smoke/CI runs do not pollute the user's default trajectory store. Explicit CLI
+    /// `--trajectory-dir` (`CliFlag`) and `AGENT_IPHONE_TRAJECTORY_CAPTURE` +
+    /// `AGENT_IPHONE_TRAJECTORY_DIR` (`EnvVars`) overrides remain enabled.
+    pub fn filter_for_device(self, is_mock: bool, device_id: Option<&str>) -> Option<Self> {
+        let looks_mock_udid = device_id
+            .map(str::trim)
+            .is_some_and(|id| id.to_ascii_uppercase().starts_with("MOCK-"));
+        if (is_mock || looks_mock_udid) && self.source == TrajectoryEnableSource::ConfigFile {
+            return None;
+        }
+        Some(self)
+    }
 }
 
 fn normalize_cli_path(dir: &Path) -> Option<PathBuf> {
@@ -542,6 +556,8 @@ pub struct TrajectoryStep {
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,8 +826,12 @@ impl TrajectoryCollector {
             return Self::disabled();
         };
         let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let filtered_cfg = guard
+            .config
+            .clone()
+            .filter_for_device(mock, device_id.as_deref());
         Self::new(
-            Some(guard.config.clone()),
+            filtered_cfg,
             guard.tool,
             guard.tool_version,
             platform,
@@ -2074,6 +2094,8 @@ fn commit_step_locked(
         })
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let normalized_method = normalize_tool_method(&input.method);
+    let is_mutating_method = is_mutating_trajectory_method(&normalized_method);
     let pre_observation_id = telemetry
         .pre_observation_id
         .or_else(|| {
@@ -2084,17 +2106,24 @@ fn commit_step_locked(
                 .map(ToString::to_string)
         })
         .or_else(|| {
-            if observation_id.is_some()
-                || matches!(
-                    normalize_tool_method(&input.method).as_str(),
-                    "act" | "observe" | "batch" | "script" | "flow"
-                )
-            {
+            if observation_id.is_some() || normalized_method == "observe" || is_mutating_method {
                 active.last_observation_id.clone()
             } else {
                 None
             }
         });
+    let post_observation_id = if is_mutating_method {
+        observation_id.clone()
+    } else {
+        None
+    };
+    let screen_changed = telemetry.screen_changed.or_else(|| {
+        input
+            .response
+            .as_ref()
+            .and_then(|v| v.get("screen_changed"))
+            .and_then(Value::as_bool)
+    });
     let foreground_app = input
         .response
         .as_ref()
@@ -2171,7 +2200,7 @@ fn commit_step_locked(
                 obj.insert("post_observation_id".into(), Value::String(post_id.clone()));
             }
             if obj.get("screen_changed").is_none_or(Value::is_null)
-                && let Some(changed) = telemetry.screen_changed
+                && let Some(changed) = screen_changed
             {
                 obj.insert("screen_changed".into(), Value::Bool(changed));
             }
@@ -2183,6 +2212,18 @@ fn commit_step_locked(
         }
         fb
     });
+
+    if normalized_method == "observe"
+        && input.ok
+        && let Some(ref new_obs_id) = observation_id
+    {
+        backfill_preceding_mutating_step_locked(
+            &active.session_dir,
+            new_obs_id,
+            screen_changed,
+            telemetry.screen_dhash_distance,
+        );
+    }
 
     let step = TrajectoryStep {
         seq,
@@ -2206,11 +2247,12 @@ fn commit_step_locked(
         error_message: redacted_error_msg,
         observation_id,
         pre_observation_id,
+        post_observation_id,
         foreground_app,
         flag_secure,
         resolved_target: telemetry.resolved_target,
         action_feedback,
-        screen_changed: telemetry.screen_changed,
+        screen_changed,
         screen_dhash_distance: telemetry.screen_dhash_distance,
         timing_ms: telemetry.timing_ms,
         response: redacted_response,
@@ -3001,9 +3043,10 @@ fn is_credential_ui_object(map: &Map<String, Value>) -> bool {
 }
 
 fn is_non_sensitive_hash_or_id_key(lower: &str) -> bool {
-    matches!(
+    if matches!(
         lower,
         "frame_dhash"
+            | "dhash"
             | "sha256"
             | "image_sha256"
             | "screenshot_sha256"
@@ -3015,7 +3058,20 @@ fn is_non_sensitive_hash_or_id_key(lower: &str) -> bool {
             | "session_id"
             | "step_id"
             | "artifact_id"
-    )
+    ) {
+        return true;
+    }
+    let is_hash_suffix =
+        lower.ends_with("_hash") || lower.ends_with("_dhash") || lower.ends_with("_sha256");
+    if !is_hash_suffix {
+        return false;
+    }
+    !(lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("pin")
+        || lower.contains("key"))
 }
 
 fn is_sensitive_trajectory_key(lower: &str) -> bool {
@@ -3305,7 +3361,7 @@ fn finalize_active_session(
             None,
         ),
     };
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let file_lock = acquire_session_file_lock(&active.session_dir);
     if !refresh_manifest_from_disk_locked(&mut active) {
         // Another process already finalized this session on disk (`status != "active"`).
         // Do NOT append duplicate `control_lock_end` rows or clobber `manifest.json`
@@ -3316,6 +3372,9 @@ fn finalize_active_session(
             &state.device_id,
             &active.manifest.session_id,
         );
+        if let Some(lock) = file_lock {
+            lock.unlink_and_unlock();
+        }
         return;
     }
     let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
@@ -3341,6 +3400,9 @@ fn finalize_active_session(
         &state.device_id,
         &active.manifest.session_id,
     );
+    if let Some(lock) = file_lock {
+        lock.unlink_and_unlock();
+    }
     let _ = gc_trajectory_root_from_env(&state.config.root_dir);
 }
 
@@ -3651,6 +3713,7 @@ fn append_lifecycle_event_locked(
         error_message: None,
         observation_id: None,
         pre_observation_id: None,
+        post_observation_id: None,
         foreground_app: None,
         flag_secure: None,
         resolved_target: None,
@@ -3915,6 +3978,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
     let existing_steps = count_jsonl_lines(&session_dir.join("trajectory.jsonl"));
     let existing_artifacts = count_files_in_dir(&session_dir.join("artifacts"));
     let total_artifact_bytes = sum_dir_bytes(&session_dir.join("artifacts"));
+    let restored = restore_observation_continuity(&session_dir);
     state.active = Some(ActiveSession {
         session_dir,
         manifest,
@@ -3924,14 +3988,171 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         pending_telemetry: HashMap::new(),
         total_artifact_bytes,
         reserved_artifact_count: existing_artifacts,
-        last_screenshot_sha256: None,
-        last_screenshot_path: None,
-        last_screenshot_dhash: None,
-        last_observation_id: None,
-        last_ax_sha256: None,
+        last_screenshot_sha256: restored.last_screenshot_sha256,
+        last_screenshot_path: restored.last_screenshot_path,
+        last_screenshot_dhash: restored.last_screenshot_dhash,
+        last_observation_id: restored.last_observation_id,
+        last_ax_sha256: restored.last_ax_sha256,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
     });
+}
+
+#[derive(Default)]
+struct RestoredObservationContinuity {
+    last_observation_id: Option<String>,
+    last_screenshot_sha256: Option<String>,
+    last_screenshot_path: Option<String>,
+    last_screenshot_dhash: Option<u64>,
+    last_ax_sha256: Option<String>,
+}
+
+fn is_mutating_trajectory_method(normalized_method: &str) -> bool {
+    matches!(
+        normalized_method,
+        "act"
+            | "open_url"
+            | "fill_secret"
+            | "batch"
+            | "script"
+            | "flow"
+            | "unlock"
+            | "webview"
+            | "app"
+            | "install_app"
+            | "uninstall_app"
+            | "pilot"
+            | "explore"
+    )
+}
+
+/// Restore the most recent observation ID, screenshot hash/dHash, and AX hash from disk when a
+/// separate CLI process reattaches to an active lock-scoped session so `pre_observation_id` and
+/// `screen_changed` continuity survive across processes.
+fn restore_observation_continuity(session_dir: &Path) -> RestoredObservationContinuity {
+    let mut out = RestoredObservationContinuity::default();
+    let Ok(steps) = load_trajectory_steps(session_dir) else {
+        return out;
+    };
+    let mut latest_ax_path: Option<String> = None;
+    for step in steps.iter().rev() {
+        if out.last_observation_id.is_none()
+            && let Some(ref obs_id) = step.observation_id
+        {
+            out.last_observation_id = Some(obs_id.clone());
+        }
+        for art in step.artifacts.iter().rev() {
+            if out.last_screenshot_sha256.is_none()
+                && matches!(art.kind.as_str(), "screenshot" | "canvas")
+            {
+                out.last_screenshot_sha256 = Some(art.sha256.clone());
+                out.last_screenshot_path = Some(art.path.clone());
+            }
+            if out.last_ax_sha256.is_none() && matches!(art.kind.as_str(), "ax_tree" | "elements") {
+                out.last_ax_sha256 = Some(art.sha256.clone());
+                latest_ax_path = Some(art.path.clone());
+            }
+        }
+        if out.last_observation_id.is_some()
+            && out.last_screenshot_sha256.is_some()
+            && out.last_ax_sha256.is_some()
+        {
+            break;
+        }
+    }
+    if let Some(ref ax_rel) = latest_ax_path
+        && is_safe_artifact_rel_path(ax_rel)
+        && let Ok(raw) = fs::read_to_string(session_dir.join(ax_rel))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(hex) = val
+            .pointer("/ax_sync/frame_dhash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        && let Ok(parsed) = u64::from_str_radix(hex, 16)
+    {
+        out.last_screenshot_dhash = Some(parsed);
+    }
+    if out.last_screenshot_dhash.is_none()
+        && let Some(ref ss_rel) = out.last_screenshot_path
+        && is_safe_artifact_rel_path(ss_rel)
+        && let Ok(bytes) = fs::read(session_dir.join(ss_rel))
+    {
+        out.last_screenshot_dhash = compute_dhash64(&bytes);
+    }
+    out
+}
+
+/// When an `observe` step commits immediately after a mutating step (`act`, `open_url`, etc.) that
+/// ran without inline `observe_after`, backfill `post_observation_id`, `screen_changed`,
+/// `screen_dhash_distance`, and `action_feedback` onto that preceding step under the held session
+/// lock so CLI `act` -> `observe` workflows preserve full visual/AX pairing parity with MCP.
+fn backfill_preceding_mutating_step_locked(
+    session_dir: &Path,
+    new_obs_id: &str,
+    screen_changed: Option<bool>,
+    screen_dhash_distance: Option<u8>,
+) {
+    let jsonl_path = session_dir.join("trajectory.jsonl");
+    let Ok(meta) = fs::symlink_metadata(&jsonl_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&jsonl_path) else {
+        return;
+    };
+    let mut lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(last_line) = lines.pop() else {
+        return;
+    };
+    let Ok(mut prev_step) = serde_json::from_str::<TrajectoryStep>(last_line) else {
+        return;
+    };
+    let prev_norm = normalize_tool_method(&prev_step.method);
+    if !prev_step.ok
+        || !is_mutating_trajectory_method(&prev_norm)
+        || prev_step.observation_id.is_some()
+        || prev_step.post_observation_id.is_some()
+    {
+        return;
+    }
+    prev_step.post_observation_id = Some(new_obs_id.to_string());
+    if prev_step.screen_changed.is_none() && screen_changed.is_some() {
+        prev_step.screen_changed = screen_changed;
+    }
+    if prev_step.screen_dhash_distance.is_none() && screen_dhash_distance.is_some() {
+        prev_step.screen_dhash_distance = screen_dhash_distance;
+    }
+    if let Some(Value::Object(ref mut fb)) = prev_step.action_feedback {
+        if fb.get("post_observation_id").is_none_or(Value::is_null) {
+            fb.insert(
+                "post_observation_id".into(),
+                Value::String(new_obs_id.to_string()),
+            );
+        }
+        if fb.get("screen_changed").is_none_or(Value::is_null)
+            && let Some(changed) = prev_step.screen_changed
+        {
+            fb.insert("screen_changed".into(), Value::Bool(changed));
+        }
+        if fb.get("screen_dhash_distance").is_none_or(Value::is_null)
+            && let Some(dist) = prev_step.screen_dhash_distance
+        {
+            fb.insert("screen_dhash_distance".into(), Value::from(dist));
+        }
+    }
+    let Ok(updated_last) = serde_json::to_string(&prev_step) else {
+        return;
+    };
+    let mut rewritten = String::with_capacity(raw.len() + 128);
+    for line in lines {
+        rewritten.push_str(line);
+        rewritten.push('\n');
+    }
+    rewritten.push_str(&updated_last);
+    rewritten.push('\n');
+    let _ = write_private_atomic(&jsonl_path, rewritten.as_bytes());
 }
 
 fn collect_correlation_hints() -> BTreeMap<String, String> {
@@ -3952,21 +4173,95 @@ fn collect_correlation_hints() -> BTreeMap<String, String> {
     hints
 }
 
-fn acquire_session_file_lock(session_dir: &Path) -> Option<File> {
+/// RAII guard for temporary files written before atomic rename so errors or unwinds never leave
+/// orphaned hidden `.tmp` files behind.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Inode-verified exclusive session file lock (`flock`) with race-safe unlink on finalization.
+struct SessionFileLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl SessionFileLock {
+    /// Remove `.trajectory.lock` while still holding the exclusive `flock`, then release the fd.
+    /// Concurrent acquirers verify `(dev, ino)` after locking and retry if the lock file was
+    /// unlinked out from under them, preventing lost updates while leaving zero stale lock files.
+    fn unlink_and_unlock(self) {
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&self.path);
+            drop(self.file);
+        }
+        #[cfg(not(unix))]
+        {
+            drop(self.file);
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
     let lock_path = session_dir.join(".trajectory.lock");
-    if reject_symlink(&lock_path).is_err() {
-        return None;
+    for _ in 0..64 {
+        if reject_symlink(&lock_path).is_err() {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).ok()?;
+        file.lock_exclusive().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fd_meta = match file.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let path_meta = match fs::symlink_metadata(&lock_path) {
+                Ok(m) if !m.file_type().is_symlink() => m,
+                _ => {
+                    // The lock file was unlinked (e.g. by a concurrent finalizer) while we waited
+                    // for flock; drop this fd and re-open the live lock path so all active writers
+                    // synchronize on the exact same inode.
+                    continue;
+                }
+            };
+            if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+                continue;
+            }
+        }
+        return Some(SessionFileLock {
+            file,
+            path: lock_path,
+        });
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path).ok()?;
-    file.lock_exclusive().ok()?;
-    Some(file)
+    None
 }
 
 fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> CoreResult<()> {
@@ -4169,11 +4464,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = parent.join(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     write_private_new_bytes(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    fs::rename(&tmp_path, path)?;
+    tmp_guard.disarm();
     Ok(())
 }
 
@@ -4467,6 +4761,293 @@ pub fn resolve_session_dir(
     Ok(p)
 }
 
+#[derive(Debug, Default)]
+struct TranscriptCorrelation {
+    min_ts_ms: Option<u64>,
+    max_ts_ms: Option<u64>,
+    turn_timestamps: Vec<u64>,
+    positive_tool_call_count: usize,
+    positive_tool_timestamps: Vec<u64>,
+    tool_arg_strings: Vec<String>,
+}
+
+fn is_agent_iphone_mcp_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let without_ns = lower
+        .strip_prefix("default_api:")
+        .or_else(|| lower.strip_prefix("functions."))
+        .or_else(|| lower.strip_prefix("functions:"))
+        .unwrap_or(&lower);
+    if without_ns.starts_with("phone_")
+        || without_ns.starts_with("mcp__agent-iphone__")
+        || without_ns.starts_with("mcp__agent_iphone__")
+        || without_ns.starts_with("mcp_agent-iphone_")
+        || without_ns.starts_with("mcp_agent_iphone_")
+        || without_ns.starts_with("agent-iphone:")
+        || without_ns.starts_with("agent_iphone:")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = without_ns.split("__").collect();
+    if parts.len() >= 2 {
+        let last = parts.last().copied().unwrap_or("");
+        if last.starts_with("phone_")
+            || parts
+                .iter()
+                .any(|seg| *seg == "agent-iphone" || *seg == "agent_iphone")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shell_exec_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let leaf = lower
+        .rsplit("__")
+        .next()
+        .unwrap_or(&lower)
+        .rsplit(':')
+        .next()
+        .unwrap_or(&lower)
+        .rsplit('.')
+        .next()
+        .unwrap_or(&lower);
+    matches!(
+        leaf,
+        "bash"
+            | "shell"
+            | "exec"
+            | "exec_command"
+            | "run_command"
+            | "run_shell_command"
+            | "terminal"
+            | "sh"
+            | "zsh"
+    )
+}
+
+fn command_invokes_agent_iphone(cmd: &str) -> bool {
+    for segment in cmd.split(['\n', ';', '|', '&']) {
+        let mut iter = segment.split_whitespace().peekable();
+        while let Some(raw_tok) = iter.next() {
+            let tok = raw_tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+            if tok.is_empty() {
+                continue;
+            }
+            // Skip inline env var assignments like `AGENT_IPHONE_SOCKET=/tmp/s`
+            if let Some((k, _)) = tok.split_once('=')
+                && !k.is_empty()
+                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            if matches!(base, "agent-iphone" | "agent-iphone-mcp") {
+                return true;
+            }
+            // Skip common command wrappers (`sudo`, `env`, `nohup`, `nice`, `command`, `timeout N`).
+            if matches!(base, "sudo" | "env" | "nohup" | "nice" | "command" | "time") {
+                continue;
+            }
+            if base == "timeout" {
+                // Skip optional flags and duration arg
+                while let Some(next) = iter.peek() {
+                    if next.starts_with('-') {
+                        iter.next();
+                    } else {
+                        iter.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(base, "bash" | "sh" | "zsh") {
+                // Handle `bash -lc "agent-iphone observe"`
+                let mut saw_c = false;
+                while let Some(next) = iter.peek() {
+                    if next.starts_with('-') {
+                        let f = iter.next().unwrap_or("");
+                        if f.starts_with('-') && !f.starts_with("--") && f[1..].contains('c') {
+                            saw_c = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if saw_c {
+                    let rest: String = iter.collect::<Vec<_>>().join(" ");
+                    let unquoted = rest.trim().trim_matches(|c| matches!(c, '"' | '\''));
+                    if command_invokes_agent_iphone(unquoted) {
+                        return true;
+                    }
+                }
+                break;
+            }
+            // Any other executable in this command segment (e.g. `rg`, `hermes`, `echo`, `git`)
+            // does NOT invoke `agent-iphone`.
+            break;
+        }
+    }
+    false
+}
+
+fn collect_string_values(val: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 6 || out.len() >= 128 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() && s.len() <= 4096 {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter().take(64) {
+                collect_string_values(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values().take(64) {
+                collect_string_values(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_shell_command_str(args: &Value) -> Option<&str> {
+    if let Some(s) = args.as_str() {
+        return Some(s);
+    }
+    let obj = args.as_object()?;
+    for key in ["command", "cmd", "CommandLine", "command_line", "script"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn is_agent_iphone_tool_call(tc: &TranscriptToolCall) -> bool {
+    if is_agent_iphone_mcp_tool_name(&tc.name) {
+        return true;
+    }
+    if is_shell_exec_tool_name(&tc.name)
+        && let Some(ref args) = tc.arguments
+        && let Some(cmd) = extract_shell_command_str(args)
+        && command_invokes_agent_iphone(cmd)
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_transcript_for_correlation(tp: &Path) -> Option<TranscriptCorrelation> {
+    let t_meta = fs::symlink_metadata(tp).ok()?;
+    if t_meta.file_type().is_symlink()
+        || !t_meta.file_type().is_file()
+        || t_meta.len() > MAX_TRANSCRIPT_BYTES
+    {
+        return None;
+    }
+    let file = fs::File::open(tp).ok()?;
+    let reader = BufReader::new(file);
+    let mut corr = TranscriptCorrelation::default();
+    for line in reader.lines().take(20_000).flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some((ts_ms, turn)) = parse_transcript_line(&val) else {
+            continue;
+        };
+        if let Some(t) = ts_ms {
+            corr.min_ts_ms = Some(corr.min_ts_ms.map_or(t, |cur| cur.min(t)));
+            corr.max_ts_ms = Some(corr.max_ts_ms.map_or(t, |cur| cur.max(t)));
+            corr.turn_timestamps.push(t);
+        }
+        for tc in &turn.tool_calls {
+            if let Some(ref args) = tc.arguments {
+                collect_string_values(args, &mut corr.tool_arg_strings, 0);
+            }
+            if is_agent_iphone_tool_call(tc) {
+                corr.positive_tool_call_count += 1;
+                if let Some(t) = ts_ms {
+                    corr.positive_tool_timestamps.push(t);
+                }
+            }
+        }
+    }
+    Some(corr)
+}
+
+fn transcript_overlaps_session_window(
+    corr: &TranscriptCorrelation,
+    manifest: &TrajectoryManifest,
+    fallback_mtime_ms: Option<u64>,
+) -> bool {
+    let acq_ms = manifest.lock.acquired_at_ms;
+    let end_ms = manifest.lock.ended_at_ms;
+    if let (Some(min_ts), Some(max_ts)) = (corr.min_ts_ms, corr.max_ts_ms) {
+        if let Some(end) = end_ms {
+            // Strictly reject transcripts that started after the trajectory session ended
+            // or finished before it began.
+            if min_ts > end || max_ts < acq_ms {
+                return false;
+            }
+            let win_start = acq_ms.saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS);
+            let win_end = end.saturating_add(TRANSCRIPT_WINDOW_SLACK_MS);
+            if !corr
+                .turn_timestamps
+                .iter()
+                .any(|&t| t >= win_start && t <= win_end)
+            {
+                return false;
+            }
+            if !corr.positive_tool_timestamps.is_empty()
+                && !corr
+                    .positive_tool_timestamps
+                    .iter()
+                    .any(|&t| t >= win_start && t <= win_end)
+            {
+                return false;
+            }
+            true
+        } else {
+            // Active session: transcript must not have finished before the session started.
+            max_ts >= acq_ms
+        }
+    } else if let Some(mtime_ms) = fallback_mtime_ms {
+        let end_ok =
+            end_ms.is_none_or(|end| mtime_ms <= end.saturating_add(TRANSCRIPT_WINDOW_SLACK_MS));
+        mtime_ms >= acq_ms && end_ok
+    } else {
+        manifest.status == "active"
+    }
+}
+
+fn transcript_references_session_or_device(
+    corr: &TranscriptCorrelation,
+    manifest: &TrajectoryManifest,
+) -> bool {
+    let sid = manifest.session_id.as_str();
+    let dev = manifest.device_id.as_deref().map(str::trim).filter(|d| {
+        !d.is_empty() && *d != "default" && !d.to_ascii_uppercase().starts_with("MOCK-")
+    });
+    corr.tool_arg_strings
+        .iter()
+        .any(|arg| (!sid.is_empty() && arg.contains(sid)) || dev.is_some_and(|d| arg.contains(d)))
+}
+
 /// Correlate a Claude Code hook payload (`session_id` / transcript timestamp) against recorded
 /// sessions in `root_dir`. Returns `Ok(None)` when no session matches so hooks exit 0 gracefully
 /// on non-device coding turns.
@@ -4484,6 +5065,19 @@ pub fn resolve_session_dir_for_hook(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    let transcript_corr = match transcript_path {
+        Some(tp) => match inspect_transcript_for_correlation(tp) {
+            Some(c) => Some(c),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let fallback_mtime_ms = transcript_path
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
 
     let session_mcp_session_ids = |dir: &Path| -> Vec<String> {
         let mut ids = Vec::new();
@@ -4518,56 +5112,33 @@ pub fn resolve_session_dir_for_hook(
             let Ok(manifest) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
                 continue;
             };
-            if manifest
+            let sid_matches = manifest
                 .environment
                 .correlation_hints
                 .get("claude_session_id")
                 .is_some_and(|v| v == sid)
-            {
-                return Ok(Some(dir));
-            }
-            if session_mcp_session_ids(&dir).iter().any(|v| v == sid) {
-                return Ok(Some(dir));
-            }
-        }
-    }
-
-    // Before falling back to time-window overlap, verify the transcript is a safe regular file
-    // within size bounds and actually references this tool (`agent-iphone` / `phone_`) so
-    // unrelated coding-only agent sessions never attach.
-    if let Some(tp) = transcript_path {
-        let Ok(t_meta) = fs::symlink_metadata(tp) else {
-            return Ok(None);
-        };
-        if t_meta.file_type().is_symlink()
-            || !t_meta.file_type().is_file()
-            || t_meta.len() > MAX_TRANSCRIPT_BYTES
-        {
-            return Ok(None);
-        }
-        if let Ok(file) = fs::File::open(tp) {
-            let reader = BufReader::new(file);
-            let mut mentions_tool = false;
-            for line in reader.lines().take(20_000).flatten() {
-                if line.contains("agent-iphone") || line.contains("phone_") {
-                    mentions_tool = true;
-                    break;
+                || session_mcp_session_ids(&dir).iter().any(|v| v == sid);
+            if sid_matches {
+                if let Some(ref corr) = transcript_corr
+                    && !transcript_overlaps_session_window(corr, &manifest, fallback_mtime_ms)
+                {
+                    continue;
                 }
-            }
-            if !mentions_tool {
-                return Ok(None);
+                return Ok(Some(dir));
             }
         }
     }
 
-    let ref_ms = transcript_path
-        .and_then(|p| fs::symlink_metadata(p).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_else(now_epoch_ms);
+    // Without an explicit `claude_session_id` match, automatic discovery requires BOTH:
+    // 1. Positive tool/CLI correlation (an `agent-iphone` CLI / `phone_*` MCP tool call, or a
+    //    tool argument explicitly referencing the candidate session/device ID — never prose or
+    //    unrelated memory-lookup text), AND
+    // 2. Strict time-window overlap with the session (never starting strictly after `ended_at_ms`).
+    let Some(ref corr) = transcript_corr else {
+        return Ok(None);
+    };
 
-    const OVERLAP_WINDOW_MS: u64 = 10 * 60 * 1000;
+    let mut best: Option<(usize, u64, PathBuf)> = None;
     for s in &sessions {
         let dir = PathBuf::from(&s.path);
         let Ok(raw) = fs::read_to_string(dir.join("manifest.json")) else {
@@ -4591,16 +5162,38 @@ pub fn resolve_session_dir_for_hook(
                 continue;
             }
         }
-        let end_ms = manifest.lock.ended_at_ms.unwrap_or(ref_ms);
+        let has_positive_correlation = corr.positive_tool_call_count > 0
+            || transcript_references_session_or_device(corr, &manifest);
+        if !has_positive_correlation {
+            continue;
+        }
+        if !transcript_overlaps_session_window(corr, &manifest, fallback_mtime_ms) {
+            continue;
+        }
         let acq_ms = manifest.lock.acquired_at_ms;
-        if manifest.status == "active"
-            || (ref_ms >= acq_ms.saturating_sub(OVERLAP_WINDOW_MS)
-                && ref_ms <= end_ms.saturating_add(OVERLAP_WINDOW_MS))
-        {
-            return Ok(Some(dir));
+        let end_ms = manifest.lock.ended_at_ms.unwrap_or(u64::MAX);
+        let in_window_tool_hits = corr
+            .positive_tool_timestamps
+            .iter()
+            .filter(|&&t| {
+                t >= acq_ms.saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS)
+                    && t <= end_ms.saturating_add(TRANSCRIPT_WINDOW_SLACK_MS)
+            })
+            .count();
+        let score = in_window_tool_hits * 10
+            + usize::from(transcript_references_session_or_device(corr, &manifest)) * 5
+            + usize::from(manifest.status == "active");
+        let replace = match &best {
+            None => true,
+            Some((best_score, best_acq, _)) => {
+                score > *best_score || (score == *best_score && acq_ms > *best_acq)
+            }
+        };
+        if replace {
+            best = Some((score, acq_ms, dir));
         }
     }
-    Ok(None)
+    Ok(best.map(|(_, _, dir)| dir))
 }
 
 pub fn annotate_trajectory_session(
@@ -4608,7 +5201,7 @@ pub fn annotate_trajectory_session(
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
@@ -4661,6 +5254,11 @@ pub fn annotate_trajectory_session(
         manifest.annotations.taint_reason = Some(redact_trajectory_text(reason));
     }
     write_manifest_atomic(session_dir, &manifest)?;
+    if manifest.status != "active"
+        && let Some(lock) = file_lock
+    {
+        lock.unlink_and_unlock();
+    }
     Ok(manifest)
 }
 
@@ -4672,7 +5270,7 @@ pub fn redact_trajectory_step(
     reason: Option<&str>,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw_manifest = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
@@ -4752,6 +5350,11 @@ pub fn redact_trajectory_step(
         manifest.annotations.redacted_steps.sort_unstable();
     }
     write_manifest_atomic(session_dir, &manifest)?;
+    if manifest.status != "active"
+        && let Some(lock) = file_lock
+    {
+        lock.unlink_and_unlock();
+    }
     Ok(manifest)
 }
 
@@ -4954,8 +5557,12 @@ pub fn attach_agent_transcript_with_fallbacks(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| s.to_ascii_lowercase());
 
+    // Open the source transcript BEFORE creating any hidden `.transcript.*.tmp` file, and guard
+    // the temp file with an RAII `TempFileGuard` so any error or unwind cleans it up automatically.
+    let mut reader = BufReader::new(File::open(transcript_path)?);
     let tmp_name = format!(".transcript.{}.tmp", uuid::Uuid::new_v4().simple());
     let tmp_path = transcripts_dir.join(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let mut tmp_opts = OpenOptions::new();
     tmp_opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -4964,48 +5571,39 @@ pub fn attach_agent_transcript_with_fallbacks(
         tmp_opts.mode(0o600);
     }
     let mut writer = BufWriter::new(tmp_opts.open(&tmp_path)?);
-    let mut reader = BufReader::new(File::open(transcript_path)?);
 
     let mut detected_agent: Option<String> = explicit_agent;
     let mut parsed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = Vec::new();
     let mut line_buf = String::new();
     let mut line_idx = 0usize;
 
-    let stream_res: CoreResult<()> = (|| {
-        loop {
-            line_buf.clear();
-            let n = reader.read_line(&mut line_buf)?;
-            if n == 0 {
-                break;
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_idx += 1;
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if detected_agent.is_none() && line_idx <= 100 {
+                detected_agent = detect_transcript_agent_line(&val);
             }
-            let trimmed = line_buf.trim();
-            if trimmed.is_empty() {
+            if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
+                parsed_turns.push((ts_ms, turn));
+            }
+            let safe_val = redact_trajectory_value(&val);
+            if let Ok(serialized) = serde_json::to_string(&safe_val) {
+                writeln!(writer, "{serialized}")?;
                 continue;
             }
-            line_idx += 1;
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                if detected_agent.is_none() && line_idx <= 100 {
-                    detected_agent = detect_transcript_agent_line(&val);
-                }
-                if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
-                    parsed_turns.push((ts_ms, turn));
-                }
-                let safe_val = redact_trajectory_value(&val);
-                if let Ok(serialized) = serde_json::to_string(&safe_val) {
-                    writeln!(writer, "{serialized}")?;
-                    continue;
-                }
-            }
-            writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
         }
-        writer.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = stream_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
     }
+    writer.flush()?;
     drop(writer);
 
     let detected_agent = detected_agent.unwrap_or_else(|| "generic".to_string());
@@ -5014,10 +5612,8 @@ pub fn attach_agent_transcript_with_fallbacks(
     let safe_agent = sanitize_filename_token(&detected_agent, 20);
     let stored_rel = format!("transcripts/{safe_agent}_{ts_compact}_{short_id}.jsonl");
     let stored_full = session_dir.join(&stored_rel);
-    if let Err(err) = fs::rename(&tmp_path, &stored_full) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    fs::rename(&tmp_path, &stored_full)?;
+    tmp_guard.disarm();
 
     let device_steps = load_trajectory_steps(session_dir)?;
 
@@ -5085,7 +5681,7 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     // Re-read manifest.json under the session file lock so concurrent finalization or
     // annotation updates cannot be clobbered during streaming transcript processing.
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let file_lock = acquire_session_file_lock(session_dir);
     if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
         && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
     {
@@ -5153,6 +5749,11 @@ pub fn attach_agent_transcript_with_fallbacks(
     };
     let stitched_full = session_dir.join(&stitched_rel);
     write_private_atomic(&stitched_full, &serde_json::to_vec_pretty(&stitched)?)?;
+    if manifest.status != "active"
+        && let Some(lock) = file_lock
+    {
+        lock.unlink_and_unlock();
+    }
 
     Ok(AttachTranscriptReport {
         ok: true,
@@ -7754,6 +8355,7 @@ mod tests {
             error_message: None,
             observation_id: Some(format!("obs_{seq}")),
             pre_observation_id: Some(format!("obs_{}", seq.saturating_sub(1))),
+            post_observation_id: None,
             foreground_app: app.map(ToString::to_string),
             flag_secure: Some(false),
             resolved_target: None,

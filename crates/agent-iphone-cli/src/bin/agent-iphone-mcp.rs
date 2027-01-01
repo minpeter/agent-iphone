@@ -202,7 +202,8 @@ async fn async_main() -> Result<()> {
         args.trajectory_dir.as_deref(),
         user_cfg.trajectory_capture_enabled(),
         user_cfg.trajectory_dir_path(),
-    );
+    )
+    .and_then(|c| c.filter_for_device(args.mock, args.udid.as_deref()));
     let daemon_endpoint = if args.mock
         || args.print_tools
         || args.no_daemon

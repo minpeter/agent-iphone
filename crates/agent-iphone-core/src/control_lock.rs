@@ -505,7 +505,8 @@ fn is_ephemeral_cli_wrapper(comm: &str, cmdline: &[String]) -> bool {
                 || (arg.starts_with('-')
                     && !arg.starts_with("--")
                     && arg.len() <= 8
-                    && arg.ends_with('c'))
+                    && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                    && arg[1..].contains('c'))
         });
     }
     false
@@ -3531,5 +3532,24 @@ mod tests {
 
         state.acknowledge_foreground(Some("com.apple.mobilesafari"));
         assert!(state.active_notice().is_none());
+    }
+
+    #[test]
+    fn ephemeral_cli_wrapper_handles_combined_short_shell_flags() {
+        let mk =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+        assert!(is_ephemeral_cli_wrapper(
+            "bash",
+            &mk(&["bash", "-ce", "agent-iphone status"])
+        ));
+        assert!(is_ephemeral_cli_wrapper(
+            "sh",
+            &mk(&["sh", "-cu", "agent-iphone read"])
+        ));
+        assert!(is_ephemeral_cli_wrapper(
+            "zsh",
+            &mk(&["zsh", "-lc", "agent-iphone observe"])
+        ));
+        assert!(!is_ephemeral_cli_wrapper("bash", &mk(&["bash", "-l"])));
     }
 }

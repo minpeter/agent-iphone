@@ -3786,6 +3786,18 @@ fn decode_http_chunked_body(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+fn is_valid_wda_ax_node(node: &Value) -> bool {
+    let Some(map) = node.as_object() else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    ["type", "rect", "children", "label", "name", "bundleId"]
+        .iter()
+        .any(|key| map.contains_key(*key))
+}
+
 fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
     fn map_wda_role(raw_type: &str) -> String {
         let low = raw_type.trim().to_ascii_lowercase();
@@ -3810,6 +3822,48 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
         .to_string()
     }
 
+    #[derive(Default)]
+    struct ViewportTracker {
+        root_app_dims: Option<(f64, f64)>,
+        window_dims: Option<(f64, f64)>,
+        visible_fallback_dims: (f64, f64),
+    }
+
+    impl ViewportTracker {
+        fn observe(&mut self, role: &str, depth: usize, visible: bool, frame: AxRect) {
+            if !(frame.w.is_finite()
+                && frame.h.is_finite()
+                && frame.x.is_finite()
+                && frame.y.is_finite())
+                || frame.w <= 0.0
+                || frame.h <= 0.0
+            {
+                return;
+            }
+            if depth == 0 && (role == "application" || role == "window") {
+                self.root_app_dims = Some((frame.w, frame.h));
+                return;
+            }
+            if role == "window" && depth <= 2 && visible {
+                self.window_dims = Some(match self.window_dims {
+                    Some((w, h)) => (w.max(frame.w), h.max(frame.h)),
+                    None => (frame.w, frame.h),
+                });
+                return;
+            }
+            if visible {
+                self.visible_fallback_dims.0 = self.visible_fallback_dims.0.max(frame.x + frame.w);
+                self.visible_fallback_dims.1 = self.visible_fallback_dims.1.max(frame.y + frame.h);
+            }
+        }
+
+        fn resolved_viewport(&self) -> (f64, f64) {
+            self.root_app_dims
+                .or(self.window_dims)
+                .unwrap_or(self.visible_fallback_dims)
+        }
+    }
+
     fn walk(
         node: &Value,
         parent: Option<&str>,
@@ -3817,8 +3871,11 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
         next_idx: &mut usize,
         apps: &mut Vec<AxAppInfo>,
         elements: &mut Vec<AxElement>,
-        max_dims: &mut (f64, f64),
+        viewport: &mut ViewportTracker,
     ) {
+        if !is_valid_wda_ax_node(node) {
+            return;
+        }
         let id = format!("wda{:05}", *next_idx);
         *next_idx += 1;
         let raw_type = node.get("type").and_then(Value::as_str).unwrap_or("Other");
@@ -3841,15 +3898,6 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
             Value::Bool(b) => Some(b.to_string()),
             _ => None,
         });
-        let frame = node.get("rect").and_then(|r| {
-            let x = r.get("x")?.as_f64()?;
-            let y = r.get("y")?.as_f64()?;
-            let w = r.get("width")?.as_f64()?;
-            let h = r.get("height")?.as_f64()?;
-            max_dims.0 = max_dims.0.max(x + w);
-            max_dims.1 = max_dims.1.max(y + h);
-            Some(AxRect { x, y, w, h })
-        });
         let enabled = node
             .get("isEnabled")
             .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
@@ -3862,6 +3910,15 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
             .get("isFocused")
             .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
             .unwrap_or(false);
+        let frame = node.get("rect").and_then(|r| {
+            let x = r.get("x")?.as_f64()?;
+            let y = r.get("y")?.as_f64()?;
+            let w = r.get("width")?.as_f64()?;
+            let h = r.get("height")?.as_f64()?;
+            let rect = AxRect { x, y, w, h };
+            viewport.observe(&role, depth, visible, rect);
+            Some(rect)
+        });
 
         if role == "application" {
             apps.push(AxAppInfo {
@@ -3904,17 +3961,26 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
                     next_idx,
                     apps,
                     elements,
-                    max_dims,
+                    viewport,
                 );
             }
         }
     }
 
     let tree_root = root.get("value").unwrap_or(root);
+    if !is_valid_wda_ax_node(tree_root) {
+        return AxScreen {
+            width: 0.0,
+            height: 0.0,
+            apps: Vec::new(),
+            elements: Vec::new(),
+            element_count: 0,
+        };
+    }
     let mut apps = Vec::new();
     let mut elements = Vec::new();
     let mut next_idx = 1usize;
-    let mut max_dims = (393.0f64, 852.0f64);
+    let mut viewport = ViewportTracker::default();
     walk(
         tree_root,
         None,
@@ -3922,12 +3988,13 @@ fn parse_wda_json_tree_into_ax(root: &Value) -> AxScreen {
         &mut next_idx,
         &mut apps,
         &mut elements,
-        &mut max_dims,
+        &mut viewport,
     );
+    let (width, height) = viewport.resolved_viewport();
     let element_count = elements.len();
     AxScreen {
-        width: max_dims.0,
-        height: max_dims.1,
+        width,
+        height,
         apps,
         elements,
         element_count,
@@ -4303,6 +4370,12 @@ impl PhoneBackend for WdaHttpBackend {
             Err(err) => return Err(err),
         };
         let screen = parse_wda_json_tree_into_ax(&resp);
+        if screen.elements.is_empty() {
+            return Err(CoreError::coded(
+                "WDA_EMPTY_AX_TREE",
+                "WDA /source returned an empty response with no accessibility elements.",
+            ));
+        }
         if screen.width > 0.0 && screen.height > 0.0 {
             *self.point_size.lock().await = (screen.width, screen.height);
         }
@@ -5411,5 +5484,131 @@ mod session_guard_tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wda_empty_2xx_and_empty_json_return_zero_elements_and_do_not_bump_ax_seq() {
+        for empty_payload in [
+            serde_json::json!({}),
+            serde_json::json!({"value": null}),
+            serde_json::json!({"value": {}}),
+            serde_json::json!({"value": ""}),
+            serde_json::json!({"sessionId": "sid-1", "status": 0}),
+        ] {
+            let screen = parse_wda_json_tree_into_ax(&empty_payload);
+            assert!(
+                screen.elements.is_empty(),
+                "empty WDA payload {empty_payload} must return 0 elements, got {:?}",
+                screen.elements
+            );
+            assert_eq!(screen.element_count, 0);
+            assert_eq!(screen.width, 0.0);
+            assert_eq!(screen.height, 0.0);
+        }
+
+        // Live HTTP 200 with empty body or `{}` must fail closed without bumping ax_seq or clobbering point_size.
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let (url, _calls, handle) = spawn_mock_wda_server(move |method, path, _body| {
+            if method == "GET" && path.contains("/source") {
+                return match mode_bg.load(Ordering::SeqCst) {
+                    0 => (200, String::new()),
+                    _ => (200, "{}".to_string()),
+                };
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let wda = WdaHttpBackend::from_url(&url).unwrap();
+        *wda.point_size.lock().await = (375.0, 812.0);
+
+        let err_empty_body = PhoneBackend::read_ax(&wda, None, false, false, false)
+            .await
+            .expect_err("empty 2xx body must not fabricate a synthetic AX element");
+        assert_eq!(err_empty_body.code(), "WDA_EMPTY_AX_TREE");
+        assert_eq!(wda.ax_seq.load(Ordering::Relaxed), 0);
+        assert_eq!(*wda.point_size.lock().await, (375.0, 812.0));
+
+        mode.store(1, Ordering::SeqCst);
+        let err_empty_obj = PhoneBackend::read_ax(&wda, None, false, false, false)
+            .await
+            .expect_err("empty `{}` 2xx body must not fabricate a synthetic AX element");
+        assert_eq!(err_empty_obj.code(), "WDA_EMPTY_AX_TREE");
+        assert_eq!(wda.ax_seq.load(Ordering::Relaxed), 0);
+        assert_eq!(*wda.point_size.lock().await, (375.0, 812.0));
+
+        handle.abort();
+    }
+
+    #[test]
+    fn wda_offscreen_scrollable_child_does_not_inflate_viewport_dimensions() {
+        // Reproduces the 375x812 -> 393x1444 distortion seen on disk when a scrollable list row
+        // at y=1400 (h=44) sits inside an iPhone 13 mini 375x812 root application/window.
+        let tree = serde_json::json!({
+            "value": {
+                "type": "XCUIElementTypeApplication",
+                "name": "Settings",
+                "bundleId": "com.apple.Preferences",
+                "rect": { "x": 0.0, "y": 0.0, "width": 375.0, "height": 812.0 },
+                "isEnabled": true,
+                "isVisible": true,
+                "children": [
+                    {
+                        "type": "XCUIElementTypeWindow",
+                        "rect": { "x": 0.0, "y": 0.0, "width": 375.0, "height": 812.0 },
+                        "isEnabled": true,
+                        "isVisible": true,
+                        "children": [
+                            {
+                                "type": "XCUIElementTypeCell",
+                                "label": "Offscreen Row Hidden",
+                                "rect": { "x": 0.0, "y": 1400.0, "width": 375.0, "height": 44.0 },
+                                "isEnabled": true,
+                                "isVisible": false
+                            },
+                            {
+                                "type": "XCUIElementTypeCell",
+                                "label": "Scrollable Row Below Fold",
+                                "rect": { "x": 0.0, "y": 1400.0, "width": 393.0, "height": 44.0 },
+                                "isEnabled": true,
+                                "isVisible": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let screen = parse_wda_json_tree_into_ax(&tree);
+        assert_eq!(screen.width, 375.0);
+        assert_eq!(screen.height, 812.0);
+        assert_eq!(screen.elements.len(), 4);
+
+        // When application lacks a rect, fall back to the primary visible window rect (still
+        // refusing offscreen child inflation).
+        let window_only_tree = serde_json::json!({
+            "value": {
+                "type": "XCUIElementTypeApplication",
+                "name": "Demo",
+                "children": [
+                    {
+                        "type": "XCUIElementTypeWindow",
+                        "rect": { "x": 0.0, "y": 0.0, "width": 393.0, "height": 852.0 },
+                        "isVisible": true,
+                        "children": [
+                            {
+                                "type": "XCUIElementTypeCell",
+                                "label": "Deep Row",
+                                "rect": { "x": 0.0, "y": 1400.0, "width": 393.0, "height": 44.0 },
+                                "isVisible": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let win_screen = parse_wda_json_tree_into_ax(&window_only_tree);
+        assert_eq!(win_screen.width, 393.0);
+        assert_eq!(win_screen.height, 852.0);
     }
 }

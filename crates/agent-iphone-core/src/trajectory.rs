@@ -19,7 +19,7 @@
 //!   opt-in host transcript attachment (`attach_agent_transcript`) for Claude Code, Codex CLI,
 //!   Antigravity, or generic JSONL logs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -2065,10 +2065,20 @@ fn commit_step_locked(
     artifacts: Vec<TrajectoryArtifactRef>,
     telemetry: PendingStepTelemetry,
 ) -> Option<u64> {
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
-    let existing_steps = count_jsonl_lines(&active.session_dir.join("trajectory.jsonl"));
-    if existing_steps >= active.next_seq {
-        active.next_seq = existing_steps.saturating_add(1);
+    let _file_lock = match acquire_session_file_lock(&active.session_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                session_dir = %active.session_dir.display(),
+                "failed to acquire exclusive trajectory file lock; refusing unlocked step append"
+            );
+            return None;
+        }
+    };
+    let existing_max_seq = recover_max_seq_from_jsonl(&active.session_dir.join("trajectory.jsonl"));
+    if existing_max_seq >= active.next_seq {
+        active.next_seq = existing_max_seq.saturating_add(1);
     }
     let seq = active.next_seq;
     active.next_seq = active.next_seq.saturating_add(1);
@@ -2096,6 +2106,23 @@ fn commit_step_locked(
         .map(ToString::to_string);
     let normalized_method = normalize_tool_method(&input.method);
     let is_mutating_method = is_mutating_trajectory_method(&normalized_method);
+    let is_action_step = is_mutating_method || telemetry.action_feedback.is_some();
+    let feedback_post_obs_id = telemetry
+        .action_feedback
+        .as_ref()
+        .and_then(|fb| fb.get("post_observation_id"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            input
+                .response
+                .as_ref()
+                .and_then(|v| v.get("action_feedback"))
+                .and_then(|fb| fb.get("post_observation_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let pre_observation_id = telemetry
         .pre_observation_id
         .or_else(|| {
@@ -2106,17 +2133,19 @@ fn commit_step_locked(
                 .map(ToString::to_string)
         })
         .or_else(|| {
-            if observation_id.is_some() || normalized_method == "observe" || is_mutating_method {
+            if observation_id.is_some() || normalized_method == "observe" || is_action_step {
                 active.last_observation_id.clone()
             } else {
                 None
             }
         });
-    let post_observation_id = if is_mutating_method {
-        observation_id.clone()
-    } else {
-        None
-    };
+    let post_observation_id = feedback_post_obs_id.or_else(|| {
+        if is_action_step {
+            observation_id.clone()
+        } else {
+            None
+        }
+    });
     let screen_changed = telemetry.screen_changed.or_else(|| {
         input
             .response
@@ -2183,8 +2212,12 @@ fn commit_step_locked(
         redacted_meta,
     );
 
-    if let Some(ref obs_id) = observation_id {
+    if let Some(obs_id) = post_observation_id.as_ref().or(observation_id.as_ref()) {
         active.last_observation_id = Some(obs_id.clone());
+    } else if is_action_step {
+        // Mutation consumed `last_observation_id` without capturing a fresh post-observation:
+        // clear it so a subsequent mutation cannot silently reuse the stale observation ID.
+        active.last_observation_id = None;
     }
 
     let action_feedback = telemetry.action_feedback.map(|mut fb| {
@@ -2195,7 +2228,7 @@ fn commit_step_locked(
                 obj.insert("pre_observation_id".into(), Value::String(pre_id.clone()));
             }
             if obj.get("post_observation_id").is_none_or(Value::is_null)
-                && let Some(ref post_id) = observation_id
+                && let Some(post_id) = post_observation_id.as_ref().or(observation_id.as_ref())
             {
                 obj.insert("post_observation_id".into(), Value::String(post_id.clone()));
             }
@@ -2381,12 +2414,21 @@ fn sync_state_locked(
         && cur.control_epoch == active.manifest.lock.control_epoch
         && cur.expires_at_ms > active.manifest.lock.expires_at_ms
     {
-        let _file_lock = acquire_session_file_lock(&active.session_dir);
-        refresh_manifest_from_disk_locked(active);
-        if cur.expires_at_ms > active.manifest.lock.expires_at_ms {
-            active.manifest.lock.expires_at_ms = cur.expires_at_ms;
-            let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
-            let _ = write_active_pointer(&root_dir, &device_id, active);
+        match acquire_session_file_lock(&active.session_dir) {
+            Ok(_file_lock) => {
+                refresh_manifest_from_disk_locked(active);
+                if cur.expires_at_ms > active.manifest.lock.expires_at_ms {
+                    active.manifest.lock.expires_at_ms = cur.expires_at_ms;
+                    let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+                    let _ = write_active_pointer(&root_dir, &device_id, active);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to acquire trajectory file lock during lease sync; skipping unlocked write"
+                );
+            }
         }
     }
 
@@ -2655,6 +2697,30 @@ fn sanitize_tool_call_arguments(name: &str, raw: &Value) -> Value {
     redact_trajectory_value(&sanitize_request_for_trajectory(name, raw))
 }
 
+fn is_vault_uri_str(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("op://")
+        || lower.starts_with("bw://")
+        || lower.starts_with("bw-totp://")
+        || lower.starts_with("vault://")
+        || lower.starts_with("<secret:op://")
+        || lower.starts_with("<secret:bw://")
+        || lower.starts_with("<secret:bw-totp://")
+        || lower.starts_with("<secret:vault://")
+}
+
+fn is_structured_vault_handle_object(map: &Map<String, Value>) -> bool {
+    let Some(prov) = map.get("provider").and_then(Value::as_str) else {
+        return false;
+    };
+    let prov_lower = prov.trim().to_ascii_lowercase();
+    let key_is_vault = map
+        .get("key")
+        .and_then(Value::as_str)
+        .is_some_and(is_vault_uri_str);
+    matches!(prov_lower.as_str(), "op" | "bw" | "bw-totp" | "vault") || key_is_vault
+}
+
 fn sanitize_fill_secret_object(val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
@@ -2662,6 +2728,18 @@ fn sanitize_fill_secret_object(val: &mut Value) {
     for key in ["value", "secret", "text", "clipboard"] {
         if obj.contains_key(key) {
             obj.insert(key.into(), Value::String("<redacted:secret>".into()));
+        }
+    }
+    for handle_key in ["handle", "passcode", "secret_handle"] {
+        if let Some(v) = obj.get(handle_key) {
+            let is_vault = v.as_str().is_some_and(is_vault_uri_str)
+                || v.as_object().is_some_and(is_structured_vault_handle_object);
+            if is_vault {
+                obj.insert(
+                    handle_key.into(),
+                    Value::String("[REDACTED:VAULT_URI]".into()),
+                );
+            }
         }
     }
 }
@@ -2862,6 +2940,9 @@ fn scrub_inline_kv_token(input: &str, key: &str) -> String {
 pub fn redact_trajectory_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
+            if is_structured_vault_handle_object(map) {
+                return Value::String("[REDACTED:VAULT_URI]".into());
+            }
             let is_cred_node = is_credential_ui_object(map);
             let sibling_tool_name = map
                 .get("name")
@@ -2877,6 +2958,14 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
                 }
                 if is_sensitive_trajectory_key(&lower) {
                     out.insert(k.clone(), Value::String(format!("<redacted:{k}>")));
+                    continue;
+                }
+                if matches!(
+                    lower.as_str(),
+                    "handle" | "passcode" | "secret_handle" | "uri" | "reference"
+                ) && v.as_str().is_some_and(is_vault_uri_str)
+                {
+                    out.insert(k.clone(), Value::String("[REDACTED:VAULT_URI]".into()));
                     continue;
                 }
                 if is_non_sensitive_hash_or_id_key(&lower)
@@ -3361,10 +3450,18 @@ fn finalize_active_session(
             None,
         ),
     };
-    let mut file_lock = acquire_session_file_lock(&active.session_dir);
-    if let Some(lock) = file_lock.as_mut() {
-        lock.mark_remove_on_drop();
-    }
+    let mut file_lock = match acquire_session_file_lock(&active.session_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                session_id = %active.manifest.session_id,
+                "failed to acquire exclusive trajectory file lock during finalization; refusing unlocked write"
+            );
+            return;
+        }
+    };
+    file_lock.mark_remove_on_drop();
     if !refresh_manifest_from_disk_locked(&mut active) {
         // Another process already finalized this session on disk (`status != "active"`).
         // Do NOT append duplicate `control_lock_end` rows or clobber `manifest.json`
@@ -3659,7 +3756,17 @@ fn append_lifecycle_event(
     details: Value,
     call_meta: Option<&TrajectoryCallMeta>,
 ) {
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let _file_lock = match acquire_session_file_lock(&active.session_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                method,
+                "failed to acquire exclusive trajectory file lock for lifecycle event; refusing unlocked write"
+            );
+            return;
+        }
+    };
     refresh_manifest_from_disk_locked(active);
     append_lifecycle_event_locked(active, source, method, details, call_meta);
 }
@@ -3671,9 +3778,9 @@ fn append_lifecycle_event_locked(
     details: Value,
     call_meta: Option<&TrajectoryCallMeta>,
 ) {
-    let existing_steps = count_jsonl_lines(&active.session_dir.join("trajectory.jsonl"));
-    if existing_steps >= active.next_seq {
-        active.next_seq = existing_steps.saturating_add(1);
+    let existing_max_seq = recover_max_seq_from_jsonl(&active.session_dir.join("trajectory.jsonl"));
+    if existing_max_seq >= active.next_seq {
+        active.next_seq = existing_max_seq.saturating_add(1);
     }
     let seq = active.next_seq;
     active.next_seq = active.next_seq.saturating_add(1);
@@ -3973,14 +4080,14 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
     {
         state.device_id = Some(dev_id.to_string());
     }
-    let existing_steps = count_jsonl_lines(&session_dir.join("trajectory.jsonl"));
+    let existing_max_seq = recover_max_seq_from_jsonl(&session_dir.join("trajectory.jsonl"));
     let existing_artifacts = count_files_in_dir(&session_dir.join("artifacts"));
     let total_artifact_bytes = sum_dir_bytes(&session_dir.join("artifacts"));
     let restored = restore_observation_continuity(&session_dir);
     state.active = Some(ActiveSession {
         session_dir,
         manifest,
-        next_seq: existing_steps.saturating_add(1),
+        next_seq: existing_max_seq.saturating_add(1),
         next_artifact_seq: existing_artifacts.saturating_add(1),
         pending_artifacts: HashMap::new(),
         pending_telemetry: HashMap::new(),
@@ -4033,11 +4140,20 @@ fn restore_observation_continuity(session_dir: &Path) -> RestoredObservationCont
         return out;
     };
     let mut latest_ax_path: Option<String> = None;
+    let mut obs_consumed_by_mutation = false;
     for step in steps.iter().rev() {
-        if out.last_observation_id.is_none()
-            && let Some(ref obs_id) = step.observation_id
-        {
-            out.last_observation_id = Some(obs_id.clone());
+        if out.last_observation_id.is_none() && !obs_consumed_by_mutation {
+            if let Some(obs_id) = step
+                .post_observation_id
+                .as_ref()
+                .or(step.observation_id.as_ref())
+            {
+                out.last_observation_id = Some(obs_id.clone());
+            } else if is_mutating_trajectory_method(&normalize_tool_method(&step.method))
+                || step.action_feedback.is_some()
+            {
+                obs_consumed_by_mutation = true;
+            }
         }
         for art in step.artifacts.iter().rev() {
             if out.last_screenshot_sha256.is_none()
@@ -4051,7 +4167,7 @@ fn restore_observation_continuity(session_dir: &Path) -> RestoredObservationCont
                 latest_ax_path = Some(art.path.clone());
             }
         }
-        if out.last_observation_id.is_some()
+        if (out.last_observation_id.is_some() || obs_consumed_by_mutation)
             && out.last_screenshot_sha256.is_some()
             && out.last_ax_sha256.is_some()
         {
@@ -4196,6 +4312,7 @@ impl Drop for TempFileGuard {
 }
 
 /// Inode-verified exclusive session file lock (`flock`) with race-safe RAII unlink on drop.
+#[derive(Debug)]
 struct SessionFileLock {
     file: Option<File>,
     path: PathBuf,
@@ -4239,26 +4356,30 @@ impl Drop for SessionFileLock {
 }
 
 #[cfg(unix)]
-fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+fn acquire_session_file_lock(session_dir: &Path) -> CoreResult<SessionFileLock> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let lock_path = session_dir.join(".trajectory.lock");
     for _ in 0..64 {
-        if reject_symlink(&lock_path).is_err() {
-            return None;
-        }
+        reject_symlink(&lock_path)?;
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).mode(0o600);
-        let file = opts.open(&lock_path).ok()?;
-        file.lock_exclusive().ok()?;
-        let fd_meta = match file.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let file = opts.open(&lock_path)?;
+        file.lock_exclusive()?;
+        let fd_meta = file.metadata()?;
         let fd_id = (fd_meta.dev(), fd_meta.ino());
         let path_meta = match fs::symlink_metadata(&lock_path) {
-            Ok(m) if !m.file_type().is_symlink() => m,
-            _ => {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(CoreError::coded(
+                    "UNSAFE_PATH",
+                    format!(
+                        "Refusing to lock trajectory through symlink: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Ok(m) => m,
+            Err(_) => {
                 // The lock file was unlinked (e.g. by a concurrent finalizer) while we waited
                 // for flock; drop this fd and re-open the live lock path so all active writers
                 // synchronize on the exact same inode.
@@ -4268,30 +4389,33 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
         if (path_meta.dev(), path_meta.ino()) != fd_id {
             continue;
         }
-        return Some(SessionFileLock {
+        return Ok(SessionFileLock {
             file: Some(file),
             path: lock_path,
             inode: Some(fd_id),
             remove_on_drop: false,
         });
     }
-    None
+    Err(CoreError::coded(
+        "TRAJECTORY_LOCK_FAILED",
+        format!(
+            "Failed to acquire exclusive trajectory file lock at {} after 64 attempts",
+            lock_path.display()
+        ),
+    ))
 }
 
 #[cfg(not(unix))]
-fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+fn acquire_session_file_lock(session_dir: &Path) -> CoreResult<SessionFileLock> {
     let lock_path = session_dir.join(".trajectory.lock");
-    if reject_symlink(&lock_path).is_err() {
-        return None;
-    }
+    reject_symlink(&lock_path)?;
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    file.lock_exclusive().ok()?;
-    Some(SessionFileLock {
+        .open(&lock_path)?;
+    file.lock_exclusive()?;
+    Ok(SessionFileLock {
         file: Some(file),
         path: lock_path,
         remove_on_drop: false,
@@ -4306,7 +4430,8 @@ fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> C
 fn append_step_jsonl(session_dir: &Path, step: &TrajectoryStep) -> CoreResult<()> {
     let path = session_dir.join("trajectory.jsonl");
     reject_symlink(&path)?;
-    let line = serde_json::to_string(step)?;
+    let mut buf = serde_json::to_vec(step)?;
+    buf.push(b'\n');
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -4315,7 +4440,7 @@ fn append_step_jsonl(session_dir: &Path, step: &TrajectoryStep) -> CoreResult<()
         opts.mode(0o600);
     }
     let mut file = opts.open(&path)?;
-    writeln!(file, "{line}")?;
+    file.write_all(&buf)?;
     file.flush()?;
     Ok(())
 }
@@ -4478,6 +4603,7 @@ fn write_private_new_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.flush()?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -5242,14 +5368,12 @@ pub fn annotate_trajectory_session(
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
-    if manifest.status != "active"
-        && let Some(lock) = file_lock.as_mut()
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
     if let Some(prompt) = update
         .user_prompt
@@ -5311,14 +5435,12 @@ pub fn redact_trajectory_step(
     reason: Option<&str>,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     let manifest_path = session_dir.join("manifest.json");
     let raw_manifest = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
-    if manifest.status != "active"
-        && let Some(lock) = file_lock.as_mut()
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
 
     let jsonl_path = session_dir.join("trajectory.jsonl");
@@ -5333,6 +5455,8 @@ pub fn redact_trajectory_step(
     let mut removed_artifacts = 0u64;
     let mut removed_screenshots = 0u64;
     let mut removed_ax = 0u64;
+    let mut candidate_artifact_paths: HashSet<String> = HashSet::new();
+    let mut still_referenced_paths: HashSet<String> = HashSet::new();
     let mut rewritten = String::with_capacity(raw_jsonl.len());
 
     for line in raw_jsonl.lines() {
@@ -5345,13 +5469,7 @@ pub fn redact_trajectory_step(
             found = true;
             for art in &step.artifacts {
                 if is_safe_artifact_rel_path(&art.path) {
-                    let target = session_dir.join(&art.path);
-                    if let Ok(meta) = fs::symlink_metadata(&target)
-                        && !meta.file_type().is_symlink()
-                        && meta.file_type().is_file()
-                    {
-                        let _ = fs::remove_file(&target);
-                    }
+                    candidate_artifact_paths.insert(art.path.clone());
                 }
                 removed_artifacts = removed_artifacts.saturating_add(1);
                 if art.kind == "screenshot" || art.kind == "canvas" {
@@ -5366,6 +5484,12 @@ pub fn redact_trajectory_step(
                 "redacted": true,
                 "redaction_reason": clean_reason,
             }));
+        } else {
+            for art in &step.artifacts {
+                if is_safe_artifact_rel_path(&art.path) {
+                    still_referenced_paths.insert(art.path.clone());
+                }
+            }
         }
         rewritten.push_str(&serde_json::to_string(&step)?);
         rewritten.push('\n');
@@ -5378,6 +5502,8 @@ pub fn redact_trajectory_step(
         ));
     }
 
+    // Intent-first atomic commit: swap the rewritten JSONL stream and manifest BEFORE
+    // unlinking any artifact files, and only remove artifacts with zero remaining references.
     write_private_atomic(&jsonl_path, rewritten.as_bytes())?;
     manifest.summary.artifact_count = manifest
         .summary
@@ -5396,6 +5522,19 @@ pub fn redact_trajectory_step(
         manifest.annotations.redacted_steps.sort_unstable();
     }
     write_manifest_atomic(session_dir, &manifest)?;
+
+    for rel_path in candidate_artifact_paths {
+        if still_referenced_paths.contains(&rel_path) {
+            continue;
+        }
+        let target = session_dir.join(&rel_path);
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&target);
+        }
+    }
     Ok(manifest)
 }
 
@@ -5722,16 +5861,14 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     // Re-read manifest.json under the session file lock so concurrent finalization or
     // annotation updates cannot be clobbered during streaming transcript processing.
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
         && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
     {
         manifest = fresh_manifest;
     }
-    if manifest.status != "active"
-        && let Some(lock) = file_lock.as_mut()
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
 
     let user_prompt = user_prompt_override
@@ -5821,9 +5958,18 @@ fn load_trajectory_steps(session_dir: &Path) -> CoreResult<Vec<TrajectoryStep>> 
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Ok(Vec::new());
     }
-    let reader = BufReader::new(File::open(&path)?);
+    let mut reader = BufReader::new(File::open(&path)?);
     let mut steps = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -6426,15 +6572,41 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn count_jsonl_lines(path: &Path) -> u64 {
+/// Scan `trajectory.jsonl` using raw-byte line framing (`read_until(b'\n')`) so a mid-file
+/// torn or non-UTF-8 record never truncates sequence recovery. Returns the highest valid `seq`
+/// observed (or the count of valid non-empty lines if higher) so the next step always receives
+/// `max_seq + 1`.
+fn recover_max_seq_from_jsonl(path: &Path) -> u64 {
     let Ok(file) = File::open(path) else {
         return 0;
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-        .count() as u64
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut max_seq = 0u64;
+    let mut valid_lines = 0u64;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                valid_lines = valid_lines.saturating_add(1);
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                    && let Some(seq) = val.get("seq").and_then(Value::as_u64)
+                {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    max_seq.max(valid_lines)
 }
 
 fn count_files_in_dir(path: &Path) -> u64 {
@@ -8562,5 +8734,389 @@ mod tests {
         let noop_diff = diff_trajectory_steps("g", &[g1.clone(), g2], "c", &[g1, c_noop]);
         assert_eq!(noop_diff.first_divergence_index, Some(1));
         assert_eq!(noop_diff.root_cause, FailureRootCause::ActionNoop);
+    }
+
+    #[test]
+    fn acquire_session_file_lock_fails_closed_on_missing_dir_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(
+            acquire_session_file_lock(&missing).is_err(),
+            "lock acquisition must fail closed when session directory is missing"
+        );
+
+        #[cfg(unix)]
+        {
+            let session_dir = dir.path().join("sess");
+            fs::create_dir_all(&session_dir).unwrap();
+            let target = dir.path().join("outside.txt");
+            fs::write(&target, b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, session_dir.join(".trajectory.lock")).unwrap();
+            let err = acquire_session_file_lock(&session_dir)
+                .expect_err("symlink .trajectory.lock must fail closed");
+            assert_eq!(err.code(), "UNSAFE_PATH");
+        }
+    }
+
+    #[test]
+    fn recover_max_seq_from_jsonl_tolerates_torn_utf8_without_collapsing_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path();
+        let jsonl_path = session_dir.join("trajectory.jsonl");
+
+        let s1 = make_synthetic_step(1, "observe", json!({}), true, Some("com.example.app"));
+        let s5 = make_synthetic_step(
+            5,
+            "act",
+            json!({"action": "tap"}),
+            true,
+            Some("com.example.app"),
+        );
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(serde_json::to_string(&s1).unwrap().as_bytes());
+        raw.push(b'\n');
+        // Mid-file torn write with invalid UTF-8 bytes
+        raw.extend_from_slice(b"{\"seq\":2,\"torn\":\xff\xfe}\n");
+        raw.extend_from_slice(serde_json::to_string(&s5).unwrap().as_bytes());
+        raw.push(b'\n');
+        fs::write(&jsonl_path, &raw).unwrap();
+
+        assert_eq!(
+            recover_max_seq_from_jsonl(&jsonl_path),
+            5,
+            "torn UTF-8 line mid-file must not truncate seq recovery to 1"
+        );
+
+        let loaded = load_trajectory_steps(session_dir).unwrap();
+        let seqs: Vec<u64> = loaded.iter().map(|s| s.seq).collect();
+        assert_eq!(seqs, vec![1, 5]);
+    }
+
+    #[test]
+    fn redact_trajectory_step_is_intent_first_and_preserves_shared_deduped_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TrajectoryConfig {
+            root_dir: dir.path().to_path_buf(),
+            source: TrajectoryEnableSource::CliFlag,
+        };
+        let collector = TrajectoryCollector::new(
+            Some(cfg),
+            "agent-iphone",
+            "0.0.0",
+            "ios",
+            Some("UDID-TEST-01".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        collector.on_lock_acquired(
+            &TrajectoryLockSnapshot {
+                owner: "owner-1".into(),
+                owner_hash: "hash-1".into(),
+                reason: "redaction refcount test".into(),
+                control_epoch: 1,
+                expires_at_ms: now_epoch_ms() + 60_000,
+            },
+            "cli",
+        );
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+        let artifacts_dir = session_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+
+        let shared_rel = "artifacts/shared-ss.png";
+        let only1_rel = "artifacts/only-step1.png";
+        let only2_rel = "artifacts/only-step2.png";
+        fs::write(session_dir.join(shared_rel), b"PNG_SHARED").unwrap();
+        fs::write(session_dir.join(only1_rel), b"PNG_ONLY1").unwrap();
+        fs::write(session_dir.join(only2_rel), b"PNG_ONLY2").unwrap();
+
+        let mut s1 = make_synthetic_step(10, "observe", json!({}), true, Some("com.example.app"));
+        s1.artifacts = vec![
+            TrajectoryArtifactRef {
+                kind: "screenshot".into(),
+                path: shared_rel.into(),
+                mime_type: "image/png".into(),
+                bytes: 10,
+                sha256: "sha_shared".into(),
+                width: None,
+                height: None,
+            },
+            TrajectoryArtifactRef {
+                kind: "ax_tree".into(),
+                path: only1_rel.into(),
+                mime_type: "application/json".into(),
+                bytes: 9,
+                sha256: "sha_only1".into(),
+                width: None,
+                height: None,
+            },
+        ];
+        let mut s2 = make_synthetic_step(11, "observe", json!({}), true, Some("com.example.app"));
+        s2.artifacts = vec![
+            TrajectoryArtifactRef {
+                kind: "screenshot".into(),
+                path: shared_rel.into(),
+                mime_type: "image/png".into(),
+                bytes: 10,
+                sha256: "sha_shared".into(),
+                width: None,
+                height: None,
+            },
+            TrajectoryArtifactRef {
+                kind: "ax_tree".into(),
+                path: only2_rel.into(),
+                mime_type: "application/json".into(),
+                bytes: 9,
+                sha256: "sha_only2".into(),
+                width: None,
+                height: None,
+            },
+        ];
+        append_step_jsonl(&session_dir, &s1).unwrap();
+        append_step_jsonl(&session_dir, &s2).unwrap();
+
+        // Redacting step 10 must commit the rewritten JSONL first, delete unreferenced `only1`,
+        // and KEEP `shared-ss.png` because step 11 still references it!
+        let m1 = redact_trajectory_step(&session_dir, 10, Some("pii screen")).unwrap();
+        assert!(m1.annotations.redacted_steps.contains(&10));
+        assert!(
+            !session_dir.join(only1_rel).exists(),
+            "unreferenced artifact from redacted step must be deleted"
+        );
+        assert!(
+            session_dir.join(shared_rel).exists(),
+            "SHA-deduped artifact still referenced by step 11 must NOT be deleted"
+        );
+        assert!(session_dir.join(only2_rel).exists());
+
+        // Redacting a non-existent step must fail without deleting any files.
+        let not_found = redact_trajectory_step(&session_dir, 999, None).unwrap_err();
+        assert_eq!(not_found.code(), "NOT_FOUND");
+        assert!(session_dir.join(shared_rel).exists());
+        assert!(session_dir.join(only2_rel).exists());
+
+        // Once step 11 is also redacted, `shared-ss.png` now has zero references and is deleted.
+        let m2 = redact_trajectory_step(&session_dir, 11, Some("cleanup")).unwrap();
+        assert!(m2.annotations.redacted_steps.contains(&11));
+        assert!(
+            !session_dir.join(shared_rel).exists(),
+            "shared artifact must be deleted once zero steps reference it"
+        );
+        assert!(!session_dir.join(only2_rel).exists());
+    }
+
+    #[tokio::test]
+    async fn consecutive_mutations_do_not_reuse_pre_observation_id_and_promote_feedback_post_obs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TrajectoryConfig {
+            root_dir: dir.path().to_path_buf(),
+            source: TrajectoryEnableSource::CliFlag,
+        };
+        let collector = TrajectoryCollector::new(
+            Some(cfg),
+            "agent-iphone",
+            "0.0.0",
+            "ios",
+            Some("UDID-TEST-02".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        collector.on_lock_acquired(
+            &TrajectoryLockSnapshot {
+                owner: "owner-1".into(),
+                owner_hash: "hash-1".into(),
+                reason: "pre/post obs hygiene".into(),
+                control_epoch: 1,
+                expires_at_ms: now_epoch_ms() + 60_000,
+            },
+            "cli",
+        );
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+
+        // 1. observe -> produces obs-1
+        let t_obs = collector.begin_step("cli", None, None);
+        collector.finish_step(
+            t_obs,
+            StepRecordInput {
+                method: "observe".into(),
+                request: json!({}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true, "observation_id": "obs-1" })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+
+        // 2. First mutation (no observe_after) consumes obs-1
+        let t_act1 = collector.begin_step("cli", None, None);
+        collector.finish_step(
+            t_act1,
+            StepRecordInput {
+                method: "act".into(),
+                request: json!({ "action": "tap", "x": 100, "y": 200 }),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true, "outcome": "done" })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+
+        // Cross-process reattach right after an un-observed mutation must NOT resurrect obs-1.
+        assert_eq!(
+            restore_observation_continuity(&session_dir).last_observation_id,
+            None
+        );
+
+        // 3. Second consecutive mutation without intervening observe must NOT reuse obs-1
+        let t_act2 = collector.begin_step("cli", None, None);
+        collector.finish_step(
+            t_act2,
+            StepRecordInput {
+                method: "act".into(),
+                request: json!({ "action": "swipe" }),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true, "outcome": "done" })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+
+        // 4. Third action has `action_feedback.post_observation_id` even without top-level
+        //    `response.observation`: must promote to top-level `post_observation_id` AND seed next step!
+        let t_act3 = collector.begin_step("cli", None, None);
+        let act3_step_id = t_act3.as_ref().map(|t| t.step_id);
+        TRAJECTORY_CALL_CONTEXT
+            .scope(
+                TrajectoryCallContext {
+                    step_id: act3_step_id,
+                    ..Default::default()
+                },
+                async {
+                    collector.stage_action_feedback(json!({
+                        "action": "tap",
+                        "post_observation_id": "obs-promoted-3"
+                    }));
+                },
+            )
+            .await;
+        collector.finish_step(
+            t_act3,
+            StepRecordInput {
+                method: "custom_tap".into(),
+                request: json!({ "action": "tap" }),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+
+        // 5. Fourth mutation consumes fresh `obs-promoted-3`, fifth gets None.
+        let t_act4 = collector.begin_step("cli", None, None);
+        collector.finish_step(
+            t_act4,
+            StepRecordInput {
+                method: "act".into(),
+                request: json!({ "action": "home" }),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+        let t_act5 = collector.begin_step("cli", None, None);
+        collector.finish_step(
+            t_act5,
+            StepRecordInput {
+                method: "act".into(),
+                request: json!({ "action": "home" }),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({ "ok": true })),
+                mcp_meta: None,
+                peer_pid: None,
+                peer_uid: None,
+            },
+        );
+
+        let steps = load_trajectory_steps(&session_dir).unwrap();
+        let non_lifecycle: Vec<&TrajectoryStep> = steps
+            .iter()
+            .filter(|s| !s.method.starts_with("control_lock_"))
+            .collect();
+        assert_eq!(non_lifecycle.len(), 6);
+        assert_eq!(
+            non_lifecycle[1].pre_observation_id.as_deref(),
+            Some("obs-1")
+        );
+        assert_eq!(
+            non_lifecycle[2].pre_observation_id, None,
+            "second consecutive mutation must NOT reuse stale obs-1"
+        );
+        assert_eq!(
+            non_lifecycle[3].post_observation_id.as_deref(),
+            Some("obs-promoted-3"),
+            "action_feedback.post_observation_id must be promoted to top-level post_observation_id"
+        );
+        assert_eq!(
+            non_lifecycle[4].pre_observation_id.as_deref(),
+            Some("obs-promoted-3")
+        );
+        assert_eq!(non_lifecycle[5].pre_observation_id, None);
+    }
+
+    #[test]
+    fn redact_trajectory_scrubs_vault_uris_in_text_errors_and_structured_handles() {
+        let err_msg = redact_trajectory_text(
+            "Failed reading op://example-vault/item-1/field and bw://item-2 and bw-totp://item-3 and vault://kv/item-4",
+        );
+        assert!(!err_msg.contains("example-vault"), "{err_msg}");
+        assert!(!err_msg.contains("item-1"), "{err_msg}");
+        assert!(!err_msg.contains("item-2"), "{err_msg}");
+        assert!(!err_msg.contains("item-3"), "{err_msg}");
+        assert!(!err_msg.contains("item-4"), "{err_msg}");
+        assert_eq!(err_msg.matches("[REDACTED:VAULT_URI]").count(), 4);
+
+        let quoted = redact_trajectory_text(
+            "CLI error for \"op://Example Vault/Item One/field\" and <secret:op://Example Vault/Item Two/field>",
+        );
+        assert!(!quoted.contains("Example Vault"), "{quoted}");
+        assert!(!quoted.contains("Item One"), "{quoted}");
+        assert!(!quoted.contains("Item Two"), "{quoted}");
+        assert_eq!(quoted.matches("[REDACTED:VAULT_URI]").count(), 2);
+
+        let payload = redact_trajectory_value(&json!({
+            "handle": "op://Example Vault/Item One/field",
+            "bw_handle": "bw://totp/item-99",
+            "structured": { "provider": "op", "key": "example-vault/item-1/field" },
+            "error": "could not read op://example-vault/item-1/field"
+        }));
+        assert_eq!(payload["handle"], json!("[REDACTED:VAULT_URI]"));
+        assert_eq!(payload["bw_handle"], json!("[REDACTED:VAULT_URI]"));
+        assert_eq!(payload["structured"], json!("[REDACTED:VAULT_URI]"));
+        assert_eq!(
+            payload["error"],
+            json!("could not read [REDACTED:VAULT_URI]")
+        );
     }
 }

@@ -837,10 +837,118 @@ fn encode_fast_png(img: &image::DynamicImage) -> CoreResult<Vec<u8>> {
     Ok(buf)
 }
 
+/// Snap a raw pixel-to-point ratio to a legitimate iOS/iPadOS display scale factor (`1.0`, `2.0`,
+/// or `3.0`). Returns `None` for out-of-range ratios (such as `6.49x` caused by mixing landscape
+/// pixel width with portrait point width).
+pub(crate) fn snap_ios_display_scale(raw_ratio: f64) -> Option<f64> {
+    if !raw_ratio.is_finite() || raw_ratio <= 0.0 {
+        return None;
+    }
+    const VALID_SCALES: [f64; 3] = [1.0, 2.0, 3.0];
+    let mut best: Option<(f64, f64)> = None;
+    for candidate in VALID_SCALES {
+        let diff = (raw_ratio - candidate).abs();
+        if diff <= 0.4 && best.is_none_or(|(_, best_diff)| diff < best_diff) {
+            best = Some((candidate, diff));
+        }
+    }
+    best.map(|(scale, _)| scale)
+}
+
+/// Cold-start iOS/iPadOS scale heuristic when neither AX point dimensions nor a cached
+/// [`ScreenGeometry`] are available.
+///
+/// All Retina iPads (`2048x2732`, `1668x2388`, `1640x2360`, `1488x2266`, `1536x2048`, etc.)
+/// have short side `>= 1400px` and aspect ratio `~1.33..=1.55` and run at `@2x`, NOT `@3x`.
+pub(crate) fn infer_cold_start_ios_scale(px_w: u32, px_h: u32) -> f64 {
+    let short = px_w.min(px_h);
+    let long = px_w.max(px_h);
+    if short == 0 {
+        return 2.0;
+    }
+    let aspect = f64::from(long) / f64::from(short);
+    if short >= 1400 && aspect <= 1.65 {
+        return 2.0;
+    }
+    if short >= 1000 { 3.0 } else { 2.0 }
+}
+
+/// Orientation-invariant iOS/iPadOS display scale inference using `min(px_w, px_h) / min(pt_w, pt_h)`
+/// validated against legitimate iOS display scale factors (`1.0`, `2.0`, `3.0`).
+pub(crate) fn infer_ios_display_scale(
+    px_w: u32,
+    px_h: u32,
+    ax_screen_opt: Option<&AxScreen>,
+    cached_geom: Option<&ScreenGeometry>,
+) -> f64 {
+    let px_short = f64::from(px_w.min(px_h));
+    if px_short >= 1.0 {
+        if let Some(ax_scr) = ax_screen_opt.filter(|s| s.width >= 1.0) {
+            let pt_short = if ax_scr.height >= 1.0 {
+                ax_scr.width.min(ax_scr.height)
+            } else {
+                ax_scr.width
+            };
+            if pt_short >= 1.0
+                && let Some(snapped) = snap_ios_display_scale(px_short / pt_short)
+            {
+                return snapped;
+            }
+        }
+        if let Some(g) = cached_geom {
+            if ((g.width == px_w && g.height == px_h) || (g.width == px_h && g.height == px_w))
+                && let Some(snapped) = snap_ios_display_scale(g.scale)
+            {
+                return snapped;
+            }
+            let pt_w = g.point_width();
+            let pt_h = g.point_height();
+            let pt_short = pt_w.min(pt_h);
+            if pt_short > 0
+                && let Some(snapped) = snap_ios_display_scale(px_short / f64::from(pt_short))
+            {
+                return snapped;
+            }
+            if let Some(snapped) = snap_ios_display_scale(g.scale) {
+                return snapped;
+            }
+        }
+    }
+    infer_cold_start_ios_scale(px_w, px_h)
+}
+
+/// Evaluate whether live HEVC stream health satisfies `wait_stable` quiet-interval settling.
+/// When a mutating gesture was recently dispatched (`min_frame_epoch_ms = Some(ts)`), any stale
+/// pre-gesture frame (`last_frame_unix_ms < ts` or missing) is rejected so a static pre-gesture
+/// keyframe can never pass quiet-interval immediately.
+pub(crate) fn is_live_stream_settled_for_wait_stable(
+    health: &agent_iphone_protocol::StreamHealth,
+    now_ms: u64,
+    settle_ms: u64,
+    min_frame_epoch_ms: Option<u64>,
+) -> bool {
+    if let Some(min_ts) = min_frame_epoch_ms {
+        let Some(frame_ts) = health.last_frame_unix_ms else {
+            return false;
+        };
+        if frame_ts < min_ts {
+            return false;
+        }
+    }
+    let idle_static_screen = health.stream_alive
+        && health.keyframes_seen >= 1
+        && health
+            .last_frame_unix_ms
+            .is_some_and(|ts| now_ms.saturating_sub(ts) >= settle_ms);
+    health.motion_settled || idle_static_screen
+}
+
 #[derive(Default)]
 struct ClientState {
     last_observation: Option<ObservationRecord>,
     last_observation_at: Option<Instant>,
+    last_observation_consumed_for_trajectory: bool,
+    last_gesture_dispatch_epoch_ms: Option<u64>,
     last_geometry: Option<ScreenGeometry>,
     last_device_info: Option<agent_iphone_protocol::PhysicalDeviceInfo>,
     last_device_info_at: Option<Instant>,
@@ -3219,6 +3327,8 @@ impl PhoneClient {
         self.ephemeral_scrubber.register(text);
         let mut clipboard_restore_warning: Option<String> = None;
         if !decision.dry_run {
+            self.state.lock().await.last_gesture_dispatch_epoch_ms =
+                Some(crate::lifecycle::now_epoch_ms());
             self.touch_hid_stream_activity().await;
             let res = self
                 .backend
@@ -3392,6 +3502,8 @@ impl PhoneClient {
             })
             .collect::<Result<Vec<_>, _>>()?;
         drop(secret);
+        self.state.lock().await.last_gesture_dispatch_epoch_ms =
+            Some(crate::lifecycle::now_epoch_ms());
         self.touch_hid_stream_activity().await;
         for (i, (hx, hy)) in taps.into_iter().enumerate() {
             if i > 0 {
@@ -3700,7 +3812,14 @@ impl PhoneClient {
         if let (Some(w), Some(h)) = (info.screen_width, info.screen_height) {
             let scale = info
                 .scale
-                .unwrap_or(if w.min(h) >= 1000 { 3.0 } else { 2.0 });
+                .and_then(snap_ios_display_scale)
+                .unwrap_or_else(|| {
+                    if info.device_class == DeviceClass::IPad {
+                        2.0
+                    } else {
+                        infer_cold_start_ios_scale(w, h)
+                    }
+                });
             if let Ok(geom) = ScreenGeometry::new(w, h, info.orientation.as_canonical_str(), scale)
             {
                 let mut st = self.state.lock().await;
@@ -6306,6 +6425,7 @@ impl PhoneClient {
                 ));
             }
             let deadline = Instant::now() + timeout;
+            let min_frame_epoch_ms = self.state.lock().await.last_gesture_dispatch_epoch_ms;
             let live_motion_active = self
                 .backend
                 .live_stream_health()
@@ -6330,12 +6450,12 @@ impl PhoneClient {
                         break;
                     }
                     let now_ms = crate::lifecycle::now_epoch_ms();
-                    let idle_static_screen = h.stream_alive
-                        && h.keyframes_seen >= 1
-                        && h.last_frame_unix_ms.is_some_and(|ts| {
-                            now_ms.saturating_sub(ts) >= settle.as_millis() as u64
-                        });
-                    let settled_now = h.motion_settled || idle_static_screen;
+                    let settled_now = is_live_stream_settled_for_wait_stable(
+                        &h,
+                        now_ms,
+                        settle.as_millis() as u64,
+                        min_frame_epoch_ms,
+                    );
                     if settled_now {
                         let since = *settled_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= settle {
@@ -6352,6 +6472,12 @@ impl PhoneClient {
                 }
                 if !stream_died {
                     fast_path_bytes = Some(self.capture_fast_screenshot(prefer_jpeg).await?);
+                }
+            }
+            if let Some(ts) = min_frame_epoch_ms {
+                let mut st = self.state.lock().await;
+                if st.last_gesture_dispatch_epoch_ms == Some(ts) {
+                    st.last_gesture_dispatch_epoch_ms = None;
                 }
             }
             if let Some(b) = fast_path_bytes {
@@ -7067,26 +7193,13 @@ impl PhoneClient {
             // PNG encode, and inline image budget encoding — all inside one `spawn_blocking` task
             // so the Tokio runtime thread never blocks on image resize/compression.
             let inline_budget_cfg = if opts.include_image {
-                let scale_est =
-                    if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
-                        f64::from(full_w) / ax_scr.width
-                    } else {
-                        self.state
-                            .lock()
-                            .await
-                            .last_geometry
-                            .as_ref()
-                            .map(|g| {
-                                if g.width == full_w && g.height == full_h {
-                                    g.scale
-                                } else if g.point_width() > 0 {
-                                    f64::from(full_w) / f64::from(g.point_width())
-                                } else {
-                                    g.scale
-                                }
-                            })
-                            .unwrap_or_else(|| if full_w.min(full_h) >= 1000 { 3.0 } else { 2.0 })
-                    };
+                let cached_geom_est = self.state.lock().await.last_geometry.clone();
+                let scale_est = infer_ios_display_scale(
+                    full_w,
+                    full_h,
+                    ax_screen_opt.as_ref(),
+                    cached_geom_est.as_ref(),
+                );
                 let fmt = opts
                     .image_format
                     .as_deref()
@@ -7495,22 +7608,8 @@ impl PhoneClient {
                 st.last_device_info.clone(),
             )
         };
-        let scale = if let Some(ax_scr) = ax_screen_opt.as_ref().filter(|s| s.width >= 1.0) {
-            f64::from(full_w) / ax_scr.width
-        } else {
-            cached_geom
-                .as_ref()
-                .map(|g| {
-                    if g.width == full_w && g.height == full_h {
-                        g.scale
-                    } else if g.point_width() > 0 {
-                        f64::from(full_w) / f64::from(g.point_width())
-                    } else {
-                        g.scale
-                    }
-                })
-                .unwrap_or_else(|| if full_w.min(full_h) >= 1000 { 3.0 } else { 2.0 })
-        };
+        let scale =
+            infer_ios_display_scale(full_w, full_h, ax_screen_opt.as_ref(), cached_geom.as_ref());
         let prev_orientation = cached_geom.as_ref().map(|g| g.orientation.clone());
         let orientation = if full_w > full_h {
             match prev_orientation.as_deref() {
@@ -7820,6 +7919,7 @@ impl PhoneClient {
             };
             st.last_observation = Some(record);
             st.last_observation_at = Some(Instant::now());
+            st.last_observation_consumed_for_trajectory = false;
             st.last_geometry = Some(screen_geom.clone());
             st.last_row_anchors = row_anchors;
             st.observation_generation = st.observation_generation.wrapping_add(1);
@@ -8260,10 +8360,13 @@ impl PhoneClient {
                 }
             }
             let st = self.state.lock().await;
-            let pre_obs = st
-                .last_observation
-                .as_ref()
-                .map(|o| o.observation_id.clone());
+            let pre_obs = if !st.last_observation_consumed_for_trajectory {
+                st.last_observation
+                    .as_ref()
+                    .map(|o| o.observation_id.clone())
+            } else {
+                None
+            };
             let pre_fg = foreground_bundle
                 .clone()
                 .or_else(|| st.last_foreground_bundle.clone());
@@ -8632,6 +8735,10 @@ impl PhoneClient {
 
         let mut extra = Map::new();
         if !decision.dry_run {
+            if !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+                self.state.lock().await.last_gesture_dispatch_epoch_ms =
+                    Some(crate::lifecycle::now_epoch_ms());
+            }
             if is_hid_touch_or_key_action(action) {
                 self.touch_hid_stream_activity().await;
             }
@@ -10455,11 +10562,15 @@ impl PhoneClient {
             }
             let action_succeeded = extra.get("ok").and_then(Value::as_bool).unwrap_or(true);
             let keep_observation = req.reuse_observation && req.observation_id.is_none();
-            if action_succeeded
-                && !crate::policy::READ_ONLY_ACTIONS.contains(&action)
-                && !keep_observation
-            {
-                self.invalidate_cached_observation().await;
+            if action_succeeded && !crate::policy::READ_ONLY_ACTIONS.contains(&action) {
+                if !keep_observation {
+                    self.invalidate_cached_observation().await;
+                } else {
+                    self.state
+                        .lock()
+                        .await
+                        .last_observation_consumed_for_trajectory = true;
+                }
             }
         }
 
@@ -11034,6 +11145,7 @@ impl PhoneClient {
     async fn invalidate_cached_observation(&self) {
         let mut st = self.state.lock().await;
         st.last_observation = None;
+        st.last_observation_consumed_for_trajectory = false;
         st.last_row_anchors.clear();
         st.observation_generation = st.observation_generation.wrapping_add(1);
         st.observation_valid = false;
@@ -13509,7 +13621,14 @@ impl PhoneClient {
         }
         let scale = info
             .scale
-            .unwrap_or(if w.min(h) >= 1000 { 3.0 } else { 2.0 });
+            .and_then(snap_ios_display_scale)
+            .unwrap_or_else(|| {
+                if info.device_class == DeviceClass::IPad {
+                    2.0
+                } else {
+                    infer_cold_start_ios_scale(w, h)
+                }
+            });
         let geom = ScreenGeometry::new(w, h, orientation, scale)?;
         self.state.lock().await.last_geometry = Some(geom.clone());
         Ok(geom)
@@ -14005,11 +14124,7 @@ impl PhoneClient {
         ) else {
             return Ok(None);
         };
-        let scale = if geometry.width.min(geometry.height) >= 1000 {
-            3.0
-        } else {
-            2.0
-        };
+        let scale = infer_cold_start_ios_scale(geometry.width, geometry.height);
         let geom = ScreenGeometry::new(
             geometry.width,
             geometry.height,
@@ -14253,11 +14368,7 @@ impl PhoneClient {
         geometry: &ObservationGeometry,
     ) -> CoreResult<(u16, u16, Option<String>)> {
         let (cx, cy) = frame.center();
-        let scale = if geometry.width.min(geometry.height) >= 1000 {
-            3.0
-        } else {
-            2.0
-        };
+        let scale = infer_cold_start_ios_scale(geometry.width, geometry.height);
         let geom = ScreenGeometry::new(
             geometry.width,
             geometry.height,
@@ -30737,5 +30848,270 @@ deny = ["delete"]
             .await
             .expect("fill_secret must succeed on unlocked device with PasswordProtected=true");
         assert_eq!(unlocked_secret["ok"], true);
+    }
+
+    #[test]
+    fn infer_ios_display_scale_handles_landscape_rotation_and_ipad_cold_start() {
+        // 1. Landscape rotation (2532x1170) with cached portrait geometry (1170x2532 @3x, 390pt)
+        //    must return 3.0, NEVER 2532 / 390 = 6.49x!
+        let cached_portrait = ScreenGeometry::new(1170, 2532, "portrait", 3.0).unwrap();
+        let rotated_scale = infer_ios_display_scale(2532, 1170, None, Some(&cached_portrait));
+        assert_eq!(
+            rotated_scale, 3.0,
+            "rotated 2532x1170 with cached 390pt portrait geometry must stay 3.0, not 6.49"
+        );
+
+        // 2. Landscape screenshot (2532x1170) with stale portrait AX (390x844) must return 3.0.
+        let stale_portrait_ax = AxScreen {
+            width: 390.0,
+            height: 844.0,
+            apps: Vec::new(),
+            elements: Vec::new(),
+            element_count: 0,
+        };
+        assert_eq!(
+            infer_ios_display_scale(2532, 1170, Some(&stale_portrait_ax), None),
+            3.0
+        );
+
+        // 3. Out-of-range ratios like 6.49x must be rejected by snap_ios_display_scale.
+        assert_eq!(snap_ios_display_scale(6.4923), None);
+        assert_eq!(snap_ios_display_scale(3.0), Some(3.0));
+        assert_eq!(snap_ios_display_scale(2.0), Some(2.0));
+        assert_eq!(snap_ios_display_scale(1.0), Some(1.0));
+
+        // 4. Cold-start iPad resolutions (portrait and landscape) must infer @2x, NOT @3x!
+        for (w, h) in [
+            (2048, 2732),
+            (2732, 2048),
+            (1668, 2388),
+            (2388, 1668),
+            (1640, 2360),
+            (2360, 1640),
+            (1488, 2266),
+            (2266, 1488),
+            (1536, 2048),
+        ] {
+            assert_eq!(
+                infer_ios_display_scale(w, h, None, None),
+                2.0,
+                "iPad resolution {w}x{h} must infer @2x, not @3x"
+            );
+        }
+
+        // 5. Cold-start iPhone @3x and @2x resolutions stay accurate in both orientations.
+        for (w, h) in [(1170, 2532), (2532, 1170), (1179, 2556), (1290, 2796)] {
+            assert_eq!(infer_ios_display_scale(w, h, None, None), 3.0);
+        }
+        for (w, h) in [(750, 1334), (1334, 750), (828, 1792)] {
+            assert_eq!(infer_ios_display_scale(w, h, None, None), 2.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_stable_rejects_stale_pre_gesture_frame_until_post_gesture_frame_arrives() {
+        use agent_iphone_protocol::{MotionReading, MotionState, StreamHealth};
+
+        let stale_health = StreamHealth {
+            stream_alive: true,
+            motion_settled: true,
+            motion_floor_bytes: 512,
+            rctl_recoveries: 0,
+            keyframes_seen: 3,
+            last_frame_unix_ms: Some(5_000),
+            last_motion: Some(MotionReading {
+                state: MotionState::Settled,
+                frame_bytes: 512,
+                floor_bytes: 512,
+                threshold_bytes: 1536,
+                is_keyframe: false,
+                frame_is_moving: false,
+                consecutive_quiet_frames: 8,
+                total_frames: 30,
+            }),
+            watchdog_warning: None,
+        };
+        // Pre-gesture timestamp (< 10_000) must NOT satisfy quiet-interval settle.
+        assert!(!is_live_stream_settled_for_wait_stable(
+            &stale_health,
+            10_500,
+            100,
+            Some(10_000)
+        ));
+        // Missing timestamp after a gesture must NOT satisfy quiet-interval settle.
+        let mut missing_ts = stale_health.clone();
+        missing_ts.last_frame_unix_ms = None;
+        assert!(!is_live_stream_settled_for_wait_stable(
+            &missing_ts,
+            10_500,
+            100,
+            Some(10_000)
+        ));
+        // Post-gesture timestamp (>= 10_000) satisfies quiet-interval settle.
+        let mut fresh_health = stale_health.clone();
+        fresh_health.last_frame_unix_ms = Some(10_050);
+        assert!(is_live_stream_settled_for_wait_stable(
+            &fresh_health,
+            10_500,
+            100,
+            Some(10_000)
+        ));
+
+        // Integration check on PhoneClient: after `act(tap)`, `observe(wait_stable=true)` must
+        // refuse a stale pre-gesture frame and wait until a post-gesture frame arrives.
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let pre_gesture_ms = crate::lifecycle::now_epoch_ms().saturating_sub(5_000);
+        let mut initial_health = stale_health;
+        initial_health.last_frame_unix_ms = Some(pre_gesture_ms);
+        *backend.mock_stream_health.lock().await = Some(initial_health);
+
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::clone(&backend) as Arc<dyn PhoneBackend>, policy)
+            .with_runtime_dir(tmp.path().to_path_buf());
+
+        client
+            .act(&PhoneAction {
+                action: Some("tap".into()),
+                x: Some(120.0),
+                y: Some(240.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let backend_bg = Arc::clone(&backend);
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            if let Some(ref mut h) = *backend_bg.mock_stream_health.lock().await {
+                h.last_frame_unix_ms = Some(crate::lifecycle::now_epoch_ms());
+            }
+        });
+
+        let started = Instant::now();
+        let _obs = client
+            .observe(&ObserveOptions {
+                wait_stable: true,
+                stable_settle: Some(0.03),
+                stable_timeout: Some(1.0),
+                elements_mode: Some("none".into()),
+                include_image: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        updater.await.unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "wait_stable settled too early ({elapsed:?}) on a stale pre-gesture keyframe"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_consecutive_actions_do_not_reuse_pre_observation_id_and_promote_post_observation_id()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("traj");
+        let cfg = crate::trajectory::TrajectoryConfig {
+            root_dir: traj_dir,
+            source: crate::trajectory::TrajectoryEnableSource::CliFlag,
+        };
+        let mut policy = ControlPolicy::new(true, false);
+        policy.min_action_interval_ms = 0.0;
+        let client = PhoneClient::new(Arc::new(MockPhoneBackend::default()), policy)
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_trajectory_config(Some(cfg), "daemon");
+
+        client
+            .dispatch(
+                "control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "lm13-agent",
+                    "reason": "lm13 test",
+                    "session_key": "example-lm13-key"
+                }),
+            )
+            .await
+            .unwrap();
+        let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+
+        // 1. Observe once -> obs_1
+        let obs1 = client
+            .dispatch(
+                "observe",
+                serde_json::json!({
+                    "include_image": false,
+                    "session_key": "example-lm13-key"
+                }),
+            )
+            .await
+            .unwrap();
+        let obs1_id = obs1["observation_id"].as_str().unwrap().to_string();
+
+        // 2. First tap with reuse_observation=true, observe_after=false -> consumes obs_1
+        client
+            .dispatch(
+                "act",
+                serde_json::json!({
+                    "action": "tap",
+                    "x": 120.0,
+                    "y": 240.0,
+                    "reuse_observation": true,
+                    "observe_after": false,
+                    "session_key": "example-lm13-key"
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 3. Second consecutive tap without intervening observe -> must NOT reuse obs_1!
+        let act2 = client
+            .dispatch(
+                "act",
+                serde_json::json!({
+                    "action": "tap",
+                    "x": 150.0,
+                    "y": 260.0,
+                    "observe_after": true,
+                    "observe_delay": 0.0,
+                    "include_image": false,
+                    "session_key": "example-lm13-key"
+                }),
+            )
+            .await
+            .unwrap();
+        let act2_post_obs_id = act2["observation"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let steps: Vec<Value> = std::fs::read_to_string(session_dir.join("trajectory.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let act_steps: Vec<&Value> = steps.iter().filter(|s| s["method"] == "act").collect();
+        assert_eq!(act_steps.len(), 2);
+        assert_eq!(
+            act_steps[0]["pre_observation_id"],
+            serde_json::json!(obs1_id)
+        );
+        assert!(
+            act_steps[1]["pre_observation_id"].is_null(),
+            "second consecutive act must NOT reuse stale pre_observation_id: {}",
+            act_steps[1]
+        );
+        assert_eq!(
+            act_steps[1]["post_observation_id"],
+            serde_json::json!(act2_post_obs_id)
+        );
+        assert_eq!(
+            act_steps[1]["action_feedback"]["post_observation_id"],
+            serde_json::json!(act2_post_obs_id)
+        );
     }
 }

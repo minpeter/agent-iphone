@@ -137,6 +137,16 @@ impl SecretHandle {
     }
 
     pub fn redacted_tag(&self) -> String {
+        let prov = self.provider.trim().to_ascii_lowercase();
+        let key_lower = self.key.trim().to_ascii_lowercase();
+        if matches!(prov.as_str(), "op" | "bw" | "bw-totp" | "vault")
+            || key_lower.starts_with("op://")
+            || key_lower.starts_with("bw://")
+            || key_lower.starts_with("bw-totp://")
+            || key_lower.starts_with("vault://")
+        {
+            return "[REDACTED:VAULT_URI]".to_string();
+        }
         format!("<secret:{}://{}>", self.provider, self.key)
     }
 }
@@ -2749,5 +2759,34 @@ mod tests {
             short.scrub_str("example-test-placeholder"),
             "example-test-placeholder"
         );
+    }
+
+    #[tokio::test]
+    async fn vault_secret_handle_redacted_tag_hides_path_structure() {
+        for uri in [
+            "op://example-vault/item-1/field",
+            "bw://item-1",
+            "bw://totp/item-1",
+            "bw-totp://item-1",
+            "vault://kv/apps/item-1",
+        ] {
+            let handle = SecretHandle::parse_uri(uri).unwrap();
+            assert_eq!(
+                handle.redacted_tag(),
+                "[REDACTED:VAULT_URI]",
+                "vault URI {uri} must redact to opaque [REDACTED:VAULT_URI]"
+            );
+        }
+
+        // Unconfigured vault error must not leak vault/item path segments.
+        let unconfigured = CliVaultSecretProvider::default();
+        let err = unconfigured
+            .resolve(&SecretHandle::vault("op://example-vault/item-1/field"))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("[REDACTED:VAULT_URI]"), "err={msg}");
+        assert!(!msg.contains("example-vault"), "err={msg}");
+        assert!(!msg.contains("item-1"), "err={msg}");
     }
 }

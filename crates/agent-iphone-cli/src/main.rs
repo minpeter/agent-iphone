@@ -14870,7 +14870,31 @@ mod cli_tests {
         use agent_iphone_core::RpcDispatcher;
 
         let rt_dir = tempfile::tempdir().unwrap();
-        let sock_path = rt_dir.path().join("test-daemon.sock");
+        #[cfg(unix)]
+        let (sock_path, _sock_cleanup) = {
+            use std::os::unix::fs::PermissionsExt;
+            struct SessionSockDirCleanup(PathBuf);
+            impl Drop for SessionSockDirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let base = if std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = base.join(format!("ai-sess-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (dir.join("d.sock"), SessionSockDirCleanup(dir))
+        };
+        #[cfg(windows)]
+        let sock_path = PathBuf::from(format!(
+            r"\\.\pipe\agent-iphone-cli-session-key-test-{}",
+            std::process::id()
+        ));
         let client = Arc::new(
             PhoneClient::mock(true, false)
                 .with_runtime_dir(rt_dir.path().to_path_buf())
@@ -14901,13 +14925,19 @@ mod cli_tests {
             .await;
         });
 
-        // Wait for daemon socket to come up.
+        // Wait until the IPC server accepts requests (works for both Unix sockets & Windows pipes).
+        let mut ready = false;
         for _ in 0..50 {
-            if sock_path.exists() {
+            if call_ipc(&sock_path, "status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                ready = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        assert!(ready, "test daemon IPC endpoint should be listening");
 
         let owner_ctx = DaemonDispatchCtx {
             mock: false,

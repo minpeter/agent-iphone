@@ -5370,18 +5370,43 @@ fn escape_mirror_html(input: &str) -> String {
 const SEP_1865_BRIDGE_SCRIPT: &str = r#"<script>
 (function(){
   if (typeof window === 'undefined' || !window.parent) return;
-  window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26'}}, '*');
+  var frame = document.getElementById('mirrorFrame');
+  var placeholder = document.getElementById('mirrorPlaceholder');
+  // A lock can block the resource snapshot. Only a waiting view may create a frame.
+  if (placeholder) {
+    frame = document.createElement('img');
+    frame.id = 'mirrorFrame';
+    frame.alt = 'iPhone Live Mirror';
+    frame.style.cssText = 'max-width:100%;border-radius:12px;';
+  }
   window.addEventListener('message', function(ev){
-    var msg = ev && ev.data;
-    if (!msg || msg.jsonrpc !== '2.0') return;
-    if (msg.method === 'ui/notifications/tool-result' && msg.params && msg.params.frameBase64) {
-      var img = document.getElementById('mirrorFrame');
-      if (img && /^[A-Za-z0-9+/=]+$/.test(msg.params.frameBase64)) {
-        img.src = 'data:image/jpeg;base64,' + msg.params.frameBase64;
-      }
+    var msg = ev.data;
+    if (!frame || ev.source !== window.parent || !msg || msg.jsonrpc !== '2.0') return;
+    if (msg.id === 1 && msg.result) {
+      window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized'}, '*');
+      return;
+    }
+    if (msg.method !== 'ui/notifications/tool-result' || !msg.params || msg.params.isError) return;
+    var content = msg.params.content;
+    var image = Array.isArray(content) && content.find(item => item?.type === 'image');
+    var data = image ? image.data : msg.params.frameBase64;
+    var mime = image ? image.mimeType : 'image/jpeg';
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) return;
+    if (typeof data !== 'string' || !/^[A-Za-z0-9+/=]+$/.test(data)) return;
+    frame.src = 'data:' + mime + ';base64,' + data;
+    if (placeholder) {
+      placeholder.replaceWith(frame);
+      placeholder = null;
     }
   });
-  var frame = document.getElementById('mirrorFrame');
+  window.parent.postMessage({
+    jsonrpc:'2.0',id:1,method:'ui/initialize',
+    params:{
+      protocolVersion:'2026-01-26',
+      appInfo:{name:'agent-iphone-live-mirror',version:'1'},
+      appCapabilities:{}
+    }
+  }, '*');
   if (frame) {
     frame.addEventListener('click', function(ev){
       var rect = frame.getBoundingClientRect();
@@ -11045,6 +11070,47 @@ mod tests {
         assert_eq!(server.last_ui_context().unwrap()["ref"], "@e3");
         let ev = rx.try_recv().expect("SSE event published");
         assert_eq!(ev.event, "ui/update-model-context");
+    }
+
+    #[tokio::test]
+    async fn live_mirror_renders_tool_image_when_snapshot_is_unavailable() {
+        // A host only delivers the tool result after the view acknowledges initialization.
+        let script = [
+            r#"
+            let receive, rendered;
+            const sent = [];
+            const window = {
+                parent: { postMessage: msg => sent.push(msg) },
+                addEventListener: (_, handler) => { receive = handler; }
+            };
+            const placeholder = { replaceWith: frame => { rendered = frame; } };
+            const document = {
+                getElementById: id => id === 'mirrorPlaceholder' ? placeholder : null,
+                createElement: () => ({ style: {}, addEventListener() {} })
+            };
+            "#,
+            SEP_1865_BRIDGE_SCRIPT
+                .trim_start_matches("<script>")
+                .trim_end_matches("</script>"),
+            r#"
+            const send = msg => receive({ source: window.parent, data: { jsonrpc: '2.0', ...msg } });
+            send({ id: sent[0].id, result: { protocolVersion: '2026-01-26' } });
+            if (sent[1]?.method === 'ui/notifications/initialized') {
+                send({ method: 'ui/notifications/tool-result', params: { content: [
+                    { type: 'text', text: '{}' },
+                    { type: 'image', mimeType: 'image/png', data: 'AQID' }
+                ] } });
+            }
+            rendered?.src
+            "#,
+        ].concat();
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            Arc::new(PhoneClient::mock(false, false).with_runtime_dir(tmp.path().to_path_buf()));
+        let result = run_script(client, script, ScriptRunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.value, "data:image/png;base64,AQID");
     }
 
     #[tokio::test]

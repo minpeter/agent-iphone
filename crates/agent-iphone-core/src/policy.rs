@@ -575,6 +575,28 @@ fn redaction_rules() -> &'static [RedactionRule] {
                 r"(?:\+82[-\s]?10|\b01[016789])[-\s]?\d{3,4}[-\s]?\d{4}\b|\+\d{1,3}[-\s]?\(?\d{2,4}\)?[-\s]?\d{3,4}[-\s]?\d{4}\b",
                 "<redacted:phone>",
             ),
+            // 13a. Vault secret URIs (`op://...`, `bw://...`, `bw-totp://...`, `vault://...`) ->
+            // opaque `[REDACTED:VAULT_URI]` so vault/item/field path structure never leaks.
+            (
+                "vault_handle_tag",
+                r"(?i)<secret:(?:op|bw-totp|bw|vault)://[^>]+>",
+                "[REDACTED:VAULT_URI]",
+            ),
+            (
+                "vault_uri_quoted_double",
+                r#"(?i)"(?:op|bw-totp|bw|vault)://[^"\r\n]+""#,
+                r#""[REDACTED:VAULT_URI]""#,
+            ),
+            (
+                "vault_uri_quoted_single",
+                r"(?i)'(?:op|bw-totp|bw|vault)://[^'\r\n]+'",
+                "'[REDACTED:VAULT_URI]'",
+            ),
+            (
+                "vault_uri",
+                r#"(?i)\b(?:op|bw-totp|bw|vault)://[^\s"'<>\]\)},;]+"#,
+                "[REDACTED:VAULT_URI]",
+            ),
             // 14a. Already-tagged opaque secret handles (`<secret:env://KEY>`) -> clean `<redacted:secret>`
             (
                 "secret_handle_tag",

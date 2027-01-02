@@ -10210,6 +10210,7 @@ fn sanitize_remote_path(raw: &str) -> ProtocolResult<String> {
 
 const COREDEVICE_DIR_MODE: u64 = 0o755;
 const COREDEVICE_FILE_MODE_REGULAR: u64 = 0o644;
+#[cfg(any(unix, test))]
 const COREDEVICE_FILE_MODE_EXECUTABLE: u64 = 0o755;
 const IOS_MOBILE_UID: u32 = 501;
 const IOS_MOBILE_GID: u32 = 501;

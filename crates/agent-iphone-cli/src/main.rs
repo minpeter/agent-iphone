@@ -752,6 +752,9 @@ enum Commands {
         /// Confirm execution of a risky URL action.
         #[arg(long)]
         confirm_risky: bool,
+        /// Run `observe` immediately after opening the URL to record post-action visual/AX state.
+        #[arg(long)]
+        observe_after: bool,
     },
     /// Install or uninstall an application (`install <ipa_or_app_path>` | `uninstall <bundle_id>`).
     App {
@@ -1842,7 +1845,7 @@ struct ObserveArgs {
     /// Filename for the saved PNG inside the private runtime screenshots directory (any directory component is stripped for safety).
     #[arg(long)]
     output: Option<String>,
-    #[arg(long, default_value = "auto")]
+    #[arg(long, alias = "elements", default_value = "auto")]
     elements_mode: String,
     #[arg(long)]
     ocr_lang: Option<String>,
@@ -2650,7 +2653,8 @@ async fn async_main() -> Result<()> {
         cli.trajectory_dir.as_deref(),
         user_cfg.trajectory_capture_enabled(),
         user_cfg.trajectory_dir_path(),
-    );
+    )
+    .and_then(|c| c.filter_for_device(cli.mock, cli.udid.as_deref()));
     let trajectory_runtime_mode = match &cli.command {
         Commands::Daemon { .. } => "daemon",
         Commands::Mcp(_) => "mcp",
@@ -6798,9 +6802,17 @@ async fn run_subcommand_inner(
             url,
             bundle_id,
             confirm_risky,
+            observe_after,
         } => {
             client
-                .open_url(&url, bundle_id.as_deref(), confirm_risky, None, session)
+                .open_url_with_options(
+                    &url,
+                    bundle_id.as_deref(),
+                    confirm_risky,
+                    observe_after,
+                    None,
+                    session,
+                )
                 .await
         }
         Commands::App {
@@ -9159,6 +9171,7 @@ async fn try_dispatch_via_daemon_at(
             url,
             bundle_id,
             confirm_risky,
+            observe_after,
         } => {
             if !cli.allow_control {
                 return Some(Err(control_disabled_error(
@@ -9174,6 +9187,7 @@ async fn try_dispatch_via_daemon_at(
                     "url": url,
                     "bundle_id": bundle_id,
                     "confirm_risky": confirm_risky,
+                    "observe_after": observe_after,
                     "session_key": session,
                 }),
             )
@@ -9522,6 +9536,13 @@ async fn try_dispatch_via_daemon_at(
             "_lock_policy".into(),
             Value::String(cli.lock_policy.as_str().to_string()),
         );
+        if let Some(ref sk) = cli.session
+            && obj
+                .get("session_key")
+                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            obj.insert("session_key".into(), Value::String(sk.clone()));
+        }
         if let Some(ref hint) = cli.owner_hint {
             obj.insert("_owner_hint".into(), Value::String(hint.clone()));
             if obj.contains_key("owner")
@@ -14817,5 +14838,171 @@ mod cli_tests {
         let html_text = std::fs::read_to_string(&eval_html).unwrap();
         assert!(!html_text.contains("https://"));
         assert!(html_text.contains("Offline SafetyBench Matrix"));
+    }
+
+    #[test]
+    fn cli_parses_observe_elements_alias_and_open_url_observe_after() {
+        let obs = Cli::try_parse_from(["agent-iphone", "observe", "--elements", "ax"]).unwrap();
+        match obs.command {
+            Commands::Observe(a) => assert_eq!(a.elements_mode, "ax"),
+            other => panic!("expected Observe, got {other:?}"),
+        }
+
+        let open_url = Cli::try_parse_from([
+            "agent-iphone",
+            "open-url",
+            "https://example.com",
+            "--observe-after",
+        ])
+        .unwrap();
+        assert!(matches!(
+            open_url.command,
+            Commands::OpenUrl {
+                observe_after: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemon_dispatch_forwards_session_key_for_interactive_reads_without_same_owner_collision()
+     {
+        use agent_iphone_core::RpcDispatcher;
+
+        let rt_dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let (sock_path, _sock_cleanup) = {
+            use std::os::unix::fs::PermissionsExt;
+            struct SessionSockDirCleanup(PathBuf);
+            impl Drop for SessionSockDirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let base = if std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = base.join(format!("ai-sess-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (dir.join("d.sock"), SessionSockDirCleanup(dir))
+        };
+        #[cfg(windows)]
+        let sock_path = PathBuf::from(format!(
+            r"\\.\pipe\agent-iphone-cli-session-key-test-{}",
+            std::process::id()
+        ));
+        let client = Arc::new(
+            PhoneClient::mock(true, false)
+                .with_runtime_dir(rt_dir.path().to_path_buf())
+                .with_lock_policy(agent_iphone_core::LockPolicy::Strict),
+        );
+
+        // Acquire exclusive control lock for `owner-a` with `session-owner-a`.
+        client
+            .dispatch(
+                "control_lock",
+                serde_json::json!({
+                    "operation": "acquire",
+                    "owner": "owner-a",
+                    "reason": "active session",
+                    "session_key": "session-owner-a"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let server_client = Arc::clone(&client);
+        let server_sock = sock_path.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let _ = agent_iphone_core::serve_ipc_until(server_sock, server_client, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // Wait until the IPC server accepts requests (works for both Unix sockets & Windows pipes).
+        let mut ready = false;
+        for _ in 0..50 {
+            if call_ipc(&sock_path, "status", serde_json::json!({}))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ready, "test daemon IPC endpoint should be listening");
+
+        let owner_ctx = DaemonDispatchCtx {
+            mock: false,
+            no_daemon: false,
+            dry_run: false,
+            has_direct_target: false,
+            allow_control: true,
+            require_human_approval: false,
+            require_passkey: false,
+            lock_policy: agent_iphone_core::LockPolicy::Strict,
+            session: Some("session-owner-a".into()),
+            owner_hint: Some("owner-a".into()),
+            owner_process: None,
+            udid: None,
+            tailnet_ip: None,
+            trajectory_dir: None,
+            runtime_dir: Some(rt_dir.path().to_path_buf()),
+            skip_ambient_harness_check: true,
+        };
+
+        // Same owner issuing `read`, `find`, `ax`, and `icons` over daemon IPC must succeed
+        // (regression for #032/#033/#045 where omitted `session_key` caused CONTROL_LOCKED).
+        let read_cmd = Cli::try_parse_from(["agent-iphone", "read"])
+            .unwrap()
+            .command;
+        let read_res = try_dispatch_via_daemon_at(&owner_ctx, &read_cmd, &sock_path)
+            .await
+            .expect("daemon should handle read");
+        assert!(read_res.is_ok(), "same-owner read failed: {read_res:?}");
+
+        let find_cmd = Cli::try_parse_from(["agent-iphone", "find", "Settings"])
+            .unwrap()
+            .command;
+        let find_res = try_dispatch_via_daemon_at(&owner_ctx, &find_cmd, &sock_path)
+            .await
+            .expect("daemon should handle find");
+        assert!(find_res.is_ok(), "same-owner find failed: {find_res:?}");
+
+        let ax_cmd = Cli::try_parse_from(["agent-iphone", "ax"]).unwrap().command;
+        let ax_res = try_dispatch_via_daemon_at(&owner_ctx, &ax_cmd, &sock_path)
+            .await
+            .expect("daemon should handle ax");
+        assert!(ax_res.is_ok(), "same-owner ax failed: {ax_res:?}");
+
+        let icons_cmd = Cli::try_parse_from(["agent-iphone", "icons"])
+            .unwrap()
+            .command;
+        let icons_res = try_dispatch_via_daemon_at(&owner_ctx, &icons_cmd, &sock_path)
+            .await
+            .expect("daemon should handle icons");
+        assert!(icons_res.is_ok(), "same-owner icons failed: {icons_res:?}");
+
+        // Rival session MUST still be blocked with CONTROL_LOCKED (isolation preserved).
+        let rival_ctx = DaemonDispatchCtx {
+            session: Some("session-owner-b".into()),
+            owner_hint: Some("owner-b".into()),
+            ..owner_ctx
+        };
+        let rival_res = try_dispatch_via_daemon_at(&rival_ctx, &read_cmd, &sock_path)
+            .await
+            .expect("daemon should handle rival read");
+        let rival_err = rival_res.unwrap_err();
+        assert_eq!(rival_err.code(), "CONTROL_LOCKED");
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
     }
 }

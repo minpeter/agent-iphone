@@ -374,6 +374,7 @@ pub struct ReadOptions {
 pub struct ObserveOptions {
     pub output_path: Option<String>,
     pub method: Option<String>,
+    #[serde(alias = "elements")]
     pub elements_mode: Option<String>,
     pub ocr_lang: Option<String>,
     pub max_dim: Option<u32>,
@@ -6934,7 +6935,7 @@ impl PhoneClient {
                         work_rgb,
                         reusable_raw_png,
                         mut ocr_elements,
-                        ocr_engine,
+                        mut ocr_engine,
                         ocr_warnings,
                         needs_bg_prefetch,
                         raw_snap,
@@ -7015,6 +7016,9 @@ impl PhoneClient {
                             );
                         } else if !ax_ui_elements.is_empty() && ocr_elements.is_empty() {
                             ocr_elements = ax_ui_elements.clone();
+                            if ocr_engine == "none" {
+                                ocr_engine = "ax".to_string();
+                            }
                         } else {
                             enrich_vision_elements_with_ax(
                                 &mut ocr_elements,
@@ -10491,57 +10495,81 @@ impl PhoneClient {
                 ..Default::default()
             };
             let obs_started = Instant::now();
-            let obs = Box::pin(self.observe(&obs_opts)).await?;
+            let obs_res = Box::pin(self.observe(&obs_opts)).await;
             if self.trajectory.is_enabled() {
                 self.trajectory
                     .stage_step_timing("observe_after", obs_started.elapsed().as_millis() as u64);
             }
-            if action == "launch_app"
-                && obs.elements_engine == "blank_screen"
-                && extra
-                    .get("activation_ms")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|ms| ms >= 5_000)
-            {
-                extra.insert("possible_lock_screen".into(), Value::Bool(true));
-                extra.insert(
-                    "warning".into(),
-                    Value::String(
-                        "launch_app took >=5s and observe_after captured a blank screen; the device may be locked or asleep."
-                            .to_string(),
-                    ),
-                );
-            }
-            if !decision.dry_run
-                && matches!(
-                    action,
-                    "tap" | "double_tap" | "long_press" | "swipe" | "drag" | "ax_action"
-                )
-                && !extra.contains_key("screen_changed")
-                && let Some(ref pre_sig) = pre_ax_sig_for_fb
-            {
-                let post_sig = {
-                    let st = self.state.lock().await;
-                    state_ax_signature(&st)
-                };
-                if let Some(ref post_sig) = post_sig {
-                    let changed = pre_sig != post_sig;
-                    extra.insert("screen_changed".into(), Value::Bool(changed));
-                    extra.insert("ui_changed".into(), Value::Bool(changed));
-                    if !changed {
-                        let diag = self.diagnose_noop_action(req, &obs).await;
-                        extra.insert("noop_diagnosis".into(), diag);
-                        extra.insert(
-                            "ui_unchanged_warning".into(),
-                            Value::String(
-                                "The foreground app's accessibility tree did not change after the action. Some protected/financial iOS apps filter synthetic HID touch events in UIApplication.sendEvent: even when dtuhidd/backboardd delivers them."
-                                    .to_string(),
-                            ),
-                        );
+            let obs = match obs_res {
+                Ok(obs) => Some(obs),
+                Err(err) if action == "open_url" => {
+                    extra.insert(
+                        "observe_after_error".into(),
+                        serde_json::json!({
+                            "code": err.code(),
+                            "message": err.to_string(),
+                        }),
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(obs) = obs {
+                if action == "launch_app"
+                    && obs.elements_engine == "blank_screen"
+                    && extra
+                        .get("activation_ms")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ms| ms >= 5_000)
+                {
+                    extra.insert("possible_lock_screen".into(), Value::Bool(true));
+                    extra.insert(
+                        "warning".into(),
+                        Value::String(
+                            "launch_app took >=5s and observe_after captured a blank screen; the device may be locked or asleep."
+                                .to_string(),
+                        ),
+                    );
+                }
+                if !decision.dry_run
+                    && !extra.contains_key("screen_changed")
+                    && let Some(ref pre_sig) = pre_ax_sig_for_fb
+                {
+                    let post_sig = {
+                        let st = self.state.lock().await;
+                        state_ax_signature(&st)
+                    };
+                    if let Some(ref post_sig) = post_sig {
+                        let changed = pre_sig != post_sig;
+                        extra.insert("screen_changed".into(), Value::Bool(changed));
+                        extra.insert("ui_changed".into(), Value::Bool(changed));
+                        if !changed
+                            && matches!(
+                                action,
+                                "tap"
+                                    | "double_tap"
+                                    | "long_press"
+                                    | "swipe"
+                                    | "drag"
+                                    | "ax_action"
+                            )
+                        {
+                            let diag = self.diagnose_noop_action(req, &obs).await;
+                            extra.insert("noop_diagnosis".into(), diag);
+                            extra.insert(
+                                "ui_unchanged_warning".into(),
+                                Value::String(
+                                    "The foreground app's accessibility tree did not change after the action. Some protected/financial iOS apps filter synthetic HID touch events in UIApplication.sendEvent: even when dtuhidd/backboardd delivers them."
+                                        .to_string(),
+                                ),
+                            );
+                        }
                     }
                 }
+                Some(obs)
+            } else {
+                None
             }
-            Some(obs)
         } else {
             None
         };
@@ -11892,11 +11920,33 @@ impl PhoneClient {
         approval_card_id: Option<String>,
         session_key: Option<String>,
     ) -> CoreResult<Value> {
+        self.open_url_with_options(
+            url,
+            bundle_id,
+            confirm_risky,
+            false,
+            approval_card_id,
+            session_key,
+        )
+        .await
+    }
+
+    /// Open a web or custom-scheme deep link URL with optional inline `observe_after` capture.
+    pub async fn open_url_with_options(
+        &self,
+        url: &str,
+        bundle_id: Option<&str>,
+        confirm_risky: bool,
+        observe_after: bool,
+        approval_card_id: Option<String>,
+        session_key: Option<String>,
+    ) -> CoreResult<Value> {
         Box::pin(self.act(&PhoneAction {
             action: Some("open_url".into()),
             uri: Some(url.to_string()),
             bundle_id: bundle_id.map(ToString::to_string),
             confirm_risky,
+            observe_after,
             approval_card_id,
             session_key,
             ..Default::default()
@@ -16964,6 +17014,10 @@ impl PhoneClient {
                     .get("confirm_risky")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let observe_after = params
+                    .get("observe_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let approval_card_id = params
                     .get("approval_card_id")
                     .and_then(Value::as_str)
@@ -16972,10 +17026,11 @@ impl PhoneClient {
                     .get("session_key")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                Box::pin(self.open_url(
+                Box::pin(self.open_url_with_options(
                     url,
                     bundle_id,
                     confirm_risky,
+                    observe_after,
                     approval_card_id,
                     session_key,
                 ))

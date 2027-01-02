@@ -575,6 +575,12 @@ fn redaction_rules() -> &'static [RedactionRule] {
                 r"(?:\+82[-\s]?10|\b01[016789])[-\s]?\d{3,4}[-\s]?\d{4}\b|\+\d{1,3}[-\s]?\(?\d{2,4}\)?[-\s]?\d{3,4}[-\s]?\d{4}\b",
                 "<redacted:phone>",
             ),
+            // 14a. Already-tagged opaque secret handles (`<secret:env://KEY>`) -> clean `<redacted:secret>`
+            (
+                "secret_handle_tag",
+                r"<secret:[^>\s]+>",
+                "<redacted:secret>",
+            ),
             // 14. Key-value secret assignments (password=..., token:..., api_key=..., pin=..., session_key=...)
             (
                 "kv_secret",
@@ -603,9 +609,44 @@ fn redaction_rules() -> &'static [RedactionRule] {
 pub fn redact_for_logging(input: &str) -> String {
     let mut out = input.to_string();
     for rule in redaction_rules() {
-        let _ = rule.name;
-        if rule.regex.is_match(&out) {
-            out = rule.regex.replace_all(&out, rule.replacement).into_owned();
+        if !rule.regex.is_match(&out) {
+            continue;
+        }
+        match rule.name {
+            "email" => {
+                out = rule
+                    .regex
+                    .replace_all(&out, |caps: &regex::Captures<'_>| {
+                        let m = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                        if crate::privacy::is_false_positive_email_asset_filename(m) {
+                            m.to_string()
+                        } else {
+                            rule.replacement.to_string()
+                        }
+                    })
+                    .into_owned();
+            }
+            "payment_card" => {
+                out = rule
+                    .regex
+                    .replace_all(&out, |caps: &regex::Captures<'_>| {
+                        let m = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                        let mut digits = m.bytes().filter(|b| b.is_ascii_digit());
+                        let all_same = match digits.next() {
+                            Some(first) => digits.all(|b| b == first),
+                            None => true,
+                        };
+                        if all_same {
+                            m.to_string()
+                        } else {
+                            rule.replacement.to_string()
+                        }
+                    })
+                    .into_owned();
+            }
+            _ => {
+                out = rule.regex.replace_all(&out, rule.replacement).into_owned();
+            }
         }
     }
     let (redacted, _) = crate::privacy::redact_text_fast(&out, false);
@@ -2051,5 +2092,47 @@ mod tests {
         assert!(!ner_out.contains("Alice Kim"), "ner_out={ner_out}");
         assert!(!ner_out.contains("김철수"), "ner_out={ner_out}");
         assert!(ner_out.contains("[REDACTED:PER]"), "ner_out={ner_out}");
+    }
+
+    #[test]
+    fn logging_redactor_preserves_asset_filenames_hashes_and_clean_secret_handle_marker() {
+        // #013: iOS @2x/@3x bundle asset filenames must not become <redacted:email>
+        let bundle = "Loaded AppIcon60x60@2x.png and icon@3x~ipad.png for bob@example.org";
+        let scrubbed_bundle = redact_for_logging(bundle);
+        assert!(
+            scrubbed_bundle.contains("AppIcon60x60@2x.png"),
+            "{scrubbed_bundle}"
+        );
+        assert!(
+            scrubbed_bundle.contains("icon@3x~ipad.png"),
+            "{scrubbed_bundle}"
+        );
+        assert!(
+            !scrubbed_bundle.contains("bob@example.org"),
+            "{scrubbed_bundle}"
+        );
+        assert!(
+            scrubbed_bundle.contains("<redacted:email>"),
+            "{scrubbed_bundle}"
+        );
+
+        // #047: SecretHandle redacted tag (`<secret:env://DEMO_REF>`) must produce a clean
+        // `<redacted:secret>` marker rather than malformed `<secret=<redacted:secret>`.
+        let handle = redact_for_logging("<secret:env://DEMO_REF>");
+        assert_eq!(handle, "<redacted:secret>");
+        assert!(!handle.contains("<secret=<redacted:secret>"));
+        assert_eq!(
+            redact_for_logging("token=<secret:env://DEMO_REF>"),
+            "token=<redacted:secret>"
+        );
+        let angled = redact_for_logging("token=example>suffix");
+        assert_eq!(angled, "token=<redacted:secret>");
+
+        // Real emails with asset-like TLDs (e.g. `.car`) must still be redacted.
+        assert_eq!(redact_for_logging("alice@company.car"), "<redacted:email>");
+
+        // Parity check: all-zero perceptual hashes must not trigger card-number redaction.
+        let dhash = redact_for_logging("frame_dhash 0000000000000000");
+        assert_eq!(dhash, "frame_dhash 0000000000000000");
     }
 }

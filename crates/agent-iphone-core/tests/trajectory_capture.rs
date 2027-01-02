@@ -1295,4 +1295,489 @@ async fn v2_diagnostics_auto_lease_renewal_dedup_timing_meta_hoisting_and_step_r
         rstep["artifacts"].as_array().is_none_or(Vec::is_empty),
         "redacted step must have no artifacts: {rstep}"
     );
+    // Finalized sessions must not leave a stale 0-byte `.trajectory.lock` behind even after
+    // post-finalize `annotate_trajectory_session` and `redact_trajectory_step`.
+    assert!(
+        !session_dir.join(".trajectory.lock").exists(),
+        "stale .trajectory.lock remained after finalize/annotate/redact"
+    );
+}
+
+#[tokio::test]
+async fn hook_correlation_rejects_unrelated_post_session_transcripts_and_cleans_tmp_files() {
+    use agent_iphone_core::{ClaudeHookPayload, TrajectoryManifest, resolve_session_dir_for_hook};
+
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "owner": "claude-audit-test",
+                "reason": "correlation regression",
+                "session_key": "example-corr-key"
+            }),
+        )
+        .await
+        .unwrap();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+    client
+        .dispatch(
+            "observe",
+            json!({ "include_image": true, "session_key": "example-corr-key" }),
+        )
+        .await
+        .unwrap();
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": "example-corr-key" }),
+        )
+        .await
+        .unwrap();
+
+    // Finalization must remove `.trajectory.lock`.
+    assert!(!session_dir.join(".trajectory.lock").exists());
+
+    let manifest: TrajectoryManifest =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let acq_ms = manifest.lock.acquired_at_ms;
+    let end_ms = manifest.lock.ended_at_ms.unwrap();
+    let fmt_ts = |ms: u64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
+            .unwrap()
+            .to_rfc3339()
+    };
+
+    // 1. Unrelated Hermes/Claude transcript that started 4 minutes AFTER ended_at_ms and merely
+    //    mentions `agent-iphone` in prose (0 tool calls) must NOT correlate (#031 / #042).
+    let later_transcript = traj_root.path().join("unrelated_later.jsonl");
+    let later_start = fmt_ts(end_ms + 4 * 60 * 1000);
+    let later_end = fmt_ts(end_ms + 5 * 60 * 1000);
+    fs::write(
+        &later_transcript,
+        format!(
+            concat!(
+                "{{\"type\":\"user\",\"timestamp\":\"{start}\",\"message\":{{\"role\":\"user\",\"content\":\"Check hermes memory for agent-iphone notes\"}}}}\n",
+                "{{\"type\":\"assistant\",\"timestamp\":\"{end}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"hermes_search\",\"input\":{{\"query\":\"agent-iphone\"}}}},{{\"type\":\"text\",\"text\":\"Looked up phone_observe docs\"}}]}}}}\n"
+            ),
+            start = later_start,
+            end = later_end
+        ),
+    )
+    .unwrap();
+    let hook = ClaudeHookPayload {
+        session_id: Some("unrelated-claude-session".into()),
+        transcript_path: Some(later_transcript.display().to_string()),
+        last_assistant_message: Some("Looked up docs".into()),
+        cwd: None,
+    };
+    assert!(
+        resolve_session_dir_for_hook(traj_root.path(), &hook, Some(&later_transcript))
+            .unwrap()
+            .is_none(),
+        "unrelated post-session transcript with 0 agent-iphone tool calls must be rejected"
+    );
+
+    // 2. Concurrent transcript overlapping the window but with 0 agent-iphone tool calls (only
+    //    prose/grep mentioning `agent-iphone`) must also be rejected.
+    let concurrent_prose = traj_root.path().join("concurrent_prose.jsonl");
+    let mid_ts = fmt_ts(acq_ms);
+    fs::write(
+        &concurrent_prose,
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"b1\",\"name\":\"Bash\",\"input\":{{\"command\":\"rg agent-iphone README.md\"}}}},{{\"type\":\"text\",\"text\":\"Reading agent-iphone README\"}}]}}}}\n",
+            ts = mid_ts
+        ),
+    )
+    .unwrap();
+    assert!(
+        resolve_session_dir_for_hook(traj_root.path(), &hook, Some(&concurrent_prose))
+            .unwrap()
+            .is_none(),
+        "grep/prose mention without real agent-iphone tool/CLI call must be rejected"
+    );
+
+    // 3. Even a transcript with a real `phone_observe` call that started strictly AFTER ended_at_ms
+    //    must be rejected.
+    let later_tool = traj_root.path().join("later_tool.jsonl");
+    fs::write(
+        &later_tool,
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"p1\",\"name\":\"mcp__agent-iphone__phone_observe\",\"input\":{{}}}}]}}}}\n",
+            ts = later_start
+        ),
+    )
+    .unwrap();
+    assert!(
+        resolve_session_dir_for_hook(traj_root.path(), &hook, Some(&later_tool))
+            .unwrap()
+            .is_none(),
+        "transcript starting strictly after ended_at_ms must be rejected"
+    );
+
+    // 4. Overlapping transcript with a real `phone_observe` MCP tool call OR `agent-iphone` CLI
+    //    Bash invocation correlates cleanly.
+    let valid_mcp = traj_root.path().join("valid_mcp.jsonl");
+    fs::write(
+        &valid_mcp,
+        format!(
+            concat!(
+                "{{\"type\":\"user\",\"timestamp\":\"{t0}\",\"message\":{{\"role\":\"user\",\"content\":\"Inspect home screen\"}}}}\n",
+                "{{\"type\":\"assistant\",\"timestamp\":\"{t1}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"p1\",\"name\":\"mcp__agent-iphone__phone_observe\",\"input\":{{}}}}]}}}}\n"
+            ),
+            t0 = fmt_ts(acq_ms.saturating_sub(5_000)),
+            t1 = fmt_ts(acq_ms)
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_session_dir_for_hook(traj_root.path(), &hook, Some(&valid_mcp)).unwrap(),
+        Some(session_dir.clone())
+    );
+
+    let valid_cli = traj_root.path().join("valid_cli.jsonl");
+    fs::write(
+        &valid_cli,
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t1}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"b2\",\"name\":\"Bash\",\"input\":{{\"command\":\"~/.local/bin/agent-iphone --allow-control observe\"}}}}]}}}}\n",
+            t1 = fmt_ts(acq_ms)
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_session_dir_for_hook(traj_root.path(), &hook, Some(&valid_cli)).unwrap(),
+        Some(session_dir.clone())
+    );
+
+    // 5. Missing/unreadable AND mid-stream invalid UTF-8 transcript failures leave ZERO
+    //    `.transcript.*.tmp` files behind (exercising both pre-stage failure and RAII `TempFileGuard`).
+    let missing = traj_root.path().join("does_not_exist.jsonl");
+    assert!(attach_agent_transcript(&session_dir, &missing, None, None, None).is_err());
+    let invalid_utf8 = traj_root.path().join("invalid_utf8.jsonl");
+    fs::write(&invalid_utf8, [0xFFu8, 0xFEu8, b'\n']).unwrap();
+    assert!(attach_agent_transcript(&session_dir, &invalid_utf8, None, None, None).is_err());
+    if let Ok(entries) = fs::read_dir(session_dir.join("transcripts")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".transcript.") && !name.ends_with(".tmp"),
+                "orphaned temp transcript file found: {name}"
+            );
+        }
+    }
+
+    // 6. Successful attach on a finalized session also leaves zero `.trajectory.lock` and zero `.tmp`.
+    attach_agent_transcript(&session_dir, &valid_mcp, Some("claude-code"), None, None).unwrap();
+    assert!(!session_dir.join(".trajectory.lock").exists());
+    for entry in fs::read_dir(session_dir.join("transcripts"))
+        .unwrap()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with(".tmp"), "lingering tmp file: {name}");
+    }
+}
+
+#[tokio::test]
+async fn finalized_lock_cleanup_and_concurrent_annotate_never_lose_updates() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let client = PhoneClient::mock(true, false)
+        .with_runtime_dir(rt_dir.path().to_path_buf())
+        .with_trajectory_config(
+            TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+            "daemon",
+        );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "owner": "lock-cleanup-test",
+                "reason": "race test",
+                "session_key": "example-lock-cleanup"
+            }),
+        )
+        .await
+        .unwrap();
+    let session_dir = PathBuf::from(client.trajectory_status().active_session_dir.unwrap());
+
+    // Concurrently run multiple annotators while releasing/finalizing the session.
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let dir = session_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            annotate_trajectory_session(
+                &dir,
+                TrajectoryAnnotationUpdate {
+                    note: Some(format!("note-{idx}")),
+                    tags: vec![format!("tag-{idx}")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }));
+    }
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "release",
+                "session_key": "example-lock-cleanup"
+            }),
+        )
+        .await
+        .unwrap();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["status"], json!("completed"));
+    assert_eq!(
+        manifest["annotations"]["notes"].as_array().unwrap().len(),
+        8,
+        "all concurrent notes must survive finalize + unlink race: {manifest}"
+    );
+    assert_eq!(
+        manifest["annotations"]["tags"].as_array().unwrap().len(),
+        8,
+        "all concurrent tags must survive finalize + unlink race: {manifest}"
+    );
+    assert!(
+        !session_dir.join(".trajectory.lock").exists(),
+        ".trajectory.lock must be absent after finalized session and concurrent annotations"
+    );
+}
+
+#[tokio::test]
+async fn cli_multi_process_act_and_open_url_backfill_post_observation_and_screen_changed() {
+    let rt_dir = tempfile::tempdir().unwrap();
+    let traj_root = tempfile::tempdir().unwrap();
+    let make_client = || {
+        PhoneClient::mock(true, false)
+            .with_runtime_dir(rt_dir.path().to_path_buf())
+            .with_trajectory_config(
+                TrajectoryConfig::explicit_dir(traj_root.path().to_path_buf()),
+                "cli",
+            )
+    };
+
+    // Process 1: acquire + observe
+    let c1 = make_client();
+    c1.dispatch(
+        "control_lock",
+        json!({
+            "operation": "acquire",
+            "owner": "cli-parity-test",
+            "reason": "cli pairing",
+            "session_key": "example-cli-parity"
+        }),
+    )
+    .await
+    .unwrap();
+    let session_dir = PathBuf::from(c1.trajectory_status().active_session_dir.unwrap());
+    let obs1 = c1
+        .dispatch(
+            "observe",
+            json!({ "elements": "auto", "include_image": false, "session_key": "example-cli-parity" }),
+        )
+        .await
+        .unwrap();
+    let obs1_id = obs1["observation_id"].as_str().unwrap().to_string();
+    assert_ne!(obs1["elements_engine"], json!("none"));
+
+    // Process 2 (fresh client reattaching via pointer): CLI `act` WITHOUT `observe_after`
+    let c2 = make_client();
+    c2.dispatch(
+        "act",
+        json!({
+            "action": "tap",
+            "x": 120.0,
+            "y": 240.0,
+            "observe_after": false,
+            "session_key": "example-cli-parity"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Process 3: CLI `observe` -> must backfill `post_observation_id` & `screen_changed` on Process 2's `act`
+    let c3 = make_client();
+    let obs2 = c3
+        .dispatch(
+            "observe",
+            json!({ "include_image": false, "session_key": "example-cli-parity" }),
+        )
+        .await
+        .unwrap();
+    let obs2_id = obs2["observation_id"].as_str().unwrap().to_string();
+
+    // Process 4: `open_url` WITH `observe_after: true`
+    let c4 = make_client();
+    let open_res = c4
+        .dispatch(
+            "open_url",
+            json!({
+                "url": "https://example.com",
+                "observe_after": true,
+                "session_key": "example-cli-parity"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_res["ok"], json!(true));
+    assert!(open_res.get("observation").is_some());
+
+    // Process 5: release
+    let c5 = make_client();
+    c5.dispatch(
+        "control_lock",
+        json!({
+            "operation": "release",
+            "session_key": "example-cli-parity"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let act_step = steps.iter().find(|s| s["method"] == "act").unwrap();
+    assert_eq!(
+        act_step["pre_observation_id"],
+        json!(obs1_id),
+        "cross-process reattach must preserve pre_observation_id: {act_step}"
+    );
+    assert_eq!(
+        act_step["post_observation_id"],
+        json!(obs2_id),
+        "following observe must backfill post_observation_id on CLI act: {act_step}"
+    );
+    assert!(
+        act_step["screen_changed"].is_boolean(),
+        "following observe must backfill screen_changed on CLI act: {act_step}"
+    );
+    assert_eq!(
+        act_step["action_feedback"]["post_observation_id"],
+        json!(obs2_id)
+    );
+
+    let open_url_step = steps.iter().find(|s| s["method"] == "open_url").unwrap();
+    assert_eq!(open_url_step["pre_observation_id"], json!(obs2_id));
+    assert!(
+        open_url_step["post_observation_id"].is_string(),
+        "open_url --observe-after must record post_observation_id: {open_url_step}"
+    );
+    assert!(
+        open_url_step["screen_changed"].is_boolean(),
+        "open_url --observe-after must record screen_changed: {open_url_step}"
+    );
+}
+
+#[test]
+fn config_file_trajectory_capture_skips_mock_devices_while_explicit_overrides_stay_enabled() {
+    use agent_iphone_core::{TrajectoryCollector, TrajectoryEnableSource};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_from_file = TrajectoryConfig {
+        root_dir: tmp.path().to_path_buf(),
+        source: TrajectoryEnableSource::ConfigFile,
+    };
+    let cfg_from_cli = TrajectoryConfig {
+        root_dir: tmp.path().to_path_buf(),
+        source: TrajectoryEnableSource::CliFlag,
+    };
+    let cfg_from_env = TrajectoryConfig {
+        root_dir: tmp.path().to_path_buf(),
+        source: TrajectoryEnableSource::EnvVars,
+    };
+
+    // ConfigFile is suppressed on `--mock` or `MOCK-*` UDIDs (#001 MOCK-00008140-00).
+    assert!(
+        cfg_from_file
+            .clone()
+            .filter_for_device(true, None)
+            .is_none()
+    );
+    assert!(
+        cfg_from_file
+            .clone()
+            .filter_for_device(false, Some("MOCK-00008140-00"))
+            .is_none()
+    );
+    assert!(
+        cfg_from_file
+            .clone()
+            .filter_for_device(false, Some("00008140-0011223344556677"))
+            .is_some()
+    );
+
+    // Explicit CliFlag and EnvVars remain enabled on mock devices so tests/CI overrides work.
+    assert!(
+        cfg_from_cli
+            .clone()
+            .filter_for_device(true, Some("MOCK-00008140-00"))
+            .is_some()
+    );
+    assert!(
+        cfg_from_env
+            .clone()
+            .filter_for_device(true, Some("MOCK-00008140-00"))
+            .is_some()
+    );
+
+    // Collector derived for a mock device via fleet routing (`for_device_with_runtime`) or
+    // CLI/MCP `filter_for_device` disables implicit ConfigFile capture (zero disk writes).
+    let base_collector = TrajectoryCollector::new(
+        Some(cfg_from_file),
+        "agent-iphone",
+        "0.0.0",
+        "ios",
+        None,
+        "daemon",
+        true,
+        false,
+        false,
+    );
+    assert!(base_collector.is_enabled());
+    let mock_routed =
+        base_collector.for_device_with_runtime(Some("MOCK-00008140-00".into()), "mock", true);
+    assert!(!mock_routed.is_enabled());
+    let real_routed = base_collector.for_device_with_runtime(
+        Some("00008140-0011223344556677".into()),
+        "ios",
+        false,
+    );
+    assert!(real_routed.is_enabled());
+
+    // Redaction parity check on trajectory values: hash fields preserved & handle cleanly redacted.
+    let val = agent_iphone_core::redact_trajectory_value(&json!({
+        "frame_dhash": "0000000000000000",
+        "dhash": "0000000000000000",
+        "custom_hash": "0000000000000000",
+        "handle": "<secret:env://DEMO_KEY>",
+        "asset": "AppIcon60x60@2x.png"
+    }));
+    assert_eq!(val["frame_dhash"], json!("0000000000000000"));
+    assert_eq!(val["dhash"], json!("0000000000000000"));
+    assert_eq!(val["custom_hash"], json!("0000000000000000"));
+    assert_eq!(val["handle"], json!("<redacted:secret>"));
+    assert_eq!(val["asset"], json!("AppIcon60x60@2x.png"));
 }

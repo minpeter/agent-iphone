@@ -1105,6 +1105,7 @@ mod tests {
             error_message: None,
             observation_id: Some("obs-1".to_string()),
             pre_observation_id: None,
+            post_observation_id: None,
             foreground_app: Some("com.apple.Preferences".to_string()),
             flag_secure: Some(false),
             resolved_target: Some(

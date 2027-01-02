@@ -290,10 +290,62 @@ fn format_ref_tag(ref_id: &str) -> String {
     format!("[{stripped}]")
 }
 
+fn find_atomic_redaction_token_end(chars: &[char], cut: usize) -> Option<usize> {
+    const MAX_MARKER_LEN: usize = 48;
+    let search_start = cut.saturating_sub(MAX_MARKER_LEN);
+    // Walk backward from `cut` to check whether `cut` falls strictly inside an atomic
+    // `<redacted:...>` / `[REDACTED:...]` / `<TOKEN#xxxxx>` placeholder.
+    for start in (search_start..cut).rev() {
+        let open = chars[start];
+        if open != '<' && open != '[' {
+            continue;
+        }
+        let close = if open == '<' { '>' } else { ']' };
+        // If a closing delimiter already appeared before `cut`, this token ended before `cut`.
+        if chars[start + 1..cut].contains(&close) {
+            break;
+        }
+        let max_end = (start + MAX_MARKER_LEN).min(chars.len());
+        let Some(rel_end) = chars[cut..max_end].iter().position(|&c| c == close) else {
+            continue;
+        };
+        let end = cut + rel_end + 1;
+        let token: String = chars[start..end].iter().collect();
+        let is_pseudonym = token.starts_with('<')
+            && token.ends_with('>')
+            && token
+                .get(1..token.len().saturating_sub(1))
+                .and_then(|inner| inner.split_once('#'))
+                .is_some_and(|(prefix, suffix)| {
+                    !prefix.is_empty()
+                        && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                        && suffix.len() == 5
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                });
+        let is_marker = (token.starts_with("<redacted:") && token.ends_with('>'))
+            || (token.starts_with("[REDACTED:") && token.ends_with(']'))
+            || is_pseudonym;
+        if is_marker {
+            return Some(end);
+        }
+    }
+    None
+}
+
 fn escape_quoted(s: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(max_chars) + 2);
-    for (count, ch) in s.chars().enumerate() {
-        if count >= max_chars {
+    // Only materialize at most `max_chars + 49` chars so oversized device-controlled AX strings
+    // cannot trigger unbounded `Vec<char>` allocation while still supporting atomic marker lookahead.
+    let chars: Vec<char> = s.chars().take(max_chars.saturating_add(49)).collect();
+    let effective_limit = if chars.len() > max_chars {
+        find_atomic_redaction_token_end(&chars, max_chars).unwrap_or(max_chars)
+    } else {
+        chars.len()
+    };
+    let mut out = String::with_capacity(s.len().min(effective_limit) + 2);
+    for (count, &ch) in chars.iter().enumerate() {
+        if count >= effective_limit {
             out.push('…');
             break;
         }
@@ -2144,5 +2196,34 @@ mod tests {
             "expected concise omission markers in truncated output:\n{}",
             res.text
         );
+    }
+
+    #[test]
+    fn escape_quoted_never_slices_redaction_markers_in_half() {
+        // #048: Truncation right across `<redacted:...>` or `[REDACTED:...]` must stop cleanly
+        // before the marker rather than emitting a half-chopped `<redacted:em…` fragment.
+        let prefix = "a".repeat(88);
+        let with_angle = format!("{prefix} <redacted:email> trailing text");
+        let out_angle = escape_quoted(&with_angle, 96);
+        assert!(
+            !out_angle.contains("<redacted:") || out_angle.contains("<redacted:email>"),
+            "must not slice angle redaction token: {out_angle}"
+        );
+        assert!(out_angle.ends_with('…'), "expected ellipsis: {out_angle}");
+
+        let with_bracket = format!("{prefix} [REDACTED:EMAIL] trailing text");
+        let out_bracket = escape_quoted(&with_bracket, 96);
+        assert!(
+            !out_bracket.contains("[REDACTED:") || out_bracket.contains("[REDACTED:EMAIL]"),
+            "must not slice bracket redaction token: {out_bracket}"
+        );
+        assert!(
+            out_bracket.ends_with('…'),
+            "expected ellipsis: {out_bracket}"
+        );
+
+        // When the entire token fits within max_chars, keep it intact.
+        let fits = "user <redacted:email> ok";
+        assert_eq!(escape_quoted(fits, 96), fits);
     }
 }

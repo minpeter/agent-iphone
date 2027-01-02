@@ -8915,7 +8915,7 @@ mod tests {
                     break;
                 };
                 let req = drain_test_http_request(&mut stream).await;
-                if req.is_empty() {
+                if !req.starts_with("POST ") {
                     continue;
                 }
                 handled += 1;
@@ -9094,7 +9094,7 @@ mod tests {
                     break;
                 };
                 let req = drain_test_http_request(&mut stream).await;
-                if req.is_empty() {
+                if !req.starts_with("POST ") {
                     continue;
                 }
                 handled += 1;
